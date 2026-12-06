@@ -1,0 +1,86 @@
+ · не SSH-chat| · not SSH chat| · kein SSH-Chat| · no es chat SSH| · hors chat SSH| · 非 SSH 聊天
+1. Подключение и аккаунт|1. Connection and account|1. Verbindung und Konto|1. Conexión y cuenta|1. Connexion et compte|1. 连接和账户
+2. Модель и маршрут|2. Model and route|2. Modell und Route|2. Modelo y ruta|2. Modèle et route|2. 模型和路由
+API-ключ|API key|API-Schlüssel|Clave de API|Clé API|API 密钥
+API-маршрут|API route|API-Route|Ruta de API|Route API|API 路由
+AWS Bedrock: регион endpoint не гарантирует регион обработки. Inference profile может направлять запрос в другие регионы; проверьте политику выбранного профиля и аккаунта до передачи данных.|AWS Bedrock: the endpoint region does not guarantee the processing region. An inference profile may route requests to other regions; check the selected profile and account policies before sending data.|AWS Bedrock: Die Endpunktregion garantiert nicht die Verarbeitungsregion. Ein Inferenzprofil kann Anfragen in andere Regionen leiten; prüfen Sie vor der Datenübertragung die Richtlinien des ausgewählten Profils und Kontos.|AWS Bedrock: la región del endpoint no garantiza la región de procesamiento. Un perfil de inferencia puede dirigir solicitudes a otras regiones; compruebe las políticas del perfil y la cuenta antes de enviar datos.|AWS Bedrock : la région du point de terminaison ne garantit pas la région de traitement. Un profil d’inférence peut acheminer les requêtes vers d’autres régions ; vérifiez les règles du profil et du compte avant d’envoyer des données.|AWS Bedrock：终端节点区域不保证数据处理区域。推理配置可能将请求路由到其他区域；发送数据前请检查所选配置和账户的策略。
+AWS · профиль|AWS · Profile|AWS · Profil|AWS · Perfil|AWS · Profil|AWS · 配置
+Azure · выбранная учётная запись CLI|Azure · Selected CLI account|Azure · Ausgewähltes CLI-Konto|Azure · Cuenta CLI seleccionada|Azure · Compte CLI sélectionné|Azure · 所选 CLI 账户
+Codex · отдельный вход|Codex · Separate sign-in|Codex · Separate Anmeldung|Codex · Inicio de sesión independiente|Codex · Connexion distincte|Codex · 单独登录
+Console · вход по коду|Console · Code sign-in|Console · Anmeldung per Code|Console · Inicio de sesión con código|Console · Connexion par code|Console · 代码登录
+Decision/image используют отдельную операцию; отправка в терминал недоступна.|Decision/image use a separate operation; sending to the terminal is unavailable.|Decision/image verwenden einen separaten Vorgang; das Senden an das Terminal ist nicht verfügbar.|Decision/image utilizan una operación independiente; no se pueden enviar al terminal.|Decision/image utilisent une opération distincte ; l’envoi au terminal est indisponible.|决策和图像模型使用独立操作，无法向终端发送内容。
+DigitalOcean · вход через браузер|DigitalOcean · Browser sign-in|DigitalOcean · Browseranmeldung|DigitalOcean · Inicio de sesión en navegador|DigitalOcean · Connexion par navigateur|DigitalOcean · 通过浏览器登录
+GitHub Copilot · вход по коду|GitHub Copilot · Code sign-in|GitHub Copilot · Anmeldung per Code|GitHub Copilot · Inicio de sesión con código|GitHub Copilot · Connexion par code|GitHub Copilot · 代码登录
+Poe · вход через браузер|Poe · Browser sign-in|Poe · Browseranmeldung|Poe · Inicio de sesión en navegador|Poe · Connexion par navigateur|Poe · 通过浏览器登录
+{label}: {limit} токенов по каталогу|{label}: {limit} tokens according to the catalog|{label}: {limit} Token laut Katalog|{label}: {limit} tokens según el catálogo|{label} : {limit} jetons selon le catalogue|{label}：目录标注为 {limit} 个令牌
+{name} · динамическое подключение|{name} · Dynamic connection|{name} · Dynamische Verbindung|{name} · Conexión dinámica|{name} · Connexion dynamique|{name} · 动态连接
+Авторизация|Authorization|Autorisierung|Autorización|Autorisation|授权
+Адаптивное|Adaptive|Adaptiv|Adaptativo|Adaptatif|自适应
+Адаптивное рассуждение|Adaptive reasoning|Adaptives Reasoning|Razonamiento adaptativo|Raisonnement adaptatif|自适应推理
+Без авторизации|No authorization|Keine Autorisierung|Sin autorización|Sans autorisation|无授权
+Бюджет рассуждения|Reasoning budget|Reasoning-Budget|Presupuesto de razonamiento|Budget de raisonnement|推理预算
+В каталоге: {} · доступны аккаунту: не проверено|In catalog: {} · Account access: not checked|Im Katalog: {} · Kontozugriff: nicht geprüft|En el catálogo: {} · Acceso de la cuenta: sin comprobar|Dans le catalogue : {} · Accès du compte : non vérifié|目录中：{} · 账户访问权限：未检查
+Ввод: {value}|Input: {value}|Eingabe: {value}|Entrada: {value}|Entrée : {value}|输入：{value}
+Войти через ChatGPT|Sign in with ChatGPT|Mit ChatGPT anmelden|Iniciar sesión con ChatGPT|Se connecter avec ChatGPT|使用 ChatGPT 登录
+Войти…|Sign in…|Anmelden…|Iniciar sesión…|Se connecter…|登录…
+Вход и токены принадлежат установленному клиенту. Это отдельный CLI lifecycle, без подмены подписки API-ключом.|Sign-in and tokens belong to the installed client. This is a separate CLI lifecycle; an API key does not replace a subscription.|Anmeldung und Tokens gehören zum installierten Client. Der CLI-Lebenszyklus ist getrennt; ein API-Schlüssel ersetzt kein Abonnement.|El inicio de sesión y los tokens pertenecen al cliente instalado. El ciclo de vida de la CLI es independiente; una clave de API no sustituye una suscripción.|La connexion et les jetons appartiennent au client installé. Le cycle de vie de la CLI est distinct ; une clé API ne remplace pas un abonnement.|登录和令牌属于已安装的客户端。这是独立的 CLI 生命周期；API 密钥不能替代订阅。
+Вход по коду устройства|Device code sign-in|Anmeldung per Gerätecode|Inicio de sesión con código de dispositivo|Connexion par code d’appareil|设备代码登录
+Вход через браузер · PKCE|Browser sign-in · PKCE|Browseranmeldung · PKCE|Inicio de sesión en navegador · PKCE|Connexion par navigateur · PKCE|浏览器登录 · PKCE
+Выбранная переменная окружения|Selected environment variable|Ausgewählte Umgebungsvariable|Variable de entorno seleccionada|Variable d’environnement sélectionnée|所选环境变量
+Выбранный внешний профиль|Selected external profile|Ausgewähltes externes Profil|Perfil externo seleccionado|Profil externe sélectionné|所选外部配置
+Выбрать для SSH-помощника|Select for SSH assistant|Für SSH-Assistenten auswählen|Seleccionar para el asistente SSH|Sélectionner pour l’assistant SSH|为 SSH 助手选择
+Вывод|Output|Ausgabe|Salida|Sortie|输出
+Вывод: {value}|Output: {value}|Ausgabe: {value}|Salida: {value}|Sortie : {value}|输出：{value}
+Загрузка локального каталога…|Loading local catalog…|Lokaler Katalog wird geladen…|Cargando catálogo local…|Chargement du catalogue local…|正在加载本地目录…
+Загрузка подключений прервана|Loading connections was interrupted|Das Laden der Verbindungen wurde unterbrochen|Se interrumpió la carga de conexiones|Le chargement des connexions a été interrompu|连接加载已中断
+Задать|Set|Festlegen|Establecer|Définir|设置
+Защищённые заголовки|Protected headers|Geschützte Header|Encabezados protegidos|En-têtes protégés|受保护的标头
+Значение|Value|Wert|Valor|Valeur|值
+Значения сохранены из каталога. Валюту, единицу начисления, доступ и фактическую цену вашего аккаунта уточняйте у провайдера.|Values were saved from the catalog. Confirm the currency, billing unit, access and actual price for your account with the provider.|Die Werte stammen aus dem Katalog. Klären Sie Währung, Abrechnungseinheit, Zugriff und tatsächlichen Preis Ihres Kontos beim Anbieter.|Los valores se guardaron del catálogo. Consulte al proveedor la moneda, la unidad de facturación, el acceso y el precio real de su cuenta.|Les valeurs proviennent du catalogue. Vérifiez auprès du fournisseur la devise, l’unité de facturation, l’accès et le prix réel de votre compte.|这些值来自目录。请向提供商确认您账户的货币、计费单位、访问权限和实际价格。
+Изображение|Image|Bild|Imagen|Image|图像
+Исполняемый файл CLI|CLI executable|CLI-Programmdatei|Ejecutable de CLI|Exécutable CLI|CLI 可执行文件
+Использовать настройки провайдера|Use provider settings|Anbietereinstellungen verwenden|Usar configuración del proveedor|Utiliser les paramètres du fournisseur|使用提供商设置
+Использовать этот API URL вместо адреса модели из каталога|Use this API URL instead of the model address from the catalog|Diese API-URL statt der Modelladresse aus dem Katalog verwenden|Usar esta URL de API en lugar de la dirección del modelo del catálogo|Utiliser cette URL API au lieu de l’adresse du modèle du catalogue|使用此 API URL 替代目录中的模型地址
+Каталог (доступ аккаунта не проверен)|Catalog (account access not checked)|Katalog (Kontozugriff nicht geprüft)|Catálogo (acceso de la cuenta sin comprobar)|Catalogue (accès du compte non vérifié)|目录（未检查账户访问权限）
+Ключ / credentials…|Key / credentials…|Schlüssel / Zugangsdaten…|Clave / credenciales…|Clé / identifiants…|密钥 / 凭据…
+Контекст|Context|Kontext|Contexto|Contexte|上下文
+Локальные инструменты модели не исполняются. Ответ принимается только после строгой проверки JSON.|The model’s local tools are not executed. The response is accepted only after strict JSON validation.|Lokale Modellwerkzeuge werden nicht ausgeführt. Die Antwort wird nur nach strenger JSON-Prüfung akzeptiert.|Las herramientas locales del modelo no se ejecutan. La respuesta solo se acepta tras una validación estricta de JSON.|Les outils locaux du modèle ne sont pas exécutés. La réponse n’est acceptée qu’après une validation JSON stricte.|不会执行模型的本地工具。只有通过严格的 JSON 验证后才接受响应。
+Модель|Model|Modell|Modelo|Modèle|模型
+Настроить отдельный CLI…|Configure separate CLI…|Separate CLI konfigurieren…|Configurar CLI independiente…|Configurer une CLI distincte…|配置单独的 CLI…
+Нет поддержанного API-маршрута|No supported API route|Keine unterstützte API-Route|No hay ninguna ruta de API compatible|Aucune route API prise en charge|没有受支持的 API 路由
+Новое|New|Neu|Nuevo|Nouveau|新建
+Новое подключение|New connection|Neue Verbindung|Nueva conexión|Nouvelle connexion|新建连接
+Обновить модели…|Refresh models…|Modelle aktualisieren…|Actualizar modelos…|Actualiser les modèles…|刷新模型…
+Один точный wire ID в строке. Эти записи не подтверждают возможности, доступ или цену аккаунта.|One exact wire ID per line. These entries do not confirm capabilities, account access or pricing.|Eine exakte Wire-ID pro Zeile. Diese Einträge bestätigen weder Fähigkeiten noch Kontozugriff oder Preise.|Un ID exacto de protocolo por línea. Estas entradas no confirman capacidades, acceso de la cuenta ni precios.|Un identifiant exact de protocole par ligne. Ces entrées ne confirment ni les capacités, ni l’accès du compte, ni les prix.|每行填写一个准确的 wire ID。这些条目不确认模型能力、账户访问权限或价格。
+Операция|Operation|Vorgang|Operación|Opération|操作
+Открыть отдельную операцию…|Open separate operation…|Separaten Vorgang öffnen…|Abrir operación independiente…|Ouvrir une opération distincte…|打开单独的操作…
+Оценка / решение|Evaluation / decision|Bewertung / Entscheidung|Evaluación / decisión|Évaluation / décision|评估 / 决策
+Параметр|Parameter|Parameter|Parámetro|Paramètre|参数
+По умолчанию параметры не отправляются. Доступность определяется выбранной моделью и маршрутом.|Parameters are not sent by default. Availability depends on the selected model and route.|Standardmäßig werden keine Parameter gesendet. Die Verfügbarkeit hängt vom ausgewählten Modell und der Route ab.|Por defecto no se envían parámetros. La disponibilidad depende del modelo y la ruta seleccionados.|Les paramètres ne sont pas envoyés par défaut. Leur disponibilité dépend du modèle et de la route sélectionnés.|默认不发送参数。可用性取决于所选模型和路由。
+Поддержка рассуждения для этого маршрута не подтверждена.|Reasoning support for this route has not been confirmed.|Reasoning-Unterstützung für diese Route wurde nicht bestätigt.|No se ha confirmado la compatibilidad de razonamiento para esta ruta.|La prise en charge du raisonnement pour cette route n’a pas été confirmée.|尚未确认此路由是否支持推理。
+Подключение будет удалено. Внешний аккаунт и credentials CLI/AWS/gcloud сохраняются.|The connection will be deleted. The external account and CLI/AWS/gcloud credentials will be retained.|Die Verbindung wird gelöscht. Das externe Konto und die CLI/AWS/gcloud-Zugangsdaten bleiben erhalten.|Se eliminará la conexión. La cuenta externa y las credenciales de CLI/AWS/gcloud se conservarán.|La connexion sera supprimée. Le compte externe et les identifiants CLI/AWS/gcloud seront conservés.|将删除此连接。外部账户和 CLI/AWS/gcloud 凭据将保留。
+Подключения ИИ|AI connections|KI-Verbindungen|Conexiones de IA|Connexions IA|AI 连接
+Подключения сохранены. Прежние разрешения отозваны.|Connections saved. Previous permissions have been revoked.|Verbindungen gespeichert. Frühere Berechtigungen wurden widerrufen.|Conexiones guardadas. Se han revocado los permisos anteriores.|Connexions enregistrées. Les autorisations précédentes ont été révoquées.|连接已保存。先前的权限已撤销。
+Поиск по ID / имени|Search by ID / name|Nach ID / Name suchen|Buscar por ID / nombre|Rechercher par ID / nom|按 ID / 名称搜索
+Поиск провайдера|Search providers|Anbieter suchen|Buscar proveedor|Rechercher un fournisseur|搜索提供商
+Получены для этого подключения|Retrieved for this connection|Für diese Verbindung abgerufen|Obtenidos para esta conexión|Récupérés pour cette connexion|为此连接获取
+Пользовательские ID моделей|Custom model IDs|Benutzerdefinierte Modell-IDs|ID de modelos personalizados|ID de modèles personnalisés|自定义模型 ID
+Пользовательские модели|Custom models|Benutzerdefinierte Modelle|Modelos personalizados|Modèles personnalisés|自定义模型
+Провайдер|Provider|Anbieter|Proveedor|Fournisseur|提供商
+Протокол|Protocol|Protokoll|Protocolo|Protocole|协议
+Рассуждение|Reasoning|Reasoning|Razonamiento|Raisonnement|推理
+Рассуждение выключено|Reasoning disabled|Reasoning deaktiviert|Razonamiento desactivado|Raisonnement désactivé|推理已关闭
+Режим по умолчанию|Default mode|Standardmodus|Modo predeterminado|Mode par défaut|默认模式
+Ручная модель: capabilities и доступ аккаунта неизвестны. Проверка автоматически не выполняется.|Manual model: capabilities and account access are unknown. No automatic check is performed.|Manuelles Modell: Fähigkeiten und Kontozugriff sind unbekannt. Es erfolgt keine automatische Prüfung.|Modelo manual: se desconocen las capacidades y el acceso de la cuenta. No se realiza ninguna comprobación automática.|Modèle manuel : les capacités et l’accès du compte sont inconnus. Aucune vérification automatique n’est effectuée.|手动模型：模型能力和账户访问权限未知。不会自动检查。
+Сервисная учётная запись|Service account|Dienstkonto|Cuenta de servicio|Compte de service|服务账户
+Сохранение подключений прервано|Saving connections was interrupted|Das Speichern der Verbindungen wurde unterbrochen|Se interrumpió el guardado de conexiones|L’enregistrement des connexions a été interrompu|连接保存已中断
+Сохранённый зашифрованный credential можно удалить отдельно в настройках ключа.|The saved encrypted credential can be deleted separately in key settings.|Die gespeicherten verschlüsselten Zugangsdaten können separat in den Schlüsseleinstellungen gelöscht werden.|La credencial cifrada guardada puede eliminarse por separado en la configuración de la clave.|L’identifiant chiffré enregistré peut être supprimé séparément dans les paramètres de la clé.|已保存的加密凭据可在密钥设置中单独删除。
+Список моделей получен для выбранного аккаунта. Inference не выполнялся.|The model list was retrieved for the selected account. No inference was performed.|Die Modellliste wurde für das ausgewählte Konto abgerufen. Es wurde keine Inferenz ausgeführt.|Se obtuvo la lista de modelos de la cuenta seleccionada. No se realizó ninguna inferencia.|La liste des modèles a été récupérée pour le compte sélectionné. Aucune inférence n’a été effectuée.|已获取所选账户的模型列表。未执行推理。
+Справочные данные стоимости|Reference pricing|Preisreferenz|Precios de referencia|Tarifs indicatifs|参考价格
+Статус каталога: {status}|Catalog status: {status}|Katalogstatus: {status}|Estado del catálogo: {status}|État du catalogue : {status}|目录状态：{status}
+Точный ID / ручная модель|Exact ID / manual model|Exakte ID / manuelles Modell|ID exacto / modelo manual|ID exact / modèle manuel|准确 ID / 手动模型
+Удалить подключение ИИ?|Delete AI connection?|KI-Verbindung löschen?|¿Eliminar la conexión de IA?|Supprimer la connexion IA ?|删除 AI 连接？
+Усилие|Effort|Aufwand|Esfuerzo|Effort|推理强度
+Установленный CLI|Installed CLI|Installierte CLI|CLI instalada|CLI installée|已安装的 CLI
+Уточните поиск для остальных записей|Refine the search to see the remaining entries|Verfeinern Sie die Suche für die übrigen Einträge|Precise la búsqueda para ver las entradas restantes|Affinez la recherche pour afficher les autres entrées|请缩小搜索范围以查看其余条目
+Явно выбран совместимый OpenAI Images контракт. Возможности модели неизвестны; вложения не включаются автоматически.|A compatible OpenAI Images contract was explicitly selected. Model capabilities are unknown; attachments are not included automatically.|Ein kompatibler OpenAI Images-Vertrag wurde ausdrücklich ausgewählt. Modellfähigkeiten sind unbekannt; Anhänge werden nicht automatisch einbezogen.|Se seleccionó explícitamente un contrato compatible con OpenAI Images. Se desconocen las capacidades del modelo; los adjuntos no se incluyen automáticamente.|Un contrat compatible OpenAI Images a été explicitement sélectionné. Les capacités du modèle sont inconnues ; les pièces jointes ne sont pas incluses automatiquement.|已明确选择兼容的 OpenAI Images 协定。模型能力未知；附件不会自动包含。

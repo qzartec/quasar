@@ -1,0 +1,40 @@
+Callback Host не совпадает|Callback Host does not match|Callback-Host stimmt nicht überein|El host de callback no coincide|L’hôte du callback ne correspond pas|回调主机不匹配
+Callback peer не loopback|Callback peer is not loopback|Callback-Gegenstelle ist keine Loopback-Adresse|El extremo del callback no es loopback|Le pair de la requête de retour n'utilise pas une adresse de boucle locale|回调对端不是回环地址
+Callback request отсутствует|Callback request is missing|Callback-Anfrage fehlt|Falta la solicitud de callback|La requête de retour est absente|缺少回调请求
+Callback должен быть выбранным loopback /callback|The callback must be the selected loopback /callback|Der Callback muss der ausgewählte Loopback-/callback sein|El callback debe ser el /callback loopback seleccionado|Le callback doit être le /callback loopback sélectionné|回调必须是所选回环 /callback
+Device вход завершён или истёк|Device sign-in has finished or expired|Die Geräteanmeldung ist beendet oder abgelaufen|El inicio de sesión de dispositivo ha terminado o caducado|La connexion par appareil est terminée ou a expiré|设备登录已结束或过期
+Device вход отклонён или истёк|Device sign-in was denied or expired|Die Geräteanmeldung wurde abgelehnt oder ist abgelaufen|El inicio de sesión de dispositivo se rechazó o caducó|La connexion par appareil a été refusée ou a expiré|设备登录被拒绝或已过期
+OAuth callback без authorization code|OAuth callback has no authorization code|OAuth-Callback enthält keinen Autorisierungscode|El callback OAuth no contiene código de autorización|Le callback OAuth ne contient pas de code d’autorisation|OAuth 回调缺少授权码
+OAuth callback без state|OAuth callback has no state|OAuth-Callback enthält keinen State|El callback OAuth no contiene state|Le callback OAuth ne contient pas de state|OAuth 回调缺少 state
+OAuth callback истёк|OAuth callback expired|OAuth-Callback ist abgelaufen|El callback OAuth ha caducado|Le callback OAuth a expiré|OAuth 回调已过期
+OAuth callback уже использован или истёк|OAuth callback was already used or expired|OAuth-Callback wurde bereits verwendet oder ist abgelaufen|El callback OAuth ya se utilizó o ha caducado|Le callback OAuth a déjà été utilisé ou a expiré|OAuth 回调已使用或过期
+OAuth endpoints другого issuer требуют отдельного проверенного adapter|OAuth endpoints from another issuer require a separate verified adapter|OAuth-Endpunkte eines anderen Ausstellers erfordern einen separaten geprüften Adapter|Los endpoints OAuth de otro emisor requieren un adaptador independiente verificado|Les points de terminaison OAuth d’un autre émetteur nécessitent un adaptateur distinct vérifié|其他签发者的 OAuth 终端节点需要单独经过验证的适配器
+OAuth issuer не совпадает|OAuth issuer does not match|OAuth-Aussteller stimmt nicht überein|El emisor OAuth no coincide|L’émetteur OAuth ne correspond pas|OAuth 签发者不匹配
+OAuth issuer/endpoints требуют HTTPS без query|OAuth issuer and endpoints require HTTPS without a query|OAuth-Aussteller und -Endpunkte erfordern HTTPS ohne Query|El emisor y los endpoints OAuth requieren HTTPS sin consulta|L'émetteur et les points de terminaison OAuth exigent HTTPS sans paramètres de requête|OAuth 签发者和终端节点要求使用不含查询参数的 HTTPS
+OAuth refresh отклонён; требуется явный вход|OAuth refresh was rejected; explicit sign-in is required|OAuth-Aktualisierung wurde abgelehnt; eine ausdrückliche Anmeldung ist erforderlich|Se rechazó la actualización OAuth; se requiere un inicio de sesión explícito|Le renouvellement OAuth a été refusé ; une connexion explicite est nécessaire|OAuth 刷新被拒绝；需要明确登录
+OAuth state не совпадает|OAuth state does not match|OAuth-State stimmt nicht überein|El state OAuth no coincide|Le state OAuth ne correspond pas|OAuth state 不匹配
+OAuth token отсутствует|OAuth token is missing|OAuth-Token fehlt|Falta el token OAuth|Le jeton OAuth est absent|缺少 OAuth 令牌
+OAuth вход завершён или истёк|OAuth sign-in has finished or expired|Die OAuth-Anmeldung ist beendet oder abgelaufen|El inicio de sesión OAuth ha terminado o caducado|La connexion OAuth est terminée ou a expiré|OAuth 登录已结束或过期
+OAuth вход не завершён; повторный вход выполняется явно|OAuth sign-in did not finish; another sign-in must be started explicitly|Die OAuth-Anmeldung wurde nicht abgeschlossen; eine erneute Anmeldung muss ausdrücklich gestartet werden|El inicio de sesión OAuth no terminó; otro inicio debe iniciarse explícitamente|La connexion OAuth n’est pas terminée ; une nouvelle connexion doit être lancée explicitement|OAuth 登录未完成；再次登录必须明确启动
+OAuth вход отклонён|OAuth sign-in was denied|OAuth-Anmeldung wurde abgelehnt|Se rechazó el inicio de sesión OAuth|La connexion OAuth a été refusée|OAuth 登录被拒绝
+OAuth ответ превышает лимит|OAuth response exceeds the limit|OAuth-Antwort überschreitet das Limit|La respuesta OAuth supera el límite|La réponse OAuth dépasse la limite|OAuth 响应超过限制
+Refresh token отсутствует|Refresh token is missing|Aktualisierungstoken fehlt|Falta el token de actualización|Le jeton de renouvellement est absent|缺少刷新令牌
+Вход отклонён провайдером|Sign-in was denied by the provider|Die Anmeldung wurde vom Anbieter abgelehnt|El proveedor rechazó el inicio de sesión|Le fournisseur a refusé la connexion|提供商拒绝登录
+Не удалось создать OAuth state|Could not create OAuth state|OAuth-State konnte nicht erstellt werden|No se pudo crear el state OAuth|Impossible de créer le state OAuth|无法创建 OAuth state
+Неверная кодировка callback|Invalid callback encoding|Ungültige Callback-Kodierung|Codificación de callback no válida|Encodage du callback non valide|回调编码无效
+Неверный OAuth JSON|Invalid OAuth JSON|Ungültiges OAuth-JSON|JSON OAuth no válido|JSON OAuth non valide|OAuth JSON 无效
+Неверный OAuth callback destination|Invalid OAuth callback destination|Ungültiges OAuth-Callback-Ziel|Destino de callback OAuth no válido|Destination de callback OAuth non valide|OAuth 回调目标无效
+Неверный OAuth code|Invalid OAuth code|Ungültiger OAuth-Code|Código OAuth no válido|Code OAuth non valide|OAuth 代码无效
+Неверный OAuth token|Invalid OAuth token|Ungültiges OAuth-Token|Token OAuth no válido|Jeton OAuth non valide|OAuth 令牌无效
+Неверный callback request|Invalid callback request|Ungültige Callback-Anfrage|Solicitud de callback no válida|Requête de callback non valide|回调请求无效
+Неверный device JSON|Invalid device JSON|Ungültiges Geräte-JSON|JSON de dispositivo no válido|JSON d’appareil non valide|设备 JSON 无效
+Неверный device response|Invalid device response|Ungültige Geräteantwort|Respuesta de dispositivo no válida|Réponse d’appareil non valide|设备响应无效
+Неверный refresh token|Invalid refresh token|Ungültiges Aktualisierungstoken|Token de actualización no válido|Jeton de renouvellement non valide|刷新令牌无效
+Неверный срок OAuth token|Invalid OAuth token expiry|Ungültiger OAuth-Tokenablauf|Vencimiento del token OAuth no válido|Expiration du jeton OAuth non valide|OAuth 令牌到期时间无效
+Некорректный OAuth scope|Invalid OAuth scope|Ungültiger OAuth-Scope|Ámbito OAuth no válido|Portée OAuth non valide|OAuth 作用域无效
+Неоднозначные OAuth callback параметры|Ambiguous OAuth callback parameters|Mehrdeutige OAuth-Callback-Parameter|Parámetros de callback OAuth ambiguos|Paramètres de callback OAuth ambigus|OAuth 回调参数不明确
+Неполный callback request|Incomplete callback request|Unvollständige Callback-Anfrage|Solicitud de callback incompleta|La requête de retour est incomplète|回调请求不完整
+Неполный device response|Incomplete device response|Unvollständige Geräteantwort|Respuesta de dispositivo incompleta|Réponse d’appareil incomplète|设备响应不完整
+Слишком много callback запросов|Too many callback requests|Zu viele Callback-Anfragen|Demasiadas solicitudes de callback|Trop de requêtes de callback|回调请求过多
+Требуется Bearer OAuth token|A Bearer OAuth token is required|Ein Bearer-OAuth-Token ist erforderlich|Se requiere un token OAuth Bearer|Un jeton OAuth Bearer est nécessaire|需要 Bearer OAuth 令牌
+Укажите собственный разрешённый OAuth client ID|Specify your own authorized OAuth client ID|Geben Sie Ihre eigene autorisierte OAuth-Client-ID an|Indique su propio ID de cliente OAuth autorizado|Indiquez votre propre identifiant client OAuth autorisé|请指定您自己的获授权 OAuth 客户端 ID

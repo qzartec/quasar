@@ -1,0 +1,156 @@
+[package]
+name = "quasar-terminal"
+version = "6.29.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/qzartec/quasar"
+homepage = "https://github.com/qzartec/quasar"
+# Supported and tested compiler baseline, not the minimum possible compiler.
+# Pinned AWS packages alone already require at least 1.94.1.
+rust-version = "1.99.1"
+description = "QUASAR Terminal — native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, and network tools"
+readme = "README.md"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = "debuginfo"
+
+[dependencies]
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+# Static SVG preview: explicit bundled font only; no system font discovery, SVGZ or raster loaders.
+resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui-winit = { version = "=0.29.1", default-features = false }
+portable-pty = "0.9"
+vt100 = "0.18.1"
+vte = { version = "0.15", default-features = false }
+unicode-bidi = "0.3.18"
+unicode-bidi-mirroring = "0.4"
+unicode-joining-type = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
+regex = "1.12"
+quick-xml = "=0.41.0"
+xml-rs = "=0.8.29"
+two-face = { version = "=0.5.1", default-features = false, features = ["syntect-fancy"] }
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots", "socks"] }
+directories = "6"
+anyhow = "1"
+tempfile = "3.27"
+ssh2 = { version = "0.9", features = ["vendored-openssl", "openssl-on-win32"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
+cap-std = "4"
+cap-fs-ext = "4"
+httparse = "1"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico", "tiff"] }
+rfd = "0.15"
+similar = "3"
+ssh-key = { version = "0.6.7", features = ["ed25519", "encryption", "p256", "p384", "p521", "rsa"] }
+chrono = "0.4"
+ab_glyph = "0.2"
+ttf-parser = "0.25.1"
+subtle = "2"
+sha2 = "0.10"
+base64 = "0.22"
+zeroize = { version = "1", features = ["derive"] }
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native", "sync-secret-service", "crypto-rust"] }
+filetime = "0.2"
+slip39-core = "=0.1.3"
+argon2 = { version = "0.5", features = ["std", "zeroize"] }
+chacha20poly1305 = "0.10"
+rand_core = { version = "0.6", features = ["getrandom"] }
+fs2 = "0.4"
+des = { version = "0.8", features = ["zeroize"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util", "process"] }
+aws-sdk-s3 = "=1.156.0"
+smallvec = "1"
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls", "clipboard", "sound", "gateway", "remote-guard", "rdpdr", "udp", "smartcard-logon", "experimental-classic-glyph", "location"] }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
+ironrdp-rdpei = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
+ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls"] }
+ironrdp-rdpdr-native = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
+x509-cert = "=0.3.0"
+serialport = { version = "4", default-features = false }
+encoding_rs = "0.8"
+open = "5"
+url = "2.5"
+nfsserve = "=0.11.0"
+aws-smithy-http-client = "=1.5.2"
+aws-sigv4 = "=1.6.5"
+async-trait = "0.1"
+same-file = "1"
+
+[target.'cfg(any(target_os = "linux", windows))'.dependencies]
+tao = "=0.37.2"
+wry = "=0.57.2"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gtk = "0.18"
+
+[patch.crates-io]
+vt100 = { path = "vendor/vt100" }
+libssh2-sys = { path = "vendor/libssh2-sys" }
+egui-winit = { path = "vendor/egui-winit-0.29.1" }
+eframe = { path = "vendor/eframe-0.29.1" }
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["vmconnect", "camera", "entra-auth", "webauthn", "usb", "private-dvc-pipe"] }
+# Use Direct3D for normal Windows startup independently of the vendor OpenGL ICD.
+# AccessKit publishes the egui widget tree to Windows UI Automation (and thus Narrator).
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "accesskit"] }
+wgpu = { version = "=22.1.0", default-features = false, features = ["dx12"] }
+windows-sys = { version = "0.59", features = [
+  "Win32_Networking_WinSock",
+    "Win32_NetworkManagement_WNet",
+    "Win32_System_SystemInformation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Time",
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Registry",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_Threading",
+    "Win32_System_JobObjects",
+    "Win32_Security",
+    "Win32_Security_Cryptography",
+    "Win32_Security_Authorization",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Pointer",
+    "Win32_UI_Input_Touch",
+] }
+
+[dev-dependencies]
+egui-winit = { version = "=0.29.1", default-features = false, features = ["rdp-cursor-test-support"] }
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
+
+[patch.'https://github.com/Devolutions/IronRDP']
+ironrdp-client = { path = 'vendor/ironrdp-client' }
+ironrdp-dvc-pipe-proxy = { path = 'vendor/ironrdp-dvc-pipe-proxy' }
+ironrdp-dvc-com-plugin = { path = 'vendor/ironrdp-dvc-com-plugin' }
+ironrdp-tls = { path = 'vendor/ironrdp-tls' }
+ironrdp-rdpecam = { path = 'vendor/ironrdp-rdpecam' }
+ironrdp-rdpecam-native = { path = 'vendor/ironrdp-rdpecam-native' }
+ironrdp-rdpeusb = { path = 'vendor/ironrdp-rdpeusb' }
+ironrdp-rdpeusb-native = { path = 'vendor/ironrdp-rdpeusb-native' }
+ironrdp-mstsgu = { path = 'vendor/ironrdp-mstsgu' }
+ironrdp-cliprdr = { path = 'vendor/ironrdp-cliprdr' }
+ironrdp-cliprdr-native = { path = 'vendor/ironrdp-cliprdr-native' }
+ironrdp-connector = { path = 'vendor/ironrdp-connector' }
+ironrdp-vmconnect = { path = 'vendor/ironrdp-vmconnect' }
+ironrdp-session = { path = 'vendor/ironrdp-session' }
+

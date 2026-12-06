@@ -1,0 +1,72 @@
+<div align="center">
+
+<img src="../../assets/codebase-256.png" alt="QUASAR Terminal Logo" width="112" height="112" />
+
+# QUASAR Terminal
+
+**Быстрое нативное рабочее пространство на Rust для SSH/SFTP, RDP, VNC, управления файлами, редактирования кода и сетевой диагностики.**
+
+Бесплатно и с открытым исходным кодом для физических лиц и корпораций — без Electron, без аккаунтов, без подписок и без телеметрии.
+
+[English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | [简体中文](README.zh-CN.md) | **Русский**
+
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="Демонстрация QUASAR Terminal" width="900" />
+
+</div>
+
+---
+
+## Скриншоты
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="Рабочее пространство и карта серверов" width="860" /><br />
+  <sub><b>Рабочее пространство и карта серверов</b> — сохранённые подключения по группам и интерактивная топология.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH-терминал, SFTP Explorer и ИИ-помощник" /><br /><sub><b>SSH-терминал + SFTP Explorer + ИИ-помощник</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Двухпанельный файловый менеджер" /><br /><sub><b>Двухпанельный файловый менеджер</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Редактор кода с поиском и заменой" /><br /><sub><b>Редактор кода и Поиск/Замена</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Многохостовый Ping-монитор с графиком RTT" /><br /><sub><b>Ping-монитор и графики RTT</b></sub></td>
+  </tr>
+</table>
+
+---
+
+## Почему QUASAR Terminal?
+
+- **Нативная производительность Rust:** мгновенный запуск, событийное пробуждение интерфейса и почти нулевая нагрузка на CPU/GPU в простое.
+- **Всё в одном окне:** SSH/SFTP/SCP, RDP (IronRDP), VNC, FTP/FTPS, SMB/NFS, S3, локальные терминалы, COM/Serial, туннели, макросы и сетевые утилиты.
+- **100% бесплатно для физлиц и организаций:** лицензия Apache-2.0, без лимита на количество сессий, без обязательного облака и телеметрии.
+- **Безопасность по умолчанию:** шифрованное хранилище паролей с системной защитой (Windows DPAPI / Credential Manager, Linux Secret Service). Встроенный ИИ-помощник полностью выключен по умолчанию, требует явного согласия на конкретную SSH-сессию, маскирует секреты и запрашивает подтверждение команд.
+
+## Основные возможности
+
+- **SSH + SSH Explorer:** одна SSH-сессия для терминала и дерева файлов, Drag & Drop, синхронизация директорий, докачка, автопереподключение, график загрузки ЦП, jump-хосты и прокси.
+- **RDP и VNC:** несколько мониторов, управление направлением и форматами буфера обмена, проброс дисков, звук, смарт-карты, RD Gateway и импорт/экспорт `.rdp`.
+- **Двухпанельный файловый менеджер:** независимые endpoints (локальный диск, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), межсерверное копирование, двухслойный индикатор прогресса, рекурсивный поиск и нативный Drag & Drop в Wayland.
+- **Встроенный редактор кода:** подсветка синтаксиса (`syntect`/`two-face`), плавающий «Поиск и замена» с поддержкой регулярных выражений, форматирование JSON/XML и безопасное сохранение через `sudo`.
+- **Сетевые инструменты и локальные серверы:** многохостовый Ping-монитор с графиками RTT и экспортом CSV, Traceroute с картой, сканер портов, Wake-on-LAN, сквозная поддержка IPv6 и встроенные локальные серверы SFTP/HTTP/TFTP/VNC/NFS.
+- **6 языков интерфейса:** English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–250%).
+
+## Установка
+
+Скачайте готовый выпуск на странице [GitHub Releases](https://github.com/qzartec/quasar/releases) (Windows x64 ZIP / Fedora Linux RPM) или соберите из исходного кода:
+
+```bash
+git clone https://github.com/qzartec/quasar.git
+cd quasar
+cargo build --release --locked
+```
+
+## Лицензия и атрибуция
+
+Распространяется под лицензией **Apache License 2.0** — см. [LICENSE](../../LICENSE) и [NOTICE](../../NOTICE).  
+В соответствии с разделом 4(d) Apache-2.0 любой форк или производная сборка обязаны сохранять уведомление об авторстве из файла [NOTICE](../../NOTICE).
+
+Copyright © 2026 Andrey Filatov, Egor Filatov.

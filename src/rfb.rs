@@ -1,0 +1,1267 @@
+use anyhow::{bail, Context, Result};
+use des::{
+    cipher::{generic_array::GenericArray, BlockEncrypt, KeyInit},
+    Des,
+};
+use flate2::{Decompress, FlushDecompress};
+use std::{
+    io::{Read, Write},
+    net::{Shutdown, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+
+const AUTH_NONE_LABEL: &str = "Без аутентификации";
+#[derive(Debug)]
+pub(crate) struct RfbText(pub &'static str);
+impl std::fmt::Display for RfbText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::text(self.0))
+    }
+}
+impl std::error::Error for RfbText {}
+#[derive(Debug)]
+enum RfbFailure {
+    Rejected(String),
+    SecurityType(u32),
+    Methods(Vec<u8>),
+    Version(u8, u8),
+    Subtypes(Vec<u32>),
+    Subtype(u32),
+    Authentication(Option<String>),
+    Size(u16, u16),
+    Zrle(u8),
+    Encoding(i32),
+    Message(u8),
+    Clipboard(anyhow::Error),
+    Write(std::io::Error),
+    TightMethod(u8),
+    TightFilter(u8),
+}
+impl std::fmt::Display for RfbFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Rejected(reason) => crate::tr_format!("msg.8c2a6524ebab7b65", reason),
+            Self::SecurityType(method) => {
+                crate::tr_format!("msg.1a94af5b0835a184", method = method)
+            }
+            Self::Methods(methods) => crate::tr_format!("msg.3e84ee8e8a7da8c1", methods = methods),
+            Self::Version(major, version) => {
+                crate::tr_format!("msg.b5b09f3eaa5c8831", major = major, version = version)
+            }
+            Self::Subtypes(subtypes) => {
+                crate::tr_format!("msg.d9deae65e102cba1", subtypes = subtypes)
+            }
+            Self::Subtype(subtype) => crate::tr_format!("msg.6ad435fe018887b6", subtype = subtype),
+            Self::Authentication(reason) => {
+                let reason = reason
+                    .as_deref()
+                    .unwrap_or_else(|| crate::i18n::text("msg.88834745daabb925"));
+                crate::tr_format!("msg.31a419b47c94ab70", reason = reason)
+            }
+            Self::Size(width, height) => {
+                crate::tr_format!("msg.c232ea6f56e97f75", height = height, width = width)
+            }
+            Self::Zrle(encoding) => crate::tr_format!("msg.0d4eb1884565f218", encoding = encoding),
+            Self::Encoding(encoding) => {
+                crate::tr_format!("msg.b3ca6f3dbda88fce", encoding = encoding)
+            }
+            Self::Message(kind) => crate::tr_format!("msg.3ee0dd4b3a8decdf", kind = kind),
+            Self::Clipboard(error) => crate::tr_format!("msg.5d32fd0d3f39f3e4", error = error),
+            Self::Write(error) => crate::tr_format!("msg.78e145e89d8ff64b", error = error),
+            Self::TightMethod(method) => crate::tr_format!("msg.d329eb9a67a3eaa1", method = method),
+            Self::TightFilter(filter) => crate::tr_format!("msg.d2bf3a783eaad9af", filter = filter),
+        };
+        f.write_str(&text)
+    }
+}
+impl std::error::Error for RfbFailure {}
+
+fn send_failure(send: &mpsc::SyncSender<Event>, error: anyhow::Error) {
+    let error = Arc::new(error);
+    let original = format!("{error:#}");
+    let _ = send.send(Event::ErrorDetail {
+        original: original.clone(),
+        error,
+    });
+    let _ = send.send(Event::Error(original));
+}
+const AUTH_VNC_LABEL: &str = "VNC Authentication";
+const AUTH_TLS_VNC_LABEL: &str = "VeNCrypt X.509 · VNC Authentication";
+const AUTH_TLS_NONE_LABEL: &str = "VeNCrypt X.509 · без пароля";
+const AUTH_TLS_PLAIN_LABEL: &str = "VeNCrypt X.509 · логин и пароль";
+use zeroize::Zeroizing;
+
+const MAX_PIXELS: usize = 64 * 1024 * 1024;
+const MAX_TEXT: usize = 4 * 1024 * 1024;
+type Outbound = SyncSender<OutboundMessage>;
+enum OutboundMessage {
+    Bytes(Zeroizing<Vec<u8>>),
+    Clipboard(Zeroizing<String>),
+    ClipboardControl(clipboard::Control),
+}
+#[path = "rfb_clipboard.rs"]
+mod clipboard;
+#[path = "rfb_tight.rs"]
+mod tight;
+#[path = "vnc_tls.rs"]
+mod vnc_tls;
+pub use vnc_tls::{Request as CertificateRequest, Trust as CertificateTrust};
+
+#[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum TlsPolicy {
+    Auto,
+    Required,
+    Disabled,
+}
+
+pub struct Options {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub shared: bool,
+    pub jpeg_quality: Option<u8>,
+    pub tls: TlsPolicy,
+    pub ssh: Option<crate::session::Session>,
+    pub agent_socket: Option<std::path::PathBuf>,
+}
+
+pub enum Event {
+    Ssh(crate::sftp::Event),
+    Connected {
+        name: String,
+        width: u16,
+        height: u16,
+        authentication: &'static str,
+        encrypted: bool,
+    },
+    Frame {
+        width: u16,
+        height: u16,
+        rgba: Vec<u8>,
+    },
+    Cursor {
+        width: u16,
+        height: u16,
+        x: u16,
+        y: u16,
+        rgba: Vec<u8>,
+    },
+    Clipboard(String),
+    Bell,
+    ErrorDetail {
+        original: String,
+        error: Arc<anyhow::Error>,
+    },
+    Error(String),
+    Disconnected,
+}
+
+pub struct Connection {
+    pub events: Receiver<Event>,
+    pub certificates: Receiver<CertificateRequest>,
+    outbound: Outbound,
+    stop: Arc<AtomicBool>,
+    socket: Arc<Mutex<Option<TcpStream>>>,
+    clipboard_utf8: Arc<AtomicBool>,
+    clipboard_pending: Arc<AtomicBool>,
+}
+
+impl Connection {
+    
+
+    pub fn start(options: Options, password: Zeroizing<String>) -> Self {
+        let (send, events) = mpsc::sync_channel(2);
+        let (certificate_sender, certificates) = mpsc::sync_channel(4);
+        let (outbound, receive) = mpsc::sync_channel::<OutboundMessage>(256);
+        let stop = Arc::new(AtomicBool::new(false));
+        let socket = Arc::new(Mutex::new(None));
+        let clipboard_utf8 = Arc::new(AtomicBool::new(false));
+        let thread_clipboard = clipboard_utf8.clone();
+        let clipboard_pending = Arc::new(AtomicBool::new(false));
+        let thread_clipboard_pending = clipboard_pending.clone();
+        let thread_stop = stop.clone();
+        let thread_socket = socket.clone();
+        let thread_out = outbound.clone();
+        thread::spawn(move || {
+            let result = (|| -> Result<()> {
+                let (host, port) = (options.host.clone(), options.port);
+                if host.is_empty() || host.chars().any(char::is_whitespace) || port == 0 {
+                    bail!(RfbText("msg.14cc770757ec6e7d"));
+                }
+                let (mut transport, _ssh_forward) = if let Some(profile) = options.ssh.clone() {
+                    let (ssh_send, ssh_receive) = mpsc::channel();
+                    let ssh_events = send.clone();
+                    thread::Builder::new()
+                        .name("codebase-vnc-ssh-events".into())
+                        .spawn(move || {
+                            while let Ok(event) = ssh_receive.recv() {
+                                if ssh_events.send(Event::Ssh(event)).is_err() {
+                                    break;
+                                }
+                            }
+                        })?;
+                    let forward = crate::sftp::forward(
+                        &profile,
+                        &host,
+                        port,
+                        &crate::sftp::EventSender::new(ssh_send),
+                        &thread_stop,
+                        &thread_socket,
+                        options.agent_socket.as_deref(),
+                    )
+                    .context(RfbText("msg.21a27ef4e52d1b57"))?;
+                    (forward.stream.try_clone()?, Some(forward))
+                } else {
+                    if thread_stop.load(Ordering::Relaxed) {
+                        bail!(RfbText("msg.efdfb28539c04e04"));
+                    }
+                    (
+                        crate::network_proxy::connect(&host, port, Duration::from_secs(10))
+                            .context(RfbText("msg.46abb1c11744b150"))?,
+                        None,
+                    )
+                };
+                *thread_socket
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))? =
+                    Some(transport.try_clone()?);
+                if thread_stop.load(Ordering::Relaxed) {
+                    bail!(RfbText("msg.efdfb28539c04e04"));
+                }
+                transport.set_nodelay(true)?;
+                transport.set_read_timeout(Some(Duration::from_secs(15)))?;
+                transport.set_write_timeout(Some(Duration::from_secs(15)))?;
+                let negotiated =
+                    negotiate(&mut transport, &options, &certificate_sender, &thread_stop)?;
+                let report = {
+                    let send = send.clone();
+                    move |message: String| {
+                        let _ = send.send(Event::Error(message));
+                    }
+                };
+                let encrypted = negotiated.tls.is_some();
+                let mut stream = if let Some(setup) = negotiated.tls.clone() {
+                    let tunnel = vnc_tls::connect(transport, setup, thread_stop.clone(), report)
+                        .context(RfbText("msg.fb2dd06df553f25d"))?;
+                    *thread_socket
+                        .lock()
+                        .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))? =
+                        Some(tunnel.client.try_clone()?);
+                    tunnel.client
+                } else {
+                    transport
+                };
+                stream.set_read_timeout(Some(Duration::from_secs(15)))?;
+                stream.set_write_timeout(Some(Duration::from_secs(15)))?;
+                let (frame, name, authentication) = finish(
+                    &mut stream,
+                    &negotiated,
+                    options.shared,
+                    options.jpeg_quality,
+                    password.as_str(),
+                    &options.username,
+                )?;
+                drop(password);
+                send.send(Event::Connected {
+                    name,
+                    width: frame.width,
+                    height: frame.height,
+                    authentication,
+                    encrypted,
+                })?;
+                stream.set_read_timeout(None)?;
+                let mut writer = stream.try_clone()?;
+                let writer_stop = thread_stop.clone();
+                let writer_send = send.clone();
+                thread::spawn(move || {
+                    let mut clipboard = clipboard::Writer::new(thread_clipboard.clone());
+                    'writer: while !writer_stop.load(Ordering::Relaxed) {
+                        match receive.recv_timeout(Duration::from_millis(200)) {
+                            Ok(message) => {
+                                let clipboard_offer =
+                                    matches!(&message, OutboundMessage::Clipboard(_));
+                                let packets = match message {
+                                    OutboundMessage::Bytes(bytes) => Ok(vec![bytes]),
+                                    OutboundMessage::Clipboard(text) => clipboard.offer(text),
+                                    OutboundMessage::ClipboardControl(control) => {
+                                        clipboard.control(control)
+                                    }
+                                };
+                                let packets = match packets {
+                                    Ok(packets) => packets,
+                                    Err(error) => {
+                                        if clipboard_offer {
+                                            thread_clipboard_pending
+                                                .store(false, Ordering::Release);
+                                        }
+                                        send_failure(
+                                            &writer_send,
+                                            RfbFailure::Clipboard(error).into(),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                for bytes in packets {
+                                    if let Err(error) = writer.write_all(&bytes) {
+                                        let _ = writer.shutdown(Shutdown::Both);
+                                        send_failure(&writer_send, RfbFailure::Write(error).into());
+                                        break 'writer;
+                                    }
+                                }
+                                if clipboard_offer {
+                                    thread_clipboard_pending.store(false, Ordering::Release);
+                                }
+                            }
+                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                            Err(_) => break,
+                        }
+                    }
+                    thread_clipboard.store(false, Ordering::Release);
+                    thread_clipboard_pending.store(false, Ordering::Release);
+                });
+                thread_out.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
+                    frame.width,
+                    frame.height,
+                    false,
+                ))))?;
+                read_messages(
+                    &mut stream,
+                    frame,
+                    &send,
+                    &thread_out,
+                    &thread_stop,
+                    options.jpeg_quality.is_some(),
+                )
+            })();
+            if let Ok(socket) = thread_socket.lock() {
+                if let Some(socket) = socket.as_ref() {
+                    let _ = socket.shutdown(Shutdown::Both);
+                }
+            }
+            if !thread_stop.load(Ordering::Relaxed) {
+                if let Err(error) = result {
+                    send_failure(&send, error);
+                }
+            }
+            let _ = send.send(Event::Disconnected);
+        });
+        Self {
+            events,
+            certificates,
+            outbound,
+            stop,
+            socket,
+            clipboard_utf8,
+            clipboard_pending,
+        }
+    }
+
+    fn send(&self, bytes: Vec<u8>) -> Result<()> {
+        self.outbound
+            .try_send(OutboundMessage::Bytes(Zeroizing::new(bytes)))
+            .map_err(|_| anyhow::anyhow!(RfbText("msg.2b080663c66f4176")))
+    }
+
+    pub fn key(&self, symbol: u32, down: bool) -> Result<()> {
+        self.keys(&[(symbol, down)])
+    }
+
+    pub fn keys(&self, events: &[(u32, bool)]) -> Result<()> {
+        let mut bytes = Vec::with_capacity(8 * events.len());
+        for &(symbol, down) in events {
+            bytes.extend([4, u8::from(down), 0, 0]);
+            bytes.extend(symbol.to_be_bytes());
+        }
+        self.send(bytes)
+    }
+
+    pub fn pointer(&self, x: u16, y: u16, buttons: u8) -> Result<()> {
+        let mut bytes = vec![5, buttons];
+        bytes.extend(x.to_be_bytes());
+        bytes.extend(y.to_be_bytes());
+        self.send(bytes)
+    }
+
+    pub fn clipboard(&self, text: &str) -> Result<()> {
+        clipboard::validate(text, self.utf8_clipboard())?;
+        if self.clipboard_pending.swap(true, Ordering::AcqRel) {
+            bail!(RfbText("msg.2c14f30778077aac"));
+        }
+        match self
+            .outbound
+            .try_send(OutboundMessage::Clipboard(Zeroizing::new(text.to_owned())))
+        {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                self.clipboard_pending.store(false, Ordering::Release);
+                bail!(RfbText("msg.c84332f67bddd034"))
+            }
+        }
+    }
+
+    pub fn utf8_clipboard(&self) -> bool {
+        self.clipboard_utf8.load(Ordering::Acquire)
+    }
+
+    pub fn refresh(&self, width: u16, height: u16) -> Result<()> {
+        self.send(update_request(width, height, false))
+    }
+
+    pub fn type_text(&self, text: &str) -> Result<()> {
+        if text.len() > 64 * 1024 {
+            bail!(RfbText("msg.61053eb520bfd44a"));
+        }
+        let mut message = Vec::new();
+        for symbol in text_symbols(text) {
+            for down in [1, 0] {
+                message.extend([4, down, 0, 0]);
+                message.extend(symbol.to_be_bytes());
+            }
+        }
+        if message.is_empty() {
+            return Ok(());
+        }
+        self.send(message)
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Ok(socket) = self.socket.lock() {
+            if let Some(socket) = socket.as_ref() {
+                let _ = socket.shutdown(Shutdown::Both);
+            }
+        }
+    }
+}
+
+fn read<const N: usize>(stream: &mut impl Read) -> Result<[u8; N]> {
+    let mut bytes = [0; N];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+fn byte(stream: &mut impl Read) -> Result<u8> {
+    Ok(read::<1>(stream)?[0])
+}
+fn word(stream: &mut impl Read) -> Result<u16> {
+    Ok(u16::from_be_bytes(read(stream)?))
+}
+fn long(stream: &mut impl Read) -> Result<u32> {
+    Ok(u32::from_be_bytes(read(stream)?))
+}
+
+fn text(stream: &mut impl Read) -> Result<Vec<u8>> {
+    let length = long(stream)? as usize;
+    if length > MAX_TEXT {
+        bail!(RfbText("msg.5429a6f7f78e3b68"));
+    }
+    let mut bytes = vec![0; length];
+    stream.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Auth {
+    None,
+    Vnc,
+    Plain,
+}
+
+struct Negotiated {
+    auth: Auth,
+    minor: u8,
+    label: &'static str,
+    tls: Option<vnc_tls::Setup>,
+}
+
+fn negotiate(
+    stream: &mut TcpStream,
+    options: &Options,
+    certificates: &SyncSender<CertificateRequest>,
+    stop: &AtomicBool,
+) -> Result<Negotiated> {
+    let version = read::<12>(stream)?;
+    if &version[..4] != b"RFB "
+        || &version[4..7] != b"003"
+        || version[7] != b'.'
+        || version[11] != b'\n'
+    {
+        bail!(RfbText("msg.37fa5abc3bb70076"));
+    }
+    let minor = match &version[8..11] {
+        b"008" => 8,
+        b"007" => 7,
+        _ => 3,
+    };
+    stream.write_all(match minor {
+        8 => b"RFB 003.008\n",
+        7 => b"RFB 003.007\n",
+        _ => b"RFB 003.003\n",
+    })?;
+    if minor == 3 {
+        let method = long(stream)?;
+        if method == 0 {
+            bail!(RfbFailure::Rejected(
+                String::from_utf8_lossy(&text(stream)?).into_owned()
+            ));
+        }
+        if method == 19 && options.tls != TlsPolicy::Disabled {
+            return vencrypt(stream, options, minor, certificates, stop);
+        }
+        if options.tls == TlsPolicy::Required {
+            bail!(RfbText("msg.aa3d096bcc31c8a3"));
+        }
+        return Ok(match method {
+            1 => Negotiated {
+                auth: Auth::None,
+                minor,
+                label: AUTH_NONE_LABEL,
+                tls: None,
+            },
+            2 => Negotiated {
+                auth: Auth::Vnc,
+                minor,
+                label: AUTH_VNC_LABEL,
+                tls: None,
+            },
+            _ => bail!(RfbFailure::SecurityType(method)),
+        });
+    }
+    let count = byte(stream)? as usize;
+    if count == 0 {
+        bail!(RfbFailure::Rejected(
+            String::from_utf8_lossy(&text(stream)?).into_owned()
+        ));
+    }
+    let mut methods = vec![0; count];
+    stream.read_exact(&mut methods)?;
+    if methods.contains(&19) && options.tls != TlsPolicy::Disabled {
+        stream.write_all(&[19])?;
+        return vencrypt(stream, options, minor, certificates, stop);
+    }
+    if options.tls == TlsPolicy::Required {
+        bail!(RfbText("msg.aa3d096bcc31c8a3"));
+    }
+    let chosen = if methods.contains(&2) {
+        2
+    } else if methods.contains(&1) {
+        1
+    } else {
+        bail!(RfbFailure::Methods(methods))
+    };
+    stream.write_all(&[chosen])?;
+    Ok(Negotiated {
+        auth: if chosen == 2 { Auth::Vnc } else { Auth::None },
+        minor,
+        label: if chosen == 2 {
+            AUTH_VNC_LABEL
+        } else {
+            AUTH_NONE_LABEL
+        },
+        tls: None,
+    })
+}
+
+fn select_vencrypt_subtype(subtypes: &[u32], username: &str) -> Result<(u32, Auth, &'static str)> {
+    if !username.is_empty() && subtypes.contains(&262) {
+        Ok((262u32, Auth::Plain, AUTH_TLS_PLAIN_LABEL))
+    } else if subtypes.contains(&261) {
+        Ok((261, Auth::Vnc, AUTH_TLS_VNC_LABEL))
+    } else if subtypes.contains(&260) {
+        Ok((260, Auth::None, AUTH_TLS_NONE_LABEL))
+    } else if subtypes.iter().any(|subtype| (257..=259).contains(subtype)) {
+        bail!(RfbText("msg.db9fa50fc7be46ef"));
+    } else {
+        bail!(RfbFailure::Subtypes(subtypes.to_vec()));
+    }
+}
+
+fn encode_plain_auth(username: &str, password: &str) -> Result<Zeroizing<Vec<u8>>> {
+    const MAX_PLAIN_FIELD: usize = 64 * 1024;
+    if username.len() > MAX_PLAIN_FIELD || password.len() > MAX_PLAIN_FIELD {
+        bail!(RfbText("msg.5429a6f7f78e3b68"));
+    }
+    let user_len = u32::try_from(username.len())
+        .map_err(|_| anyhow::anyhow!(RfbText("msg.5429a6f7f78e3b68")))?;
+    let pass_len = u32::try_from(password.len())
+        .map_err(|_| anyhow::anyhow!(RfbText("msg.5429a6f7f78e3b68")))?;
+    let mut message = Zeroizing::new(Vec::with_capacity(8 + username.len() + password.len()));
+    message.extend(user_len.to_be_bytes());
+    message.extend(pass_len.to_be_bytes());
+    message.extend_from_slice(username.as_bytes());
+    message.extend_from_slice(password.as_bytes());
+    Ok(message)
+}
+
+fn vencrypt(
+    stream: &mut TcpStream,
+    options: &Options,
+    minor: u8,
+    certificates: &SyncSender<CertificateRequest>,
+    stop: &AtomicBool,
+) -> Result<Negotiated> {
+    let major = byte(stream)?;
+    let version = byte(stream)?;
+    if major != 0 || version != 2 {
+        bail!(RfbFailure::Version(major, version));
+    }
+    stream.write_all(&[0, 2])?;
+    if byte(stream)? != 0 {
+        bail!(RfbText("msg.a784f019ae8210c7"));
+    }
+    let count = byte(stream)? as usize;
+    if count == 0 {
+        bail!(RfbText("msg.2a09a0bf76b2b370"));
+    }
+    let mut raw = vec![0u8; count * 4];
+    stream.read_exact(&mut raw)?;
+    let subtypes: Vec<u32> = raw
+        .chunks_exact(4)
+        .map(|chunk| u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    let (subtype, auth, label) = select_vencrypt_subtype(&subtypes, &options.username)?;
+    stream.write_all(&subtype.to_be_bytes())?;
+    if byte(stream)? == 0 {
+        bail!(RfbFailure::Subtype(subtype));
+    }
+    if stop.load(Ordering::Relaxed) {
+        bail!(RfbText("msg.efdfb28539c04e04"));
+    }
+    let server_name = options
+        .host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(&options.host)
+        .to_owned();
+    let base_endpoint = if server_name.contains(':') {
+        format!("[{server_name}]:{}", options.port)
+    } else {
+        format!("{server_name}:{}", options.port)
+    };
+    let endpoint = if let Some(ssh) = &options.ssh {
+        format!(
+            "{base_endpoint} (SSH {}@{}:{})",
+            ssh.user, ssh.host, ssh.port
+        )
+    } else {
+        base_endpoint
+    };
+    let pin_key = vnc_tls::pin_key(&options.host, options.port, options.ssh.as_ref());
+    Ok(Negotiated {
+        auth,
+        minor,
+        label,
+        tls: Some(vnc_tls::Setup {
+            server_name,
+            endpoint,
+            pin_key,
+            requests: certificates.clone(),
+        }),
+    })
+}
+
+fn finish(
+    stream: &mut TcpStream,
+    negotiated: &Negotiated,
+    shared: bool,
+    jpeg_quality: Option<u8>,
+    password: &str,
+    username: &str,
+) -> Result<(Framebuffer, String, &'static str)> {
+    match negotiated.auth {
+        Auth::Vnc => {
+            let mut key = Zeroizing::new([0u8; 8]);
+            for (out, input) in key.iter_mut().zip(password.as_bytes().iter().take(8)) {
+                *out = input.reverse_bits();
+            }
+            let cipher = Des::new_from_slice(&key[..])
+                .map_err(|_| anyhow::anyhow!(RfbText("msg.04930f7feeee984f")))?;
+            let mut challenge = Zeroizing::new(read::<16>(stream)?);
+            for block in challenge.chunks_exact_mut(8) {
+                cipher.encrypt_block(GenericArray::from_mut_slice(block));
+            }
+            stream.write_all(&challenge[..])?;
+        }
+        Auth::Plain => {
+            let message = encode_plain_auth(username, password)?;
+            stream.write_all(&message)?;
+        }
+        Auth::None => {}
+    }
+    if negotiated.tls.is_some() || negotiated.auth != Auth::None || negotiated.minor == 8 {
+        if long(stream)? != 0 {
+            let reason = if negotiated.minor == 8 {
+                Some(String::from_utf8_lossy(&text(stream)?).into_owned())
+            } else {
+                None
+            };
+            bail!(RfbFailure::Authentication(reason));
+        }
+    }
+    stream.write_all(&[u8::from(shared)])?;
+    let width = word(stream)?;
+    let height = word(stream)?;
+    let _server_format = read::<16>(stream)?;
+    let name = String::from_utf8_lossy(&text(stream)?)
+        .chars()
+        .take(512)
+        .collect();
+    let frame = Framebuffer::new(width, height)?;
+    stream.write_all(&[
+        0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
+    ])?;
+    let mut encodings = vec![7i32, 16, 5, 2, 1, 0, -223, -239, -224, clipboard::ENCODING];
+    if let Some(quality) = jpeg_quality {
+        encodings.push(-32 + i32::from(quality.min(9)));
+    }
+    let mut bytes = vec![2, 0];
+    bytes.extend((encodings.len() as u16).to_be_bytes());
+    for encoding in encodings {
+        bytes.extend(encoding.to_be_bytes());
+    }
+    stream.write_all(&bytes)?;
+    Ok((frame, name, negotiated.label))
+}
+
+pub fn text_symbols(text: &str) -> Vec<u32> {
+    let mut symbols = Vec::new();
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        symbols.push(match character {
+            '\r' => {
+                if characters.peek() == Some(&'\n') {
+                    characters.next();
+                }
+                0xff0d
+            }
+            '\n' => 0xff0d,
+            '\t' => 0xff09,
+            '\u{8}' => 0xff08,
+            '\u{1b}' => 0xff1b,
+            c if c as u32 <= 255 => c as u32,
+            c => 0x0100_0000 | c as u32,
+        });
+    }
+    symbols
+}
+
+fn update_request(width: u16, height: u16, incremental: bool) -> Vec<u8> {
+    let mut bytes = vec![3, u8::from(incremental), 0, 0, 0, 0];
+    bytes.extend(width.to_be_bytes());
+    bytes.extend(height.to_be_bytes());
+    bytes
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: u16,
+    y: u16,
+    width: u16,
+    height: u16,
+}
+
+struct Framebuffer {
+    width: u16,
+    height: u16,
+    pixels: Vec<u8>,
+}
+
+impl Framebuffer {
+    fn new(width: u16, height: u16) -> Result<Self> {
+        let count = width as usize * height as usize;
+        if count == 0 || count > MAX_PIXELS {
+            bail!(RfbFailure::Size(width, height));
+        }
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count * 4)
+            .context(RfbText("msg.6d6bc46683b051c9"))?;
+        pixels.resize(count * 4, 0);
+        for pixel in pixels.chunks_exact_mut(4) {
+            pixel[3] = 255;
+        }
+        Ok(Self {
+            width,
+            height,
+            pixels,
+        })
+    }
+
+    fn validate(&self, rect: Rect) -> Result<()> {
+        if rect.x as u32 + rect.width as u32 > self.width as u32
+            || rect.y as u32 + rect.height as u32 > self.height as u32
+        {
+            bail!(RfbText("msg.1a71810cbe4f8cd0"));
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, rect: Rect, color: [u8; 4]) -> Result<()> {
+        self.validate(rect)?;
+        for y in rect.y as usize..rect.y as usize + rect.height as usize {
+            let start = (y * self.width as usize + rect.x as usize) * 4;
+            for pixel in self.pixels[start..start + rect.width as usize * 4].chunks_exact_mut(4) {
+                pixel.copy_from_slice(&color);
+            }
+        }
+        Ok(())
+    }
+
+    fn raw(&mut self, stream: &mut impl Read, rect: Rect) -> Result<()> {
+        self.validate(rect)?;
+        let mut row = vec![0; rect.width as usize * 4];
+        for y in rect.y as usize..rect.y as usize + rect.height as usize {
+            stream.read_exact(&mut row)?;
+            let start = (y * self.width as usize + rect.x as usize) * 4;
+            for (source, target) in row
+                .chunks_exact(4)
+                .zip(self.pixels[start..start + row.len()].chunks_exact_mut(4))
+            {
+                target.copy_from_slice(&[source[2], source[1], source[0], 255]);
+            }
+        }
+        Ok(())
+    }
+
+    fn copy(&mut self, rect: Rect, source_x: u16, source_y: u16) -> Result<()> {
+        self.validate(rect)?;
+        self.validate(Rect {
+            x: source_x,
+            y: source_y,
+            ..rect
+        })?;
+        for index in 0..rect.height as usize {
+            let row = if source_y < rect.y {
+                rect.height as usize - 1 - index
+            } else {
+                index
+            };
+            let source = ((source_y as usize + row) * self.width as usize + source_x as usize) * 4;
+            let destination = ((rect.y as usize + row) * self.width as usize + rect.x as usize) * 4;
+            self.pixels
+                .copy_within(source..source + rect.width as usize * 4, destination);
+        }
+        Ok(())
+    }
+
+    fn resize(&mut self, width: u16, height: u16) -> Result<()> {
+        let mut next = Self::new(width, height)?;
+        let row_bytes = self.width.min(width) as usize * 4;
+        for y in 0..self.height.min(height) as usize {
+            next.pixels[y * width as usize * 4..y * width as usize * 4 + row_bytes]
+                .copy_from_slice(
+                    &self.pixels
+                        [y * self.width as usize * 4..y * self.width as usize * 4 + row_bytes],
+                );
+        }
+        *self = next;
+        Ok(())
+    }
+}
+
+fn pixel(stream: &mut impl Read) -> Result<[u8; 4]> {
+    let bytes = read::<4>(stream)?;
+    Ok([bytes[2], bytes[1], bytes[0], 255])
+}
+
+fn subrect(parent: Rect, x: u16, y: u16, width: u16, height: u16) -> Result<Rect> {
+    if x as u32 + width as u32 > parent.width as u32
+        || y as u32 + height as u32 > parent.height as u32
+    {
+        bail!(RfbText("msg.33cfc9ce033db8de"));
+    }
+    Ok(Rect {
+        x: parent.x + x,
+        y: parent.y + y,
+        width,
+        height,
+    })
+}
+
+fn rre(stream: &mut impl Read, frame: &mut Framebuffer, rect: Rect) -> Result<()> {
+    let count = long(stream)?;
+    if count > 1_000_000 {
+        bail!(RfbText("msg.958dee0367ab7b5f"));
+    }
+    frame.fill(rect, pixel(stream)?)?;
+    for _ in 0..count {
+        let color = pixel(stream)?;
+        let x = word(stream)?;
+        let y = word(stream)?;
+        let width = word(stream)?;
+        let height = word(stream)?;
+        frame.fill(subrect(rect, x, y, width, height)?, color)?;
+    }
+    Ok(())
+}
+
+fn hextile(stream: &mut impl Read, frame: &mut Framebuffer, rect: Rect) -> Result<()> {
+    let mut background = None;
+    let mut foreground = None;
+    for y in (0..rect.height).step_by(16) {
+        for x in (0..rect.width).step_by(16) {
+            let tile = subrect(
+                rect,
+                x,
+                y,
+                (rect.width - x).min(16),
+                (rect.height - y).min(16),
+            )?;
+            let flags = byte(stream)?;
+            if flags & 1 != 0 {
+                frame.raw(stream, tile)?;
+                background = None;
+                foreground = None;
+                continue;
+            }
+            if flags & !31 != 0 || flags & 20 == 20 {
+                bail!(RfbText("msg.3b1b0edbbf818010"));
+            }
+            if flags & 2 != 0 {
+                background = Some(pixel(stream)?);
+            }
+            if flags & 4 != 0 {
+                foreground = Some(pixel(stream)?);
+            }
+            frame.fill(tile, background.context(RfbText("msg.f2f9b39145ed576e"))?)?;
+            if flags & 8 != 0 {
+                for _ in 0..byte(stream)? {
+                    let color = if flags & 16 != 0 {
+                        pixel(stream)?
+                    } else {
+                        foreground.context(RfbText("msg.f0541a68550acedf"))?
+                    };
+                    let position = byte(stream)?;
+                    let size = byte(stream)?;
+                    frame.fill(
+                        subrect(
+                            tile,
+                            (position >> 4) as u16,
+                            (position & 15) as u16,
+                            (size >> 4) as u16 + 1,
+                            (size & 15) as u16 + 1,
+                        )?,
+                        color,
+                    )?;
+                }
+            }
+            if flags & 16 != 0 {
+                foreground = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cursor(stream: &mut impl Read, rect: Rect, send: &SyncSender<Event>) -> Result<()> {
+    let count = rect.width as usize * rect.height as usize;
+    if count > 1024 * 1024 {
+        bail!(RfbText("msg.fb2f374aaa1421dd"));
+    }
+    if count > 0 && (rect.x >= rect.width || rect.y >= rect.height) {
+        bail!(RfbText("msg.be3cc824bfa4d212"));
+    }
+    let mut rgba = vec![0; count * 4];
+    for target in rgba.chunks_exact_mut(4) {
+        target.copy_from_slice(&pixel(stream)?);
+    }
+    let stride = (rect.width as usize + 7) / 8;
+    let mut mask = vec![0; stride * rect.height as usize];
+    stream.read_exact(&mut mask)?;
+    for y in 0..rect.height as usize {
+        for x in 0..rect.width as usize {
+            rgba[(y * rect.width as usize + x) * 4 + 3] =
+                if mask[y * stride + x / 8] & (0x80 >> (x % 8)) != 0 {
+                    255
+                } else {
+                    0
+                };
+        }
+    }
+    send.send(Event::Cursor {
+        width: rect.width,
+        height: rect.height,
+        x: rect.x,
+        y: rect.y,
+        rgba,
+    })?;
+    Ok(())
+}
+
+fn compact_pixel(stream: &mut impl Read) -> Result<[u8; 4]> {
+    let bytes = read::<3>(stream)?;
+    Ok([bytes[2], bytes[1], bytes[0], 255])
+}
+
+fn run_length(stream: &mut impl Read, remaining: usize) -> Result<usize> {
+    let mut length = 1usize;
+    loop {
+        let value = byte(stream)? as usize;
+        length = length
+            .checked_add(value)
+            .context(RfbText("msg.2def9dac0352a93b"))?;
+        if length > remaining {
+            bail!(RfbText("msg.d94c581c9bb8d4b8"));
+        }
+        if value != 255 {
+            return Ok(length);
+        }
+    }
+}
+
+fn inflate_zrle(stream: &mut impl Read, decoder: &mut Decompress, rect: Rect) -> Result<Vec<u8>> {
+    let tiles = ((rect.width as usize + 63) / 64) * ((rect.height as usize + 63) / 64);
+    let limit = rect.width as usize * rect.height as usize * 4 + tiles * 512 + 64;
+    let max_compressed = limit
+        .saturating_add((limit / 16_384).saturating_mul(5))
+        .saturating_add(1024)
+        .min(MAX_PIXELS * 4 + 1024 * 1024);
+    let length = long(stream)? as usize;
+    if length > max_compressed {
+        bail!(RfbText("msg.39d64766071b8146"));
+    }
+    let mut limited = stream.by_ref().take(length as u64);
+    let mut input_buf = [0u8; 64 * 1024];
+    let mut in_pos = 0usize;
+    let mut in_len = 0usize;
+    let mut decoded = Vec::new();
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if in_pos == in_len && limited.limit() > 0 {
+            let read_len = loop {
+                match limited.read(&mut input_buf) {
+                    Ok(n) => break n,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            if read_len == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof).into());
+            }
+            in_pos = 0;
+            in_len = read_len;
+        }
+        let before_in = decoder.total_in();
+        let before_out = decoder.total_out();
+        decoder.decompress(
+            &input_buf[in_pos..in_len],
+            &mut chunk,
+            FlushDecompress::Sync,
+        )?;
+        let consumed = (decoder.total_in() - before_in) as usize;
+        let produced = (decoder.total_out() - before_out) as usize;
+        in_pos += consumed;
+        if produced > limit.saturating_sub(decoded.len()) {
+            bail!(RfbText("msg.e8dedc10553acdad"));
+        }
+        decoded.try_reserve(produced)?;
+        decoded.extend_from_slice(&chunk[..produced]);
+        if limited.limit() == 0 && in_pos == in_len && produced < chunk.len() {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            bail!(RfbText("msg.85b545ef524a75ee"));
+        }
+    }
+    Ok(decoded)
+}
+
+fn zrle(
+    stream: &mut impl Read,
+    frame: &mut Framebuffer,
+    rect: Rect,
+    decoder: &mut Decompress,
+) -> Result<()> {
+    let decoded = inflate_zrle(stream, decoder, rect)?;
+    let mut input = std::io::Cursor::new(decoded.as_slice());
+    for y in (0..rect.height).step_by(64) {
+        for x in (0..rect.width).step_by(64) {
+            let tile = subrect(
+                rect,
+                x,
+                y,
+                (rect.width - x).min(64),
+                (rect.height - y).min(64),
+            )?;
+            let count = tile.width as usize * tile.height as usize;
+            let encoding = byte(&mut input)?;
+            let mut pixels = vec![[0u8; 4]; count];
+            match encoding {
+                0 => {
+                    for pixel in &mut pixels {
+                        *pixel = compact_pixel(&mut input)?;
+                    }
+                }
+                1 => pixels.fill(compact_pixel(&mut input)?),
+                2..=16 => {
+                    let mut palette = Vec::new();
+                    for _ in 0..encoding {
+                        palette.push(compact_pixel(&mut input)?);
+                    }
+                    let bits: usize = if encoding == 2 {
+                        1
+                    } else if encoding <= 4 {
+                        2
+                    } else {
+                        4
+                    };
+                    for row in 0..tile.height as usize {
+                        let mut packed = 0u8;
+                        for col in 0..tile.width as usize {
+                            if (col * bits) % 8 == 0 {
+                                packed = byte(&mut input)?;
+                            }
+                            let shift = 8 - bits - (col * bits) % 8;
+                            let index = ((packed as usize >> shift) & ((1 << bits) - 1)) as usize;
+                            pixels[row * tile.width as usize + col] = *palette
+                                .get(index)
+                                .context(RfbText("msg.0aa8ff0847c771ee"))?;
+                        }
+                    }
+                }
+                128 => {
+                    let mut position = 0;
+                    while position < count {
+                        let color = compact_pixel(&mut input)?;
+                        let run = run_length(&mut input, count - position)?;
+                        pixels[position..position + run].fill(color);
+                        position += run;
+                    }
+                }
+                130..=255 => {
+                    let mut palette = Vec::new();
+                    for _ in 0..encoding - 128 {
+                        palette.push(compact_pixel(&mut input)?);
+                    }
+                    let mut position = 0;
+                    while position < count {
+                        let index = byte(&mut input)?;
+                        let color = *palette
+                            .get((index & 127) as usize)
+                            .context(RfbText("msg.6006aefee202e65f"))?;
+                        let run = if index & 128 != 0 {
+                            run_length(&mut input, count - position)?
+                        } else {
+                            1
+                        };
+                        pixels[position..position + run].fill(color);
+                        position += run;
+                    }
+                }
+                _ => bail!(RfbFailure::Zrle(encoding)),
+            }
+            for row in 0..tile.height as usize {
+                let destination =
+                    ((tile.y as usize + row) * frame.width as usize + tile.x as usize) * 4;
+                for (column, color) in pixels
+                    [row * tile.width as usize..(row + 1) * tile.width as usize]
+                    .iter()
+                    .enumerate()
+                {
+                    frame.pixels[destination + column * 4..destination + column * 4 + 4]
+                        .copy_from_slice(color);
+                }
+            }
+        }
+    }
+    if input.position() as usize != decoded.len() {
+        bail!(RfbText("msg.2f67e9b83c354db1"));
+    }
+    Ok(())
+}
+
+fn read_messages(
+    stream: &mut TcpStream,
+    mut frame: Framebuffer,
+    send: &SyncSender<Event>,
+    outbound: &Outbound,
+    stop: &AtomicBool,
+    allow_jpeg: bool,
+) -> Result<()> {
+    let mut zrle_decoder = Decompress::new(true);
+    let mut tight_decoder = tight::Decoder::new(allow_jpeg);
+    while !stop.load(Ordering::Relaxed) {
+        match byte(stream)? {
+            0 => {
+                byte(stream)?;
+                let count = word(stream)?;
+                let mut resized = false;
+                let mut dirty = false;
+                for _ in 0..count {
+                    let rect = Rect {
+                        x: word(stream)?,
+                        y: word(stream)?,
+                        width: word(stream)?,
+                        height: word(stream)?,
+                    };
+                    let encoding = i32::from_be_bytes(read(stream)?);
+                    if encoding == -224 {
+                        break;
+                    }
+                    if encoding == -223 {
+                        frame.resize(rect.width, rect.height)?;
+                        resized = true;
+                        dirty = true;
+                        continue;
+                    }
+                    if encoding == -239 {
+                        cursor(stream, rect, send)?;
+                        continue;
+                    }
+                    frame.validate(rect)?;
+                    dirty |= rect.width > 0 && rect.height > 0;
+                    match encoding {
+                        0 => frame.raw(stream, rect)?,
+                        1 => {
+                            let x = word(stream)?;
+                            let y = word(stream)?;
+                            frame.copy(rect, x, y)?;
+                        }
+                        2 => rre(stream, &mut frame, rect)?,
+                        5 => hextile(stream, &mut frame, rect)?,
+                        7 => tight_decoder.rectangle(stream, &mut frame, rect)?,
+                        16 => zrle(stream, &mut frame, rect, &mut zrle_decoder)?,
+                        _ => bail!(RfbFailure::Encoding(encoding)),
+                    }
+                }
+                if dirty {
+                    send.send(Event::Frame {
+                        width: frame.width,
+                        height: frame.height,
+                        rgba: frame.pixels.clone(),
+                    })?;
+                }
+                outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
+                    frame.width,
+                    frame.height,
+                    !resized,
+                ))))?;
+            }
+            1 => {
+                byte(stream)?;
+                word(stream)?;
+                let count = word(stream)? as usize;
+                let mut colors = vec![0; count * 6];
+                stream.read_exact(&mut colors)?;
+            }
+            2 => {
+                send.send(Event::Bell)?;
+            }
+            3 => {
+                read::<3>(stream)?;
+                clipboard::receive(stream, send, outbound)?;
+            }
+            kind => bail!(RfbFailure::Message(kind)),
+        }
+    }
+    Ok(())
+}
+
+

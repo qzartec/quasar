@@ -1,0 +1,25 @@
+[package]
+name = "ironrdp-rdpecam"
+version = "0.2.0"
+readme = "README.md"
+description = "Video capture dynamic channel client as described in MS-RDPECAM"
+rust-version = "1.94"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/Devolutions/IronRDP"
+repository = "https://github.com/Devolutions/IronRDP"
+authors = ["Devolutions Inc. <infos@devolutions.net>", "Teleport <goteleport.com>"]
+keywords = ["rdp", "remote-desktop", "network", "client", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+test = false
+
+[dependencies]
+ironrdp-core = { version = "0.3.1", git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["alloc"] } # public
+ironrdp-dvc = { version = "0.10.0", git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" } # public
+ironrdp-pdu = { version = "0.11.0", git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["alloc"] } # public
+ironrdp-svc = { version = "0.10.0", git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" } # public
+spin = { version = "0.9", default-features = false, features = ["spin_mutex"] }
+tracing = { version = "0.1", features = ["log"] }

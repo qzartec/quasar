@@ -1,0 +1,730 @@
+use anyhow::{bail, Context, Result};
+use eframe::egui;
+use std::{
+    collections::BTreeSet,
+    fmt::Write as _,
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+#[derive(Debug, PartialEq, Eq)]
+enum HostRange {
+    V4(u32),
+    V6(u128),
+}
+
+impl HostRange {
+    fn at(&self, offset: usize) -> IpAddr {
+        match *self {
+            Self::V4(first) => IpAddr::V4(Ipv4Addr::from(first.wrapping_add(offset as u32))),
+            Self::V6(first) => IpAddr::V6(Ipv6Addr::from(first.wrapping_add(offset as u128))),
+        }
+    }
+}
+
+struct Plan {
+    first: HostRange,
+    ports: Vec<u16>,
+    total: usize,
+    timeout: Duration,
+}
+
+struct Running {
+    stop: Arc<AtomicBool>,
+    done: Arc<AtomicUsize>,
+    total: usize,
+    receive: Receiver<Event>,
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
+enum Event {
+    Open(crate::network_probe::Port),
+    Finished,
+    Failed(std::io::Error),
+}
+
+#[derive(Default)]
+enum ScanStatus {
+    #[default]
+    Empty,
+    Phrase(&'static str),
+    Finished {
+        done: usize,
+        total: usize,
+        open: usize,
+    },
+}
+impl ScanStatus {
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Phrase(key) => crate::i18n::text(key).to_owned(),
+            Self::Finished { done, total, open } => {
+                crate::tr_format!("msg.be56fc96999fe2ae", total, open, done = done)
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+enum ScanError {
+    #[default]
+    Empty,
+    Phrase(&'static str),
+    Start(std::io::Error),
+    Interrupted(std::io::Error),
+    External(String),
+    Detailed(anyhow::Error),
+}
+impl ScanError {
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Phrase(key) => crate::i18n::text(key).to_owned(),
+            Self::Start(error) => crate::tr_format!("msg.ba43db467942328f", error = error),
+            Self::Interrupted(error) => crate::tr_format!("msg.7547704dd34efbb3", error = error),
+            Self::External(value) => value.clone(),
+            Self::Detailed(error) => format!("{error:#}"),
+        }
+    }
+}
+
+pub struct Manager {
+    pub visible: bool,
+    details: Vec<crate::network_probe::Port>,
+    export: Option<crate::network_xlsx::ExportTask>,
+    exported: bool,
+    information: bool,
+    range: String,
+    port_from: u16,
+    port_to: u16,
+    timeout: u16,
+    running: Option<Running>,
+    results: Vec<(SocketAddr, Duration)>,
+    status: ScanStatus,
+    error: ScanError,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            details: Vec::new(),
+            export: None,
+            exported: false,
+            information: true,
+            range: "127.0.0.1".into(),
+            port_from: 1,
+            port_to: 65535,
+            timeout: 400,
+            running: None,
+            results: Vec::new(),
+            status: ScanStatus::default(),
+            error: ScanError::default(),
+        }
+    }
+}
+
+impl Manager {
+    
+    pub(crate) fn stop(&mut self) {
+        if let Some(running) = &self.running {
+            running.stop.store(true, Ordering::Relaxed);
+        }
+    }
+    fn start(&mut self) {
+        if self.running.is_some() {
+            return;
+        }
+        self.error.clear();
+        let plan = match range_plan(&self.range, self.port_from, self.port_to, self.timeout) {
+            Ok(plan) => plan,
+            Err(error) => {
+                self.error = ScanError::Detailed(error);
+                return;
+            }
+        };
+        let information = self.information;
+        let total = plan.total;
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = Arc::new(AtomicUsize::new(0));
+        let cancelled = stop.clone();
+        let completed = done.clone();
+        let (send, receive) = mpsc::channel();
+        let launch = thread::Builder::new()
+            .name("codebase-network-scan".into())
+            .spawn(move || {
+                let next = AtomicUsize::new(0);
+                let mut launch_error = None;
+                thread::scope(|scope| {
+                    let plan = &plan;
+                    let next = &next;
+                    for index in 0..64.min(plan.total) {
+                        let cancelled = &cancelled;
+                        let completed = &completed;
+                        let send = &send;
+                        let worker = thread::Builder::new()
+                            .name(format!("codebase-tcp-check-{index}"))
+                            .spawn_scoped(scope, move || {
+                                while !cancelled.load(Ordering::Relaxed) {
+                                    let index = next.fetch_add(1, Ordering::Relaxed);
+                                    if index >= plan.total {
+                                        break;
+                                    }
+                                    let address = plan.first.at(index / plan.ports.len());
+                                    let port = plan.ports[index % plan.ports.len()];
+                                    if let Some(result) = crate::network_probe::probe(
+                                        address,
+                                        port,
+                                        plan.timeout,
+                                        information,
+                                    ) {
+                                        if send.send(Event::Open(result)).is_err() {
+                                            break;
+                                        }
+                                    }
+                                    completed.fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        if let Err(error) = worker {
+                            cancelled.store(true, Ordering::Relaxed);
+                            launch_error = Some(error);
+                            break;
+                        }
+                    }
+                });
+                let _ = send.send(match launch_error {
+                    Some(error) => Event::Failed(error),
+                    None => Event::Finished,
+                });
+            });
+        match launch {
+            Ok(_) => {
+                self.running = Some(Running {
+                    stop,
+                    done,
+                    total,
+                    receive,
+                });
+                self.results.clear();
+                self.details.clear();
+                self.status.clear();
+            }
+            Err(error) => self.error = ScanError::Start(error),
+        }
+    }
+
+    pub fn open_host(&mut self, ip: &str) {
+        self.visible = true;
+        if self.running.is_none() {
+            self.range = ip.into();
+        }
+    }
+    pub fn poll(&mut self) {
+        let Some(running) = &self.running else {
+            return;
+        };
+        for _ in 0..256 {
+            match running.receive.try_recv() {
+                Ok(Event::Open(result)) => {
+                    if let Ok(ip) = result.ip.parse::<IpAddr>() {
+                        self.results.push((
+                            SocketAddr::new(ip, result.port),
+                            Duration::from_secs_f64(result.latency_ms / 1000.),
+                        ));
+                    }
+                    self.details.push(result);
+                }
+                Ok(Event::Finished) => {
+                    let done = running.done.load(Ordering::Relaxed);
+                    self.status = ScanStatus::Finished {
+                        done,
+                        total: running.total,
+                        open: self.results.len(),
+                    };
+                    self.results.sort_by_key(|(endpoint, _)| *endpoint);
+                    self.running = None;
+                    break;
+                }
+                Ok(Event::Failed(error)) => {
+                    self.error = ScanError::Interrupted(error);
+                    self.running = None;
+                    break;
+                }
+                Err(TryRecvError::Empty) => break,
+                Err(TryRecvError::Disconnected) => {
+                    self.error = ScanError::Phrase("msg.aef23a5d2d28345c");
+                    self.running = None;
+                    break;
+                }
+            }
+        }
+    }
+
+    pub fn show_with_broker(
+        &mut self,
+        ctx: &egui::Context,
+        mut broker: Option<&mut crate::file_picker_broker::Broker>,
+    ) {
+        if !self.visible {
+            self.export = None;
+            return;
+        }
+        if let Some(task) = &mut self.export {
+            if let Some(result) = task.poll(ctx) {
+                match result {
+                    Ok(saved) => {
+                        self.exported = saved;
+                        self.status = ScanStatus::Phrase(if saved {
+                            "msg.c60dcf56fe118990"
+                        } else {
+                            "msg.1637675005db4afb"
+                        });
+                    }
+                    Err(error) => self.error = ScanError::Detailed(error),
+                }
+                self.export = None;
+            }
+        }
+        let mut visible = self.visible;
+        crate::ui_dialogs::Window::new("msg.e50df7e7e82f7aed")
+            .open(&mut visible)
+            .default_width(1050.0)
+            .show(ctx, |ui| {
+                ui.add_enabled_ui(self.running.is_none(), |ui| {
+                    egui::Grid::new("tcp-scan-params")
+                        .num_columns(2)
+                        .show(ui, |ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.d2e084f3f8b00759"),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.range)
+                                    .hint_text("192.168.1.0/24")
+                                    .desired_width(f32::INFINITY)
+                                    .char_limit(64),
+                            );
+                            ui.end_row();
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.8266cb941c9e44e2"),
+                            );
+                            ui.horizontal(|ui| {
+                                let width = ((ui.available_width() - 72.) * 0.5).max(50.);
+                                crate::ui_widgets::field_label(
+                                    ui,
+                                    crate::i18n::text("msg.5f201355756a6245"),
+                                );
+                                ui.add_sized(
+                                    [width, 28.],
+                                    egui::DragValue::new(&mut self.port_from).range(1..=65535),
+                                );
+                                crate::ui_widgets::field_label(
+                                    ui,
+                                    crate::i18n::text("msg.102dcd5d8636066d"),
+                                );
+                                ui.add_sized(
+                                    [width, 28.],
+                                    egui::DragValue::new(&mut self.port_to).range(1..=65535),
+                                );
+                            });
+                            ui.end_row();
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.44163bbaaf706f11"),
+                            );
+                            ui.add(egui::DragValue::new(&mut self.timeout).range(100..=3000));
+                            ui.end_row();
+                        });
+                    ui.checkbox(
+                        &mut self.information,
+                        crate::i18n::text("msg.78884ba93dbc330f"),
+                    );
+                });
+                if self.exported {
+                    crate::ui_widgets::notify(ctx, egui::Id::new("scan-export"), "");
+                    self.exported = false;
+                }
+                ui.horizontal(|ui| {
+                    ui.strong(crate::i18n::text("msg.74160c38485f6064"));
+                    crate::ui_widgets::right_actions(ui, |ui| {
+                        let response = crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::Spreadsheet,
+                            crate::i18n::text("msg.d08c83d31aa4aa09"),
+                            false,
+                            !self.details.is_empty() && self.export.is_none(),
+                        );
+                        if response.clicked() {
+                            let details = self.details.clone();
+                            if let Some(broker) = broker.as_deref_mut() {
+                                match crate::network_xlsx::ExportTask::start(
+                                    ui.ctx(),
+                                    broker,
+                                    ui.ctx().viewport_id(),
+                                    move || export_rows(&details),
+                                    true,
+                                    "network-ports",
+                                ) {
+                                    Ok(task) => self.export = Some(task),
+                                    Err(error) => self.error = ScanError::Detailed(error),
+                                }
+                            } else {
+                                self.error = ScanError::Phrase("msg.cc993a7d4be5ccd4");
+                            }
+                        }
+                        response.context_menu(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !self.details.is_empty() && self.export.is_none(),
+                                    egui::Button::new(crate::i18n::text("msg.ad618e866cee3838")),
+                                )
+                                .clicked()
+                            {
+                                let details = self.details.clone();
+                                if let Some(broker) = broker.as_deref_mut() {
+                                    match crate::network_xlsx::ExportTask::start(
+                                        ui.ctx(),
+                                        broker,
+                                        ui.ctx().viewport_id(),
+                                        move || export_rows(&details),
+                                        false,
+                                        "network-ports",
+                                    ) {
+                                        Ok(task) => self.export = Some(task),
+                                        Err(error) => self.error = ScanError::Detailed(error),
+                                    }
+                                } else {
+                                    self.error = ScanError::Phrase("msg.cc993a7d4be5ccd4");
+                                }
+                                ui.close_menu();
+                            }
+                        });
+                    });
+                });
+                let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 6.;
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    egui::ScrollArea::vertical()
+                        .id_salt("tcp-scan-results")
+                        .auto_shrink([false, false])
+                        .max_height(row_height * 7. + ui.spacing().item_spacing.y * 6.)
+                        .min_scrolled_height(row_height * 7. + ui.spacing().item_spacing.y * 6.)
+                        .show_rows(ui, row_height, self.details.len(), |ui, range| {
+                            for result in &self.details[range] {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}:{} · {} · {} · {}",
+                                            result.ip,
+                                            result.port,
+                                            result.service,
+                                            result.display_description(),
+                                            result.banner
+                                        ))
+                                        .monospace(),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(format!(
+                                    "{}\n{}",
+                                    result.display_description(),
+                                    result.banner
+                                ));
+                            }
+                        });
+                });
+                let (progress, text) = if let Some(run) = &self.running {
+                    let done = run.done.load(Ordering::Relaxed);
+                    (
+                        done as f32 / run.total as f32,
+                        format!("{done} / {}", run.total),
+                    )
+                } else {
+                    (
+                        if self.status.is_empty() { 0. } else { 1. },
+                        self.status.display(),
+                    )
+                };
+                ui.add(egui::ProgressBar::new(progress).text(text));
+                ui.horizontal(|ui| {
+                    crate::ui_widgets::right_actions(ui, |ui| {
+                        if self.running.is_some() {
+                            if crate::ui_widgets::primary_action(
+                                ui,
+                                crate::i18n::text("msg.3396400da0c46e24"),
+                            )
+                            .clicked()
+                            {
+                                self.stop();
+                            }
+                        } else {
+                            let validation = range_count(
+                                &self.range,
+                                self.port_from,
+                                self.port_to,
+                                self.timeout,
+                            );
+                            if crate::ui_widgets::primary_enabled(
+                                ui,
+                                crate::i18n::text("msg.75168b402337248a"),
+                                validation.is_ok(),
+                            )
+                            .on_disabled_hover_text(
+                                validation.err().map(|e| e.to_string()).unwrap_or_default(),
+                            )
+                            .clicked()
+                            {
+                                self.start();
+                            }
+                        }
+                    });
+                });
+                crate::ui_widgets::error_notification(ui, self.error.display());
+            });
+        self.visible = visible;
+        if !visible {
+            self.export = None;
+        }
+        if !visible {
+            self.stop();
+        }
+        if self.running.is_some() || self.export.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        }
+    }
+}
+
+fn range_count(range: &str, first: u16, last: u16, timeout: u16) -> Result<usize> {
+    anyhow::ensure!(
+        first > 0 && first <= last,
+        crate::network_diagnostics::NetworkError("msg.c3e68efb49d0f347")
+    );
+    let hosts = parse_plan(range, "1", timeout)?.total;
+    let total = hosts
+        .checked_mul(usize::from(last) - usize::from(first) + 1)
+        .context(crate::network_diagnostics::NetworkError(
+            "msg.c6f07f234aa96638",
+        ))?;
+    anyhow::ensure!(
+        total <= 1_048_576,
+        crate::network_diagnostics::NetworkError("msg.194a25dfe49a0550")
+    );
+    Ok(total)
+}
+fn range_plan(range: &str, first: u16, last: u16, timeout: u16) -> Result<Plan> {
+    let total = range_count(range, first, last, timeout)?;
+    let mut plan = parse_plan(range, "1", timeout)?;
+    plan.ports = (first..=last).collect();
+    plan.total = total;
+    Ok(plan)
+}
+
+fn parse_plan(range: &str, ports: &str, timeout: u16) -> Result<Plan> {
+    let range = range.trim();
+    let (first_range, hosts): (HostRange, u64) = if range.contains(':') {
+        let parse_v6 = |value: &str| -> Result<u128> {
+            Ok(u128::from(
+                value
+                    .trim()
+                    .trim_matches(['[', ']'])
+                    .parse::<Ipv6Addr>()
+                    .context(crate::network_diagnostics::NetworkError(
+                        "msg.1bcfafc5485d6adf",
+                    ))?,
+            ))
+        };
+        let (first, last) = if let Some((host, prefix)) = range.split_once('/') {
+            let prefix: u8 =
+                prefix
+                    .trim()
+                    .parse()
+                    .context(crate::network_diagnostics::NetworkError(
+                        "msg.1262e5bdf41c60a7",
+                    ))?;
+            if !(116..=128).contains(&prefix) {
+                bail!(crate::network_diagnostics::NetworkError(
+                    "msg.05eed7e3edfd2de7"
+                ));
+            }
+            let mask = if prefix == 0 {
+                0
+            } else {
+                u128::MAX << (128 - prefix)
+            };
+            let base = parse_v6(host)? & mask;
+            let end = base | !mask;
+            (base, end)
+        } else if let Some((start, end)) = range.split_once('-') {
+            (parse_v6(start)?, parse_v6(end)?)
+        } else {
+            let address = parse_v6(range)?;
+            (address, address)
+        };
+        let diff = last
+            .checked_sub(first)
+            .context(crate::network_diagnostics::NetworkError(
+                "msg.4fbb85621a95c94a",
+            ))?;
+        let hosts = u64::try_from(diff)
+            .ok()
+            .and_then(|d| d.checked_add(1))
+            .unwrap_or(u64::MAX);
+        if hosts > 4096
+            || first == 0
+            || Ipv6Addr::from(first).is_multicast()
+            || Ipv6Addr::from(last).is_multicast()
+        {
+            bail!(crate::network_diagnostics::NetworkError(
+                "msg.dd65c6fcf7f11e63"
+            ));
+        }
+        (HostRange::V6(first), hosts)
+    } else {
+        let ip = |value: &str| -> Result<u32> {
+            Ok(u32::from(value.trim().parse::<Ipv4Addr>().context(
+                crate::network_diagnostics::NetworkError("msg.1bcfafc5485d6adf"),
+            )?))
+        };
+        let (first, last) = if let Some((host, prefix)) = range.split_once('/') {
+            let prefix: u8 =
+                prefix
+                    .trim()
+                    .parse()
+                    .context(crate::network_diagnostics::NetworkError(
+                        "msg.1262e5bdf41c60a7",
+                    ))?;
+            if !(20..=32).contains(&prefix) {
+                bail!(crate::network_diagnostics::NetworkError(
+                    "msg.05eed7e3edfd2de7"
+                ));
+            }
+            let mask = u32::MAX << (32 - prefix);
+            let base = ip(host)? & mask;
+            let broadcast = base | !mask;
+            if prefix < 31 {
+                (base + 1, broadcast - 1)
+            } else {
+                (base, broadcast)
+            }
+        } else if let Some((start, end)) = range.split_once('-') {
+            (ip(start)?, ip(end)?)
+        } else {
+            let address = ip(range)?;
+            (address, address)
+        };
+        let hosts = u64::from(last).checked_sub(u64::from(first)).context(
+            crate::network_diagnostics::NetworkError("msg.4fbb85621a95c94a"),
+        )? + 1;
+        if hosts > 4096 || first == 0 || last >= u32::from(Ipv4Addr::new(224, 0, 0, 0)) {
+            bail!(crate::network_diagnostics::NetworkError(
+                "msg.dd65c6fcf7f11e63"
+            ));
+        }
+        (HostRange::V4(first), hosts)
+    };
+    let mut selected = BTreeSet::new();
+    let port = |value: &str| -> Result<u16> {
+        let port: u16 = value
+            .trim()
+            .parse()
+            .context(crate::network_diagnostics::NetworkError(
+                "msg.67c0602b7b98e5a4",
+            ))?;
+        if port == 0 {
+            bail!(crate::network_diagnostics::NetworkError(
+                "msg.8b858e3f17573e58"
+            ));
+        }
+        Ok(port)
+    };
+    for value in ports.split(',') {
+        let (first, last) = if let Some((first, last)) = value.split_once('-') {
+            (port(first)?, port(last)?)
+        } else {
+            let port = port(value)?;
+            (port, port)
+        };
+        if first > last {
+            bail!(crate::network_diagnostics::NetworkError(
+                "msg.24a00e8db2ff7ffc"
+            ));
+        }
+        for port in first..=last {
+            selected.insert(port);
+            if selected.len() > 65535 {
+                bail!(crate::network_diagnostics::NetworkError(
+                    "msg.00ac36a733b8777e"
+                ));
+            }
+        }
+    }
+    let total = hosts as usize * selected.len();
+    if total == 0 || total > 1_048_576 {
+        bail!(crate::network_diagnostics::NetworkError(
+            "msg.589661e8b5eb2e10"
+        ));
+    }
+    Ok(Plan {
+        first: first_range,
+        ports: selected.into_iter().collect(),
+        total,
+        timeout: Duration::from_millis(u64::from(timeout)),
+    })
+}
+
+
+
+fn export_rows(results: &[crate::network_probe::Port]) -> Vec<Vec<String>> {
+    let mut rows = vec![[
+        crate::i18n::text("msg.da82e80563d75a61"),
+        crate::i18n::text("msg.90947197f86bfdea"),
+        crate::i18n::text("msg.b3680d4b20719aa3"),
+        crate::i18n::text("msg.ca285db3dd751eb1"),
+        crate::i18n::text("msg.52ed18b3145a0f02"),
+        crate::i18n::text("msg.b3680f2cba5f35d0"),
+        crate::i18n::text("msg.791d019ed9d4eba8"),
+        crate::i18n::text("msg.c7bad1df2f4e1c30"),
+        crate::i18n::text("msg.08d40ecc83485362"),
+        crate::i18n::text("msg.5fcca1576ab8ed12"),
+        crate::i18n::text("msg.b2de7fdce49615c8"),
+    ]
+    .map(str::to_owned)
+    .to_vec()];
+    rows.extend(results.iter().map(|r| {
+        vec![
+            r.ip.clone(),
+            r.port.to_string(),
+            r.protocol.clone(),
+            crate::i18n::text("msg.2348f99874421257").into(),
+            r.service.clone(),
+            r.display_description().to_owned(),
+            format!("{:.3}", r.latency_ms),
+            r.banner.clone(),
+            r.observed.clone(),
+            crate::i18n::text("msg.88558c30e8939c52").into(),
+            crate::i18n::text("msg.0033120af89b6711").into(),
+        ]
+    }));
+    rows
+}

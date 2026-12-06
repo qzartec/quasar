@@ -1,0 +1,128 @@
+Ctrl+Alt+Enter из полей поиска/замены|Ctrl+Alt+Enter from the find/replace fields|Ctrl+Alt+Enter in den Suchen-/Ersetzen-Feldern|Ctrl+Alt+Intro desde los campos de búsqueda y reemplazo|Ctrl+Alt+Entrée depuis les champs de recherche et de remplacement|在查找/替换字段中按 Ctrl+Alt+Enter
+F2 Переименовать|F2 Rename|F2 Umbenennen|F2 Renombrar|F2 Renommer|F2 重命名
+F3 Открыть в редакторе|F3 Open in editor|F3 Im Editor öffnen|F3 Abrir en el editor|F3 Ouvrir dans l’éditeur|F3 在编辑器中打开
+F4 Редактировать|F4 Edit|F4 Bearbeiten|F4 Editar|F4 Modifier|F4 编辑
+F5 Копировать → другую панель|F5 Copy → other pane|F5 Kopieren → anderes Dateifenster|F5 Copiar → otro panel|F5 Copier → autre panneau|F5 复制 → 另一面板
+F6 Переместить → другую панель|F6 Move → other pane|F6 Verschieben → anderes Dateifenster|F6 Mover → otro panel|F6 Déplacer → autre panneau|F6 移动 → 另一面板
+F7 Создать папку|F7 Create folder|F7 Ordner erstellen|F7 Crear carpeta|F7 Créer un dossier|F7 创建文件夹
+F8 Удалить|F8 Delete|F8 Löschen|F8 Eliminar|F8 Supprimer|F8 删除
+SSH · сервер|SSH · server|SSH · Server|SSH · servidor|SSH · serveur|SSH · 服务器
+SSH-сеанс источника завершён|The source SSH session has ended|Die SSH-Quellsitzung wurde beendet|La sesión SSH de origen ha finalizado|La session SSH source est terminée|源 SSH 会话已结束
+Без сохранения|Don’t save|Nicht speichern|No guardar|Ne pas enregistrer|不保存
+Более 99 999 совпадений: уточните выражение перед заменой|More than 99,999 matches: refine the expression before replacing|Mehr als 99.999 Treffer: Präzisieren Sie den Ausdruck vor dem Ersetzen|Más de 99 999 coincidencias: precisa la expresión antes de reemplazar|Plus de 99 999 occurrences : précisez l’expression avant de remplacer|匹配项超过 99,999 个：请先缩小表达式的匹配范围，再执行替换
+Более 99 999 совпадений: уточните поиск перед заменой|More than 99,999 matches: refine the search before replacing|Mehr als 99.999 Treffer: Präzisieren Sie die Suche vor dem Ersetzen|Más de 99 999 coincidencias: precisa la búsqueda antes de reemplazar|Plus de 99 999 occurrences : précisez la recherche avant de remplacer|匹配项超过 99,999 个：请先缩小搜索范围，再执行替换
+В выделении несколько объектов с одинаковым именем: {}|The selection contains multiple items named {}|Die Auswahl enthält mehrere Elemente mit dem Namen {}|La selección contiene varios elementos llamados {}|La sélection contient plusieurs éléments nommés {}|所选内容中有多个名为 {} 的项目
+В документе есть несохранённые правки.|The document has unsaved changes.|Das Dokument enthält ungespeicherte Änderungen.|El documento tiene cambios sin guardar.|Le document contient des modifications non enregistrées.|文档有未保存的更改。
+В проводник · {}|Show in file explorer · {}|Im Dateimanager anzeigen · {}|Mostrar en el explorador de archivos · {}|Afficher dans l’explorateur de fichiers · {}|在文件资源管理器中显示 · {}
+В редакторе есть несохранённые правки.|The editor has unsaved changes.|Der Editor enthält ungespeicherte Änderungen.|El editor tiene cambios sin guardar.|L’éditeur contient des modifications non enregistrées.|编辑器中有未保存的更改。
+Вверх · Backspace|Up · Backspace|Nach oben · Backspace|Subir · Retroceso|Dossier parent · Retour arrière|上一级 · Backspace
+Восьмеричные права доступа|Octal permissions|Zugriffsrechte in Oktalschreibweise|Permisos en octal|Droits d’accès en notation octale|八进制权限
+Вы точно хотите сохранить изменения файла?|Are you sure you want to save the file changes?|Möchten Sie die Änderungen an der Datei wirklich speichern?|¿Seguro que quieres guardar los cambios del archivo?|Voulez-vous vraiment enregistrer les modifications du fichier ?|确定要保存对此文件的更改吗？
+Вы точно хотите удалить выбранные объекты ({})?|Are you sure you want to delete the selected items ({})?|Möchten Sie die ausgewählten Elemente ({}) wirklich löschen?|¿Seguro que quieres eliminar los elementos seleccionados ({})?|Voulez-vous vraiment supprimer les éléments sélectionnés ({}) ?|确定要删除所选项目（{}）吗？
+Выберите обычный файл|Select a regular file|Wählen Sie eine reguläre Datei aus|Selecciona un archivo normal|Sélectionnez un fichier ordinaire|请选择常规文件
+Выделить всё · Ctrl+A|Select all · Ctrl+A|Alles auswählen · Ctrl+A|Seleccionar todo · Ctrl+A|Tout sélectionner · Ctrl+A|全选 · Ctrl+A
+Выйти без сохранения|Exit without saving|Ohne Speichern beenden|Salir sin guardar|Quitter sans enregistrer|退出且不保存
+Двойной щелчок — перейти в каталог|Double-click to open the directory|Doppelklicken, um das Verzeichnis zu öffnen|Haz doble clic para abrir el directorio|Double-cliquez pour ouvrir le dossier|双击打开目录
+Добавить файлы с компьютера|Add files from this computer|Dateien von diesem Computer hinzufügen|Añadir archivos de este equipo|Ajouter des fichiers depuis cet ordinateur|从本机添加文件
+Дождитесь завершения файловой операции.|Wait for the file operation to finish.|Warten Sie, bis der Dateivorgang abgeschlossen ist.|Espera a que termine la operación de archivos.|Attendez la fin de l’opération sur les fichiers.|请等待文件操作完成。
+Документ|Document|Dokument|Documento|Document|文档
+Документ изменился во время форматирования. Повторите команду.|The document changed during formatting. Run the command again.|Das Dokument wurde während der Formatierung geändert. Führen Sie den Befehl erneut aus.|El documento ha cambiado durante el formateo. Vuelve a ejecutar el comando.|Le document a changé pendant la mise en forme. Relancez la commande.|格式化期间文档发生了更改。请重新执行命令。
+Документ превышает 4 МиБ|The document exceeds 4 MiB|Das Dokument ist größer als 4 MiB|El documento supera 4 MiB|Le document dépasse 4 Mio|文档超过 4 MiB
+Есть правки|Unsaved changes|Ungespeicherte Änderungen|Cambios sin guardar|Modifications non enregistrées|有未保存的更改
+Есть правки · {name}|Unsaved changes · {name}|Ungespeicherte Änderungen · {name}|Cambios sin guardar · {name}|Modifications non enregistrées · {name}|有未保存的更改 · {name}
+Завершите редактирование открытого файла перед созданием нового|Finish editing the open file before creating a new one|Beenden Sie die Bearbeitung der geöffneten Datei, bevor Sie eine neue erstellen|Termina de editar el archivo abierto antes de crear uno nuevo|Terminez la modification du fichier ouvert avant d’en créer un autre|请先结束对已打开文件的编辑，再创建新文件
+Закрыть программу?|Close the application?|Anwendung schließen?|¿Cerrar la aplicación?|Fermer l’application ?|关闭应用程序？
+Заменить все|Replace all|Alle ersetzen|Reemplazar todo|Tout remplacer|全部替换
+Заменить:|Replace with:|Ersetzen durch:|Reemplazar por:|Remplacer par :|替换为：
+Из выделения|From selection|Aus der Auswahl|De la selección|Depuis la sélection|使用选中文本
+Извлечение архива|Extracting archive|Archiv wird entpackt|Extrayendo archivo comprimido|Extraction de l’archive|正在解压归档
+Извлечь архив|Extract archive|Archiv entpacken|Extraer archivo comprimido|Extraire l’archive|解压归档
+Извлечь архивы|Extract archives|Archive entpacken|Extraer archivos comprimidos|Extraire les archives|解压多个归档
+Изменение прав|Changing permissions|Zugriffsrechte werden geändert|Cambiando permisos|Modification des droits d’accès|正在更改权限
+Изменён|Modified|Geändert|Modificado|Modifié|修改时间
+Имя архива (.tar.gz)|Archive name (.tar.gz)|Archivname (.tar.gz)|Nombre del archivo comprimido (.tar.gz)|Nom de l’archive (.tar.gz)|归档名称 (.tar.gz)
+Имя нового файла · Enter|New file name · Enter|Neuer Dateiname · Enter|Nombre del nuevo archivo · Intro|Nom du nouveau fichier · Entrée|新文件名 · Enter
+Имя новой папки · Enter|New folder name · Enter|Neuer Ordnername · Enter|Nombre de la nueva carpeta · Intro|Nom du nouveau dossier · Entrée|新文件夹名称 · Enter
+Искать|Search|Suchen|Buscar|Rechercher|搜索
+Исходный файл больше недоступен. Сохраните правки в новый файл|The original file is no longer available. Save your changes to a new file|Die Originaldatei ist nicht mehr verfügbar. Speichern Sie Ihre Änderungen in einer neuen Datei|El archivo original ya no está disponible. Guarda los cambios en un archivo nuevo|Le fichier d’origine n’est plus disponible. Enregistrez vos modifications dans un nouveau fichier|原文件已不可用。请将更改保存到新文件
+Каталоги будут удалены вместе с содержимым.|Directories and their contents will be deleted.|Verzeichnisse werden einschließlich ihres Inhalts gelöscht.|Se eliminarán los directorios y su contenido.|Les dossiers seront supprimés avec leur contenu.|目录及其内容将被一并删除。
+Компьютер|Computer|Computer|Equipo|Ordinateur|本机
+Копирование · {}|Copying · {}|Kopieren · {}|Copiando · {}|Copie · {}|正在复制 · {}
+Копирование на сервере|Copying on server|Kopieren auf dem Server|Copiando en el servidor|Copie sur le serveur|正在服务器上复制
+Копировать в другую панель|Copy to other pane|In das andere Dateifenster kopieren|Copiar al otro panel|Copier vers l’autre panneau|复制到另一面板
+Копировать в папку на компьютере|Copy to a folder on this computer|In einen Ordner auf diesem Computer kopieren|Copiar a una carpeta de este equipo|Copier vers un dossier de cet ordinateur|复制到本机文件夹
+Локальная операция прервана|Local operation interrupted|Lokaler Vorgang unterbrochen|Operación local interrumpida|Opération locale interrompue|本地操作已中断
+Нажмите, чтобы подняться в родительский каталог|Click to go to the parent directory|Klicken, um zum übergeordneten Verzeichnis zu wechseln|Haz clic para ir al directorio superior|Cliquez pour accéder au dossier parent|点击进入上一级目录
+Назначение уже существует|The destination already exists|Das Ziel ist bereits vorhanden|El destino ya existe|La destination existe déjà|目标已存在
+Найдено: {}|Found: {}|Gefunden: {}|Encontrados: {}|Résultats : {}|已找到：{}
+Найти:|Find:|Suchen:|Buscar:|Rechercher :|查找：
+Не удалось запустить файловую операцию: {error}|Could not start the file operation: {error}|Der Dateivorgang konnte nicht gestartet werden: {error}|No se ha podido iniciar la operación de archivos: {error}|Impossible de lancer l’opération sur les fichiers : {error}|无法启动文件操作：{error}
+Не удалось поставить поиск в очередь SFTP|Could not queue the SFTP search|Die SFTP-Suche konnte nicht eingereiht werden|No se ha podido poner la búsqueda SFTP en cola|Impossible de mettre la recherche SFTP en file d’attente|无法将 SFTP 搜索加入队列
+Не удалось прочитать текстовый файл|Could not read the text file|Die Textdatei konnte nicht gelesen werden|No se ha podido leer el archivo de texto|Impossible de lire le fichier texte|无法读取文本文件
+Не удалось сохранить документ. Для нового файла укажите свободное имя|Could not save the document. Use an unused name for a new file|Das Dokument konnte nicht gespeichert werden. Verwenden Sie für eine neue Datei einen noch nicht belegten Namen|No se ha podido guardar el documento. Usa un nombre que no exista para un archivo nuevo|Impossible d’enregistrer le document. Utilisez un nom disponible pour un nouveau fichier|无法保存文档。创建新文件时，请使用尚未被占用的名称
+Некорректные права доступа|Invalid permissions|Ungültige Zugriffsrechte|Permisos no válidos|Droits d’accès non valides|权限无效
+Неполные результаты: {} предупреждений|Incomplete results · Warnings: {}|Неполные результаты · Предупреждения: {}|Unvollständige Ergebnisse · Warnungen: {}|Resultados incompletos · Advertencias: {}|Résultats incomplets · Avertissements : {}|结果不完整 · 警告数：{}
+Несохранённый документ|Unsaved document|Ungespeichertes Dokument|Documento sin guardar|Document non enregistré|未保存的文档
+Нет папки назначения|No destination folder|Kein Zielordner|No hay carpeta de destino|Aucun dossier de destination|未指定目标文件夹
+Новое имя|New name|Neuer Name|Nuevo nombre|Nouveau nom|新名称
+Новый|New|Neu|Nuevo|Nouveau|新建
+Новый документ|New document|Neues Dokument|Nuevo documento|Nouveau document|新建文档
+Новый файл.txt|New file.txt|Neue Datei.txt|Nuevo archivo.txt|Nouveau fichier.txt|新建文件.txt
+Обновить · Ctrl+R|Refresh · Ctrl+R|Aktualisieren · Ctrl+R|Actualizar · Ctrl+R|Actualiser · Ctrl+R|刷新 · Ctrl+R
+Обновление созданного элемента|Refreshing the created item|Erstelltes Element wird aktualisiert|Actualizando el elemento creado|Actualisation de l’élément créé|正在刷新已创建的项目
+Остаться|Stay|Hierbleiben|Permanecer|Rester|留在当前页面
+От: {}|From: {}|Von: {}|Desde: {}|Depuis : {}|来源：{}
+Открыть текстовый файл|Open text file|Textdatei öffnen|Abrir archivo de texto|Ouvrir un fichier texte|打开文本文件
+Открыть файловые панели|Open file panes|Dateifenster öffnen|Abrir paneles de archivos|Ouvrir les panneaux de fichiers|打开文件面板
+Открыть…|Open…|Öffnen…|Abrir…|Ouvrir…|打开…
+Отменить (Ctrl+Z)|Undo (Ctrl+Z)|Rückgängig (Ctrl+Z)|Deshacer (Ctrl+Z)|Annuler (Ctrl+Z)|撤销 (Ctrl+Z)
+Переименование|Renaming|Umbenennen|Renombrando|Renommage|正在重命名
+Перейти|Go|Wechseln|Ir|Accéder|转到
+Перемещение · {}|Moving · {}|Verschieben · {}|Moviendo · {}|Déplacement · {}|正在移动 · {}
+Подключение источника изменилось|The source connection has changed|Die Quellverbindung wurde geändert|La conexión de origen ha cambiado|La connexion source a changé|源连接已更改
+Подтвердить удаление|Confirm deletion|Löschen bestätigen|Confirmar eliminación|Confirmer la suppression|确认删除
+Поиск / замена (Ctrl+F / Ctrl+H)|Find / replace (Ctrl+F / Ctrl+H)|Suchen / Ersetzen (Ctrl+F / Ctrl+H)|Buscar / reemplazar (Ctrl+F / Ctrl+H)|Rechercher / remplacer (Ctrl+F / Ctrl+H)|查找 / 替换 (Ctrl+F / Ctrl+H)
+Поиск имени|Find by name|Nach Namen suchen|Buscar por nombre|Rechercher par nom|按名称搜索
+Поиск имени · Ctrl+F|Find by name · Ctrl+F|Nach Namen suchen · Ctrl+F|Buscar por nombre · Ctrl+F|Rechercher par nom · Ctrl+F|按名称搜索 · Ctrl+F
+Поиск имени во вложенных каталогах|Search names in subdirectories|Namen in Unterverzeichnissen suchen|Buscar nombres en subdirectorios|Rechercher des noms dans les sous-dossiers|在子目录中搜索名称
+Поиск остановлен|Search stopped|Suche beendet|Búsqueda detenida|Recherche arrêtée|搜索已停止
+Поиск файлов по имени|Find files by name|Dateien nach Namen suchen|Buscar archivos por nombre|Rechercher des fichiers par nom|按名称查找文件
+Поиск…|Searching…|Suche…|Buscando…|Recherche…|正在搜索…
+Предыдущее совпадение (Shift+F3)|Previous match (Shift+F3)|Vorheriger Treffer (Shift+F3)|Coincidencia anterior (Mayús+F3)|Occurrence précédente (Maj+F3)|上一个匹配项 (Shift+F3)
+Продолжить редактирование|Continue editing|Bearbeitung fortsetzen|Seguir editando|Continuer la modification|继续编辑
+Рабочий поток поиска завершился без результата|The search worker stopped without a result|Der Suchprozess wurde ohne Ergebnis beendet|El proceso de búsqueda ha finalizado sin resultados|La recherche en arrière-plan s’est terminée sans résultat|搜索后台任务已结束，但未返回结果
+Редактор открывает текст в кодировке UTF-8|The editor opens text in UTF-8 encoding|Der Editor öffnet Text in UTF-8-Kodierung|El editor abre texto con codificación UTF-8|L’éditeur ouvre le texte en encodage UTF-8|编辑器使用 UTF-8 编码打开文本
+Результат превышает 4 МиБ; документ не изменён|The result exceeds 4 MiB; the document was not changed|Das Ergebnis ist größer als 4 MiB; das Dokument wurde nicht geändert|El resultado supera 4 MiB; el documento no se ha modificado|Le résultat dépasse 4 Mio ; le document n’a pas été modifié|结果超过 4 MiB；文档未更改
+Родительский каталог|Parent directory|Übergeordnetes Verzeichnis|Directorio superior|Dossier parent|上一级目录
+Сжать в архив|Compress to archive|In Archiv komprimieren|Comprimir en un archivo|Compresser dans une archive|压缩为归档
+Сжать в архив…|Compress to archive…|In Archiv komprimieren…|Comprimir en un archivo…|Compresser dans une archive…|压缩为归档…
+Следовать за терминалом|Follow terminal directory|Terminalverzeichnis folgen|Seguir el directorio del terminal|Suivre le dossier du terminal|跟随终端目录
+Следующее совпадение (F3)|Next match (F3)|Nächster Treffer (F3)|Coincidencia siguiente (F3)|Occurrence suivante (F3)|下一个匹配项 (F3)
+Совпадений: {}|Matches: {}|Treffer: {}|Coincidencias: {}|Occurrences : {}|匹配项：{}
+Создание архива|Creating archive|Archiv wird erstellt|Creando archivo comprimido|Création de l’archive|正在创建归档
+Создание каталога|Creating directory|Verzeichnis wird erstellt|Creando directorio|Création du dossier|正在创建目录
+Создание файла|Creating file|Datei wird erstellt|Creando archivo|Création du fichier|正在创建文件
+Создание файла прервано|File creation interrupted|Dateierstellung unterbrochen|Creación del archivo interrumpida|Création du fichier interrompue|文件创建已中断
+Создать архив|Create archive|Archiv erstellen|Crear archivo comprimido|Créer une archive|创建归档
+Создать папку|Create folder|Ordner erstellen|Crear carpeta|Créer un dossier|创建文件夹
+Сохранить в новый файл…|Save to a new file…|In neuer Datei speichern…|Guardar en un archivo nuevo…|Enregistrer dans un nouveau fichier…|保存到新文件…
+Сохранить изменения файла?|Save file changes?|Änderungen an der Datei speichern?|¿Guardar los cambios del archivo?|Enregistrer les modifications du fichier ?|保存文件更改？
+Сохранить текст в новый файл|Save text to a new file|Text in neuer Datei speichern|Guardar texto en un archivo nuevo|Enregistrer le texte dans un nouveau fichier|将文本保存到新文件
+Сравнить панели: различающиеся / совпадающие (чередование)|Compare panes: different / matching (toggle)|Dateifenster vergleichen: unterschiedlich / übereinstimmend (umschalten)|Comparar paneles: diferentes / coincidentes (alternar)|Comparer les panneaux : différences / éléments identiques (basculer)|比较面板：不同 / 相同（切换）
+Текстовый редактор|Text editor|Texteditor|Editor de texto|Éditeur de texte|文本编辑器
+Только чтение|Read-only|Schreibgeschützt|Solo lectura|Lecture seule|只读
+Удаление|Deleting|Löschen|Eliminando|Suppression|正在删除
+Удаление источника после перемещения|Deleting source after move|Quelle wird nach dem Verschieben gelöscht|Eliminando el origen tras mover|Suppression de la source après déplacement|移动后正在删除源文件
+Удалить…|Delete…|Löschen…|Eliminar…|Supprimer…|删除…
+Файл изменился на диске. Сохраните правки в новый файл|The file changed on disk. Save your changes to a new file|Die Datei wurde auf dem Datenträger geändert. Speichern Sie Ihre Änderungen in einer neuen Datei|El archivo ha cambiado en disco. Guarda los cambios en un archivo nuevo|Le fichier a changé sur le disque. Enregistrez vos modifications dans un nouveau fichier|磁盘上的文件已更改。请将更改保存到新文件
+Файл открыт|File opened|Datei geöffnet|Archivo abierto|Fichier ouvert|文件已打开
+Файл превышает 4 МиБ|The file exceeds 4 MiB|Die Datei ist größer als 4 MiB|El archivo supera 4 MiB|Le fichier dépasse 4 Mio|文件超过 4 MiB
+Файл содержит двоичные данные|The file contains binary data|Die Datei enthält Binärdaten|El archivo contiene datos binarios|Le fichier contient des données binaires|文件包含二进制数据
+Файл сохранён|File saved|Datei gespeichert|Archivo guardado|Fichier enregistré|文件已保存
+Файловая операция прервана|File operation interrupted|Dateivorgang unterbrochen|Operación de archivos interrumpida|Opération sur les fichiers interrompue|文件操作已中断
+Форматирование завершено · Ctrl+Z — отмена|Formatting complete · Ctrl+Z to undo|Formatierung abgeschlossen · Ctrl+Z zum Rückgängigmachen|Formato aplicado · Ctrl+Z para deshacer|Mise en forme terminée · Ctrl+Z pour annuler|格式化已完成 · 按 Ctrl+Z 撤销
+Форматирование прервано|Formatting interrupted|Formatierung unterbrochen|Formateo interrumpido|Mise en forme interrompue|格式化已中断
+Форматировать JSON / XML (Ctrl+Shift+F)|Format JSON / XML (Ctrl+Shift+F)|JSON / XML formatieren (Ctrl+Shift+F)|Formatear JSON / XML (Ctrl+Mayús+F)|Mettre en forme JSON / XML (Ctrl+Maj+F)|格式化 JSON / XML (Ctrl+Shift+F)
+Частичное совпадение без учёта регистра · все вложенные каталоги · ссылки не обходятся|Case-insensitive partial match · all subdirectories · links are not followed|Teilübereinstimmung ohne Groß-/Kleinschreibung · alle Unterverzeichnisse · Links werden nicht verfolgt|Coincidencia parcial sin distinguir mayúsculas · todos los subdirectorios · no se siguen enlaces|Correspondance partielle sans distinction de casse · tous les sous-dossiers · liens non suivis|不区分大小写的部分匹配 · 所有子目录 · 不跟随链接
+Часть имени файла или каталога|Part of a file or directory name|Teil eines Datei- oder Verzeichnisnamens|Parte del nombre del archivo o directorio|Partie du nom de fichier ou de dossier|文件或目录名称的一部分
+Чтение дерева|Reading directory tree|Verzeichnisbaum wird gelesen|Leyendo el árbol de directorios|Lecture de l’arborescence|正在读取目录树

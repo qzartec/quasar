@@ -1,0 +1,5 @@
+Файл уже существует. Заменить его?|The file already exists. Replace it?|Die Datei ist bereits vorhanden. Ersetzen?|El archivo ya existe. ¿Sustituirlo?|Le fichier existe déjà. Le remplacer ?|文件已存在。是否替换？
+Проверка файла…|Checking file…|Datei wird geprüft…|Comprobando archivo…|Vérification du fichier…|正在检查文件…
+Не удалось проверить файл назначения: {error}|Could not check the destination file: {error}|Die Zieldatei konnte nicht geprüft werden: {error}|No se pudo comprobar el archivo de destino: {error}|Impossible de vérifier le fichier de destination : {error}|无法检查目标文件：{error}
+Назначение является папкой.|The destination is a folder.|Das Ziel ist ein Ordner.|El destino es una carpeta.|La destination est un dossier.|目标是文件夹。
+Заменить файл|Replace file|Datei ersetzen|Sustituir archivo|Remplacer le fichier|替换文件

@@ -1,0 +1,37 @@
+\n── Завершён предыдущий SSH-процесс ──\n|\n── Previous SSH process ended ──\n|\n── Vorheriger SSH-Prozess beendet ──\n|\n── Proceso SSH anterior finalizado ──\n|\n── Processus SSH précédent terminé ──\n|\n── 上一个 SSH 进程已结束 ──\n
+SOCKS-прокси|SOCKS proxy|SOCKS-Proxy|Proxy SOCKS|Proxy SOCKS|SOCKS 代理
+SSH-процесс запущен|SSH process started|SSH-Prozess gestartet|Proceso SSH iniciado|Processus SSH démarré|SSH 进程已启动
+SSH-туннели|SSH tunnels|SSH-Tunnel|Túneles SSH|Tunnels SSH|SSH 隧道
+Адрес должен быть именем узла или IP без скобок и пробелов|The address must be a host name or IP address without brackets or spaces|Die Adresse muss ein Hostname oder eine IP-Adresse ohne Klammern und Leerzeichen sein|La dirección debe ser un nombre de host o una dirección IP sin corchetes ni espacios|L’adresse doit être un nom d’hôte ou une adresse IP sans crochets ni espaces|地址必须是主机名或 IP 地址，不能包含方括号或空格
+Адрес назначения|Destination address|Zieladresse|Dirección de destino|Adresse de destination|目标地址
+Адрес не может начинаться с дефиса|The address cannot start with a hyphen|Die Adresse darf nicht mit einem Bindestrich beginnen|La dirección no puede comenzar con un guion|L’adresse ne peut pas commencer par un tiret|地址不能以连字符开头
+Адрес прослушивания|Listen address|Lauschadresse|Dirección de escucha|Adresse d’écoute|监听地址
+Адрес прослушивания находится на SSH-сервере и зависит от его GatewayPorts.|The listen address is on the SSH server and depends on its GatewayPorts setting.|Die Adresse, an der auf Verbindungen gewartet wird, befindet sich auf dem SSH-Server und hängt von dessen GatewayPorts-Einstellung ab.|La dirección de escucha está en el servidor SSH y depende de su configuración GatewayPorts.|L’adresse d’écoute se trouve sur le serveur SSH et dépend de son paramètre GatewayPorts.|监听地址位于 SSH 服务器上，取决于其 GatewayPorts 设置。
+Журнал SSH и запросы аутентификации|SSH log and authentication prompts|SSH-Protokoll und Authentifizierungsabfragen|Registro SSH y solicitudes de autenticación|Journal SSH et demandes d’authentification|SSH 日志和认证提示
+Журнал предыдущих попыток|Previous attempts log|Protokoll vorheriger Versuche|Registro de intentos anteriores|Journal des tentatives précédentes|先前尝试的日志
+Запустить все|Start all|Alle starten|Iniciar todos|Tout démarrer|全部启动
+Запущенный процесс ещё не подтверждает доступность сервиса назначения.|A running process does not yet confirm that the destination service is available.|Ein laufender Prozess bestätigt noch nicht, dass der Zieldienst verfügbar ist.|Un proceso en ejecución no confirma que el servicio de destino esté disponible.|Un processus démarré ne confirme pas encore la disponibilité du service de destination.|进程已启动并不表示目标服务一定可用。
+Изменить туннель|Edit tunnel|Tunnel bearbeiten|Editar túnel|Modifier le tunnel|编辑隧道
+Локальный|Local|Lokal|Local|Local|本地
+Максимум повторов после ручного запуска|Maximum retries after manual start|Maximale Wiederholungen nach manuellem Start|Máximo de reintentos tras el inicio manual|Nombre maximal de tentatives après un démarrage manuel|手动启动后的最大重试次数
+Некорректный IPv6-адрес|Invalid IPv6 address|Ungültige IPv6-Adresse|Dirección IPv6 no válida|Adresse IPv6 non valide|IPv6 地址无效
+Нет папки настроек туннелей|Tunnel settings folder is missing|Der Ordner für Tunneleinstellungen fehlt|Falta la carpeta de configuración de túneles|Le dossier des paramètres de tunnel est absent|缺少隧道设置文件夹
+Остановите туннель перед сохранением изменений|Stop the tunnel before saving changes|Stoppen Sie den Tunnel, bevor Sie Änderungen speichern|Detenga el túnel antes de guardar los cambios|Arrêtez le tunnel avant d’enregistrer les modifications|保存更改前请先停止隧道
+Остановите туннель перед удалением|Stop the tunnel before deleting it|Stoppen Sie den Tunnel vor dem Löschen|Detenga el túnel antes de eliminarlo|Arrêtez le tunnel avant de le supprimer|删除前请先停止隧道
+Остановить все|Stop all|Alle stoppen|Detener todos|Tout arrêter|全部停止
+Ответ SSH (пароль или yes)|SSH response (password or yes)|SSH-Antwort (Passwort oder yes)|Respuesta SSH (contraseña o yes)|Réponse SSH (mot de passe ou yes)|SSH 响应（密码或 yes）
+Отменить изменения|Discard changes|Änderungen verwerfen|Descartar cambios|Abandonner les modifications|放弃更改
+Пауза увеличивается от 1 до 30 секунд. Стоп отменяет повторы. Пароль запрашивается заново при необходимости.|The delay increases from 1 to 30 seconds. Stop cancels retries. The password is requested again if needed.|Die Pause steigt von 1 auf 30 Sekunden. Stopp bricht Wiederholungen ab. Das Passwort wird bei Bedarf erneut angefordert.|La pausa aumenta de 1 a 30 segundos. Detener cancela los reintentos. La contraseña se solicita de nuevo si es necesario.|Le délai augmente de 1 à 30 secondes. Arrêter annule les nouvelles tentatives. Le mot de passe est redemandé si nécessaire.|等待时间从 1 秒增加到 30 秒。停止会取消重试；必要时会再次要求输入密码。
+Переподключаться после завершения SSH-процесса|Reconnect after the SSH process ends|Nach Ende des SSH-Prozesses erneut verbinden|Volver a conectar cuando finalice el proceso SSH|Se reconnecter après la fin du processus SSH|SSH 进程结束后重新连接
+Повтор {}/{} через {} с|Retry {}/{} in {} s|Wiederholung {}/{} in {} s|Reintento {}/{} en {} s|Nouvelle tentative {}/{} dans {} s|第 {}/{} 次重试将在 {} 秒后进行
+Попытки исчерпаны|Retries exhausted|Wiederholungen ausgeschöpft|Reintentos agotados|Tentatives épuisées|重试次数已用尽
+Порт назначения|Destination port|Zielport|Puerto de destino|Port de destination|目标端口
+Порт прослушивания|Listen port|Lauschport|Puerto de escucha|Port d’écoute|监听端口
+Порты должны быть от 1 до 65535|Ports must be between 1 and 65535|Ports müssen zwischen 1 und 65535 liegen|Los puertos deben estar entre 1 y 65535|Les ports doivent être compris entre 1 et 65535|端口必须在 1 至 65535 之间
+Пуск|Start|Starten|Iniciar|Démarrer|启动
+Создать туннель|Create tunnel|Tunnel erstellen|Crear túnel|Créer un tunnel|创建隧道
+Сохранить туннель|Save tunnel|Tunnel speichern|Guardar túnel|Enregistrer le tunnel|保存隧道
+Список туннелей изменился в другом экземпляре Qzartec Terminal|The tunnel list changed in another Qzartec Terminal instance|Die Tunnelliste wurde in einer anderen Qzartec Terminal-Instanz geändert|La lista de túneles cambió en otra instancia de Qzartec Terminal|La liste des tunnels a changé dans une autre instance de Qzartec Terminal|隧道列表已在另一个 Qzartec Terminal 实例中更改
+Туннели сохраняются другим экземпляром|Another instance is saving the tunnels|Eine andere Instanz speichert die Tunnel|Otra instancia está guardando los túneles|Une autre instance enregistre les tunnels|另一个实例正在保存隧道
+Туннель использует прокси из SSH-профиля.|The tunnel uses the proxy from the SSH profile.|Der Tunnel verwendet den Proxy aus dem SSH-Profil.|El túnel usa el proxy del perfil SSH.|Le tunnel utilise le proxy du profil SSH.|隧道使用 SSH 配置中的代理。
+Удалённый|Remote|Entfernt|Remoto|Distant|远程

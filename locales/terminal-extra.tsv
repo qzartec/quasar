@@ -1,0 +1,7 @@
+SSH-сеанс завершён.|The SSH session has ended.|Die SSH-Sitzung wurde beendet.|La sesión SSH ha finalizado.|La session SSH est terminée.|SSH 会话已结束。
+Запустить заново|Restart|Neu starten|Reiniciar|Redémarrer|重新启动
+Локальная оболочка завершена.|The local shell has exited.|Die lokale Shell wurde beendet.|La shell local ha finalizado.|Le shell local s’est terminé.|本地 Shell 已退出。
+Ответ терминала: {error}|Terminal response: {error}|Terminalantwort: {error}|Respuesta del terminal: {error}|Réponse du terminal : {error}|终端响应：{error}
+Открытие сеанса…|Opening session…|Sitzung wird geöffnet…|Abriendo sesión…|Ouverture de la session…|正在打开会话…
+Переподключить|Reconnect|Erneut verbinden|Volver a conectar|Reconnecter|重新连接
+Сеанс Mosh использует UTF-8|The Mosh session uses UTF-8|Die Mosh-Sitzung verwendet UTF-8|La sesión Mosh usa UTF-8|La session Mosh utilise UTF-8|Mosh 会话使用 UTF-8

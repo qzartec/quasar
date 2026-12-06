@@ -1,0 +1,40 @@
+[package]
+name = "ironrdp-rdpeusb-native"
+version = "0.1.0"
+readme = "README.md"
+description = "Native MS-RDPEUSB (URBDRC) USB device backend for IronRDP clients"
+rust-version = "1.94"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/Devolutions/IronRDP"
+repository = "https://github.com/Devolutions/IronRDP"
+authors = ["Devolutions Inc. <infos@devolutions.net>", "Teleport <goteleport.com>"]
+keywords = ["rdp", "remote-desktop", "network", "client", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[dependencies]
+futures-core = "0.3"
+ironrdp-dvc = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.10" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.11" }
+ironrdp-rdpeusb = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.2" } # public
+ironrdp-usb = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.1" }
+nusb = { version = "0.2", features = ["tokio"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+tracing = { version = "0.1", features = ["log"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_Properties",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.3" }

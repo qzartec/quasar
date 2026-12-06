@@ -1,0 +1,48 @@
+/target/
+/dist/
+**/*.rs.bk
+*.pdb
+*.log
+*.tmp
+*.swp
+.DS_Store
+Thumbs.db
+
+# Local profiles, credentials, and temporary data (never commit)
+CodeBase-data/
+*vault*.bin
+*vault*.json
+macros.json
+known_hosts
+ai-chats.json
+pinned-tabs.json
+window-placement-*.json
+storage-location.json
+
+# Python bytecode
+**/__pycache__/
+*.pyc
+
+# Internal workspace helpers (not part of public repository)
+AGENTS.md
+CLAUDE.md
+DEEPSEEK.md
+GROK.md
+BUILD.md
+.reference/
+.dsh-write-test
+obsidianAI/
+packaging/update-source-inventory.ps1
+packaging/publish-github-main.py
+assets/ai/generate_bundle.py
+assets/ai/evidence.json
+assets/ai/coverage-baseline.json.gz
+
+# Test suites & fixtures (kept local, never published to public git)
+/tests/
+src/**/*_tests.rs
+src/**/*_test.rs
+src/**/tests.rs
+src/**/test_fixtures.rs
+src/ui_qa.rs
+src/ui_software_capture.rs

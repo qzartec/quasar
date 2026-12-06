@@ -1,0 +1,53 @@
+В макросе пока нет команд|The macro has no commands yet|Das Makro enthält noch keine Befehle|La macro aún no tiene comandos|La macro ne contient pas encore de commandes|宏中尚无命令
+Введите название макроса|Enter a macro name|Geben Sie einen Makronamen ein|Introduzca un nombre para la macro|Saisissez un nom de macro|请输入宏名称
+Вернитесь к выбранной вкладке терминала|Return to the selected terminal tab|Kehren Sie zum ausgewählten Terminal-Tab zurück|Vuelva a la pestaña de terminal seleccionada|Revenez à l’onglet de terminal sélectionné|请返回所选的终端选项卡
+Вставить строку выше|Insert row above|Zeile darüber einfügen|Insertar fila encima|Insérer une ligne au-dessus|在上方插入行
+Вызов макроса|Call macro|Makro aufrufen|Llamar a macro|Appeler une macro|调用宏
+Выше|Move up|Nach oben|Subir|Monter|上移
+Для системного макроса используйте полный менеджер|Use the full manager for a system macro|Verwenden Sie für ein Systemmakro den vollständigen Manager|Use el gestor completo para una macro del sistema|Utilisez le gestionnaire complet pour une macro système|系统宏请使用完整管理器
+Добавить команду|Add command|Befehl hinzufügen|Añadir comando|Ajouter une commande|添加命令
+Добавить паузу|Add pause|Pause hinzufügen|Añadir pausa|Ajouter une pause|添加暂停
+Имя макроса|Macro name|Makroname|Nombre de la macro|Nom de la macro|宏名称
+Исполнить|Run|Ausführen|Ejecutar|Exécuter|运行
+Исполнить «{name}» в терминале «{title}»?|Run “{name}” in terminal “{title}”?|„{name}“ im Terminal „{title}“ ausführen?|¿Ejecutar «{name}» en el terminal «{title}»?|Exécuter « {name} » dans le terminal « {title} » ?|在终端“{title}”中运行“{name}”？
+Исполнить макрос?|Run the macro?|Makro ausführen?|¿Ejecutar la macro?|Exécuter la macro ?|运行宏？
+Исполнить…|Run…|Ausführen…|Ejecutar…|Exécuter…|运行…
+Клавиша|Key|Taste|Tecla|Touche|按键
+Команда|Command|Befehl|Comando|Commande|命令
+Команда / длительность паузы|Command / pause duration|Befehl / Pausendauer|Comando / duración de la pausa|Commande / durée de la pause|命令 / 暂停时长
+Команды содержат нулевой символ|Commands contain a null character|Die Befehle enthalten ein Nullzeichen|Los comandos contienen un carácter nulo|Les commandes contiennent un caractère nul|命令包含空字符
+Макрос вызывается другими макросами. Сначала удалите эти вызовы|Other macros call this macro. Remove those calls first|Dieses Makro wird von anderen Makros aufgerufen. Entfernen Sie zuerst diese Aufrufe|Otras macros llaman a esta macro. Elimine primero esas llamadas|D’autres macros appellent cette macro. Supprimez d’abord ces appels|其他宏调用了此宏。请先删除这些调用
+Макрос изменён в другом окне. Закройте редактор и откройте его заново|The macro was changed in another window. Close and reopen the editor|Das Makro wurde in einem anderen Fenster geändert. Schließen Sie den Editor und öffnen Sie ihn erneut|La macro se modificó en otra ventana. Cierre y vuelva a abrir el editor|La macro a été modifiée dans une autre fenêtre. Fermez puis rouvrez l’éditeur|宏已在其他窗口中更改。请关闭并重新打开编辑器
+Макрос не найден|Macro not found|Makro nicht gefunden|Macro no encontrada|Macro introuvable|找不到宏
+Макрос превышает 4 МиБ|The macro exceeds 4 MiB|Das Makro überschreitet 4 MiB|La macro supera los 4 MiB|La macro dépasse 4 Mio|宏超过 4 MiB
+Макрос удалён из библиотеки|The macro was removed from the library|Das Makro wurde aus der Bibliothek entfernt|La macro se eliminó de la biblioteca|La macro a été supprimée de la bibliothèque|宏已从库中删除
+Мышь|Mouse|Maus|Ratón|Souris|鼠标
+Нажатие|Press|Drücken|Pulsación|Appui|按下
+Не назначена|Not assigned|Nicht zugewiesen|Sin asignar|Non attribué|未分配
+Несохранённая запись макроса|Unsaved macro recording|Ungespeicherte Makroaufzeichnung|Grabación de macro sin guardar|Enregistrement de macro non sauvegardé|未保存的宏录制
+Несохранённый макрос|Unsaved macro|Ungespeichertes Makro|Macro sin guardar|Macro non enregistrée|未保存的宏
+Ниже|Move down|Nach unten|Bajar|Descendre|下移
+Новый макрос|New macro|Neues Makro|Nueva macro|Nouvelle macro|新建宏
+Остановить воспроизведение|Stop playback|Wiedergabe stoppen|Detener reproducción|Arrêter la lecture|停止播放
+Пауза|Pause|Pause|Pausa|Pause|暂停
+Редактировать команды|Edit commands|Befehle bearbeiten|Editar comandos|Modifier les commandes|编辑命令
+Редактор закрыт|Editor closed|Editor geschlossen|Editor cerrado|Éditeur fermé|编辑器已关闭
+Слишком много шагов макроса|Too many macro steps|Zu viele Makroschritte|Demasiados pasos en la macro|Trop d’étapes dans la macro|宏步骤过多
+Сначала завершите текущий макрос|Finish the current macro first|Beenden Sie zuerst das aktuelle Makro|Finalice primero la macro actual|Terminez d’abord la macro en cours|请先结束当前宏
+Сначала закройте редактор этого макроса|Close this macro’s editor first|Schließen Sie zuerst den Editor dieses Makros|Cierre primero el editor de esta macro|Fermez d’abord l’éditeur de cette macro|请先关闭此宏的编辑器
+Сначала откройте терминал|Open a terminal first|Öffnen Sie zuerst ein Terminal|Abra primero un terminal|Ouvrez d’abord un terminal|请先打开终端
+Сначала сохраните изменения макроса|Save the macro changes first|Speichern Sie zuerst die Änderungen am Makro|Guarde primero los cambios de la macro|Enregistrez d’abord les modifications de la macro|请先保存宏的更改
+Сначала сохраните или закройте текущий макрос|Save or close the current macro first|Speichern oder schließen Sie zuerst das aktuelle Makro|Guarde o cierre primero la macro actual|Enregistrez ou fermez d’abord la macro en cours|请先保存或关闭当前宏
+Сначала сохраните текущий макрос|Save the current macro first|Speichern Sie zuerst das aktuelle Makro|Guarde primero la macro actual|Enregistrez d’abord la macro en cours|请先保存当前宏
+Создать макрос|Create macro|Makro erstellen|Crear macro|Créer une macro|创建宏
+Сохранить изменения макроса?|Save macro changes?|Änderungen am Makro speichern?|¿Guardar los cambios de la macro?|Enregistrer les modifications de la macro ?|保存宏的更改？
+Сохранить макрос · Ctrl+S|Save macro · Ctrl+S|Makro speichern · Strg+S|Guardar macro · Ctrl+S|Enregistrer la macro · Ctrl+S|保存宏 · Ctrl+S
+Сохранить остановленную запись перед выходом?|Save the stopped recording before closing?|Die gestoppte Aufzeichnung vor dem Schließen speichern?|¿Guardar la grabación detenida antes de salir?|Enregistrer l’enregistrement arrêté avant de fermer ?|关闭前保存已停止的录制？
+Сочетание клавиш|Keyboard shortcut|Tastenkombination|Atajo de teclado|Raccourci clavier|键盘快捷键
+Текст|Text|Text|Texto|Texte|文本
+Текст макроса превышает 4 МиБ|The macro text exceeds 4 MiB|Der Makrotext überschreitet 4 MiB|El texto de la macro supera los 4 MiB|Le texte de la macro dépasse 4 Mio|宏文本超过 4 MiB
+Удалить «{name}»?|Delete “{name}”?|„{name}“ löschen?|¿Eliminar «{name}»?|Supprimer « {name} » ?|删除“{name}”？
+Удалить макрос?|Delete the macro?|Makro löschen?|¿Eliminar la macro?|Supprimer la macro ?|删除宏？
+Удалить строку|Delete row|Zeile löschen|Eliminar fila|Supprimer la ligne|删除行
+Экранные координаты|Screen coordinates|Bildschirmkoordinaten|Coordenadas de pantalla|Coordonnées à l’écran|屏幕坐标
+Это сочетание клавиш уже назначено другому макросу|This keyboard shortcut is already assigned to another macro|Diese Tastenkombination ist bereits einem anderen Makro zugewiesen|Este atajo de teclado ya está asignado a otra macro|Ce raccourci clavier est déjà attribué à une autre macro|此键盘快捷键已分配给其他宏

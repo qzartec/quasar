@@ -1,0 +1,26 @@
+{
+  "schema_version": 1,
+  "upstream_commit": "fe3552441192ccbea91d117668e7f3a9eb097baf",
+  "date": "2026-11-13",
+  "providers": 235,
+  "models": 9005,
+  "live_tested": 0,
+  "artifacts": {
+    "providers.json": "f85a9993cc57ac0ff4bba92de2422e41e333e5ad05cd93c6f003c41d327a09e5",
+    "models.json.gz": "1fc69635f4c8ab96221e94c386c77a31846b36efcb95f7aa25e5fd49d2c2a7a1",
+    "catalog-live.json.gz": "0a83f3a29fdca8315f86a538db45ef7b01a860a680b712ce75d58f8e32bc7c55",
+    "supplement.json.gz": "089dfd099d7b968d613c6ee92129f1e3359b2f7b48caf4fad161aa30e5d8e769",
+    "coverage-baseline.json.gz": "50ef161c08606e562a6f8ced17000949d23ade33a8e80adea2af74bdb1bcb766",
+    "evidence.json": "52c4ccb7200a3fbf3bedf83513b78c0246bb6112dfe3135a6add1aa009406829",
+    "LICENSE-OpenCode.txt": "b5c625d157735f04e1b2b7ceccee849130b554bdb23cd58db55a38a257efbbdd",
+    "LICENSE-models.dev.txt": "dc2dc41c9fea2fd3c41c21c6f484844cab367800b88ff24781f980ad3a9d160a"
+  },
+  "all_model_fields_keys_and_api_order_checked": true,
+  "route_groups": 444,
+  "coverage_records": 11696,
+  "licenses": [
+    "MIT (OpenCode metadata)",
+    "MIT (models.dev metadata)"
+  ],
+  "note": "evidence.json input hashes belong to the historical research; they are not current application verification hashes."
+}

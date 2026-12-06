@@ -1,0 +1,28 @@
+{
+    "upstream":  "https://github.com/Devolutions/IronRDP",
+    "revision":  "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4",
+    "crate":  "ironrdp-dvc-pipe-proxy",
+    "version":  "0.7.0",
+    "license":  "MIT OR Apache-2.0",
+    "selected_license":  "MIT",
+    "upstream_files_sha256":  {
+                                  "Cargo.toml":  "f8fcf9b5966b7b30048a57647c9fcb89792ac1c4958e66fc3dac9924d12d0520",
+                                  "CHANGELOG.md":  "49028bc1d3b35703e77797b4a13dce90f41fedaad6ca633f005d79ecdefd30d5",
+                                  "README.md":  "342c00c90e91cc4b5da68fd7fda735c9e4cce9df4a7288f30aab4601553582cf",
+                                  "src/error.rs":  "a5845e840974094042cc34760c0d529980542d38f8d2d6ff5d6987c482588beb",
+                                  "src/lib.rs":  "950800f147211553273fc00f2a048653669957dfd7bd746882f2e9a9d74d0ef5",
+                                  "src/message.rs":  "7f38ad52e62eeba323e8aaac8d0b8b8a7427d923189219eb605cf21c204eb233",
+                                  "src/os_pipe.rs":  "94f7ff6a9c83a65b6bf77c48c73392f49ea9def038741b0a7ccbe91a198c65ea",
+                                  "src/platform/mod.rs":  "5587a18e4c9ef5a5b6fa7c2550ea351de41841d58612a1db2c848051b5758d54",
+                                  "src/platform/unix.rs":  "66bd7b160a110e13856c587922dfea7788b4d454af66eaf19736fc9e224fb109",
+                                  "src/platform/windows.rs":  "f68a2a0370a2022647ca88a3e434013b106859c20e0d2f0645733a37391cfabf",
+                                  "src/proxy.rs":  "fbe740e166f98ff6276b00329c51a3670b53d8a77079373d5644672680131546",
+                                  "src/worker.rs":  "0edea558d24c8a4aef3d933ed038c218f03463dbc712a54727c26f32dcfc46a3",
+                                  "LICENSE-MIT":  "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+                                  "LICENSE-APACHE":  "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+                              },
+    "modifications":  [
+                          "Standalone manifest with original IronRDP dependencies pinned to the same Git revision",
+                          "Windows-only one-use private DVC grants with a current-logon SID ACL, local-only pipe, scoped writes and revocation"
+                      ]
+}

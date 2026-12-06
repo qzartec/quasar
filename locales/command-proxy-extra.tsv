@@ -1,0 +1,7 @@
+Локальный прокси завершился до открытия транспорта|The local proxy exited before the transport opened|Der lokale Proxy wurde beendet, bevor der Transport geöffnet wurde|El proxy local terminó antes de abrir el transporte|Le proxy local s’est arrêté avant l’ouverture du transport|本地代理在传输通道打开前退出
+Локальный прокси завершился: {status}|Local proxy exited: {status}|Lokaler Proxy beendet: {status}|El proxy local terminó: {status}|Proxy local arrêté : {status}|本地代理已退出：{status}
+Локальный прокси: {error:#}. {}|Local proxy: {error:#}. {}|Lokaler Proxy: {error:#}. {}|Proxy local: {error:#}. {}|Proxy local : {error:#}. {}|本地代理：{error:#}。{}
+Нет stderr локального прокси|Local proxy stderr is missing|stderr des lokalen Proxys fehlt|Falta stderr del proxy local|stderr du proxy local manquant|缺少本地代理的 stderr
+Нет stdin локального прокси|Local proxy stdin is missing|stdin des lokalen Proxys fehlt|Falta stdin del proxy local|stdin du proxy local manquant|缺少本地代理的 stdin
+Нет stdout локального прокси|Local proxy stdout is missing|stdout des lokalen Proxys fehlt|Falta stdout del proxy local|stdout du proxy local manquant|缺少本地代理的 stdout
+Обмен с локальным прокси прерван|Communication with the local proxy was interrupted|Die Kommunikation mit dem lokalen Proxy wurde unterbrochen|Se interrumpió la comunicación con el proxy local|La communication avec le proxy local a été interrompue|与本地代理的通信已中断

@@ -1,0 +1,75 @@
+ · {b} Кбит/с| · {b} kbit/s| · {b} Kbit/s| · {b} kbit/s| · {b} kbit/s| · {b} kbit/s
++ Папка|+ Folder|+ Ordner|+ Carpeta|+ Dossier|+ 文件夹
+1 экран|1 screen|1 Bildschirm|1 pantalla|1 écran|1 个屏幕
+2 рядом|2 side by side|2 nebeneinander|2 en horizontal|2 écrans côte à côte|2 个并排
+2 столбиком|2 stacked|2 übereinander|2 en vertical|2 écrans superposés|2 个上下排列
+3 рядом|3 side by side|3 nebeneinander|3 en horizontal|3 écrans côte à côte|3 个并排
+4 сеткой|4 in a grid|4 im Raster|4 en cuadrícula|4 écrans en grille|4 个网格排列
+COM и LPT-порты|COM and LPT ports|COM- und LPT-Ports|Puertos COM y LPT|Ports COM et LPT|COM 和 LPT 端口
+RDP подключён|RDP connected|RDP verbunden|RDP conectado|Connecté en RDP|RDP 已连接
+{depth} бит|{depth} bit|{depth} Bit|{depth} bits|{depth} bits|{depth} 位
+Авто|Auto|Automatisch|Automático|Automatique|自动
+Английская (США)|English (US)|Englisch (USA)|Inglés (EE. UU.)|Anglais (États-Unis)|英语（美国）
+Анимация меню|Menu animations|Menüanimationen|Animaciones de menú|Animations des menus|菜单动画
+Буфер обмена|Clipboard|Zwischenablage|Portapapeles|Presse-papiers|剪贴板
+Быстрый|Fast|Schnell|Rápida|Rapide|快速
+Вкладки RDP не восстановлены: {load_error:#}|Could not restore RDP tabs: {load_error:#}|RDP-Tabs konnten nicht wiederhergestellt werden: {load_error:#}|No se pudieron restaurar las pestañas RDP: {load_error:#}|Impossible de restaurer les onglets RDP : {load_error:#}|无法恢复 RDP 选项卡：{load_error:#}
+Восстановление соединения: {attempt} из {maximum_attempts}|Reconnecting: attempt {attempt} of {maximum_attempts}|Verbindung wird wiederhergestellt: Versuch {attempt} von {maximum_attempts}|Reconectando: intento {attempt} de {maximum_attempts}|Reconnexion : tentative {attempt} sur {maximum_attempts}|正在重新连接：第 {attempt} 次，共 {maximum_attempts} 次
+Вход выполнен|Signed in|Angemeldet|Sesión iniciada|Connecté|已登录
+Выбрать…|Select…|Auswählen…|Seleccionar…|Sélectionner…|选择…
+Глубина цвета|Color depth|Farbtiefe|Profundidad de color|Profondeur de couleur|颜色深度
+Графический конвейер|Graphics pipeline|Grafikpipeline|Canalización gráfica|Pipeline graphique|图形管线
+Домен|Domain|Domäne|Dominio|Domaine|域
+Дополнительные папки|Additional folders|Weitere Ordner|Carpetas adicionales|Dossiers supplémentaires|其他文件夹
+Завершение соединения…|Disconnecting…|Verbindung wird getrennt…|Desconectando…|Déconnexion…|正在断开连接…
+Задержка {average_rtt_ms} мс{}|Latency {average_rtt_ms} ms{}|Latenz {average_rtt_ms} ms{}|Latencia {average_rtt_ms} ms{}|Latence {average_rtt_ms} ms{}|延迟 {average_rtt_ms} 毫秒{}
+Закрыть вкладку|Close tab|Tab schließen|Cerrar pestaña|Fermer l’onglet|关闭选项卡
+Запись графического макроса остановлена: предел 100 000 событий|Visual macro recording stopped: limit of 100,000 events reached|Aufzeichnung des visuellen Makros beendet: Grenze von 100.000 Ereignissen erreicht|Grabación de macro visual detenida: se alcanzó el límite de 100 000 eventos|Enregistrement de la macro visuelle arrêté : limite de 100 000 événements atteinte|图形宏录制已停止：已达到 100,000 个事件的上限
+Запомнить этот сертификат|Remember this certificate|Dieses Zertifikat speichern|Recordar este certificado|Mémoriser ce certificat|记住此证书
+Звук|Audio|Audio|Audio|Audio|音频
+Изображение и качество|Display and quality|Anzeige und Qualität|Imagen y calidad|Affichage et qualité|显示和质量
+Каждый монитор {}×{}; общий рабочий стол {}×{}. Автоматическое изменение размера отключено.|Each monitor is {}×{}; the combined desktop is {}×{}. Automatic resizing is disabled.|Jeder Monitor hat {}×{}; der gemeinsame Desktop hat {}×{}. Die automatische Größenänderung ist deaktiviert.|Cada monitor tiene {}×{}; el escritorio combinado tiene {}×{}. El cambio automático de tamaño está desactivado.|Chaque écran mesure {}×{} ; le bureau combiné mesure {}×{}. Le redimensionnement automatique est désactivé.|每个显示器为 {}×{}；组合桌面为 {}×{}。自动调整大小已禁用。
+Как на сервере|As on server|Wie auf dem Server|Como en el servidor|Comme sur le serveur|与服务器相同
+Канал|Channel|Kanal|Canal|Canal|通道
+Композиция рабочего стола|Desktop composition|Desktopgestaltung|Composición del escritorio|Composition du bureau|桌面组合
+Масштаб Windows, %|Windows scaling, %|Windows-Skalierung, %|Escala de Windows, %|Mise à l’échelle Windows, %|Windows 缩放，%
+Медленный|Slow|Langsam|Lenta|Lent|慢速
+Микрофон|Microphone|Mikrofon|Micrófono|Microphone|麦克风
+Мониторы|Monitors|Monitore|Monitores|Écrans|显示器
+Напечатать в удалённом окне|Type in the remote window|Im Remote-Fenster eingeben|Escribir en la ventana remota|Saisir dans la fenêtre distante|在远程窗口中输入
+Не удалось сохранить вкладки RDP: {error:#}|Could not save RDP tabs: {error:#}|RDP-Tabs konnten nicht gespeichert werden: {error:#}|No se pudieron guardar las pestañas RDP: {error:#}|Impossible d’enregistrer les onglets RDP : {error:#}|无法保存 RDP 选项卡：{error:#}
+Обои|Desktop background|Desktophintergrund|Fondo de escritorio|Arrière-plan du bureau|桌面背景
+Ожидается проверка сертификата|Waiting for certificate verification|Wartet auf Zertifikatsprüfung|Esperando la verificación del certificado|En attente de vérification du certificat|等待验证证书
+Ожидание удалённого рабочего стола…|Waiting for remote desktop…|Warten auf Remotedesktop…|Esperando el escritorio remoto…|En attente du bureau distant…|正在等待远程桌面…
+Основная папка|Primary folder|Hauptordner|Carpeta principal|Dossier principal|主文件夹
+Отправить текст|Send text|Text senden|Enviar texto|Envoyer le texte|发送文本
+Ошибка входа RDP: {info:?}|RDP sign-in error: {info:?}|RDP-Anmeldefehler: {info:?}|Error de inicio de sesión RDP: {info:?}|Erreur de connexion RDP : {info:?}|RDP 登录错误：{info:?}
+Пароль шлюза|Gateway password|Gateway-Passwort|Contraseña de la puerta de enlace|Mot de passe de la passerelle|网关密码
+Перенаправление ресурсов|Resource redirection|Ressourcenumleitung|Redirección de recursos|Redirection des ressources|资源重定向
+Подключение RDP: {error}|RDP connection: {error}|RDP-Verbindung: {error}|Conexión RDP: {error}|Connexion RDP : {error}|RDP 连接：{error}
+Подключение RDP…|Connecting to RDP…|RDP-Verbindung wird hergestellt…|Conectando por RDP…|Connexion RDP…|正在建立 RDP 连接…
+Попыток восстановления|Reconnection attempts|Wiederverbindungsversuche|Intentos de reconexión|Tentatives de reconnexion|重新连接尝试次数
+Предыдущий: {previous}|Previous: {previous}|Vorheriger Wert: {previous}|Anterior: {previous}|Précédent : {previous}|上一个：{previous}
+Принтеры|Printers|Drucker|Impresoras|Imprimantes|打印机
+Принять один раз|Accept once|Einmal akzeptieren|Aceptar una vez|Accepter une fois|仅接受一次
+Продолжение подключения…|Continuing connection…|Verbindung wird fortgesetzt…|Continuando la conexión…|Reprise de la connexion…|正在继续连接…
+Профили RDP: {error:#}|RDP profiles: {error:#}|RDP-Profile: {error:#}|Perfiles RDP: {error:#}|Profils RDP : {error:#}|RDP 配置：{error:#}
+Профиль восстановлен без подключения. Пароли вводятся заново и не сохраняются.|The profile was restored without connecting. Passwords must be entered again and are not saved.|Das Profil wurde ohne Verbindung wiederhergestellt. Passwörter müssen erneut eingegeben werden und werden nicht gespeichert.|El perfil se restauró sin conectar. Las contraseñas deben introducirse de nuevo y no se guardan.|Le profil a été restauré sans connexion. Les mots de passe doivent être saisis de nouveau et ne sont pas enregistrés.|配置已恢复，但未连接。密码需要重新输入，且不会保存。
+Путь к папке|Folder path|Ordnerpfad|Ruta de la carpeta|Chemin du dossier|文件夹路径
+Путь к папке; пустое поле отключает диск|Folder path; leave blank to disable the drive|Ordnerpfad; ein leeres Feld deaktiviert das Laufwerk|Ruta de la carpeta; déjela vacía para desactivar la unidad|Chemin du dossier ; laissez vide pour désactiver le lecteur|文件夹路径；留空可禁用驱动器
+Размер экрана|Screen size|Bildschirmgröße|Tamaño de pantalla|Taille de l’écran|屏幕大小
+Раскладка клавиатуры|Keyboard layout|Tastaturlayout|Distribución del teclado|Disposition du clavier|键盘布局
+Русская|Russian|Russisch|Ruso|Russe|俄语
+Сверьте отпечаток с администратором сервера.|Verify the fingerprint with the server administrator.|Gleichen Sie den Fingerabdruck mit dem Serveradministrator ab.|Confirme la huella con el administrador del servidor.|Confirmez l’empreinte auprès de l’administrateur du serveur.|请与服务器管理员核对指纹。
+Сглаживание шрифтов|Font smoothing|Schriftglättung|Suavizado de fuentes|Lissage des polices|字体平滑
+Сеанс администратора|Administrator session|Administratorsitzung|Sesión de administrador|Session administrateur|管理员会话
+Сервер перенаправил подключение: {target}|The server redirected the connection: {target}|Der Server hat die Verbindung umgeleitet: {target}|El servidor redirigió la conexión: {target}|Le serveur a redirigé la connexion : {target}|服务器已重定向连接：{target}
+Сервер применяет новый размер через переподключение|The server applies the new size by reconnecting|Der Server übernimmt die neue Größe durch erneutes Verbinden|El servidor aplica el nuevo tamaño al volver a conectar|Le serveur applique la nouvelle taille en se reconnectant|服务器通过重新连接应用新大小
+Сертификат сервера изменился|The server certificate has changed|Das Serverzertifikat hat sich geändert|El certificado del servidor ha cambiado|Le certificat du serveur a changé|服务器证书已更改
+Сертификат требует проверки|Certificate verification required|Zertifikatsprüfung erforderlich|Se requiere verificar el certificado|Vérification du certificat requise|需要验证证书
+Сжатие с потерями|Lossy compression|Verlustbehaftete Komprimierung|Compresión con pérdida|Compression avec perte|有损压缩
+Смарт-карты|Smart cards|Smartcards|Tarjetas inteligentes|Cartes à puce|智能卡
+Содержимое при переносе окон|Show window contents while dragging|Fensterinhalt beim Ziehen anzeigen|Mostrar el contenido de las ventanas al arrastrarlas|Afficher le contenu des fenêtres pendant le déplacement|拖动时显示窗口内容
+Соединение RDP завершено|RDP connection closed|RDP-Verbindung beendet|Conexión RDP cerrada|Connexion RDP fermée|RDP 连接已结束
+Соединение восстановлено|Connection restored|Verbindung wiederhergestellt|Conexión restablecida|Connexion rétablie|连接已恢复
+Темы|Themes|Designs|Temas|Thèmes|主题

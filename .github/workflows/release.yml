@@ -1,0 +1,98 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        run: cargo build --release --locked
+      - name: Package Windows ZIP
+        shell: pwsh
+        run: |
+          $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches.Groups[1].Value
+          $stage = "dist/QUASAR-$version-win64"
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+          Copy-Item "target/release/quasar-terminal.exe" "$stage/QUASAR.exe"
+          Copy-Item "LICENSE", "LICENSE.txt", "NOTICE", "assets/codebase.ico" $stage
+          Compress-Archive -Path "$stage/*" -DestinationPath "dist/QUASAR-$version-win64.zip" -Force
+          $hash = (Get-FileHash "dist/QUASAR-$version-win64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  QUASAR-$version-win64.zip" | Set-Content -Encoding ascii "dist/SHA256SUMS-windows.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-x64
+          path: |
+            dist/QUASAR-*-win64.zip
+            dist/SHA256SUMS-windows.txt
+
+  build-linux:
+    name: Build Linux x86_64
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libssl-dev libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxcb1-dev libwayland-dev libxkbcommon-dev libasound2-dev libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build release binary
+        env:
+          OPENSSL_NO_VENDOR: "1"
+        run: cargo build --release --locked
+      - name: Package Linux tarball
+        run: |
+          version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)
+          stage="dist/quasar-terminal-${version}-linux-x86_64"
+          mkdir -p "$stage"
+          cp target/release/quasar-terminal "$stage/"
+          cp LICENSE LICENSE.txt NOTICE packaging/linux/quasar-terminal.desktop assets/codebase-256.png "$stage/"
+          tar -C dist -czf "dist/quasar-terminal-${version}-linux-x86_64.tar.gz" "quasar-terminal-${version}-linux-x86_64"
+          (cd dist && sha256sum "quasar-terminal-${version}-linux-x86_64.tar.gz" > SHA256SUMS-linux.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-x86_64
+          path: |
+            dist/quasar-terminal-*-linux-x86_64.tar.gz
+            dist/SHA256SUMS-linux.txt
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Combine checksums
+        run: |
+          mkdir -p release-files
+          cp artifacts/windows-x64/QUASAR-*-win64.zip release-files/
+          cp artifacts/linux-x86_64/quasar-terminal-*-linux-x86_64.tar.gz release-files/
+          cat artifacts/windows-x64/SHA256SUMS-windows.txt artifacts/linux-x86_64/SHA256SUMS-linux.txt > release-files/SHA256SUMS.txt
+          cp LICENSE NOTICE release-files/
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          generate_release_notes: true
+          files: release-files/*

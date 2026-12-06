@@ -1,0 +1,75 @@
+# Full phrases. Server-supplied authentication prompts are user data, not catalog entries.
+Ожидается проверка ключа SSH|Waiting for SSH host key verification|Warten auf Prüfung des SSH-Hostschlüssels|Esperando la verificación de la clave del servidor SSH|En attente de vérification de la clé d’hôte SSH|等待验证 SSH 主机密钥
+Ожидается пароль локального SSH-ключа|Waiting for the local SSH key passphrase|Warten auf die Passphrase des lokalen SSH-Schlüssels|Esperando la frase de contraseña de la clave SSH local|En attente de la phrase secrète de la clé SSH locale|等待输入本地 SSH 密钥的口令
+SSH-сервер ожидает ответа|The SSH server is waiting for a response|Der SSH-Server wartet auf eine Antwort|El servidor SSH está esperando una respuesta|Le serveur SSH attend une réponse|SSH 服务器正在等待响应
+Ключ сервера изменился|The server’s host key has changed|Der Hostschlüssel des Servers hat sich geändert|La clave del servidor ha cambiado|La clé d’hôte du serveur a changé|服务器的主机密钥已更改
+Сохранённый отпечаток|Saved fingerprint|Gespeicherter Fingerabdruck|Huella digital guardada|Empreinte enregistrée|已保存的指纹
+Новый отпечаток|New fingerprint|Neuer Fingerabdruck|Nueva huella digital|Nouvelle empreinte|新指纹
+Сверьте новый отпечаток с администратором по доверенному каналу и введите его.|Verify the new fingerprint with the administrator over a trusted channel, then enter it.|Prüfen Sie den neuen Fingerabdruck mit dem Administrator über einen vertrauenswürdigen Kanal und geben Sie ihn anschließend ein.|Verifica la nueva huella digital con el administrador por un canal de confianza y, después, introdúcela.|Vérifiez la nouvelle empreinte auprès de l’administrateur par un canal de confiance, puis saisissez-la.|请通过可信渠道向管理员核实新指纹，然后输入该指纹。
+Заменить сохранённый ключ|Replace saved host key|Gespeicherten Hostschlüssel ersetzen|Reemplazar la clave guardada|Remplacer la clé enregistrée|替换已保存的主机密钥
+Сверьте отпечаток ключа с администратором сервера.|Verify the key fingerprint with the server administrator.|Prüfen Sie den Fingerabdruck des Schlüssels mit dem Serveradministrator.|Verifica la huella digital de la clave con el administrador del servidor.|Vérifiez l’empreinte de la clé auprès de l’administrateur du serveur.|请向服务器管理员核实密钥指纹。
+Доверять один раз|Trust once|Einmal vertrauen|Confiar una vez|Faire confiance une fois|仅信任一次
+Запомнить ключ|Remember host key|Hostschlüssel speichern|Recordar la clave del servidor|Mémoriser la clé d’hôte|记住主机密钥
+Отклонить ключ|Reject host key|Hostschlüssel ablehnen|Rechazar la clave del servidor|Refuser la clé d’hôte|拒绝主机密钥
+Ключ SSH отклонён|SSH host key rejected|SSH-Hostschlüssel abgelehnt|Clave del servidor SSH rechazada|Clé d’hôte SSH refusée|已拒绝 SSH 主机密钥
+Вход на SSH-сервер…|Signing in to the SSH server…|Anmeldung am SSH-Server…|Iniciando sesión en el servidor SSH…|Connexion au serveur SSH…|正在登录 SSH 服务器…
+Локальный закрытый ключ|Local private key|Lokaler privater Schlüssel|Clave privada local|Clé privée locale|本地私钥
+Аутентификация SSH|SSH authentication|SSH-Authentifizierung|Autenticación SSH|Authentification SSH|SSH 身份验证
+Хранилище открыто|Vault unlocked|Tresor entsperrt|Almacén desbloqueado|Coffre-fort déverrouillé|密码库已解锁
+Создайте мастер-пароль — не менее 12 символов|Create a master password with at least 12 characters|Erstellen Sie ein Master-Passwort mit mindestens 12 Zeichen|Crea una contraseña maestra de al menos 12 caracteres|Créez un mot de passe principal d’au moins 12 caractères|请创建至少包含 12 个字符的主密码
+Введите мастер-пароль|Enter the master password|Geben Sie das Master-Passwort ein|Introduce la contraseña maestra|Saisissez le mot de passe principal|请输入主密码
+Мастер-пароль|Master password|Master-Passwort|Contraseña maestra|Mot de passe principal|主密码
+Повторите мастер-пароль|Confirm master password|Master-Passwort bestätigen|Confirma la contraseña maestra|Confirmez le mot de passe principal|确认主密码
+Создать хранилище|Create vault|Tresor erstellen|Crear almacén|Créer le coffre-fort|创建密码库
+Разблокировать|Unlock|Entsperren|Desbloquear|Déverrouiller|解锁
+Подтвердить мастер-пароль (Enter)|Confirm master password (Enter)|Master-Passwort bestätigen (Enter)|Confirmar contraseña maestra (Intro)|Confirmer le mot de passe principal (Entrée)|确认主密码 (Enter)
+Удалить учётные данные?|Delete credentials?|Zugangsdaten löschen?|¿Eliminar las credenciales?|Supprimer les identifiants ?|删除凭据？
+Выбранная запись будет удалена из зашифрованного хранилища.|The selected entry will be deleted from the encrypted vault.|Der ausgewählte Eintrag wird aus dem verschlüsselten Tresor gelöscht.|La entrada seleccionada se eliminará del almacén cifrado.|L’entrée sélectionnée sera supprimée du coffre-fort chiffré.|所选条目将从加密密码库中删除。
+Удалить запись|Delete entry|Eintrag löschen|Eliminar entrada|Supprimer l’entrée|删除条目
+Обработка…|Processing…|Verarbeitung…|Procesando…|Traitement…|正在处理…
+Хранилище остаётся разблокированным до закрытия программы.|The vault stays unlocked until you close the application.|Der Tresor bleibt bis zum Beenden des Programms entsperrt.|El almacén permanece desbloqueado hasta que cierres la aplicación.|Le coffre-fort reste déverrouillé jusqu’à la fermeture de l’application.|密码库将保持解锁状态，直到关闭应用程序。
+Защита и разблокировка|Security and unlocking|Sicherheit und Entsperrung|Seguridad y desbloqueo|Sécurité et déverrouillage|安全与解锁
+Сохранить данные подключения|Save connection credentials|Zugangsdaten für die Verbindung speichern|Guardar las credenciales de conexión|Enregistrer les identifiants de connexion|保存连接凭据
+Нет SSH-профилей|No SSH profiles|Keine SSH-Profile|No hay perfiles SSH|Aucun profil SSH|暂无 SSH 配置
+Пароль сервера|Server password|Serverpasswort|Contraseña del servidor|Mot de passe du serveur|服务器密码
+Пароль закрытого ключа|Private key passphrase|Passphrase des privaten Schlüssels|Frase de contraseña de la clave privada|Phrase secrète de la clé privée|私钥口令
+Сохранить зашифрованными|Save encrypted credentials|Zugangsdaten verschlüsselt speichern|Guardar credenciales cifradas|Enregistrer les identifiants chiffrés|加密保存凭据
+Сменить мастер-пароль|Change master password|Master-Passwort ändern|Cambiar contraseña maestra|Changer le mot de passe principal|更改主密码
+Новый мастер-пароль|New master password|Neues Master-Passwort|Nueva contraseña maestra|Nouveau mot de passe principal|新主密码
+Повторите новый пароль|Confirm new password|Neues Passwort bestätigen|Confirma la nueva contraseña|Confirmez le nouveau mot de passe|确认新密码
+Заменить сохранённый пароль?|Replace saved password?|Gespeichertes Passwort ersetzen?|¿Reemplazar la contraseña guardada?|Remplacer le mot de passe enregistré ?|替换已保存的密码？
+Вы точно согласны заменить пароль этой записи?|Are you sure you want to replace this entry’s password?|Вы действительно хотите заменить пароль этой записи?|Möchten Sie das Passwort dieses Eintrags wirklich ersetzen?|¿Seguro que quieres reemplazar la contraseña de esta entrada?|Voulez-vous vraiment remplacer le mot de passe de cette entrée ?|确定要替换此条目的密码吗？
+Заменить пароль|Replace password|Passwort ersetzen|Reemplazar contraseña|Remplacer le mot de passe|替换密码
+В хранилище нет записей|The vault is empty|Der Tresor ist leer|El almacén está vacío|Le coffre-fort est vide|密码库为空
+Новый пароль|New password|Neues Passwort|Nueva contraseña|Nouveau mot de passe|新密码
+Сохранить новый пароль|Save new password|Neues Passwort speichern|Guardar la nueva contraseña|Enregistrer le nouveau mot de passe|保存新密码
+Отменить редактирование пароля|Cancel password editing|Passwortbearbeitung abbrechen|Cancelar la edición de la contraseña|Annuler la modification du mot de passe|取消编辑密码
+Скопировать пароль в буфер обмена|Copy password to clipboard|Passwort in die Zwischenablage kopieren|Copiar contraseña al portapapeles|Copier le mot de passe dans le presse-papiers|将密码复制到剪贴板
+Изменить пароль|Edit password|Passwort bearbeiten|Editar contraseña|Modifier le mot de passe|编辑密码
+Нет каталога хранилища|Vault directory is unavailable|Каталог хранилища недоступен|Tresorverzeichnis nicht verfügbar|El directorio del almacén no está disponible|Le dossier du coffre-fort est indisponible|密码库目录不可用
+Хранилище открыто в другом экземпляре Qzartec Terminal|The vault is open in another Qzartec Terminal instance|Der Tresor ist in einer anderen Instanz von Qzartec Terminal geöffnet|El almacén está abierto en otra instancia de Qzartec Terminal|Le coffre-fort est ouvert dans une autre instance de Qzartec Terminal|密码库已在另一个 Qzartec Terminal 实例中打开
+Недоступен системный генератор случайных чисел|The system random number generator is unavailable|Der Zufallszahlengenerator des Systems ist nicht verfügbar|El generador de números aleatorios del sistema no está disponible|Le générateur de nombres aléatoires du système est indisponible|系统随机数生成器不可用
+Хранилище превышает допустимый размер|The vault exceeds the size limit|Der Tresor überschreitet die zulässige Größe|El almacén supera el tamaño permitido|Le coffre-fort dépasse la taille maximale autorisée|密码库超出大小限制
+Неверная длина ключа|Invalid key length|Ungültige Schlüssellänge|Longitud de clave no válida|Longueur de clé non valide|密钥长度无效
+Не удалось зашифровать хранилище|Could not encrypt the vault|Der Tresor konnte nicht verschlüsselt werden|No se ha podido cifrar el almacén|Impossible de chiffrer le coffre-fort|无法加密密码库
+Файл хранилища слишком большой|The vault file is too large|Die Tresordatei ist zu groß|El archivo del almacén es demasiado grande|Le fichier du coffre-fort est trop volumineux|密码库文件过大
+Хранилище повреждено: неверный формат файла|The vault is corrupted: invalid file format|Der Tresor ist beschädigt: ungültiges Dateiformat|El almacén está dañado: formato de archivo no válido|Le coffre-fort est endommagé : format de fichier non valide|密码库已损坏：文件格式无效
+Эта версия хранилища пока не поддерживается|This vault version is not supported yet|Diese Tresorversion wird noch nicht unterstützt|Esta versión del almacén aún no es compatible|Cette version du coffre-fort n’est pas encore prise en charge|暂不支持此密码库版本
+Хранилище повреждено: некорректный заголовок|The vault is corrupted: invalid header|Der Tresor ist beschädigt: ungültiger Header|El almacén está dañado: cabecera no válida|Le coffre-fort est endommagé : en-tête non valide|密码库已损坏：文件头无效
+Хранилище уже существует. Разблокируйте его|The vault already exists. Unlock it to continue|Хранилище уже существует. Разблокируйте его, чтобы продолжить|Der Tresor ist bereits vorhanden. Entsperren Sie ihn, um fortzufahren|El almacén ya existe. Desbloquéalo para continuar|Le coffre-fort existe déjà. Déverrouillez-le pour continuer|密码库已存在。请先解锁
+Для нового мастер-пароля используйте не менее 12 символов|Use at least 12 characters for the new master password|Verwenden Sie mindestens 12 Zeichen für das neue Master-Passwort|Utiliza al menos 12 caracteres para la nueva contraseña maestra|Utilisez au moins 12 caractères pour le nouveau mot de passe principal|新主密码至少需要 12 个字符
+Неверный ключ|Invalid key|Ungültiger Schlüssel|Clave no válida|Clé non valide|密钥无效
+Не удалось проверить мастер-пароль. Повторите ввод|Could not verify the master password. Try entering it again|Das Master-Passwort konnte nicht überprüft werden. Geben Sie es erneut ein|No se ha podido verificar la contraseña maestra. Introdúcela de nuevo|Impossible de vérifier le mot de passe principal. Saisissez-le à nouveau|无法验证主密码。请重新输入
+Хранилище повреждено: нарушен формат записей|The vault is corrupted: invalid entry format|Der Tresor ist beschädigt: ungültiges Eintragsformat|El almacén está dañado: formato de entradas no válido|Le coffre-fort est endommagé : format des entrées non valide|密码库已损坏：条目格式无效
+Неверный таймаут хранилища|Invalid vault timeout|Ungültiges Tresor-Zeitlimit|Tiempo de espera del almacén no válido|Délai d’expiration du coffre-fort non valide|密码库超时设置无效
+Сначала заблокируйте текущее хранилище|Lock the current vault first|Sperren Sie zuerst den aktuellen Tresor|Bloquea primero el almacén actual|Verrouillez d’abord le coffre-fort actuel|请先锁定当前密码库
+Хранилище уже открыто|The vault is already unlocked|Der Tresor ist bereits entsperrt|El almacén ya está desbloqueado|Le coffre-fort est déjà déverrouillé|密码库已解锁
+Автоматическая разблокировка отключена: требуется мастер-пароль при каждом запуске|Automatic unlocking is disabled: the master password is required at every launch|Automatisches Entsperren ist deaktiviert: Das Master-Passwort ist bei jedem Start erforderlich|El desbloqueo automático está desactivado: se requiere la contraseña maestra en cada inicio|Le déverrouillage automatique est désactivé : le mot de passe principal est requis à chaque lancement|自动解锁已禁用：每次启动都需要输入主密码
+Разблокируйте хранилище|Unlock the vault|Entsperren Sie den Tresor|Desbloquea el almacén|Déverrouillez le coffre-fort|请解锁密码库
+Для этого подключения нет сохранённых данных|No credentials are saved for this connection|Für diese Verbindung sind keine Zugangsdaten gespeichert|No hay credenciales guardadas para esta conexión|Aucun identifiant n’est enregistré pour cette connexion|此连接没有已保存的凭据
+Новый мастер-пароль должен содержать не менее 12 символов|The new master password must contain at least 12 characters|Das neue Master-Passwort muss mindestens 12 Zeichen enthalten|La nueva contraseña maestra debe contener al menos 12 caracteres|Le nouveau mot de passe principal doit contenir au moins 12 caractères|新主密码必须至少包含 12 个字符
+Поток хранилища недоступен. Перезапустите приложение|The vault worker is unavailable. Restart the application|Der Tresor-Hintergrunddienst ist nicht verfügbar. Starten Sie die Anwendung neu|El proceso del almacén no está disponible. Reinicia la aplicación|Le service du coffre-fort est indisponible. Redémarrez l’application|密码库后台任务不可用。请重启应用程序
+Хранилище пока занято или недоступно|The vault is currently busy or unavailable|Der Tresor ist derzeit beschäftigt oder nicht verfügbar|El almacén está ocupado o no está disponible|Le coffre-fort est occupé ou indisponible|密码库当前忙碌或不可用
+Поток хранилища завершился. Доступ к сохранённым данным заблокирован|The vault worker has stopped. Access to saved credentials is locked|Der Tresor-Hintergrunddienst wurde beendet. Der Zugriff auf gespeicherte Zugangsdaten ist gesperrt|El proceso del almacén se ha detenido. El acceso a las credenciales guardadas está bloqueado|Le service du coffre-fort s’est arrêté. L’accès aux identifiants enregistrés est verrouillé|密码库后台任务已停止。已锁定对保存凭据的访问
+Ключ SSH-сервера · {host}|SSH host key · {host}|SSH-Hostschlüssel · {host}|Clave del servidor SSH · {host}|Clé d’hôte SSH · {host}|SSH 主机密钥 · {host}
+Сохранённые записи · {count}|Saved entries · {count}|Gespeicherte Einträge · {count}|Entradas guardadas · {count}|Entrées enregistrées · {count}|已保存的条目 · {count}

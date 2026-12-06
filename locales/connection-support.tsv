@@ -1,0 +1,45 @@
+Терминал|Terminal|Terminal|Terminal|Terminal|终端
+Код|Code|Code|Código|Code|代码
+База данных|Database|Datenbank|Base de datos|Base de données|数据库
+Облако|Cloud|Cloud|Nube|Cloud|云
+Защита|Security|Sicherheit|Seguridad|Sécurité|安全防护
+Оболочка / запуск|Shell / launcher|Shell / Programmstart|Intérprete / lanzador|Shell / lanceur|Shell / 启动器
+Туннель SSH|SSH tunnel|SSH-Tunnel|Túnel SSH|Tunnel SSH|SSH 隧道
+Подключение удалено; обновите список|The connection was deleted; refresh the list|Die Verbindung wurde gelöscht; aktualisieren Sie die Liste|La conexión se ha eliminado; actualiza la lista|La connexion a été supprimée ; actualisez la liste|连接已删除；请刷新列表
+Подключение изменилось; повторите действие|The connection has changed; try the action again|Die Verbindung wurde geändert; wiederholen Sie die Aktion|La conexión ha cambiado; vuelve a intentarlo|La connexion a changé ; réessayez l’action|连接已更改；请重试此操作
+Нет каталога профилей|The profile directory is unavailable|Das Profilverzeichnis ist nicht verfügbar|El directorio de perfiles no está disponible|Le dossier des profils est indisponible|配置目录不可用
+Профили заняты другим экземпляром|Profiles are in use by another instance|Die Profile werden von einer anderen Instanz verwendet|Otra instancia está utilizando los perfiles|Les profils sont utilisés par une autre instance|配置正被另一个实例使用
+Файл профилей повреждён; исходный файл сохранён|The profile file is corrupted; the original file has been preserved|Die Profildatei ist beschädigt; die Originaldatei wurde beibehalten|El archivo de perfiles está dañado; se ha conservado el archivo original|Le fichier des profils est endommagé ; le fichier d’origine a été conservé|配置文件已损坏；原文件已保留
+Профили изменены другим экземпляром; файл не перезаписан|Profiles were changed by another instance; the file was not overwritten|Die Profile wurden von einer anderen Instanz geändert; die Datei wurde nicht überschrieben|Otra instancia ha modificado los perfiles; el archivo no se ha sobrescrito|Les profils ont été modifiés par une autre instance ; le fichier n’a pas été écrasé|配置已被另一个实例修改；未覆盖文件
+Имя подключения|Connection name|Verbindungsname|Nombre de la conexión|Nom de la connexion|连接名称
+Введите имя подключения|Enter a connection name|Geben Sie einen Verbindungsnamen ein|Introduce un nombre para la conexión|Saisissez un nom de connexion|请输入连接名称
+Считать пароль из хранилища|Load password from vault|Passwort aus dem Tresor laden|Cargar contraseña desde el almacén|Charger le mot de passe depuis le coffre-fort|从密码库读取密码
+0 — значение клиента SSH; иначе интервал проверки соединения в секундах.|0 uses the SSH client’s default; otherwise, the value is the connection check interval in seconds.|0 verwendet den Standardwert des SSH-Clients; andernfalls gibt der Wert das Prüfintervall der Verbindung in Sekunden an.|0 utiliza el valor predeterminado del cliente SSH; en otro caso, indica el intervalo de comprobación de la conexión en segundos.|0 utilise la valeur par défaut du client SSH ; sinon, la valeur indique l’intervalle de vérification de la connexion en secondes.|设为 0 时使用 SSH 客户端的默认值；其他值表示连接检查间隔，单位为秒。
+После входа открыть Файловый менеджер|Open File Manager after signing in|Dateimanager nach der Anmeldung öffnen|Abrir el administrador de archivos tras iniciar sesión|Ouvrir le gestionnaire de fichiers après la connexion|登录后打开文件管理器
+Закрыть панель поиска|Close search panel|Suchleiste schließen|Cerrar panel de búsqueda|Fermer le panneau de recherche|关闭搜索面板
+Поиск в истории терминала|Search terminal scrollback|Terminalverlauf durchsuchen|Buscar en el historial del terminal|Rechercher dans l’historique du terminal|搜索终端回滚历史
+С учётом регистра|Case sensitive|Groß-/Kleinschreibung beachten|Distinguir mayúsculas y minúsculas|Respecter la casse|区分大小写
+Предыдущее совпадение|Previous match|Vorheriger Treffer|Coincidencia anterior|Occurrence précédente|上一个匹配项
+Следующее совпадение|Next match|Nächster Treffer|Coincidencia siguiente|Occurrence suivante|下一个匹配项
+Совпадений нет|No matches|Keine Treffer|Sin coincidencias|Aucune occurrence|无匹配项
+Qzartec Terminal · пространство подключений|Qzartec Terminal · connection workspace|Qzartec Terminal · Arbeitsbereich für Verbindungen|Qzartec Terminal · espacio de conexiones|Qzartec Terminal · espace de travail des connexions|Qzartec Terminal · 连接工作空间
+Открыть Qzartec Terminal|Open Qzartec Terminal|Qzartec Terminal öffnen|Abrir Qzartec Terminal|Ouvrir Qzartec Terminal|打开 Qzartec Terminal
+Скрыть окно|Hide window|Fenster ausblenden|Ocultar ventana|Masquer la fenêtre|隐藏窗口
+Выйти|Exit|Beenden|Salir|Quitter|退出
+Не удалось создать обработчик трея|Could not create the notification area handler|Der Infobereich-Handler konnte nicht erstellt werden|No se ha podido crear el gestor del área de notificación|Impossible de créer le gestionnaire de la zone de notification|无法创建通知区域处理程序
+Не удалось добавить иконку в системный трей|Could not add the notification area icon|Das Symbol konnte nicht zum Infobereich hinzugefügt werden|No se ha podido añadir el icono al área de notificación|Impossible d’ajouter l’icône à la zone de notification|无法添加通知区域图标
+Не удалось открыть закрытый SSH-ключ|Could not open the SSH private key|Der private SSH-Schlüssel konnte nicht geöffnet werden|No se ha podido abrir la clave privada SSH|Impossible d’ouvrir la clé privée SSH|无法打开 SSH 私钥
+Файл закрытого ключа превышает 1 МиБ|The private key file exceeds 1 MiB|Die private Schlüsseldatei ist größer als 1 MiB|El archivo de clave privada supera 1 MiB|Le fichier de clé privée dépasse 1 Mio|私钥文件超过 1 MiB
+Не завершён контейнер закрытого ключа OpenSSH|The OpenSSH private key container is incomplete|Der OpenSSH-Container für den privaten Schlüssel ist unvollständig|El contenedor de la clave privada OpenSSH está incompleto|Le conteneur de clé privée OpenSSH est incomplet|OpenSSH 私钥容器不完整
+Некорректный Base64 закрытого ключа OpenSSH|Invalid Base64 in the OpenSSH private key|Ungültiges Base64 im privaten OpenSSH-Schlüssel|Base64 no válido en la clave privada OpenSSH|Base64 non valide dans la clé privée OpenSSH|OpenSSH 私钥中的 Base64 无效
+Некорректный заголовок закрытого ключа OpenSSH|Invalid OpenSSH private key header|Ungültiger Header des privaten OpenSSH-Schlüssels|Cabecera de clave privada OpenSSH no válida|En-tête de clé privée OpenSSH non valide|OpenSSH 私钥文件头无效
+Нет алгоритма шифрования ключа|The key encryption algorithm is missing|Der Schlüsselverschlüsselungsalgorithmus fehlt|Falta el algoritmo de cifrado de la clave|L’algorithme de chiffrement de la clé est manquant|缺少密钥加密算法
+Некорректное имя алгоритма шифрования ключа|Invalid key encryption algorithm name|Ungültiger Name des Schlüsselverschlüsselungsalgorithmus|Nombre del algoritmo de cifrado de la clave no válido|Nom de l’algorithme de chiffrement de la clé non valide|密钥加密算法名称无效
+Обрезан заголовок закрытого ключа|The private key header is truncated|Der Header des privaten Schlüssels ist abgeschnitten|La cabecera de la clave privada está truncada|L’en-tête de la clé privée est tronqué|私钥文件头被截断
+Некорректный алгоритм шифрования ключа|Invalid key encryption algorithm|Ungültiger Schlüsselverschlüsselungsalgorithmus|Algoritmo de cifrado de la clave no válido|Algorithme de chiffrement de la clé non valide|密钥加密算法无效
+Подключение отменено|Connection canceled|Verbindung abgebrochen|Conexión cancelada|Connexion annulée|连接已取消
+Пароль закрытого SSH-ключа|SSH private key passphrase|Passphrase des privaten SSH-Schlüssels|Frase de contraseña de la clave privada SSH|Phrase secrète de la clé privée SSH|SSH 私钥口令
+Окно ввода пароля ключа закрыто|The key passphrase dialog was closed|Der Dialog zur Eingabe der Schlüsselpassphrase wurde geschlossen|Se ha cerrado el diálogo de la frase de contraseña de la clave|La boîte de dialogue de la phrase secrète de la clé a été fermée|密钥口令对话框已关闭
+Ввод пароля закрытого ключа отменён|Private key passphrase entry canceled|Eingabe der privaten Schlüsselpassphrase abgebrochen|Se ha cancelado la introducción de la frase de contraseña de la clave privada|Saisie de la phrase secrète de la clé privée annulée|已取消输入私钥口令
+Ввод пароля закрытого ключа отменён или истекло время ожидания|Private key passphrase entry canceled or timed out|Eingabe der privaten Schlüsselpassphrase abgebrochen oder Zeitlimit überschritten|La introducción de la frase de contraseña de la clave privada se ha cancelado o ha agotado el tiempo de espera|Saisie de la phrase secrète de la clé privée annulée ou délai dépassé|已取消输入私钥口令，或等待超时
+Ключ: {path}\nПароль используется локально для открытия ключа и не передаётся серверу.|Key: {path}\nThe passphrase is used locally to unlock the key and is not sent to the server.|Schlüssel: {path}\nDie Passphrase wird nur lokal zum Entsperren des Schlüssels verwendet und nicht an den Server gesendet.|Clave: {path}\nLa frase de contraseña se utiliza localmente para desbloquear la clave y no se envía al servidor.|Clé : {path}\nLa phrase secrète est utilisée localement pour déverrouiller la clé et n’est pas envoyée au serveur.|密钥：{path}\n口令仅用于在本地解锁密钥，不会发送到服务器。

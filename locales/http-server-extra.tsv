@@ -1,0 +1,6 @@
+Не удалось занять адрес HTTP|Could not bind the HTTP address|Die HTTP-Adresse konnte nicht gebunden werden|No se pudo enlazar la dirección HTTP|Impossible d’associer l’adresse HTTP|无法绑定 HTTP 地址
+Не удалось открыть папку HTTP|Could not open the HTTP folder|Der HTTP-Ordner konnte nicht geöffnet werden|No se pudo abrir la carpeta HTTP|Impossible d’ouvrir le dossier HTTP|无法打开 HTTP 文件夹
+Некорректный URL|Invalid URL|Ungültige URL|URL no válida|URL non valide|URL 无效
+Неполный URL|Incomplete URL|Unvollständige URL|URL incompleta|URL incomplète|URL 不完整
+Нужен абсолютный URL-путь|An absolute URL path is required|Ein absoluter URL-Pfad ist erforderlich|Se requiere una ruta URL absoluta|Un chemin URL absolu est requis|需要绝对 URL 路径
+Слишком много элементов|Too many items|Zu viele Elemente|Demasiados elementos|Trop d’éléments|项目过多

@@ -1,0 +1,589 @@
+use crate::x11::AccessMode;
+use anyhow::{bail, ensure, Context, Result};
+use rand_core::{OsRng, RngCore};
+use std::{
+    fs::File,
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+pub const SERVER_NAME: &str = if cfg!(windows) { "VcXsrv" } else { "Xephyr" };
+
+pub struct Query {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Query {
+    fn append_to(&self, command: &mut Command) {
+        command
+            .arg("-port")
+            .arg(self.port.to_string())
+            .arg("-query")
+            .arg(&self.host)
+            .arg("-once");
+    }
+}
+
+#[derive(Default)]
+pub struct Manager {
+    pending: Option<Pending>,
+    server: Option<Server>,
+    pub message: String,
+    pub error: String,
+}
+
+struct Pending {
+    result: Receiver<Result<Server>>,
+    cancel: Arc<AtomicBool>,
+    worker: thread::JoinHandle<()>,
+}
+
+impl Manager {
+    pub fn start(&mut self, offset: u16, dpi: Option<u16>, access: AccessMode) {
+        self.launch(offset, dpi, None, access);
+    }
+
+    pub fn start_xdmcp(&mut self, offset: u16, dpi: Option<u16>, query: Query) {
+        if let Err(error) = crate::network_proxy::require_direct_transport(&query.host, "XDMCP") {
+            self.message.clear();
+            self.error = error.to_string();
+            return;
+        }
+        self.launch(offset, dpi, Some(query), AccessMode::OnDemand);
+    }
+
+    fn launch(&mut self, offset: u16, dpi: Option<u16>, query: Option<Query>, access: AccessMode) {
+        if self.busy() {
+            return;
+        }
+        self.error.clear();
+        self.message.clear();
+        let (send, receive) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancelled = Arc::clone(&cancel);
+        match thread::Builder::new()
+            .name("codebase-x11-server".into())
+            .spawn(move || {
+                let _ = send.send(Server::start(
+                    offset,
+                    dpi,
+                    query.as_ref(),
+                    access,
+                    &cancelled,
+                ));
+            }) {
+            Ok(worker) => {
+                self.pending = Some(Pending {
+                    result: receive,
+                    cancel,
+                    worker,
+                });
+                self.message = crate::tr_format!("msg.5c9fd6697ddd8cf7", SERVER_NAME = SERVER_NAME);
+            }
+            Err(error) => self.error = error.to_string(),
+        }
+    }
+
+    pub fn busy(&self) -> bool {
+        self.pending.is_some() || self.server.is_some()
+    }
+    pub fn starting(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn stop(&mut self) {
+        if let Some(pending) = &self.pending {
+            pending.cancel.store(true, Ordering::Relaxed);
+            self.message = crate::i18n::text("msg.840c8388d7a206de").into();
+        } else if let Some(server) = &mut self.server {
+            server.request_stop();
+            self.message = crate::tr_format!("msg.0821c7e27dcfcdf6", SERVER_NAME = SERVER_NAME);
+        }
+    }
+
+    pub fn can_stop(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|pending| !pending.cancel.load(Ordering::Relaxed))
+            || self
+                .server
+                .as_ref()
+                .is_some_and(|server| server.stopping.is_none())
+    }
+
+    pub fn endpoint(&self) -> Result<Option<(&str, &Path)>> {
+        if let Some(server) = &self.server {
+            ensure!(
+                server.stopping.is_none(),
+                crate::i18n::text("msg.733d4ce350c1f537")
+            );
+            return Ok(Some((&server.display, &server.authority)));
+        }
+        ensure!(
+            self.pending.is_none(),
+            crate::i18n::text("msg.1173be34503d4eb6")
+        );
+        Ok(None)
+    }
+
+    pub fn poll(&mut self) {
+        if let Some(pending) = &self.pending {
+            let result = match pending.result.try_recv() {
+                Ok(result) => Some(result),
+                Err(TryRecvError::Empty) => None,
+                Err(TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!(crate::tr_format!(
+                    "msg.9243c95877e6dfb2",
+                    SERVER_NAME = SERVER_NAME
+                )))),
+            };
+            if let Some(result) = result {
+                let pending = self.pending.take().expect("pending startup");
+                let _ = pending.worker.join();
+                match (pending.cancel.load(Ordering::Relaxed), result) {
+                    (true, _) => self.message = crate::i18n::text("msg.06c4f13c434d92dd").into(),
+                    (false, Ok(server)) => {
+                        self.message = crate::tr_format!(
+                            "msg.f14c574b425b0f61",
+                            server.display,
+                            SERVER_NAME = SERVER_NAME
+                        );
+                        self.server = Some(server);
+                    }
+                    (false, Err(error)) => {
+                        self.message.clear();
+                        self.error = format!("{error:#}");
+                    }
+                }
+            }
+        }
+        if let Some(server) = &mut self.server {
+            if let Some(child) = &mut server.child {
+                match child.try_wait() {
+                    Ok(Some(status)) => {
+                        if server.stopping.is_none() && !status.success() {
+                            self.error = crate::tr_format!(
+                                "msg.e77063ed33582370",
+                                SERVER_NAME = SERVER_NAME,
+                                status = status
+                            );
+                        }
+                        self.message =
+                            crate::tr_format!("msg.16421b5fd177a0e6", SERVER_NAME = SERVER_NAME);
+                        self.server = None;
+                    }
+                    Ok(None) => {
+                        if server
+                            .stopping
+                            .is_some_and(|at| at.elapsed() > Duration::from_secs(2))
+                        {
+                            let _ = child.kill();
+                        }
+                    }
+                    Err(error) => {
+                        self.error = crate::tr_format!(
+                            "msg.6dfdb04faa74a957",
+                            SERVER_NAME = SERVER_NAME,
+                            error = error
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Manager {
+    fn drop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.store(true, Ordering::Relaxed);
+            let _ = thread::Builder::new()
+                .name("codebase-x11-cleanup".into())
+                .spawn(move || {
+                    let _ = pending.worker.join();
+                });
+        }
+    }
+}
+
+struct Server {
+    child: Option<Child>,
+    _tree: Option<crate::process_tree::ProcessTree>,
+    display: String,
+    authority: PathBuf,
+    stopping: Option<Instant>,
+    _temporary: Option<tempfile::TempDir>,
+}
+
+impl Server {
+    #[cfg(target_os = "linux")]
+    fn start(
+        offset: u16,
+        dpi: Option<u16>,
+        query: Option<&Query>,
+        access: AccessMode,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        check_start(cancelled)?;
+        ensure!(
+            std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
+            crate::i18n::text("msg.949000afd4e809c5")
+        );
+        let number = (offset..=offset.saturating_add(127))
+            .find(|number| {
+                !Path::new(&format!("/tmp/.X{number}-lock")).exists()
+                    && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+                    && (query.is_none() || tcp_display_available(*number))
+            })
+            .context(crate::i18n::text("msg.053a85d9f1256513"))?;
+        let temporary = tempfile::Builder::new().prefix("codebase-x11-").tempdir()?;
+        let authority = temporary.path().join("Xauthority");
+        let display = format!(":{number}");
+        prepare_authority(&authority, &display, cancelled)?;
+        let log = temporary.path().join("xephyr.log");
+        let mut command = Command::new("Xephyr");
+        command
+            .arg(&display)
+            .args(["-screen", "1280x800", "-resizeable"]);
+        set_dpi(&mut command, dpi);
+        match (query.is_some(), access) {
+            (true, _) => {
+                command.args(["-listen", "tcp", "-auth"]).arg(&authority);
+            }
+            (false, AccessMode::Full) => {
+                command.args(["-listen", "tcp", "-ac"]);
+            }
+            (false, AccessMode::OnDemand) => {
+                command.args(["-listen", "tcp", "-auth"]).arg(&authority);
+            }
+            (false, AccessMode::Disabled) => {
+                command.args(["-nolisten", "tcp", "-auth"]).arg(&authority);
+            }
+        }
+        if let Some(query) = query {
+            query.append_to(&mut command);
+        }
+        check_start(cancelled)?;
+        let child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()
+            .context(crate::i18n::text("msg.e9e9598af2d4ff6d"))?;
+        let mut server = Self {
+            child: Some(child),
+            _tree: None,
+            display,
+            authority,
+            stopping: None,
+            _temporary: Some(temporary),
+        };
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            check_start(cancelled)?;
+            if let Some(child) = &mut server.child {
+                if let Some(status) = child.try_wait()? {
+                    let mut details = Vec::new();
+                    let _ = File::open(&log).and_then(|file| file.take(4096).read_to_end(&mut details));
+                    bail!(crate::tr_format!(
+                        "msg.add61597935eb2dc",
+                        String::from_utf8_lossy(&details).trim(),
+                        status = status
+                    ));
+                }
+                let pid = std::fs::read_to_string(format!("/tmp/.X{number}-lock"))
+                    .ok()
+                    .and_then(|value| value.trim().parse::<u32>().ok());
+                if pid == Some(child.id())
+                    && Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+                {
+                    return Ok(server);
+                }
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        bail!(crate::i18n::text("msg.24070d9f1e853c71"));
+    }
+
+    #[cfg(windows)]
+    fn start(
+        offset: u16,
+        dpi: Option<u16>,
+        query: Option<&Query>,
+        access: AccessMode,
+        cancelled: &AtomicBool,
+    ) -> Result<Self> {
+        check_start(cancelled)?;
+        let number = (offset..=offset.saturating_add(127).min(u16::MAX - 6000))
+            .find(|number| tcp_display_available(*number))
+            .context(crate::i18n::text("msg.053a85d9f1256513"))?;
+        let temporary = tempfile::Builder::new().prefix("codebase-x11-").tempdir()?;
+        let authority = temporary.path().join("Xauthority");
+        let mut cookie = [0; 16];
+        OsRng
+            .try_fill_bytes(&mut cookie)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9be11cf5cef58e9c")))?;
+        write_windows_authority(&authority, number, &cookie)?;
+        let log = temporary.path().join("vcxsrv.log");
+        let program = find_vcxsrv_in(
+            ["ProgramFiles", "ProgramFiles(x86)"]
+                .into_iter()
+                .filter_map(std::env::var_os)
+                .map(PathBuf::from),
+        )
+        .context(crate::i18n::text("msg.35056042c3448c11"))?;
+        let mut command = Command::new(program);
+        command
+            .arg(format!(":{number}"))
+            .args(["-listen", "tcp", "-auth"])
+            .arg(&authority);
+        match access {
+            AccessMode::OnDemand => {}
+            AccessMode::Full => {
+                command.arg("-ac");
+            }
+            AccessMode::Disabled => {
+                command.arg("-localhost");
+            }
+        }
+        set_dpi(&mut command, dpi);
+        if let Some(query) = query {
+            query.append_to(&mut command);
+        } else {
+            command.args(["-multiwindow", "-noreset"]);
+        }
+        check_start(cancelled)?;
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(File::create(&log)?)
+            .spawn()
+            .context(crate::i18n::text("msg.35056042c3448c11"))?;
+        let tree = match crate::process_tree::ProcessTree::attach_pid(child.id()) {
+            Ok(tree) => tree,
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
+        };
+        let display = format!("127.0.0.1:{number}.0");
+        let mut server = Self {
+            child: Some(child),
+            _tree: Some(tree),
+            display,
+            authority,
+            stopping: None,
+            _temporary: Some(temporary),
+        };
+        let deadline = Instant::now() + Duration::from_secs(6);
+        while Instant::now() < deadline {
+            check_start(cancelled)?;
+            if let Some(child) = &mut server.child {
+                if let Some(status) = child.try_wait()? {
+                    let mut details = Vec::new();
+                    let _ =
+                        File::open(&log).and_then(|file| file.take(4096).read_to_end(&mut details));
+                    bail!(crate::tr_format!(
+                        "msg.64d62568ef204fef",
+                        String::from_utf8_lossy(&details).trim(),
+                        status = status
+                    ));
+                }
+            }
+            let ready = if query.is_some() {
+                !tcp_display_available(number)
+            } else {
+                windows_display_ready(6000 + number, &cookie)
+            };
+            if ready {
+                return Ok(server);
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+        bail!(crate::i18n::text("msg.98548a644a1803e6"));
+    }
+
+    fn request_stop(&mut self) {
+        if self.stopping.is_none() {
+            if let Some(child) = &mut self.child {
+                if matches!(child.try_wait(), Ok(None)) {
+                    #[cfg(target_os = "linux")]
+                    unsafe {
+                        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                    }
+                    #[cfg(windows)]
+                    let _ = child.kill();
+                    self.stopping = Some(Instant::now());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn find_vcxsrv_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
+    roots
+        .into_iter()
+        .map(|folder| folder.join("VcXsrv").join("vcxsrv.exe"))
+        .find(|path| path.is_file())
+}
+
+fn tcp_display_available(number: u16) -> bool {
+    use std::net::{Ipv4Addr, TcpListener};
+    6000_u16
+        .checked_add(number)
+        .is_some_and(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok())
+}
+
+fn set_dpi(command: &mut Command, dpi: Option<u16>) {
+    if let Some(dpi) = dpi {
+        command.arg("-dpi").arg(dpi.to_string());
+    }
+}
+
+fn check_start(cancelled: &AtomicBool) -> Result<()> {
+    ensure!(
+        !cancelled.load(Ordering::Relaxed),
+        crate::i18n::text("msg.4ac43d176a6cbe0f")
+    );
+    Ok(())
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.request_stop();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let tree = self._tree.take();
+        let temporary = self._temporary.take();
+        if matches!(child.try_wait(), Ok(Some(_))) {
+            return;
+        }
+        let _ = thread::Builder::new()
+            .name("codebase-x11-stop".into())
+            .spawn(move || {
+                let deadline = Instant::now() + Duration::from_millis(300);
+                while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(15));
+                }
+                if matches!(child.try_wait(), Ok(None)) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+                drop(tree);
+                drop(temporary);
+            });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_authority(path: &Path, display: &str, cancelled: &AtomicBool) -> Result<()> {
+    let mut cookie = [0; 16];
+    OsRng
+        .try_fill_bytes(&mut cookie)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9be11cf5cef58e9c")))?;
+    let cookie = format!("{:032x}", u128::from_be_bytes(cookie));
+    let mut xauth = Command::new("xauth")
+        .arg("-q")
+        .arg("-f")
+        .arg(path)
+        .args(["source", "-"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context(crate::i18n::text("msg.b23e92f9c5df730a"))?;
+    let mut input = xauth
+        .stdin
+        .take()
+        .context(crate::i18n::text("msg.165027f56ce81e97"))?;
+    let written = writeln!(input, "add {display} MIT-MAGIC-COOKIE-1 {cookie}");
+    drop(input);
+    let deadline = Instant::now() + Duration::from_secs(3);
+    let status = (|| -> Result<std::process::ExitStatus> {
+        written?;
+        loop {
+            check_start(cancelled)?;
+            if let Some(status) = xauth.try_wait()? {
+                return Ok(status);
+            }
+            ensure!(
+                Instant::now() < deadline,
+                crate::i18n::text("msg.6d82d9757913c619")
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    })();
+    if status.is_err() {
+        let _ = xauth.kill();
+        let _ = xauth.wait();
+    }
+    let status = status?;
+    ensure!(
+        status.success() && path.is_file(),
+        crate::i18n::text("msg.696d57b002135a75")
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+const COOKIE_NAME: &[u8] = b"MIT-MAGIC-COOKIE-1";
+
+#[cfg(windows)]
+fn write_windows_authority(path: &Path, number: u16, cookie: &[u8; 16]) -> Result<()> {
+    let mut file = File::create(path)?;
+    file.write_all(&u16::MAX.to_be_bytes())?;
+    let display = number.to_string();
+    for field in [&[][..], display.as_bytes(), COOKIE_NAME, &cookie[..]] {
+        file.write_all(&(field.len() as u16).to_be_bytes())?;
+        file.write_all(field)?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_display_ready(port: u16, cookie: &[u8; 16]) -> bool {
+    use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+
+    let timeout = Duration::from_millis(180);
+    let address = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+    let Ok(mut stream) = TcpStream::connect_timeout(&address, timeout) else {
+        return false;
+    };
+    if stream.set_read_timeout(Some(timeout)).is_err()
+        || stream.set_write_timeout(Some(timeout)).is_err()
+    {
+        return false;
+    }
+    let mut setup = vec![
+        b'l',
+        0,
+        11,
+        0,
+        0,
+        0,
+        COOKIE_NAME.len() as u8,
+        0,
+        16,
+        0,
+        0,
+        0,
+    ];
+    setup.extend_from_slice(COOKIE_NAME);
+    setup.resize(setup.len().next_multiple_of(4), 0);
+    setup.extend_from_slice(cookie);
+    let mut response = [0; 8];
+    stream.write_all(&setup).is_ok() && stream.read_exact(&mut response).is_ok() && response[0] == 1
+}
+
+

@@ -1,0 +1,72 @@
+<div align="center">
+
+<img src="../../assets/codebase-256.png" alt="QUASAR Terminal Logo" width="112" height="112" />
+
+# QUASAR Terminal
+
+**基于 Rust 构建的高性能原生远程工作台，集 SSH/SFTP、RDP、VNC、双栏文件管理、代码编辑与网络诊断于一体。**
+
+面向个人与企业永久免费开源 —— 非 Electron、无需账号、无付费墙、无遥测。
+
+[English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | **简体中文** | [Русский](README.ru.md)
+
+<br />
+
+<img src="../../docs/images/quasar-demo.gif" alt="QUASAR Terminal 演示" width="900" />
+
+</div>
+
+---
+
+## 界面截图
+
+<p align="center">
+  <img src="../../docs/images/01-workspace-map.png" alt="工作空间与服务器拓扑图" width="860" /><br />
+  <sub><b>工作空间与服务器拓扑图</b> — 按环境分组的已保存连接与交互式拓扑。</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH 终端、SFTP 浏览器与可选 AI 助手" /><br /><sub><b>SSH 终端 + SFTP 浏览器 + 可选 AI 助手</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="双栏跨协议文件管理器" /><br /><sub><b>双栏跨协议文件管理器</b></sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="内置代码编辑器与查找替换" /><br /><sub><b>代码编辑器与查找/替换</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="多主机 Ping 监控与 RTT 图表" /><br /><sub><b>多主机 Ping 监控与 RTT 图表</b></sub></td>
+  </tr>
+</table>
+
+---
+
+## 为什么选择 QUASAR Terminal？
+
+- **原生 Rust 性能：** 瞬间启动、事件驱动的界面唤醒机制，空闲状态下 CPU/GPU 占用接近于零。
+- **一站式远程工作空间：** 集成 SSH/SFTP/SCP、RDP（IronRDP）、VNC、FTP/FTPS、SMB/NFS、S3、本地终端、串口、隧道、宏录制与网络工具。
+- **个人与企业 100% 免费：** 采用 Apache-2.0 协议，无会话数量限制，无云账号绑定，无任何遥测数据采集。
+- **默认安全设计：** 加密密码库集成系统级保护（Windows DPAPI / Credential Manager、Linux Secret Service）；内置 AI 助手默认完全关闭，仅在用户针对具体 SSH 会话明确授权后启用，并支持敏感信息掩码与命令执行确认。
+
+## 核心功能
+
+- **SSH + SSH Explorer：** 单条 SSH 连接同时驱动终端与侧边文件树，支持拖拽传输、目录自动跟随、断点续传、断线自动重连、实时 CPU 负载图表、跳板机与代理。
+- **RDP 与 VNC：** 多显示器支持、剪贴板方向与格式控制、驱动器映射、音频、智能卡认证、RD 网关及 `.rdp` 导入导出。
+- **双栏文件管理器：** 左右面板可独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索及 Linux 原生 Wayland 拖拽。
+- **内置代码编辑器：** 基于 `syntect`/`two-face` 的语法高亮、支持正则的浮动查找替换、JSON/XML 格式化以及远程文件 `sudo` 保存回退。
+- **网络诊断与本地服务：** 多主机 Ping 监控（含 RTT 图表与 CSV 导出）、地图路由追踪（Traceroute）、端口扫描、网络唤醒（WoL）、完整 IPv6 支持，以及内置 SFTP/HTTP/TFTP/VNC/NFS 本地服务。
+- **6 种界面语言：** English、Deutsch、Español、Français、简体中文、Русский，完整适配 75%–250% DPI 缩放。
+
+## 安装方式
+
+前往 [GitHub Releases](https://github.com/qzartec/quasar/releases) 下载 Windows x64 ZIP 或 Fedora Linux RPM 安装包，或从源码编译：
+
+```bash
+git clone https://github.com/qzartec/quasar.git
+cd quasar
+cargo build --release --locked
+```
+
+## 许可证与署名要求
+
+本项目基于 **Apache License 2.0** 开源 —— 详见 [LICENSE](../../LICENSE) 与 [NOTICE](../../NOTICE)。  
+根据 Apache-2.0 第 4(d) 条规定，任何二次分发或 Fork 均须保留 [NOTICE](../../NOTICE) 中的原作者署名声明。
+
+Copyright © 2026 Andrey Filatov, Egor Filatov.

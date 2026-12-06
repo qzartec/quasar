@@ -1,0 +1,8 @@
+RPC portmapper|RPC portmapper|Служба сопоставления портов RPC|RPC-Portmapper|Asignador de puertos RPC|Mappeur de ports RPC|RPC 端口映射器
+NetBIOS Session Service|NetBIOS Session Service|Служба сеансов NetBIOS|NetBIOS-Sitzungsdienst|Servicio de sesión NetBIOS|Service de session NetBIOS|NetBIOS 会话服务
+Oracle listener|Oracle listener|Служба прослушивания Oracle|Oracle-Listener|Servicio de escucha de Oracle|Service d’écoute Oracle|Oracle 侦听服务
+Network File System|Network File System|Сетевая файловая система|Netzwerkdateisystem|Sistema de archivos de red|Système de fichiers réseau|网络文件系统
+Docker Engine API|Docker Engine API|API Docker Engine|Docker Engine-API|API de Docker Engine|API Docker Engine|Docker Engine API
+Windows Remote Management|Windows Remote Management|Удалённое управление Windows|Windows-Remoteverwaltung|Administración remota de Windows|Gestion à distance Windows|Windows 远程管理
+Kubernetes API|Kubernetes API|API Kubernetes|Kubernetes-API|API de Kubernetes|API Kubernetes|Kubernetes API
+Elasticsearch HTTP API|Elasticsearch HTTP API|HTTP API Elasticsearch|Elasticsearch HTTP-API|API HTTP de Elasticsearch|API HTTP Elasticsearch|Elasticsearch HTTP API

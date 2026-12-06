@@ -1,0 +1,26 @@
+{}{suffix} совп.|Matches: {}{suffix}|Совпадения: {}{suffix}|Treffer: {}{suffix}|Coincidencias: {}{suffix}|Occurrences : {}{suffix}|匹配项：{}{suffix}
+Введите номер строки от 1|Enter a line number starting at 1|Geben Sie eine Zeilennummer ab 1 ein|Introduce un número de línea a partir de 1|Saisissez un numéro de ligne à partir de 1|请输入从 1 开始的行号
+Вставить из буфера (Ctrl+V)|Paste from clipboard (Ctrl+V)|Aus Zwischenablage einfügen (Ctrl+V)|Pegar del portapapeles (Ctrl+V)|Coller depuis le presse-papiers (Ctrl+V)|从剪贴板粘贴 (Ctrl+V)
+Выделить весь текст (Ctrl+A)|Select all text (Ctrl+A)|Gesamten Text auswählen (Ctrl+A)|Seleccionar todo el texto (Ctrl+A)|Sélectionner tout le texte (Ctrl+A)|全选文本 (Ctrl+A)
+Вырезать выделение или текущую строку (Ctrl+X)|Cut selection or current line (Ctrl+X)|Auswahl oder aktuelle Zeile ausschneiden (Ctrl+X)|Cortar la selección o la línea actual (Ctrl+X)|Couper la sélection ou la ligne actuelle (Ctrl+X)|剪切选中文本或当前行 (Ctrl+X)
+Дублировать строки (Ctrl+Shift+D)|Duplicate lines (Ctrl+Shift+D)|Zeilen duplizieren (Ctrl+Shift+D)|Duplicar líneas (Ctrl+Mayús+D)|Dupliquer les lignes (Ctrl+Maj+D)|复制行 (Ctrl+Shift+D)
+Закрыть поиск и замену (Ctrl+Alt+F)|Close find and replace (Ctrl+Alt+F)|Suchen und Ersetzen schließen (Ctrl+Alt+F)|Cerrar búsqueda y reemplazo (Ctrl+Alt+F)|Fermer la recherche et le remplacement (Ctrl+Alt+F)|关闭查找和替换 (Ctrl+Alt+F)
+Замен: {count}|Replacements: {count}|Ersetzungen: {count}|Reemplazos: {count}|Remplacements : {count}|替换次数：{count}
+Конец документа (Ctrl+End)|End of document (Ctrl+End)|Dokumentende (Ctrl+End)|Final del documento (Ctrl+Fin)|Fin du document (Ctrl+Fin)|文档末尾 (Ctrl+End)
+Копировать выделение или текущую строку (Ctrl+C)|Copy selection or current line (Ctrl+C)|Auswahl oder aktuelle Zeile kopieren (Ctrl+C)|Copiar la selección o la línea actual (Ctrl+C)|Copier la sélection ou la ligne actuelle (Ctrl+C)|复制选中文本或当前行 (Ctrl+C)
+Начало документа (Ctrl+Home)|Start of document (Ctrl+Home)|Dokumentanfang (Ctrl+Home)|Inicio del documento (Ctrl+Inicio)|Début du document (Ctrl+Début)|文档开头 (Ctrl+Home)
+Номера строк|Line numbers|Zeilennummern|Números de línea|Numéros de ligne|行号
+Перейти к строке (Ctrl+G, затем Enter)|Go to line (Ctrl+G, then Enter)|Zu Zeile wechseln (Ctrl+G, dann Enter)|Ir a la línea (Ctrl+G y luego Intro)|Aller à la ligne (Ctrl+G, puis Entrée)|转到行 (Ctrl+G，然后按 Enter)
+Перенос длинных строк (Alt+S)|Wrap long lines (Alt+S)|Lange Zeilen umbrechen (Alt+S)|Ajustar líneas largas (Alt+S)|Activer le retour à la ligne pour les lignes longues (Alt+S)|自动换行 (Alt+S)
+Повторить (Ctrl+Y)|Redo (Ctrl+Y)|Wiederholen (Ctrl+Y)|Rehacer (Ctrl+Y)|Rétablir (Ctrl+Y)|重做 (Ctrl+Y)
+Показать или скрыть номера строк (Alt+N)|Show or hide line numbers (Alt+N)|Zeilennummern ein-/ausblenden (Alt+N)|Mostrar u ocultar números de línea (Alt+N)|Afficher ou masquer les numéros de ligne (Alt+N)|显示或隐藏行号 (Alt+N)
+Регистр|Match case|Groß-/Kleinschreibung|Distinguir mayúsculas|Respecter la casse|区分大小写
+Регулярное выражение: найти и проверить совпадения (Ctrl+Alt+R)|Regular expression: find and check matches (Ctrl+Alt+R)|Regulärer Ausdruck: Treffer suchen und prüfen (Ctrl+Alt+R)|Expresión regular: buscar y comprobar coincidencias (Ctrl+Alt+R)|Expression régulière : rechercher et vérifier les occurrences (Ctrl+Alt+R)|正则表达式：查找并检查匹配项 (Ctrl+Alt+R)
+Регулярные выражения; замена: $1, ${name}, $$|Regular expressions; replacement: $1, ${name}, $$|Reguläre Ausdrücke; Ersetzung: $1, ${name}, $$|Expresiones regulares; reemplazo: $1, ${name}, $$|Expressions régulières ; remplacement : $1, ${name}, $$|正则表达式；替换语法：$1、${name}、$$
+Слово целиком|Whole word|Ganzes Wort|Palabra completa|Mot entier|全字匹配
+Строка|Line|Zeile|Línea|Ligne|行
+Убрать пробелы в концах строк (Ctrl+Alt+T)|Trim trailing whitespace (Ctrl+Alt+T)|Leerzeichen am Zeilenende entfernen (Ctrl+Alt+T)|Quitar espacios al final de las líneas (Ctrl+Alt+T)|Supprimer les espaces de fin de ligne (Ctrl+Alt+T)|删除行尾空白 (Ctrl+Alt+T)
+Увеличить отступ (Tab)|Increase indent (Tab)|Einzug vergrößern (Tab)|Aumentar sangría (Tab)|Augmenter l’indentation (Tab)|增加缩进 (Tab)
+Удалить строки (Alt+Delete)|Delete lines (Alt+Delete)|Zeilen löschen (Alt+Delete)|Eliminar líneas (Alt+Supr)|Supprimer les lignes (Alt+Suppr)|删除行 (Alt+Delete)
+Уменьшить отступ (Shift+Tab)|Decrease indent (Shift+Tab)|Einzug verkleinern (Shift+Tab)|Reducir sangría (Mayús+Tab)|Réduire l’indentation (Maj+Tab)|减少缩进 (Shift+Tab)
+Форматирование…|Formatting…|Formatierung…|Aplicando formato…|Mise en forme…|正在格式化…

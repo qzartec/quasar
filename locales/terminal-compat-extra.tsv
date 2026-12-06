@@ -1,0 +1,10 @@
+CR перед входящим LF|CR before incoming LF|CR vor eingehendem LF|CR antes del LF entrante|CR avant le LF entrant|在传入的 LF 前添加 CR
+LF после входящего CR|LF after incoming CR|LF nach eingehendem CR|LF después del CR entrante|LF après le CR entrant|在传入的 CR 后添加 LF
+Включайте, если устройство само не повторяет ввод.|Enable if the device does not echo input itself.|Aktivieren Sie dies, wenn das Gerät die Eingabe nicht selbst zurückgibt.|Actívelo si el dispositivo no hace eco de la entrada por sí mismo.|Activez cette option si le périphérique ne renvoie pas lui-même la saisie.|如果设备本身不回显输入，请启用此选项。
+Запретить переход на альтернативный экран|Prevent switching to the alternate screen|Wechsel zum alternativen Bildschirm verhindern|Impedir el cambio a la pantalla alternativa|Empêcher le passage à l’écran alternatif|禁止切换到备用屏幕
+Отправить строку|Send line|Zeile senden|Enviar línea|Envoyer la ligne|发送行
+Очистить историю прокрутки|Clear scrollback|Ausgabeverlauf löschen|Borrar historial de desplazamiento|Effacer l’historique de défilement|清除滚动历史
+Разрешить программам очищать историю прокрутки|Allow programs to clear scrollback|Programmen das Löschen des Ausgabeverlaufs erlauben|Permitir que los programas borren el historial de desplazamiento|Autoriser les programmes à effacer l’historique de défilement|允许程序清除滚动历史
+Редактировать строку локально|Edit line locally|Zeile lokal bearbeiten|Editar línea localmente|Modifier la ligne localement|在本地编辑行
+Совместимость|Compatibility|Kompatibilität|Compatibilidad|Compatibilité|兼容性
+Строка для отправки|Line to send|Zu sendende Zeile|Línea para enviar|Ligne à envoyer|要发送的行

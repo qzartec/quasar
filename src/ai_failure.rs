@@ -1,0 +1,115 @@
+use serde::Deserialize;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InferenceFailure {
+    Authorization,
+    RateLimit(Option<u32>),
+    ContextLimit,
+    OutputLimit,
+    Refused,
+    TimedOut,
+    PartialStream,
+    InvalidFormat,
+    InvalidReplyObject,
+}
+
+impl std::fmt::Display for InferenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let key = match self {
+            Self::Authorization => "msg.24ead90443eee07a",
+            Self::RateLimit(Some(seconds)) => {
+                return f.write_str(&crate::tr_format!(
+                    "msg.9ad75095a1742b68",
+                    seconds = seconds
+                ));
+            }
+            Self::RateLimit(None) => "msg.d4578f2847daa9b6",
+            Self::ContextLimit => "msg.e9cf4e8417117e74",
+            Self::OutputLimit => "msg.d81a48b38f131954",
+            Self::Refused => "msg.da045a755bcc8837",
+            Self::TimedOut => "msg.1df2fbc25c29729f",
+            Self::PartialStream => "msg.8745ad48304142cf",
+            Self::InvalidFormat | Self::InvalidReplyObject => "msg.a6fad4d95fe7414c",
+        };
+        f.write_str(crate::i18n::text(key))
+    }
+}
+
+impl std::error::Error for InferenceFailure {}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HttpInferenceFailure {
+    pub status: u16,
+    pub reason: InferenceFailure,
+}
+
+impl std::fmt::Display for HttpInferenceFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&crate::tr_format!(
+            "msg.f9bb101e34bc687b",
+            status = self.status,
+            diagnostic = self.reason
+        ))
+    }
+}
+
+impl std::error::Error for HttpInferenceFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.reason)
+    }
+}
+
+impl InferenceFailure {
+    pub(crate) fn from_reason(reason: &str) -> Option<Self> {
+        match reason {
+            "context_length_exceeded"
+            | "context_window_exceeded"
+            | "prompt_too_long"
+            | "input_too_long"
+            | "model_context_window_exceeded" => Some(Self::ContextLimit),
+            "length" | "max_tokens" | "max_output_tokens" | "MAX_TOKENS" => Some(Self::OutputLimit),
+            "refusal"
+            | "content_filter"
+            | "content_filtered"
+            | "guardrail_intervened"
+            | "SAFETY"
+            | "BLOCKLIST"
+            | "PROHIBITED_CONTENT"
+            | "SPII"
+            | "TOXIC" => Some(Self::Refused),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn check_reason(reason: Option<&str>) -> anyhow::Result<()> {
+        match reason.and_then(Self::from_reason) {
+            Some(failure) => Err(failure.into()),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn from_error(error: &anyhow::Error) -> Option<Self> {
+        error
+            .chain()
+            .find_map(|cause| cause.downcast_ref::<Self>().copied())
+    }
+}
+
+pub(crate) fn error_envelope(bytes: &[u8]) -> Option<InferenceFailure> {
+    #[derive(Deserialize)]
+    struct Details<'a> {
+        code: Option<&'a str>,
+        #[serde(rename = "type")]
+        kind: Option<&'a str>,
+    }
+    #[derive(Deserialize)]
+    struct Envelope<'a> {
+        #[serde(borrow)]
+        error: Details<'a>,
+    }
+    let error = serde_json::from_slice::<Envelope<'_>>(bytes).ok()?.error;
+    [error.code, error.kind]
+        .into_iter()
+        .flatten()
+        .find_map(InferenceFailure::from_reason)
+}

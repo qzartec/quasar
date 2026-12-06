@@ -1,0 +1,5 @@
+{address} · подключений: {count}|{address} · connections: {count}|{address} · Verbindungen: {count}|{address} · conexiones: {count}|{address} · connexions : {count}|{address} · 连接数：{count}
+{peer} · {duration} · просмотр|{peer} · {duration} · view only|{peer} · {duration} · nur Ansicht|{peer} · {duration} · solo visualización|{peer} · {duration} · affichage seul|{peer} · {duration} · 仅查看
+{peer} · {duration} · управление|{peer} · {duration} · control|{peer} · {duration} · Steuerung|{peer} · {duration} · control|{peer} · {duration} · contrôle|{peer} · {duration} · 控制
+Скопировать адрес|Copy address|Adresse kopieren|Copiar dirección|Copier l’adresse|复制地址
+Остановить VNC-сервер|Stop VNC server|VNC-Server stoppen|Detener servidor VNC|Arrêter le serveur VNC|停止 VNC 服务器

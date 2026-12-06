@@ -1,0 +1,30 @@
+{} / {} · элементов {}|{} / {} · items {}|{} / {} · Elemente {}|{} / {} · elementos {}|{} / {} · éléments {}|{} / {} · 项目 {}
+Вложенные данные доступны в полном diff JSON|Nested data is available in the full JSON diff|Verschachtelte Daten sind im vollständigen JSON-Diff verfügbar|Los datos anidados están disponibles en el diff JSON completo|Les données imbriquées sont disponibles dans le diff JSON complet|嵌套数据可在完整 JSON 差异中查看
+Динамические подключения: {}|Dynamic connections: {}|Dynamische Verbindungen: {}|Conexiones dinámicas: {}|Connexions dynamiques : {}|动态连接：{}
+До|Before|Vorher|Antes|Avant|更改前
+Добавлены|Added|Hinzugefügt|Añadidos|Ajoutés|已添加
+Добавлены провайдеры|Providers added|Anbieter hinzugefügt|Proveedores añadidos|Fournisseurs ajoutés|已添加提供商
+Загрузить изменения…|Download changes…|Änderungen herunterladen…|Descargar cambios…|Télécharger les modifications…|下载更改…
+Загрузка и применение — отдельные действия. Сохранённые подключения и ключи не отправляются.|Downloading and applying are separate actions. Saved connections and keys are not sent.|Herunterladen und Anwenden sind separate Aktionen. Gespeicherte Verbindungen und Schlüssel werden nicht gesendet.|Descargar y aplicar son acciones independientes. No se envían las conexiones ni las claves guardadas.|Le téléchargement et l’application sont deux actions distinctes. Les connexions et clés enregistrées ne sont pas envoyées.|下载和应用是两个独立操作。不会发送已保存的连接和密钥。
+Изменения проверены; применить именно этот каталог|Changes reviewed; apply this exact catalog|Änderungen geprüft; genau diesen Katalog anwenden|Cambios revisados; aplicar exactamente este catálogo|Modifications vérifiées ; appliquer précisément ce catalogue|已检查更改；应用此目录
+Изменены маршруты|Routes changed|Routen geändert|Rutas modificadas|Routes modifiées|路由已更改
+Изменены провайдеры: {}|Providers changed: {}|Anbieter geändert: {}|Proveedores modificados: {}|Fournisseurs modifiés : {}|已更改提供商：{}
+Каталог моделей · обновление|Model catalog · Update|Modellkatalog · Aktualisierung|Catálogo de modelos · Actualización|Catalogue de modèles · Mise à jour|模型目录 · 更新
+Каталог сохранён с резервной копией. Прежние разрешения отозваны.|Catalog saved with a backup. Previous permissions have been revoked.|Katalog mit Sicherungskopie gespeichert. Frühere Berechtigungen wurden widerrufen.|Catálogo guardado con una copia de seguridad. Se han revocado los permisos anteriores.|Catalogue enregistré avec une copie de sauvegarde. Les autorisations précédentes ont été révoquées.|目录已保存并创建备份。先前的权限已撤销。
+Метаданные моделей: {}|Model metadata: {}|Modellmetadaten: {}|Metadatos de modelos: {}|Métadonnées des modèles : {}|模型元数据：{}
+Не удалось сохранить diff: файл уже существует или недоступен|Could not save the diff: the file already exists or is inaccessible|Diff konnte nicht gespeichert werden: Die Datei ist bereits vorhanden oder nicht zugänglich|No se pudo guardar el diff: el archivo ya existe o no es accesible|Impossible d’enregistrer le diff : le fichier existe déjà ou est inaccessible|无法保存差异：文件已存在或无法访问
+Обновление каталога прервано|Catalog update interrupted|Katalogaktualisierung unterbrochen|Actualización del catálogo interrumpida|Mise à jour du catalogue interrompue|目录更新已中断
+Один GET-запрос публичного каталога через выбранный AI Proxy. Без API-ключей, SSH-контекста, inference и автоматического применения.|One GET request for the public catalog through the selected AI Proxy. No API keys, SSH context, inference or automatic application.|Eine GET-Anfrage für den öffentlichen Katalog über den ausgewählten AI Proxy. Keine API-Schlüssel, kein SSH-Kontext, keine Inferenz und kein automatisches Anwenden.|Una solicitud GET del catálogo público mediante el AI Proxy seleccionado. Sin claves de API, contexto SSH, inferencia ni aplicación automática.|Une requête GET du catalogue public via l’AI Proxy sélectionné. Sans clés API, contexte SSH, inférence ni application automatique.|通过所选 AI Proxy 对公共目录发送一个 GET 请求。不发送 API 密钥或 SSH 上下文，不执行推理或自动应用。
+Отменить загрузку|Cancel download|Herunterladen abbrechen|Cancelar descarga|Annuler le téléchargement|取消下载
+Отсутствует|Missing|Nicht vorhanden|Ausente|Absent|缺失
+Полный diff сохранён без изменения активного каталога.|The full diff was saved without changing the active catalog.|Der vollständige Diff wurde gespeichert, ohne den aktiven Katalog zu ändern.|El diff completo se guardó sin modificar el catálogo activo.|Le diff complet a été enregistré sans modifier le catalogue actif.|完整差异已保存，活动目录未更改。
+После|After|Nachher|Después|Après|更改后
+Применяется подтверждённый каталог. Закрытие окна не отменяет сохранение.|Applying the confirmed catalog. Closing the window does not cancel saving.|Der bestätigte Katalog wird angewendet. Das Schließen des Fensters bricht das Speichern nicht ab.|Aplicando el catálogo confirmado. Cerrar la ventana no cancela el guardado.|Application du catalogue confirmé. Fermer la fenêtre n’annule pas l’enregistrement.|正在应用已确认的目录。关闭窗口不会取消保存。
+Провайдеров: {} · моделей: {}|Providers: {} · Models: {}|Anbieter: {} · Modelle: {}|Proveedores: {} · Modelos: {}|Fournisseurs : {} · Modèles : {}|提供商：{} · 模型：{}
+Продолжение — в полном diff JSON|See the full JSON diff for more|Fortsetzung im vollständigen JSON-Diff|Continuación en el diff JSON completo|Suite dans le diff JSON complet|更多内容请参阅完整 JSON 差异
+Разрешаю этот запрос|Allow this request|Diese Anfrage erlauben|Permitir esta solicitud|Autoriser cette requête|允许此请求
+Разрешить загрузку каталога?|Allow catalog download?|Katalogdownload erlauben?|¿Permitir descargar el catálogo?|Autoriser le téléchargement du catalogue ?|允许下载目录？
+Сохранение diff отменено.|Saving the diff was canceled.|Das Speichern des Diff wurde abgebrochen.|Se canceló el guardado del diff.|L’enregistrement du diff a été annulé.|差异保存已取消。
+Сохранить полный diff…|Save full diff…|Vollständigen Diff speichern…|Guardar diff completo…|Enregistrer le diff complet…|保存完整差异…
+Удалены|Removed|Entfernt|Eliminados|Supprimés|已删除
+Удалены провайдеры|Providers removed|Anbieter entfernt|Proveedores eliminados|Fournisseurs supprimés|已删除提供商

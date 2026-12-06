@@ -1,0 +1,11 @@
+Запись терминала: {error}|Terminal write: {error}|Fehler beim Schreiben ins Terminal: {error}|Escritura del terminal: {error}|Écriture du terminal : {error}|终端写入：{error}
+Не удалось запустить сеанс|Could not start the session|Die Sitzung konnte nicht gestartet werden|No se pudo iniciar la sesión|Impossible de démarrer la session|无法启动会话
+Ожидание процесса: {error}|Waiting for process: {error}|Warten auf Prozess: {error}|Espera del proceso: {error}|Attente du processus : {error}|等待进程：{error}
+Очередь ввода занята или сеанс закрыт|The input queue is busy or the session is closed|Die Eingabewarteschlange ist belegt oder die Sitzung ist geschlossen|La cola de entrada está ocupada o la sesión está cerrada|La file d’entrée est occupée ou la session est fermée|输入队列正忙或会话已关闭
+Очередь управления занята или сеанс закрыт|The control queue is busy or the session is closed|Die Steuerungswarteschlange ist belegt oder die Sitzung ist geschlossen|La cola de control está ocupada o la sesión está cerrada|La file de contrôle est occupée ou la session est fermée|控制队列正忙或会话已关闭
+Процесс завершён, код {}|Process exited with code {}|Prozess mit Code {} beendet|Proceso finalizado con el código {}|Processus terminé avec le code {}|进程已退出，代码 {}
+Процесс запущен|Process started|Prozess gestartet|Proceso iniciado|Processus démarré|进程已启动
+Разделите ввод на части не более 1 МиБ|Split the input into chunks of at most 1 MiB|Teilen Sie die Eingabe in Abschnitte von höchstens 1 MiB|Divida la entrada en partes de hasta 1 MiB|Divisez l’entrée en blocs de 1 Mio maximum|请将输入分成每块不超过 1 MiB 的部分
+Размер терминала: {error}|Terminal size: {error}|Terminalgröße: {error}|Tamaño del terminal: {error}|Taille du terminal : {error}|终端大小：{error}
+Управление линиями недоступно для этой оболочки|Line control is unavailable for this shell|Die Leitungssteuerung ist für diese Shell nicht verfügbar|El control de líneas no está disponible para este intérprete|Le contrôle des lignes n’est pas disponible pour ce shell|此 Shell 不支持线路控制
+Чтение терминала: {error}|Terminal read: {error}|Fehler beim Lesen aus dem Terminal: {error}|Lectura del terminal: {error}|Lecture du terminal : {error}|终端读取：{error}

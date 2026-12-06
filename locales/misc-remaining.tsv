@@ -1,0 +1,16 @@
+Windows не разрешила перехват ввода|Windows denied input capture|Windows hat die Eingabeerfassung verweigert|Windows denegó la captura de entrada|Windows a refusé la capture des entrées|Windows 拒绝了输入捕获
+Выбор: щелчок · Ctrl — несколько · Shift — диапазон|Selection: click · Ctrl for multiple · Shift for a range|Auswahl: Klick · Strg für mehrere · Umschalt für einen Bereich|Selección: clic · Ctrl para varios · Mayús para un intervalo|Sélection : clic · Ctrl pour plusieurs · Maj pour une plage|选择：单击 · Ctrl 多选 · Shift 选择范围
+Журнал сообщений|Message log|Meldungsprotokoll|Registro de mensajes|Journal des messages|消息日志
+Запись уже запущена|Recording is already running|Die Aufzeichnung läuft bereits|La grabación ya está en curso|L’enregistrement est déjà en cours|录制已在运行
+Копировать выбранные строки · Ctrl+C|Copy selected rows · Ctrl+C|Ausgewählte Zeilen kopieren · Strg+C|Copiar filas seleccionadas · Ctrl+C|Copier les lignes sélectionnées · Ctrl+C|复制所选行 · Ctrl+C
+Копировать сообщение|Copy message|Meldung kopieren|Copiar mensaje|Copier le message|复制消息
+Назначение должно быть обычным файлом|The destination must be a regular file|Das Ziel muss eine reguläre Datei sein|El destino debe ser un archivo normal|La destination doit être un fichier ordinaire|目标必须是普通文件
+Не удалось запустить поток перехвата ввода|Could not start the input capture thread|Der Thread zur Eingabeerfassung konnte nicht gestartet werden|No se pudo iniciar el hilo de captura de entrada|Impossible de démarrer le thread de capture des entrées|无法启动输入捕获线程
+Некорректный путь для перетаскивания|Invalid drag path|Ungültiger Drag-Pfad|Ruta de arrastre no válida|Chemin de glisser-déposer non valide|拖放路径无效
+Нельзя заменять reparse point|A reparse point cannot be replaced|Ein Reparse-Punkt kann nicht ersetzt werden|No se puede sustituir un punto de reprocesamiento|Un point de réanalyse ne peut pas être remplacé|无法替换重解析点
+Открыть журнал сообщений|Open message log|Meldungsprotokoll öffnen|Abrir registro de mensajes|Ouvrir le journal des messages|打开消息日志
+Перетаскивание Windows не выполнено: {status:#x}|Windows drag-and-drop failed: {status:#x}|Windows-Drag-and-drop fehlgeschlagen: {status:#x}|Error al arrastrar y soltar en Windows: {status:#x}|Échec du glisser-déposer Windows : {status:#x}|Windows 拖放失败：{status:#x}
+Перетаскивание в системный проводник недоступно|Dragging to the system file manager is unavailable|Ziehen in den Systemdateimanager ist nicht verfügbar|No se puede arrastrar al gestor de archivos del sistema|Le glisser-déposer vers le gestionnaire de fichiers système est indisponible|无法拖放到系统文件管理器
+Перехват ввода не ответил|Input capture did not respond|Die Eingabeerfassung hat nicht geantwortet|La captura de entrada no respondió|La capture des entrées n’a pas répondu|输入捕获未响应
+Состояние записи недоступно|Recording status is unavailable|Der Aufzeichnungsstatus ist nicht verfügbar|El estado de grabación no está disponible|L’état de l’enregistrement est indisponible|录制状态不可用
+Файл создан успешно|File created successfully|Datei erfolgreich erstellt|Archivo creado correctamente|Fichier créé avec succès|文件已成功创建

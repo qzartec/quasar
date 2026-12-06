@@ -1,0 +1,23 @@
+DTR при открытии|DTR on open|DTR beim Öffnen|DTR al abrir|DTR à l’ouverture|打开时启用 DTR
+RTS при открытии|RTS on open|RTS beim Öffnen|RTS al abrir|RTS à l’ouverture|打开时启用 RTS
+Keepalive, секунд (0 — выкл.)|Keepalive, seconds (0 = off)|Keepalive in Sekunden (0 = aus)|Keepalive en segundos (0 = desactivado)|Maintien de connexion en secondes (0 = désactivé)|保活间隔（秒，0 表示关闭）
+Telnet и TCP передают данные без шифрования.|Telnet and TCP transmit data without encryption.|Telnet und TCP übertragen Daten unverschlüsselt.|Telnet y TCP transmiten datos sin cifrar.|Telnet et TCP transmettent les données sans chiffrement.|Telnet 和 TCP 传输的数据未经加密。
+TCP-сеанс завершён.|The TCP session has ended.|Die TCP-Sitzung wurde beendet.|La sesión TCP ha finalizado.|La session TCP est terminée.|TCP 会话已结束。
+Telnet-сеанс завершён.|The Telnet session has ended.|Die Telnet-Sitzung wurde beendet.|La sesión Telnet ha finalizado.|La session Telnet est terminée.|Telnet 会话已结束。
+Биты данных|Data bits|Datenbits|Bits de datos|Bits de données|数据位
+Стоп-биты|Stop bits|Stoppbits|Bits de parada|Bits d’arrêt|停止位
+Чётность|Parity|Parität|Paridad|Parité|奇偶校验
+Чётная|Even|Gerade|Par|Paire|偶校验
+Нечётная|Odd|Ungerade|Impar|Impaire|奇校验
+Локальное эхо|Local echo|Lokales Echo|Eco local|Écho local|本地回显
+Перевод строки|Line ending|Zeilenumbruch|Fin de línea|Fin de ligne|换行符
+Управление потоком|Flow control|Flusssteuerung|Control de flujo|Contrôle de flux|流量控制
+Устройство|Device|Gerät|Dispositivo|Périphérique|设备
+Устройство последовательного порта|Serial port device|Gerät des seriellen Ports|Dispositivo de puerto serie|Périphérique de port série|串口设备
+Выберите последовательный порт|Select a serial port|Seriellen Port auswählen|Seleccione un puerto serie|Sélectionnez un port série|请选择串口
+Выберите устройство для подключения|Select a device to connect|Gerät für die Verbindung auswählen|Seleccione un dispositivo para conectar|Sélectionnez un périphérique à connecter|请选择要连接的设备
+Найти порты|Find ports|Ports suchen|Buscar puertos|Rechercher des ports|查找端口
+Обновить список портов|Refresh port list|Portliste aktualisieren|Actualizar lista de puertos|Actualiser la liste des ports|刷新端口列表
+Скорость, бод|Baud rate|Baudrate|Velocidad en baudios|Débit en bauds|波特率
+Стандартные скорости|Standard baud rates|Standardbaudraten|Velocidades estándar|Débits standard|标准波特率
+Порты не найдены. Можно указать устройство вручную.|No ports found. You can specify a device manually.|Keine Ports gefunden. Sie können ein Gerät manuell angeben.|No se encontraron puertos. Puede indicar un dispositivo manualmente.|Aucun port trouvé. Vous pouvez indiquer un périphérique manuellement.|未找到端口。您可以手动指定设备。

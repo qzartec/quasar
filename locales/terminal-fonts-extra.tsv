@@ -1,0 +1,21 @@
+user@host:~$ Русский · 日本語 · ┌─┐|user@host:~$ English · 日本語 · ┌─┐|user@host:~$ Deutsch · 日本語 · ┌─┐|user@host:~$ Español · 日本語 · ┌─┐|user@host:~$ Français · 日本語 · ┌─┐|user@host:~$ 中文 · 日本語 · ┌─┐
+В основном шрифте отсутствуют символы ASCII|The primary font is missing ASCII characters|In der Hauptschrift fehlen ASCII-Zeichen|La fuente principal carece de caracteres ASCII|Des caractères ASCII manquent dans la police principale|主字体缺少 ASCII 字符
+Встроенные шрифты|Built-in fonts|Integrierte Schriftarten|Fuentes integradas|Polices intégrées|内置字体
+Встроенные шрифты не покрывают японские символы образца. Для CJK выберите подходящий запасной шрифт; квадраты означают отсутствующие глифы.|The built-in fonts do not cover the Japanese sample characters. Choose a suitable fallback font for CJK; squares indicate missing glyphs.|Die integrierten Schriftarten decken die japanischen Beispielzeichen nicht ab. Wählen Sie eine geeignete Ersatzschrift für CJK; Quadrate zeigen fehlende Glyphen an.|Las fuentes integradas no cubren los caracteres japoneses de muestra. Elija una fuente alternativa adecuada para CJK; los cuadrados indican glifos ausentes.|Les polices intégrées ne couvrent pas les caractères japonais de l’exemple. Choisissez une police de secours adaptée au CJK ; les carrés indiquent des glyphes manquants.|内置字体不包含示例中的日文字符。请为 CJK 选择合适的后备字体；方块表示缺少字形。
+Выберите файл шрифта размером до 64 МиБ|Select a font file up to 64 MiB|Wählen Sie eine Schriftdatei mit höchstens 64 MiB|Seleccione un archivo de fuente de hasta 64 MiB|Sélectionnez un fichier de police de 64 Mio maximum|请选择不超过 64 MiB 的字体文件
+Выбрать шрифт терминала|Select terminal font|Terminalschrift auswählen|Seleccionar fuente del terminal|Sélectionner la police du terminal|选择终端字体
+Для основной сетки требуется моноширинный шрифт|The primary grid requires a monospaced font|Das Hauptgitter erfordert eine nichtproportionale Schrift|La cuadrícula principal requiere una fuente monoespaciada|La grille principale nécessite une police à chasse fixe|主网格需要等宽字体
+Загрузка шрифта прервана|Font loading interrupted|Laden der Schrift unterbrochen|Carga de fuente interrumpida|Chargement de la police interrompu|字体加载已中断
+Запасной|Fallback|Ersatzschrift|Alternativa|Police de secours|后备字体
+Не удалось загрузить шрифт: {error}|Could not load the font: {error}|Schrift konnte nicht geladen werden: {error}|No se pudo cargar la fuente: {error}|Impossible de charger la police : {error}|无法加载字体：{error}
+Не удалось найти файл шрифта|Font file not found|Schriftdatei nicht gefunden|No se encontró el archivo de fuente|Fichier de police introuvable|找不到字体文件
+Не удалось прочитать настройки шрифтов: {error:#}|Could not read font settings: {error:#}|Schrifteinstellungen konnten nicht gelesen werden: {error:#}|No se pudo leer la configuración de fuentes: {error:#}|Impossible de lire les paramètres des polices : {error:#}|无法读取字体设置：{error:#}
+Не удалось прочитать шрифт или указанный номер коллекции|Could not read the font or the specified collection index|Не удалось прочитать шрифт или элемент коллекции с указанным номером|Die Schriftdatei oder die Schrift mit dem angegebenen Sammlungsindex konnte nicht gelesen werden|No se pudo leer la fuente o el elemento de la colección con el índice indicado|Impossible de lire la police ou l’index de collection indiqué|无法读取字体或指定的字体集合索引
+Не удалось сохранить шрифт: {error:#}|Could not save the font: {error:#}|Schrift konnte nicht gespeichert werden: {error:#}|No se pudo guardar la fuente: {error:#}|Impossible d’enregistrer la police : {error:#}|无法保存字体：{error:#}
+Номер в коллекции|Collection index|Sammlungsindex|Índice de colección|Index dans la collection|字体集合索引
+Основной моноширинный|Primary monospaced|Primäre nichtproportionale Schrift|Principal monoespaciada|Principale à chasse fixe|主等宽字体
+Предпросмотр терминала|Terminal preview|Terminalvorschau|Vista previa del terminal|Aperçu du terminal|终端预览
+Применить номер|Apply index|Index anwenden|Aplicar índice|Appliquer l’index|应用索引
+Сбросить|Reset|Zurücksetzen|Restablecer|Réinitialiser|重置
+Файл шрифта превышает 64 МиБ|The font file exceeds 64 MiB|Die Schriftdatei überschreitet 64 MiB|El archivo de fuente supera 64 MiB|Le fichier de police dépasse 64 Mio|字体文件超过 64 MiB
+Шрифты|Fonts|Schriftarten|Fuentes|Polices|字体

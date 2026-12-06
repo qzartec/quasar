@@ -1,0 +1,72 @@
+ARP подтверждён|ARP confirmed|ARP bestätigt|ARP confirmado|ARP confirmé|ARP 已确认
+DNS не ответил за 8 секунд|DNS did not respond within 8 seconds|DNS hat innerhalb von 8 Sekunden nicht geantwortet|DNS no respondió en 8 segundos|DNS n’a pas répondu sous 8 secondes|DNS 在 8 秒内未响应
+IP / домен|IP / domain|IP / Domäne|IP / dominio|IP / domaine|IP / 域名
+RTT ср./мин./макс.: {:.1} / {} / {} мс|RTT avg/min/max: {:.1} / {} / {} ms|RTT Ø/Min./Max.: {:.1} / {} / {} ms|RTT media/mín./máx.: {:.1} / {} / {} ms|RTT moy./min./max. : {:.1} / {} / {} ms|RTT 平均/最小/最大：{:.1} / {} / {} 毫秒
+RTT ср./мин./макс.: —|RTT avg/min/max: —|RTT Ø/Min./Max.: —|RTT media/mín./máx.: —|RTT moy./min./max. : —|RTT 平均/最小/最大：—
+RTT, мс|RTT, ms|RTT, ms|RTT, ms|RTT, ms|RTT，毫秒
+Traceroute · {} / {} хопов|Traceroute · {} / {} hops|Трассировка · {} / {} переходов|Traceroute · {} / {} Hops|Traceroute · {} / {} saltos|Traceroute · {} / {} sauts|Traceroute · {} / {} 跳
+[{}] PING {} — начало|[{}] PING {} — started|[{}] PING {} — gestartet|[{}] PING {} — iniciado|[{}] PING {} — démarré|[{}] PING {} — 已开始
+{done} / {total} · найдено {}|{done} / {total} · found {}|{done} / {total} · {} gefunden|{done} / {total} · encontrados {}|{done} / {total} · {} trouvés|{done} / {total} · 已找到 {}
+{label} · Выполняется|{label} · Running|{label} · Wird ausgeführt|{label} · En curso|{label} · En cours|{label} · 正在执行
+{label} · Готово|{label} · Complete|{label} · Abgeschlossen|{label} · Completado|{label} · Terminé|{label} · 已完成
+{label} · Не выбрано|{label} · Not selected|{label} · Nicht ausgewählt|{label} · No seleccionado|{label} · Non sélectionné|{label} · 未选择
+{label} · Ожидание|{label} · Waiting|{label} · Wartet|{label} · En espera|{label} · En attente|{label} · 等待中
+{system} · предположение по приветствию службы|{system} · inferred from the service banner|{system} · anhand des Dienstbanners vermutet|{system} · deducido del banner del servicio|{system} · déduit de la bannière du service|{system} · 根据服务横幅推测
+{}: превышен интервал ожидания|{}: request timed out|{}: Zeitüberschreitung|{}: tiempo de espera agotado|{} : délai d’attente dépassé|{}：请求超时
+Адрес|Address|Adresse|Dirección|Adresse|地址
+Больше 1 048 576 TCP-проверок. Уменьшите диапазон портов|More than 1,048,576 TCP checks. Reduce the port range|Mehr als 1.048.576 TCP-Prüfungen. Verkleinern Sie den Portbereich|Más de 1 048 576 comprobaciones TCP. Reduzca el intervalo de puertos|Plus de 1 048 576 vérifications TCP. Réduisez la plage de ports|TCP 检查次数超过 1,048,576。请缩小端口范围
+Введите IPv4-адрес или доменное имя без порта и пути|Enter an IPv4 address or domain name without a port or path|Geben Sie eine IPv4-Adresse oder einen Domänennamen ohne Port und Pfad ein|Introduzca una dirección IPv4 o un nombre de dominio sin puerto ni ruta|Saisissez une adresse IPv4 ou un nom de domaine sans port ni chemin|请输入不带端口和路径的 IPv4 地址或域名
+Все хопы сохраняются; * — нет ответа. RTT измеряется от этого компьютера.|All hops are retained; * means no response. RTT is measured from this computer.|Все переходы сохраняются; * — нет ответа. RTT измеряется от этого компьютера.|Alle Hops bleiben erhalten; * bedeutet keine Antwort. Die RTT wird von diesem Computer aus gemessen.|Se conservan todos los saltos; * indica que no hubo respuesta. El RTT se mide desde este equipo.|Tous les sauts sont conservés ; * indique une absence de réponse. Le RTT est mesuré depuis cet ordinateur.|保留所有跳点；* 表示无响应。RTT 从此计算机测量。
+Всего: {} · Пропущено: {} · Принято: {} · Потери: {:.1}% · {}|Total: {} · Missed: {} · Received: {} · Loss: {:.1}% · {}|Gesamt: {} · Ohne Antwort: {} · Empfangen: {} · Verlust: {:.1}% · {}|Total: {} · Sin respuesta: {} · Recibidos: {} · Pérdidas: {:.1}% · {}|Total : {} · Manqués : {} · Reçus : {} · Perte : {:.1}% · {}|总计：{} · 未响应：{} · 已接收：{} · 丢失：{:.1}% · {}
+Выберите от 1 до 65 536 локальных адресов|Select 1 to 65,536 local addresses|Wählen Sie 1 bis 65.536 lokale Adressen|Seleccione entre 1 y 65 536 direcciones locales|Sélectionnez entre 1 et 65 536 adresses locales|请选择 1 至 65,536 个本地地址
+Выгрузка отменена|Export canceled|Export abgebrochen|Exportación cancelada|Exportation annulée|导出已取消
+Выполнение|Running|Ausführung|En curso|Exécution|正在执行
+Геолокация публичных хопов…|Locating public hops…|Определение местоположения публичных узлов…|Standorte öffentlicher Hops werden ermittelt…|Localizando saltos públicos…|Géolocalisation des sauts publics…|正在定位公网跳点…
+Готово · {} узлов|Complete · {} nodes|Abgeschlossen · {} Knoten|Completado · {} nodos|Terminé · {} nœuds|已完成 · {} 个节点
+Готово · достигнут предел {} хопов, конечный узел не ответил|Complete · the {}-hop limit was reached; the destination did not respond|Готово · достигнут предел {} переходов, конечный узел не ответил|Abgeschlossen · das Limit von {} Hops wurde erreicht; das Ziel hat nicht geantwortet|Completado · se alcanzó el límite de {} saltos; el destino no respondió|Terminé · la limite de {} sauts est atteinte ; la destination n’a pas répondu|已完成 · 已达到 {} 跳上限，目标未响应
+Готово · конечный узел достигнут|Complete · destination reached|Abgeschlossen · Ziel erreicht|Completado · destino alcanzado|Terminé · destination atteinte|已完成 · 已到达目标
+Диапазон TCP от|TCP range from|TCP-Bereich von|Intervalo TCP desde|Plage TCP de|TCP 范围从
+Задача выгрузки завершилась без результата|The export task finished without a result|Der Exportvorgang wurde ohne Ergebnis beendet|La tarea de exportación finalizó sin resultado|La tâche d’exportation s’est terminée sans résultat|导出任务结束，但没有结果
+Изучение локальной сети…|Discovering the local network…|Lokales Netzwerk wird untersucht…|Explorando la red local…|Exploration du réseau local…|正在探测本地网络…
+Интерфейсы|Interfaces|Schnittstellen|Interfaces|Interfaces|接口
+Информация об узлах|Node information|Knoteninformationen|Información de nodos|Informations sur les nœuds|节点信息
+Локальный интерфейс|Local interface|Lokale Schnittstelle|Interfaz local|Interface locale|本地接口
+Максимум хопов|Maximum hops|Максимум переходов|Maximale Anzahl an Hops|Máximo de saltos|Nombre maximal de sauts|最大跳数
+Начало диапазона портов больше конца|The start of the port range is greater than its end|Der Anfang des Portbereichs ist größer als das Ende|El inicio del intervalo de puertos es mayor que el final|Le début de la plage de ports est supérieur à sa fin|端口范围的起始值大于结束值
+Начать|Start|Starten|Iniciar|Démarrer|开始
+Не удалось определить IPv4-адрес домена|Could not resolve the domain’s IPv4 address|Die IPv4-Adresse der Domäne konnte nicht aufgelöst werden|No se pudo resolver la dirección IPv4 del dominio|Impossible de résoudre l’adresse IPv4 du domaine|无法解析域名的 IPv4 地址
+Не удалось разобрать интерфейсы|Could not parse the interfaces|Die Schnittstellen konnten nicht ausgewertet werden|No se pudieron analizar las interfaces|Impossible d’analyser les interfaces|无法解析接口信息
+Не удалось сохранить XLSX: {error}|Could not save XLSX: {error}|XLSX konnte nicht gespeichert werden: {error}|No se pudo guardar el archivo XLSX: {error}|Impossible d’enregistrer le fichier XLSX : {error}|无法保存 XLSX：{error}
+Некорректный диапазон портов|Invalid port range|Ungültiger Portbereich|Intervalo de puertos no válido|Plage de ports non valide|端口范围无效
+Некорректный префикс сети|Invalid network prefix|Ungültiges Netzwerkpräfix|Prefijo de red no válido|Préfixe réseau non valide|网络前缀无效
+Нет stdout системного запроса|No standard output from the system command|Системная команда не вернула стандартный вывод|Keine Standardausgabe des Systembefehls|El comando del sistema no produjo salida estándar|Aucune sortie standard de la commande système|系统命令没有标准输出
+Нет непосредственно подключённых частных IPv4-подсетей|No directly connected private IPv4 subnets|Keine direkt verbundenen privaten IPv4-Subnetze|No hay subredes IPv4 privadas conectadas directamente|Aucun sous-réseau IPv4 privé directement connecté|没有直接连接的私有 IPv4 子网
+Определение адреса остановлено|Address resolution stopped|Adressauflösung gestoppt|Resolución de dirección detenida|Résolution d’adresse arrêtée|地址解析已停止
+Определение интерфейсов остановлено|Interface discovery stopped|Schnittstellenerkennung gestoppt|Detección de interfaces detenida|Détection des interfaces arrêtée|接口检测已停止
+Определение подсетей этой сборки доступно в Windows|Subnet detection in this build is available on Windows|Die Subnetzerkennung ist in diesem Build unter Windows verfügbar|La detección de subredes de esta compilación está disponible en Windows|La détection des sous-réseaux de cette version est disponible sous Windows|此构建版本可在 Windows 上检测子网
+Определить локальные интерфейсы|Detect local interfaces|Lokale Schnittstellen erkennen|Detectar interfaces locales|Détecter les interfaces locales|检测本地接口
+Остановлено|Stopped|Gestoppt|Detenido|Arrêté|已停止
+Остановлено / ожидает запуска|Stopped / waiting to start|Gestoppt / wartet auf Start|Detenido / pendiente de inicio|Arrêté / en attente de démarrage|已停止 / 等待开始
+Ответ назначения получен уже при TTL=1. VPN, туннель или сетевой перехватчик могут скрывать промежуточные хопы; отсутствующие узлы восстановить по этому ответу нельзя.|The destination responded at TTL=1. A VPN, tunnel or network interceptor may hide intermediate hops; missing nodes cannot be reconstructed from this response.|Ответ конечного узла получен уже при TTL=1. VPN, туннель или сетевой перехватчик могут скрывать промежуточные переходы; отсутствующие узлы восстановить по этому ответу нельзя.|Das Ziel hat bereits bei TTL=1 geantwortet. Ein VPN, Tunnel oder Netzwerk-Interceptor kann Zwischenstationen verbergen; fehlende Knoten lassen sich aus dieser Antwort nicht rekonstruieren.|El destino respondió con TTL=1. Una VPN, un túnel o un interceptor de red pueden ocultar saltos intermedios; no se pueden reconstruir los nodos ausentes a partir de esta respuesta.|La destination a répondu dès TTL=1. Un VPN, un tunnel ou un intercepteur réseau peut masquer des sauts intermédiaires ; cette réponse ne permet pas de reconstituer les nœuds manquants.|目标在 TTL=1 时就已响应。VPN、隧道或网络拦截器可能隐藏中间跳点；无法根据此响应还原缺失的节点。
+Ответ от {}: время={} мс|Reply from {}: time={} ms|Antwort von {}: Zeit={} ms|Respuesta de {}: tiempo={} ms|Réponse de {} : temps={} ms|来自 {} 的回复：时间={} 毫秒
+Ответ системного запроса слишком большой|The system command response is too large|Вывод системной команды слишком большой|Die Antwort des Systembefehls ist zu groß|La respuesta del comando del sistema es demasiado grande|La réponse de la commande système est trop volumineuse|系统命令的响应过大
+Очистить историю PING|Clear PING history|PING-Verlauf löschen|Borrar historial de PING|Effacer l’historique PING|清除 PING 历史记录
+Подсеть больше 65 536 адресов. Выберите меньшую непосредственно подключённую подсеть|The subnet has more than 65,536 addresses. Select a smaller directly connected subnet|Das Subnetz hat mehr als 65.536 Adressen. Wählen Sie ein kleineres direkt verbundenes Subnetz|La subred tiene más de 65 536 direcciones. Seleccione una subred más pequeña conectada directamente|Le sous-réseau contient plus de 65 536 adresses. Sélectionnez un sous-réseau directement connecté plus petit|子网包含超过 65,536 个地址。请选择较小的直接连接子网
+Получать информацию об узлах и приветствия служб|Retrieve node information and service banners|Knoteninformationen und Dienstbanner abrufen|Obtener información de nodos y banners de servicios|Obtenir les informations sur les nœuds et les bannières des services|获取节点信息和服务横幅
+После трассировки: публичные IP хопов передаются ipwho.is по HTTPS; частные адреса не отправляются. Карта — OpenStreetMap, координаты приблизительны.|After tracing: public hop IPs are sent to ipwho.is over HTTPS; private addresses are not sent. Map: OpenStreetMap; coordinates are approximate.|После трассировки публичные IP-адреса промежуточных узлов передаются ipwho.is по HTTPS; частные адреса не отправляются. Карта — OpenStreetMap, координаты приблизительны.|Nach der Routenverfolgung werden öffentliche IP-Adressen der Hops per HTTPS an ipwho.is gesendet; private Adressen werden nicht übertragen. Karte: OpenStreetMap; Koordinaten sind ungefähr.|Después del trazado, las IP públicas de los saltos se envían a ipwho.is mediante HTTPS; las direcciones privadas no se envían. Mapa: OpenStreetMap; las coordenadas son aproximadas.|Après le traçage, les IP publiques des sauts sont envoyées à ipwho.is par HTTPS ; les adresses privées ne sont pas envoyées. Carte : OpenStreetMap ; coordonnées approximatives.|跟踪完成后，公网跳点的 IP 将通过 HTTPS 发送至 ipwho.is；私有地址不会发送。地图由 OpenStreetMap 提供，坐标为近似值。
+Потоков|Workers|Threads|Hilos|Threads|线程数
+Результат|Result|Ergebnis|Resultado|Résultat|结果
+Результаты|Results|Ergebnisse|Resultados|Résultats|结果
+Системный запрос не завершился успешно|The system command did not complete successfully|Системная команда завершилась с ошибкой|Der Systembefehl wurde nicht erfolgreich abgeschlossen|El comando del sistema no finalizó correctamente|La commande système ne s’est pas terminée correctement|系统命令未成功完成
+Системный запрос отменён|The system command was canceled|Системная команда отменена|Der Systembefehl wurde abgebrochen|Se canceló el comando del sistema|La commande système a été annulée|系统命令已取消
+Сканирование TCP-портов|Scanning TCP ports|TCP-Ports werden gescannt|Escaneando puertos TCP|Analyse des ports TCP|正在扫描 TCP 端口
+Сканирование остановлено|Scan stopped|Scan gestoppt|Escaneo detenido|Analyse arrêtée|扫描已停止
+Сканирование разрешено только в локальных подсетях|Scanning is allowed only in local subnets|Das Scannen ist nur in lokalen Subnetzen erlaubt|El escaneo solo está permitido en subredes locales|L’analyse est autorisée uniquement dans les sous-réseaux locaux|只允许扫描本地子网
+Сканирование сети|Network scan|Netzwerkscan|Escaneo de red|Analyse du réseau|网络扫描
+Сканировать порты серверов|Scan server ports|Serverports scannen|Escanear puertos de servidores|Analyser les ports des serveurs|扫描服务器端口
+Стоп|Stop|Stopp|Detener|Arrêter|停止
+У домена нет подходящего IPv4-адреса|The domain has no suitable IPv4 address|Die Domäne hat keine geeignete IPv4-Adresse|El dominio no tiene una dirección IPv4 adecuada|Le domaine n’a pas d’adresse IPv4 appropriée|域名没有合适的 IPv4 地址
+Файл XLSX успешно создан|XLSX file created successfully|XLSX-Datei erfolgreich erstellt|Archivo XLSX creado correctamente|Fichier XLSX créé avec succès|XLSX 文件已成功创建
+Хоп|Hop|Переход|Hop|Salto|Saut|跳点
+Чтение системного запроса прервано|Reading the system command output was interrupted|Чтение вывода системной команды прервано|Das Lesen der Systembefehlsausgabe wurde unterbrochen|Se interrumpió la lectura de la salida del comando del sistema|La lecture de la sortie de la commande système a été interrompue|读取系统命令输出时被中断
+до|to|bis|hasta|à|至

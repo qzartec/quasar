@@ -1,0 +1,464 @@
+
+use anyhow::{bail, Context, Result};
+#[derive(Debug)]
+enum TlsFailure {
+    Verifier(String),
+    Versions(String),
+    ServerName(String),
+}
+impl std::fmt::Display for TlsFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Verifier(error) => crate::tr_format!("msg.729dcde117a86739", error = error),
+            Self::Versions(error) => crate::tr_format!("msg.15f1f2484309517c", error = error),
+            Self::ServerName(name) => crate::tr_format!("msg.4f1e1c04652c2fa8", name),
+        };
+        f.write_str(&text)
+    }
+}
+impl std::error::Error for TlsFailure {}
+use rustls::{
+    client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+    client::WebPkiServerVerifier,
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    DigitallySignedStruct, SignatureScheme,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    io::{self, Read, Write},
+    net::{Shutdown, TcpStream},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Sender, SyncSender},
+        Arc, Mutex,
+    },
+    thread,
+    time::Duration,
+};
+use zeroize::Zeroizing;
+
+const CERTIFICATES: &str = "vnc-certificates.json";
+const TRUST_TIMEOUT: Duration = Duration::from_secs(300);
+
+pub enum Trust {
+    Once,
+    Remember,
+    Reject,
+}
+
+pub struct Request {
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub previous: Option<String>,
+    pub reason: String,
+    pub answer: Sender<Trust>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Pin {
+    endpoint: String,
+    fingerprint: String,
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    endpoint.trim().to_ascii_lowercase()
+}
+
+pub(super) fn pin_key(
+    host: &str,
+    port: u16,
+    ssh: Option<&crate::session::Session>,
+) -> String {
+    let server_name = host
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host);
+    let base = if server_name.contains(':') {
+        format!("[{server_name}]:{port}")
+    } else {
+        format!("{server_name}:{port}")
+    };
+    if let Some(ssh) = ssh {
+        let route = serde_json::to_vec(&(
+            "vnc-ssh",
+            crate::vault::profile_key(ssh),
+            &ssh.jump,
+            &ssh.file_proxy,
+        ))
+        .unwrap_or_default();
+        format!("{base}#ssh:{:x}", Sha256::digest(route))
+    } else {
+        base
+    }
+}
+
+pub fn pinned(endpoint: &str) -> Result<Option<String>> {
+    let target = normalize_endpoint(endpoint);
+    let pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
+    Ok(pins
+        .into_iter()
+        .find(|pin| normalize_endpoint(&pin.endpoint) == target)
+        .map(|pin| pin.fingerprint))
+}
+
+fn remember(endpoint: &str, fingerprint: &str) -> Result<()> {
+    let lock_path = crate::storage::path("vnc-certificates.lock")?;
+    std::fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::rfb::RfbText("msg.63e2d4693277bbdb"))?,
+    )?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+    let normalized = normalize_endpoint(endpoint);
+    let mut pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
+    pins.retain(|pin| normalize_endpoint(&pin.endpoint) != normalized);
+    pins.push(Pin {
+        endpoint: normalized,
+        fingerprint: fingerprint.into(),
+    });
+    crate::storage::save(CERTIFICATES, &pins)
+}
+
+#[derive(Clone)]
+pub struct Setup {
+    pub server_name: String,
+    pub endpoint: String,
+    pub pin_key: String,
+    pub requests: SyncSender<Request>,
+}
+
+pub struct Tunnel {
+    pub client: TcpStream,
+}
+
+struct Verifier {
+    inner: Arc<WebPkiServerVerifier>,
+    algorithms: WebPkiSupportedAlgorithms,
+    endpoint: String,
+    pin_key: String,
+    previous: Option<String>,
+    requests: SyncSender<Request>,
+    stop: Arc<AtomicBool>,
+    seen: Mutex<Option<String>>,
+}
+
+impl std::fmt::Debug for Verifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("VncTlsVerifier")
+    }
+}
+
+fn fingerprint(certificate: &CertificateDer<'_>) -> String {
+    format!("SHA256:{:x}", Sha256::digest(certificate.as_ref()))
+}
+
+fn certificate_within_validity(der: &[u8], now: UnixTime) -> bool {
+    use x509_cert::{der::Decode as _, Certificate};
+    let Ok(cert) = Certificate::from_der(der) else {
+        return false;
+    };
+    let validity = cert.tbs_certificate().validity();
+    let now = Duration::from_secs(now.as_secs());
+    now >= validity.not_before.to_unix_duration() && now <= validity.not_after.to_unix_duration()
+}
+
+fn wait_for_trust(
+    receive: &mpsc::Receiver<Trust>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Option<Trust> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match receive.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(decision) => return Some(decision),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn save_error(error: anyhow::Error) -> rustls::Error {
+    rustls::Error::General(crate::tr_format!("msg.ab786c9b4c2ce2eb", error = error))
+}
+
+impl ServerCertVerifier for Verifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let fingerprint = fingerprint(end_entity);
+        if let Ok(mut seen) = self.seen.lock() {
+            *seen = Some(fingerprint.clone());
+        }
+        if self.previous.as_deref() == Some(fingerprint.as_str())
+            && certificate_within_validity(end_entity.as_ref(), now)
+        {
+            return Ok(ServerCertVerified::assertion());
+        }
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => Ok(verified),
+            Err(error) => {
+                let (answer, receive) = mpsc::channel();
+                let reason = format!("{error:?}");
+                if self
+                    .requests
+                    .try_send(Request {
+                        endpoint: self.endpoint.clone(),
+                        fingerprint: fingerprint.clone(),
+                        previous: self.previous.clone(),
+                        reason,
+                        answer,
+                    })
+                    .is_err()
+                {
+                    return Err(error);
+                }
+                match wait_for_trust(&receive, &self.stop, TRUST_TIMEOUT) {
+                    Some(Trust::Once) => Ok(ServerCertVerified::assertion()),
+                    Some(Trust::Remember) => {
+                        remember(&self.pin_key, &fingerprint).map_err(save_error)?;
+                        Ok(ServerCertVerified::assertion())
+                    }
+                    _ => Err(error),
+                }
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+fn pending(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+    )
+}
+
+pub fn connect<F>(
+    mut socket: TcpStream,
+    setup: Setup,
+    stop: Arc<AtomicBool>,
+    diagnostics: F,
+) -> Result<Tunnel>
+where
+    F: Fn(String) + Send + 'static,
+{
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let mut roots = rustls::RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    roots.add_parsable_certificates(native.certs);
+    if roots.is_empty() {
+        bail!(crate::rfb::RfbText("msg.06633cab6063238c"));
+    }
+    let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .map_err(|error| anyhow::anyhow!(TlsFailure::Verifier(error.to_string())))?;
+    let previous = pinned(&setup.pin_key)?;
+    let verifier = Arc::new(Verifier {
+        inner,
+        algorithms: provider.signature_verification_algorithms,
+        endpoint: setup.endpoint.clone(),
+        pin_key: setup.pin_key.clone(),
+        previous,
+        requests: setup.requests.clone(),
+        stop: stop.clone(),
+        seen: Mutex::new(None),
+    });
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|error| anyhow::anyhow!(TlsFailure::Versions(error.to_string())))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    let name = ServerName::try_from(setup.server_name.clone())
+        .with_context(|| TlsFailure::ServerName(setup.server_name.clone()))?;
+    let mut connection = rustls::ClientConnection::new(Arc::new(config), name)
+        .context(crate::rfb::RfbText("msg.589ced318fd5a0ab"))?;
+    socket.set_read_timeout(Some(Duration::from_secs(20)))?;
+    socket.set_write_timeout(Some(Duration::from_secs(20)))?;
+    while connection.is_handshaking() {
+        if stop.load(Ordering::Relaxed) {
+            bail!(crate::rfb::RfbText("msg.efdfb28539c04e04"));
+        }
+        match connection.complete_io(&mut socket) {
+            Ok((0, 0)) => bail!(crate::rfb::RfbText("msg.cd00c5426fa62886")),
+            Ok(_) => {}
+            Err(error) => return Err(error).context(crate::rfb::RfbText("msg.fb2dd06df553f25d")),
+        }
+    }
+    socket.set_read_timeout(None)?;
+    socket.set_write_timeout(None)?;
+    socket.set_nonblocking(true)?;
+    let (client, relay) = crate::sftp::jump::socket_pair()?;
+    thread::Builder::new()
+        .name("vnc-tls".into())
+        .spawn(move || {
+            pump(connection, socket, relay, stop, diagnostics);
+        })
+        .context(crate::rfb::RfbText("msg.8f60081841beb100"))?;
+    Ok(Tunnel { client })
+}
+
+fn pump<F: Fn(String)>(
+    mut connection: rustls::ClientConnection,
+    mut socket: TcpStream,
+    mut relay: TcpStream,
+    stop: Arc<AtomicBool>,
+    diagnostics: F,
+) {
+    let mut outgoing = Zeroizing::new(Vec::<u8>::new());
+    let mut outgoing_position = 0usize;
+    let mut incoming = Zeroizing::new(Vec::<u8>::new());
+    let mut closed = false;
+    while !stop.load(Ordering::Relaxed) && !closed {
+        let mut progress = false;
+        if outgoing_position < outgoing.len() {
+            match relay.write(&outgoing[outgoing_position..]) {
+                Ok(0) => closed = true,
+                Ok(count) => {
+                    outgoing_position += count;
+                    progress = true;
+                }
+                Err(error) if pending(&error) => {}
+                Err(_) => closed = true,
+            }
+            if outgoing_position == outgoing.len() {
+                outgoing.clear();
+                outgoing_position = 0;
+            }
+        }
+        if outgoing.is_empty() {
+            match connection.read_tls(&mut socket) {
+                Ok(0) => closed = true,
+                Ok(_) => {
+                    progress = true;
+                    if let Err(error) = connection.process_new_packets() {
+                        let _ = diagnostics(format!("TLS VNC: {error}"));
+                        break;
+                    }
+                    let mut buffer = [0u8; 64 * 1024];
+                    loop {
+                        match connection.reader().read(&mut buffer) {
+                            Ok(0) => {
+                                closed = true;
+                                break;
+                            }
+                            Ok(count) => outgoing.extend_from_slice(&buffer[..count]),
+                            Err(error) if pending(&error) => break,
+                            Err(_) => {
+                                closed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                Err(error) if pending(&error) => {}
+                Err(error) => {
+                    diagnostics(format!("TLS VNC: {error}"));
+                    break;
+                }
+            }
+        }
+        if !closed {
+            if incoming.is_empty() {
+                let mut buffer = [0u8; 64 * 1024];
+                match relay.read(&mut buffer) {
+                    Ok(0) => closed = true,
+                    Ok(count) => {
+                        incoming.extend_from_slice(&buffer[..count]);
+                        progress = true;
+                    }
+                    Err(error) if pending(&error) => {}
+                    Err(_) => closed = true,
+                }
+            }
+            if !incoming.is_empty() {
+                match connection.writer().write(&incoming) {
+                    Ok(0) => {}
+                    Ok(count) => {
+                        incoming.drain(..count);
+                        progress = true;
+                    }
+                    Err(error) if pending(&error) => {}
+                    Err(_) => closed = true,
+                }
+            }
+            while connection.wants_write() {
+                match connection.write_tls(&mut socket) {
+                    Ok(0) => break,
+                    Ok(_) => progress = true,
+                    Err(error) if pending(&error) => break,
+                    Err(_) => {
+                        closed = true;
+                        break;
+                    }
+                }
+            }
+        }
+        if !progress {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    if outgoing_position < outgoing.len() {
+        let _ = relay.write(&outgoing[outgoing_position..]);
+    }
+    if !closed {
+        connection.send_close_notify();
+        while connection.wants_write() {
+            if connection.write_tls(&mut socket).is_err() {
+                break;
+            }
+        }
+    }
+    let _ = relay.shutdown(Shutdown::Both);
+    let _ = socket.shutdown(Shutdown::Both);
+}
+
+

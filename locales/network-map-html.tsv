@@ -1,0 +1,60 @@
+NETWORK OBSERVATORY|NETWORK OBSERVATORY|СЕТЕВАЯ ОБСЕРВАТОРИЯ|NETZWERK-OBSERVATORIUM|OBSERVATORIO DE RED|OBSERVATOIRE RÉSEAU|网络观测台
+QZARTEC TERMINAL / LOCAL DISCOVERY|QZARTEC TERMINAL / LOCAL DISCOVERY|QZARTEC TERMINAL / ЛОКАЛЬНОЕ ОБНАРУЖЕНИЕ|QZARTEC TERMINAL / LOKALE ERKENNUNG|QZARTEC TERMINAL / DETECCIÓN LOCAL|QZARTEC TERMINAL / DÉCOUVERTE LOCALE|QZARTEC TERMINAL / 本地发现
+Таблица ⇄ 3D карта|Table ⇄ 3D map|Tabelle ⇄ 3D-Karte|Tabla ⇄ mapa 3D|Tableau ⇄ carte 3D|表格 ⇄ 3D 地图
+● Таблица ⇄ 3D карта|● Table ⇄ 3D map|● Tabelle ⇄ 3D-Karte|● Tabla ⇄ mapa 3D|● Tableau ⇄ carte 3D|● 表格 ⇄ 3D 地图
+Таблица ⇄ ● 3D карта|Table ⇄ ● 3D map|Tabelle ⇄ ● 3D-Karte|Tabla ⇄ ● mapa 3D|Tableau ⇄ ● carte 3D|表格 ⇄ ● 3D 地图
+Список|List|Liste|Lista|Liste|列表
+Анимация: вкл|Animation: on|Animation: an|Animación: activada|Animation : activée|动画：开
+Анимация: выкл|Animation: off|Animation: aus|Animación: desactivada|Animation : désactivée|动画：关
+Сбросить вид|Reset view|Ansicht zurücksetzen|Restablecer vista|Réinitialiser la vue|重置视图
+Остановить анализ|Stop analysis|Analyse stoppen|Detener análisis|Arrêter l’analyse|停止分析
+Ожидание данных…|Waiting for data…|Warten auf Daten…|Esperando datos…|En attente des données…|正在等待数据…
+Начните сканирование в окне «Построение топологии сети». Здесь появятся обнаруженные узлы. Перетаскивайте схему, используйте колесо для масштаба и нажмите на узел для действий.|Start scanning in the “Build network topology” window. Discovered nodes will appear here. Drag the diagram, use the wheel to zoom and select a node for actions.|Starten Sie den Scan im Fenster „Netzwerktopologie erstellen“. Erkannte Knoten erscheinen hier. Ziehen Sie das Diagramm, verwenden Sie das Mausrad zum Zoomen und wählen Sie einen Knoten für Aktionen.|Inicie el análisis en la ventana «Crear topología de red». Los nodos detectados aparecerán aquí. Arrastre el diagrama, use la rueda para ampliar y seleccione un nodo para ver acciones.|Démarrez l’analyse dans la fenêtre « Construire la topologie réseau ». Les nœuds découverts apparaîtront ici. Faites glisser le schéma, utilisez la molette pour zoomer et sélectionnez un nœud pour afficher les actions.|请在“构建网络拓扑”窗口中开始扫描。发现的节点将显示在此处。拖动图示、使用滚轮缩放，并选择节点以执行操作。
+Поиск по любому полю|Search all fields|Alle Felder durchsuchen|Buscar en todos los campos|Rechercher dans tous les champs|搜索所有字段
+Интерфейс: все|Interface: all|Schnittstelle: alle|Interfaz: todas|Interface : toutes|接口：全部
+Служба: все|Service: all|Dienst: alle|Servicio: todos|Service : tous|服务：全部
+Интерфейс: {count}|Interface: {count}|Schnittstelle: {count}|Interfaz: {count}|Interface : {count}|接口：{count}
+Служба: {count}|Service: {count}|Dienst: {count}|Servicio: {count}|Service : {count}|服务：{count}
+Выгрузить всю таблицу в XLSX|Export the entire table to XLSX|Gesamte Tabelle nach XLSX exportieren|Exportar toda la tabla a XLSX|Exporter tout le tableau en XLSX|将整个表格导出为 XLSX
+Закрыть|Close|Schließen|Cerrar|Fermer|关闭
+Сканировать порты|Scan ports|Ports scannen|Escanear puertos|Analyser les ports|扫描端口
+Traceroute on Map · приближённая геолокация IP.|Traceroute on Map · Approximate IP geolocation.|Трассировка на карте · приблизительное местоположение по IP.|Traceroute auf der Karte · Ungefähre IP-Geolokalisierung.|Traceroute en el mapa · Geolocalización aproximada de IP.|Traceroute sur la carte · Géolocalisation IP approximative.|地图上的路由跟踪 · IP 地理位置为近似值。
+Подписи — RTT от вашего компьютера до узла. Пунктир соединяет известные точки через неизвестные переходы.|Labels show RTT from your computer to the node. Dotted lines connect known points across unknown hops.|Beschriftungen zeigen die RTT von Ihrem Computer zum Knoten. Gepunktete Linien verbinden bekannte Punkte über unbekannte Hops.|Las etiquetas muestran el RTT desde su equipo hasta el nodo. Las líneas punteadas conectan puntos conocidos a través de saltos desconocidos.|Les étiquettes indiquent le RTT entre votre ordinateur et le nœud. Les pointillés relient les points connus à travers les sauts inconnus.|标签显示从您的计算机到节点的 RTT。虚线连接未知跳点两侧的已知位置。
+Адрес|Address|Adresse|Dirección|Adresse|地址
+MAC|MAC|MAC|MAC|MAC|MAC
+Имя|Name|Name|Nombre|Nom|名称
+Интерфейс|Interface|Schnittstelle|Interfaz|Interface|接口
+Подсеть|Subnet|Subnetz|Subred|Sous-réseau|子网
+Обнаружение|Discovery|Erkennung|Detección|Détection|发现方式
+RTT, мс|RTT, ms|RTT, ms|RTT, ms|RTT, ms|RTT，毫秒
+Порты / службы|Ports / services|Ports / Dienste|Puertos / servicios|Ports / services|端口 / 服务
+Система (предположение)|System (inferred)|System (vermutet)|Sistema (estimado)|Système (supposé)|系统（推测）
+Другие IP устройства|Other device IPs|Weitere Geräte-IPs|Otras IP del dispositivo|Autres IP de l’appareil|设备的其他 IP
+Не определено|Unknown|Unbekannt|Desconocido|Inconnu|未知
+{port}/TCP · {service} (по номеру)|{port}/TCP · {service} (by port number)|{port}/TCP · {service} (nach Portnummer)|{port}/TCP · {service} (por número de puerto)|{port}/TCP · {service} (par numéro de port)|{port}/TCP · {service}（按端口号）
+Действие недоступно|Action unavailable|Aktion nicht verfügbar|Acción no disponible|Action indisponible|操作不可用
+Открыто в Qzartec Terminal|Opened in Qzartec Terminal|In Qzartec Terminal geöffnet|Abierto en Qzartec Terminal|Ouvert dans Qzartec Terminal|已在 Qzartec Terminal 中打开
+Поиск|Search|Suchen|Buscar|Rechercher|搜索
+Все|All|Alle|Todos|Tous|全部
+Не удалось остановить анализ|Could not stop analysis|Analyse konnte nicht gestoppt werden|No se pudo detener el análisis|Impossible d’arrêter l’analyse|无法停止分析
+Остановка…|Stopping…|Wird gestoppt…|Deteniendo…|Arrêt…|正在停止…
+Не удалось начать выгрузку XLSX|Could not start XLSX export|XLSX-Export konnte nicht gestartet werden|No se pudo iniciar la exportación XLSX|Impossible de lancer l’exportation XLSX|无法开始导出 XLSX
+Открытых TCP-служб в проверенном диапазоне не найдено|No open TCP services found in the scanned range|Keine offenen TCP-Dienste im geprüften Bereich gefunden|No se encontraron servicios TCP abiertos en el intervalo analizado|Aucun service TCP ouvert trouvé dans la plage analysée|在扫描范围内未发现开放的 TCP 服务
+Открыто TCP-портов: {count}. Доступность служб; уязвимость не установлена|Open TCP ports: {count}. Service availability; vulnerability not established|Offene TCP-Ports: {count}. Dienstverfügbarkeit; eine Schwachstelle ist damit nicht nachgewiesen|Puertos TCP abiertos: {count}. Disponibilidad de servicios; esto no confirma ninguna vulnerabilidad|Ports TCP ouverts : {count}. Disponibilité des services ; aucune vulnérabilité établie|开放的 TCP 端口：{count}。显示服务可用性；未确认存在漏洞
+{subnet} · подсеть|{subnet} · Subnet|{subnet} · Subnetz|{subnet} · Subred|{subnet} · Sous-réseau|{subnet} · 子网
+Мой IP · {ip}|My IP · {ip}|Meine IP · {ip}|Mi IP · {ip}|Mon IP · {ip}|我的 IP · {ip}
+не определён|unknown|unbekannt|desconocida|inconnue|未知
+* (нет ответа)|* (no response)|* (keine Antwort)|* (sin respuesta)|* (aucune réponse)|*（无响应）
+Приближённое положение по внешнему IP {ip}|Approximate location based on public IP {ip}|Ungefährer Standort anhand der öffentlichen IP {ip}|Ubicación aproximada según la IP pública {ip}|Position approximative selon l’IP publique {ip}|基于公网 IP {ip} 的近似位置
+Приближённая IP-геолокация|Approximate IP geolocation|Ungefähre IP-Geolokalisierung|Geolocalización aproximada de IP|Géolocalisation IP approximative|近似 IP 地理位置
+Координаты неизвестны · условное положение|Coordinates unknown · illustrative position|Koordinaten unbekannt · schematische Position|Coordenadas desconocidas · posición ilustrativa|Coordonnées inconnues · position indicative|坐标未知 · 示意位置
+TTL {ttl} · RTT {rtt} мс|TTL {ttl} · RTT {rtt} ms|TTL {ttl} · RTT {rtt} ms|TTL {ttl} · RTT {rtt} ms|TTL {ttl} · RTT {rtt} ms|TTL {ttl} · RTT {rtt} 毫秒
+Запустите Traceroute для построения пути.|Run Traceroute to build the route.|Запустите трассировку для построения маршрута.|Starten Sie Traceroute, um die Route zu erstellen.|Ejecute Traceroute para construir la ruta.|Lancez Traceroute pour construire le trajet.|请运行 Traceroute 以构建路径。
+RTT {rtt} мс|RTT {rtt} ms|RTT {rtt} ms|RTT {rtt} ms|RTT {rtt} ms|RTT {rtt} 毫秒
+Сеанс завершён|Session ended|Sitzung beendet|Sesión finalizada|Session terminée|会话已结束
+Ожидание|Waiting|Warten|Esperando|En attente|等待中
+Анализ…|Analyzing…|Analyse läuft…|Analizando…|Analyse…|正在分析…
+Остановлено|Stopped|Gestoppt|Detenido|Arrêté|已停止
+Переходов: {hops} · геоточек: {points}|Hops: {hops} · Geolocated points: {points}|Hops: {hops} · Geopunkte: {points}|Saltos: {hops} · Puntos geolocalizados: {points}|Sauts : {hops} · Points géolocalisés : {points}|跳点：{hops} · 地理定位点：{points}
+Узлов: {nodes} · подсетей: {subnets}|Nodes: {nodes} · Subnets: {subnets}|Knoten: {nodes} · Subnetze: {subnets}|Nodos: {nodes} · Subredes: {subnets}|Nœuds : {nodes} · Sous-réseaux : {subnets}|节点：{nodes} · 子网：{subnets}
+Мой IP → хопы → назначение. Пунктир: координаты неизвестны; положение условное. Геолокация приблизительна.|My IP → hops → destination. Dotted line: coordinates unknown; position is illustrative. Geolocation is approximate.|Мой IP → переходы → конечный узел. Пунктир: координаты неизвестны; положение условное. Геолокация приблизительна.|Meine IP → Hops → Ziel. Gepunktet: Koordinaten unbekannt; Position schematisch. Geolokalisierung ist ungefähr.|Mi IP → saltos → destino. Línea punteada: coordenadas desconocidas; posición ilustrativa. La geolocalización es aproximada.|Mon IP → sauts → destination. Pointillés : coordonnées inconnues ; position indicative. La géolocalisation est approximative.|我的 IP → 跳点 → 目标。虚线表示坐标未知、位置仅为示意。地理定位是近似的。

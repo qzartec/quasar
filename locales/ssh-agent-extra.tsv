@@ -1,0 +1,22 @@
+0 использует срок, заданный SSH-агентом.|0 uses the lifetime set by the SSH agent.|При значении 0 используется срок, заданный SSH-агентом.|Bei 0 gilt die vom SSH-Agenten festgelegte Gültigkeitsdauer.|Con 0 se usa la duración establecida por el agente SSH.|0 utilise la durée définie par l’agent SSH.|0 表示使用 SSH 代理设置的有效期。
+SSH-агент не открыл сокет вовремя|The SSH agent did not open its socket in time|Der SSH-Agent hat seinen Socket nicht rechtzeitig geöffnet|El agente SSH no abrió su socket a tiempo|L’agent SSH n’a pas ouvert son socket à temps|SSH 代理未及时打开套接字
+Агент Qzartec Terminal|Qzartec Terminal agent|Qzartec Terminal-Agent|Agente de Qzartec Terminal|Agent Qzartec Terminal|Qzartec Terminal 代理
+В агенте нет ключей.|The agent has no keys.|Der Agent enthält keine Schlüssel.|El agente no tiene claves.|L’agent ne contient aucune clé.|代理中没有密钥。
+Выбрать файл SSH-ключа|Select SSH key file|SSH-Schlüsseldatei auswählen|Seleccionar archivo de clave SSH|Sélectionner un fichier de clé SSH|选择 SSH 密钥文件
+Загрузить ключ|Load key|Schlüssel laden|Cargar clave|Charger la clé|加载密钥
+Запуск отдельного агента…|Starting a separate agent…|Separater Agent wird gestartet…|Iniciando un agente independiente…|Démarrage d’un agent distinct…|正在启动独立代理…
+Запустить агент Qzartec Terminal|Start Qzartec Terminal agent|Qzartec Terminal-Agent starten|Iniciar el agente de Qzartec Terminal|Démarrer l’agent Qzartec Terminal|启动 Qzartec Terminal 代理
+Используется агент текущего сеанса рабочего стола (SSH_AUTH_SOCK).|The agent of the current desktop session is used (SSH_AUTH_SOCK).|Der Agent der aktuellen Desktop-Sitzung wird verwendet (SSH_AUTH_SOCK).|Se usa el agente de la sesión de escritorio actual (SSH_AUTH_SOCK).|L’agent de la session de bureau actuelle est utilisé (SSH_AUTH_SOCK).|使用当前桌面会话的代理（SSH_AUTH_SOCK）。
+Используется системный OpenSSH Authentication Agent.|The system OpenSSH Authentication Agent is used.|Der OpenSSH Authentication Agent des Systems wird verwendet.|Se usa el OpenSSH Authentication Agent del sistema.|L’OpenSSH Authentication Agent du système est utilisé.|使用系统 OpenSSH Authentication Agent。
+Ключи в агенте|Keys in the agent|Schlüssel im Agenten|Claves del agente|Clés dans l’agent|代理中的密钥
+Не удалось запустить ssh-add|Could not start ssh-add|ssh-add konnte nicht gestartet werden|No se pudo iniciar ssh-add|Impossible de démarrer ssh-add|无法启动 ssh-add
+Не удалось запустить ssh-agent|Could not start ssh-agent|ssh-agent konnte nicht gestartet werden|No se pudo iniciar ssh-agent|Impossible de démarrer ssh-agent|无法启动 ssh-agent
+Не удалось подключиться к SSH-агенту|Could not connect to the SSH agent|Die Verbindung zum SSH-Agenten ist fehlgeschlagen|No se pudo conectar al agente SSH|Impossible de se connecter à l’agent SSH|无法连接到 SSH 代理
+Не удалось прочитать ключи SSH-агента. {detail}|Could not read SSH agent keys. {detail}|Die Schlüssel des SSH-Agenten konnten nicht gelesen werden. {detail}|No se pudieron leer las claves del agente SSH. {detail}|Impossible de lire les clés de l’agent SSH. {detail}|无法读取 SSH 代理密钥。{detail}
+Обновить список|Refresh list|Liste aktualisieren|Actualizar lista|Actualiser la liste|刷新列表
+Операция SSH-агента прервана|SSH agent operation interrupted|SSH-Agent-Vorgang unterbrochen|Operación del agente SSH interrumpida|Opération de l’agent SSH interrompue|SSH 代理操作已中断
+Остановить агент Qzartec Terminal|Stop Qzartec Terminal agent|Qzartec Terminal-Agent stoppen|Detener el agente de Qzartec Terminal|Arrêter l’agent Qzartec Terminal|停止 Qzartec Terminal 代理
+Путь к ключу|Key path|Schlüsselpfad|Ruta de la clave|Chemin de la clé|密钥路径
+Срок хранения, минут|Lifetime, minutes|Gültigkeitsdauer, Minuten|Duración, minutos|Durée, minutes|有效期，分钟
+Удалить ключ из агента|Remove key from agent|Schlüssel aus dem Agenten entfernen|Quitar clave del agente|Retirer la clé de l’agent|从代理中移除密钥
+Файл ключа и срок хранения|Key file and lifetime|Schlüsseldatei und Gültigkeitsdauer|Archivo de clave y duración|Fichier de clé et durée|密钥文件和有效期

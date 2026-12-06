@@ -1,0 +1,62 @@
+SSH ждёт запуска X11|SSH is waiting for X11 to start|SSH wartet auf den Start von X11|SSH está esperando a que se inicie X11|SSH attend le démarrage de X11|SSH 正在等待 X11 启动
+SSH-агент · ssh-add|SSH agent · ssh-add|SSH-Agent · ssh-add|Agente SSH · ssh-add|Agent SSH · ssh-add|SSH 代理 · ssh-add
+SSH-подключение по ссылке|SSH connection from link|SSH-Verbindung über Link|Conexión SSH desde un enlace|Connexion SSH depuis un lien|通过链接建立 SSH 连接
+{}@{}:{}\nПрофиль из общего каталога: изменения здесь недоступны|{}@{}:{}\nShared directory profile: editing is unavailable here|{}@{}:{}\nProfil aus einem gemeinsamen Verzeichnis: hier nicht bearbeitbar|{}@{}:{}\nPerfil de un directorio compartido: no se puede editar aquí|{}@{}:{}\nProfil d’un dossier partagé : modification indisponible ici|{}@{}:{}\n共享目录中的配置：无法在此编辑
+Вид|View|Ansicht|Vista|Affichage|视图
+Восстановить вкладки|Restore tabs|Tabs wiederherstellen|Restaurar pestañas|Restaurer les onglets|恢复标签页
+Вы точно хотите выйти?|Are you sure you want to exit?|Möchten Sie das Programm wirklich beenden?|¿Seguro que quieres salir?|Voulez-vous vraiment quitter l’application ?|确定要退出吗？
+Вы точно хотите закрыть сессию? Подключение будет завершено.|Are you sure you want to close the session? The connection will end.|Möchten Sie die Sitzung wirklich schließen? Die Verbindung wird beendet.|¿Seguro que quieres cerrar la sesión? Se cerrará la conexión.|Voulez-vous vraiment fermer la session ? La connexion sera interrompue.|确定要关闭会话吗？连接将断开。
+Выход из Qzartec Terminal|Exit Qzartec Terminal|Qzartec Terminal beenden|Salir de Qzartec Terminal|Quitter Qzartec Terminal|退出 Qzartec Terminal
+Групповой ввод|Broadcast input|Eingabe an alle Terminals|Entrada simultánea|Saisie simultanée|广播输入
+Групповой ввод включён|Broadcast input enabled|Eingabe an alle Terminals aktiviert|Entrada simultánea activada|Saisie simultanée activée|已启用广播输入
+Журнал|Log|Protokoll|Registro|Journal|日志
+Закрыть сессию|Close session|Sitzung schließen|Cerrar sesión|Fermer la session|关闭会话
+Закрыть сессию?|Close session?|Sitzung schließen?|¿Cerrar la sesión?|Fermer la session ?|关闭会话？
+Запись макроса|Macro recording|Makroaufzeichnung|Grabación de macro|Enregistrement de macro|宏录制
+Из настроек SSH|From SSH settings|Aus den SSH-Einstellungen|De la configuración SSH|Depuis les paramètres SSH|使用 SSH 设置
+Изменить профиль|Edit profile|Profil bearbeiten|Editar perfil|Modifier le profil|编辑配置
+Импорт и экспорт SSH|SSH import and export|SSH-Import und -Export|Importar y exportar SSH|Importation et exportation SSH|SSH 导入与导出
+Исходная вкладка закрыта|The original tab was closed|Der ursprüngliche Tab wurde geschlossen|Se ha cerrado la pestaña original|L’onglet d’origine a été fermé|原标签页已关闭
+Количество открытых сеансов|Number of open sessions|Anzahl offener Sitzungen|Número de sesiones abiertas|Nombre de sessions ouvertes|打开的会话数
+Нажмите после входа, когда терминал уже принимает команды.|Click after signing in, once the terminal accepts commands.|Klicken Sie nach der Anmeldung, sobald das Terminal Befehle annimmt.|Haz clic después de iniciar sesión, cuando el terminal ya acepte comandos.|Cliquez après la connexion, lorsque le terminal accepte les commandes.|登录后，待终端能够接收命令时点击。
+Не открыто вкладок: {}. Подробности — в окне восстановления.|Tabs not opened: {}. See the restore window for details.|Nicht geöffnete Tabs: {}. Einzelheiten finden Sie im Wiederherstellungsfenster.|Pestañas que no se han abierto: {}. Consulta los detalles en la ventana de restauración.|Onglets non ouverts : {}. Consultez la fenêtre de restauration pour plus de détails.|未打开的标签页：{}。详情请查看恢复窗口。
+Оболочка готова · запустить|Shell ready · run|Shell bereit · ausführen|Intérprete listo · ejecutar|Shell prêt · exécuter|Shell 已就绪 · 运行
+Оболочки и запуск удалены|Shells and launchers have been removed|Shells und Programmstarter wurden entfernt|Se han eliminado los intérpretes y lanzadores|Les shells et lanceurs ont été supprimés|Shell 和启动器功能已移除
+Оболочки и запуск удалены; старая вкладка не запускается|Shells and launchers have been removed; this legacy tab cannot be opened|Shells und Programmstarter wurden entfernt; dieser alte Tab kann nicht geöffnet werden|Se han eliminado los intérpretes y lanzadores; no se puede abrir esta pestaña antigua|Les shells et lanceurs ont été supprimés ; cet ancien onglet ne peut pas être ouvert|Shell 和启动器功能已移除；无法打开此旧标签页
+Общие расположения|Shared locations|Gemeinsame Speicherorte|Ubicaciones compartidas|Emplacements partagés|共享位置
+Ожидается выбор устройства|Waiting for device selection|Warten auf Geräteauswahl|Esperando la selección de un dispositivo|En attente de sélection d’un périphérique|等待选择设备
+Окно графического макроса закрыто|The graphical macro window was closed|Das Fenster des grafischen Makros wurde geschlossen|Se ha cerrado la ventana de la macro gráfica|La fenêtre de la macro graphique a été fermée|图形宏窗口已关闭
+Окно, в которое воспроизводился макрос, закрыто|The macro’s target window was closed|Das Zielfenster der Makrowiedergabe wurde geschlossen|Se ha cerrado la ventana de destino de la macro|La fenêtre cible de la macro a été fermée|宏回放的目标窗口已关闭
+Остановить запись|Stop recording|Aufzeichnung beenden|Detener grabación|Arrêter l’enregistrement|停止录制
+Отсутствуют параметры SSH-прокси|SSH proxy parameters are missing|SSH-Proxyparameter fehlen|Faltan los parámetros del proxy SSH|Les paramètres du proxy SSH sont manquants|缺少 SSH 代理参数
+Переполнена очередь системной записи; запись остановлена|The system input recording queue is full; recording has stopped|Die Warteschlange der Systemeingabeaufzeichnung ist voll; die Aufzeichnung wurde beendet|La cola de grabación de entrada del sistema está llena; la grabación se ha detenido|La file d’enregistrement des entrées système est pleine ; l’enregistrement est arrêté|系统输入录制队列已满；录制已停止
+Подключение изменилось; повторите удаление|The connection has changed; try deleting it again|Die Verbindung wurde geändert; versuchen Sie erneut, sie zu löschen|La conexión ha cambiado; intenta eliminarla de nuevo|La connexion a changé ; réessayez de la supprimer|连接已更改；请重新执行删除操作
+Поиск по экрану и истории терминала|Search terminal screen and scrollback|Terminalbildschirm und -verlauf durchsuchen|Buscar en la pantalla y el historial del terminal|Rechercher dans l’écran et l’historique du terminal|搜索终端屏幕和回滚历史
+Поиск подключений|Search connections|Verbindungen suchen|Buscar conexiones|Rechercher des connexions|搜索连接
+Показать два терминала|Show two terminals|Zwei Terminals anzeigen|Mostrar dos terminales|Afficher deux terminaux|显示两个终端
+Показать один терминал|Show one terminal|Ein Terminal anzeigen|Mostrar un terminal|Afficher un terminal|显示一个终端
+Прервать восстановление|Stop restoring|Wiederherstellung abbrechen|Detener la restauración|Arrêter la restauration|停止恢复
+Пропустить|Skip|Überspringen|Omitir|Ignorer|跳过
+Профиль для этого ярлыка не найден|No profile was found for this shortcut|Für diese Verknüpfung wurde kein Profil gefunden|No se ha encontrado el perfil de este acceso directo|Aucun profil n’a été trouvé pour ce raccourci|未找到此快捷方式对应的配置
+Профиль не найден|Profile not found|Profil nicht gefunden|Perfil no encontrado|Profil introuvable|未找到配置
+Рассылать ввод во все терминалы|Broadcast input to all terminals|Eingabe an alle Terminals senden|Enviar la entrada a todos los terminales|Envoyer la saisie à tous les terminaux|向所有终端广播输入
+Рассылать ручной ввод и вставку из буфера всем активным терминалам|Send typed input and clipboard pastes to all active terminals|Tastatureingaben und eingefügte Zwischenablageinhalte an alle aktiven Terminals senden|Enviar el texto escrito y lo pegado del portapapeles a todos los terminales activos|Envoyer les saisies et les collages du presse-papiers à tous les terminaux actifs|将键盘输入和剪贴板粘贴内容发送到所有活动终端
+Сеанс завершён|Session ended|Sitzung beendet|Sesión finalizada|Session terminée|会话已结束
+Сервер, имя или группа|Server, name or group|Server, Name oder Gruppe|Servidor, nombre o grupo|Serveur, nom ou groupe|服务器、名称或分组
+Сигнал|Signal|Signal|Señal|Signal|信号
+Системный ввод отклонён|System input was rejected|Systemeingabe wurde abgelehnt|Se ha rechazado la entrada del sistema|L’entrée système a été refusée|系统输入已被拒绝
+Скрыть|Hide|Ausblenden|Ocultar|Masquer|隐藏
+Слишком много SSH-подключений ожидает запуска X11|Too many SSH connections are waiting for X11 to start|Zu viele SSH-Verbindungen warten auf den Start von X11|Hay demasiadas conexiones SSH esperando a que se inicie X11|Trop de connexions SSH attendent le démarrage de X11|等待 X11 启动的 SSH 连接过多
+Слишком много подключений ожидает разблокировки прокси|Too many connections are waiting for the proxy to be unlocked|Zu viele Verbindungen warten auf die Entsperrung des Proxys|Hay demasiadas conexiones esperando al desbloqueo del proxy|Trop de connexions attendent le déverrouillage du proxy|等待解锁代理的连接过多
+Слишком много ссылок ожидает подтверждения|Too many links are waiting for confirmation|Zu viele Links warten auf Bestätigung|Hay demasiados enlaces esperando confirmación|Trop de liens attendent une confirmation|等待确认的链接过多
+Создать ярлык…|Create shortcut…|Verknüpfung erstellen…|Crear acceso directo…|Créer un raccourci…|创建快捷方式…
+Состояние вкладок|Tab state|Tabzustand|Estado de las pestañas|État des onglets|标签页状态
+Стартовый макрос ждёт готовности оболочки.|The startup macro is waiting for the shell to be ready.|Das Startmakro wartet auf die Bereitschaft der Shell.|La macro de inicio está esperando a que el intérprete esté listo.|La macro de démarrage attend que le shell soit prêt.|启动宏正在等待 shell 就绪。
+Терминал макроса закрыт|The macro’s terminal was closed|Das Terminal des Makros wurde geschlossen|Se ha cerrado el terminal de la macro|Le terminal de la macro a été fermé|宏对应的终端已关闭
+Удалить подключение|Delete connection|Verbindung löschen|Eliminar conexión|Supprimer la connexion|删除连接
+Удалить профиль|Delete profile|Profil löschen|Eliminar perfil|Supprimer le profil|删除配置
+Удалить сохранённое подключение?|Delete saved connection?|Gespeicherte Verbindung löschen?|¿Eliminar la conexión guardada?|Supprimer la connexion enregistrée ?|删除已保存的连接？
+Уже открытые вкладки останутся на месте|Tabs already opened will stay open|Bereits geöffnete Tabs bleiben geöffnet|Las pestañas ya abiertas permanecerán abiertas|Les onglets déjà ouverts resteront ouverts|已打开的标签页将保持打开
+Этот тип подключения удалён|This connection type has been removed|Dieser Verbindungstyp wurde entfernt|Este tipo de conexión se ha eliminado|Ce type de connexion a été supprimé|此连接类型已移除
+без PTY|no PTY|ohne PTY|sin PTY|sans PTY|无 PTY
+● Запись макроса|● Recording macro|● Makroaufzeichnung|● Grabando macro|● Enregistrement de macro|● 正在录制宏

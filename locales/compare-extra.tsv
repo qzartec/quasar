@@ -1,0 +1,29 @@
+ ⟨без перевода строки⟩| ⟨no line ending⟩| ⟨ohne Zeilenumbruch⟩| ⟨sin salto de línea⟩| ⟨sans fin de ligne⟩| ⟨无行结束符⟩
+{label} · выбрать…|{label} · select…|{label} · auswählen…|{label} · seleccionar…|{label} · sélectionner…|{label} · 选择…
+В дереве больше 100 000 объектов|The tree contains more than 100,000 items|Der Baum enthält mehr als 100.000 Elemente|El árbol contiene más de 100 000 elementos|L’arborescence contient plus de 100 000 éléments|目录树包含超过 100,000 个项目
+Вложенность папок превышает 128 уровней|Folder nesting exceeds 128 levels|Die Ordnerverschachtelung überschreitet 128 Ebenen|La anidación de carpetas supera los 128 niveles|L’imbrication des dossiers dépasse 128 niveaux|文件夹嵌套超过 128 级
+Выберите обычную папку: {}|Select a regular folder: {}|Wählen Sie einen regulären Ordner: {}|Seleccione una carpeta normal: {}|Sélectionnez un dossier ordinaire : {}|请选择普通文件夹：{}
+Выберите обычный файл: {}|Select a regular file: {}|Wählen Sie eine reguläre Datei: {}|Seleccione un archivo normal: {}|Sélectionnez un fichier ordinaire : {}|请选择普通文件：{}
+Выбрать для сравнения|Select for comparison|Zum Vergleich auswählen|Seleccionar para comparar|Sélectionner pour comparer|选择要比较的项目
+Не удалось начать сравнение: {error}|Could not start comparison: {error}|Der Vergleich konnte nicht gestartet werden: {error}|No se pudo iniciar la comparación: {error}|Impossible de démarrer la comparaison : {error}|无法开始比较：{error}
+Не удалось открыть {}|Could not open {}|{} konnte nicht geöffnet werden|No se pudo abrir {}|Impossible d’ouvrir {}|无法打开 {}
+Не удалось прочитать {}|Could not read {}|{} konnte nicht gelesen werden|No se pudo leer {}|Impossible de lire {}|无法读取 {}
+Не удалось сравнить {}|Could not compare {}|{} konnte nicht verglichen werden|No se pudo comparar {}|Impossible de comparer {}|无法比较 {}
+Папки|Folders|Ordner|Carpetas|Dossiers|文件夹
+Показано {} из {}|Showing {} of {}|{} von {} angezeigt|Mostrados {} de {}|{} sur {} affichés|显示 {} / {}
+Пропущен|Skipped|Übersprungen|Omitido|Ignoré|已跳过
+Различается|Different|Unterschiedlich|Diferente|Différent|不同
+Различия по строкам|Line differences|Zeilenunterschiede|Diferencias por línea|Différences par ligne|逐行差异
+Размер одного из файлов изменился во время сравнения|One of the files changed size during comparison|Die Größe einer der Dateien hat sich während des Vergleichs geändert|El tamaño de uno de los archivos cambió durante la comparación|La taille d’un des fichiers a changé pendant la comparaison|其中一个文件的大小在比较过程中发生更改
+Разный тип|Different type|Unterschiedlicher Typ|Tipo diferente|Type différent|类型不同
+Слева|Left|Links|Izquierda|Gauche|左侧
+Совпадает|Identical|Identisch|Idéntico|Identique|相同
+Содержимое файлов различается. Построчный просмотр недоступен|File contents differ. Line-by-line view is unavailable|Die Dateiinhalte unterscheiden sich. Die zeilenweise Ansicht ist nicht verfügbar|El contenido de los archivos difiere. La vista línea por línea no está disponible|Le contenu des fichiers diffère. L’affichage ligne par ligne n’est pas disponible|文件内容不同。逐行视图不可用
+Справа|Right|Rechts|Derecha|Droite|右侧
+Сравнение файлов и папок|File and folder comparison|Datei- und Ordnervergleich|Comparación de archivos y carpetas|Comparaison de fichiers et de dossiers|文件和文件夹比较
+Сравнить|Compare|Vergleichen|Comparar|Comparer|比较
+Только различия|Differences only|Nur Unterschiede|Solo diferencias|Différences uniquement|仅显示差异
+Только слева|Left only|Nur links|Solo a la izquierda|À gauche uniquement|仅左侧
+Только справа|Right only|Nur rechts|Solo a la derecha|À droite uniquement|仅右侧
+Файлы|Files|Dateien|Archivos|Fichiers|文件
+Файлы совпадают|Files are identical|Dateien sind identisch|Los archivos son idénticos|Les fichiers sont identiques|文件相同

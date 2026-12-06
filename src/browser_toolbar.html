@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="__QZ_LANG__">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+* { box-sizing: border-box }
+body { margin: 0; padding: 7px 10px; background: #111a29; color: #d7e1f0; font: 14px "Segoe UI", sans-serif }
+form { display: flex; gap: 6px; height: 34px; align-items: center }
+button, input { height: 32px; border: 1px solid #334259; border-radius: 7px; background: #1a263a; color: inherit; font: inherit }
+button { padding: 0 10px; cursor: pointer }
+button:hover { border-color: #64dcf0 }
+button:focus-visible, input:focus-visible { outline: 2px solid #64dcf0; outline-offset: 1px }
+input { flex: 1; min-width: 40px; padding: 0 10px; background: #0a0e17 }
+#status { margin: 3px 0 0 2px; height: 16px; font-size: 11px; color: #aabbd0; white-space: nowrap; overflow: hidden }
+</style>
+<form id="navigation">
+  <button type="button" data-kind="back" aria-label="__QZ_msg.1a9fb1f3cf8e189a__" title="__QZ_msg.1a9fb1f3cf8e189a__">←</button>
+  <button type="button" data-kind="forward" aria-label="__QZ_msg.fe23379de9dc0d92__" title="__QZ_msg.fe23379de9dc0d92__">→</button>
+  <button type="button" data-kind="reload" aria-label="__QZ_msg.603e460bf59cac0f__" title="__QZ_msg.603e460bf59cac0f__">↻</button>
+  <input id="address" aria-label="__QZ_msg.4255586649442cc2__" placeholder="https://" spellcheck="false">
+  <button type="submit">__QZ_msg.ae07e347148b0fbc__</button>
+</form>
+<p id="status" role="status" aria-live="polite"></p>
+<script>
+const address = document.getElementById("address");
+const send = value => window.ipc.postMessage(JSON.stringify(value));
+document.querySelectorAll("[data-kind]").forEach(button =>
+  button.addEventListener("click", () => send({ kind: button.dataset.kind })));
+document.getElementById("navigation").addEventListener("submit", event => {
+  event.preventDefault();
+  send({ kind: "go", url: address.value });
+});
+window.codebaseState = (url, message) => {
+  if (document.activeElement !== address) address.value = url;
+  document.getElementById("status").textContent = message;
+};
+window.codebaseLanguage = labels => {
+  document.documentElement.lang = labels.lang;
+  for (const kind of ['back', 'forward', 'reload']) {
+    const button = document.querySelector(`[data-kind="${kind}"]`);
+    button.setAttribute('aria-label', labels[kind]);
+    button.title = labels[kind];
+  }
+  address.setAttribute('aria-label', labels.address);
+  document.querySelector('button[type=submit]').textContent = labels.go;
+};
+document.addEventListener("keydown", event => {
+  if (event.ctrlKey && event.key.toLowerCase() === "l") {
+    event.preventDefault();
+    address.focus();
+    address.select();
+  }
+});
+</script>
+</html>

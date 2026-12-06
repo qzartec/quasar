@@ -1,0 +1,17 @@
+RDP · {rdp_live} · показать|RDP · {rdp_live} · Show|RDP · {rdp_live} · Anzeigen|RDP · {rdp_live} · Mostrar|RDP · {rdp_live} · Afficher|RDP · {rdp_live} · 显示
+VNC · {vnc_live} · показать|VNC · {vnc_live} · Show|VNC · {vnc_live} · Anzeigen|VNC · {vnc_live} · Mostrar|VNC · {vnc_live} · Afficher|VNC · {vnc_live} · 显示
+Вкладки слева|Tabs on the left|Tabs links|Pestañas a la izquierda|Onglets à gauche|选项卡在左侧
+Вкладки справа|Tabs on the right|Tabs rechts|Pestañas a la derecha|Onglets à droite|选项卡在右侧
+Все|All|Alle|Todos|Tous|全部
+Ещё одна сессия на этом сервере|Another session on this server|Eine weitere Sitzung auf diesem Server|Otra sesión en este servidor|Une autre session sur ce serveur|此服务器上的另一个会话
+Живые графические подключения, включая скрытые окна|Active graphical connections, including hidden windows|Aktive grafische Verbindungen, einschließlich ausgeblendeter Fenster|Conexiones gráficas activas, incluidas las ventanas ocultas|Connexions graphiques actives, y compris les fenêtres masquées|活动的图形连接，包括隐藏窗口
+Закрыть вкладку «{title}»|Close tab “{title}”|Tab „{title}“ schließen|Cerrar pestaña «{title}»|Fermer l’onglet « {title} »|关闭选项卡“{title}”
+Не удалось сохранить/прочитать ширину панелей: {error}|Could not save or read panel widths: {error}|Die Breite der Bereiche konnte nicht gespeichert oder gelesen werden: {error}|No se pudo guardar o leer el ancho de los paneles: {error}|Impossible d’enregistrer ou de lire la largeur des panneaux : {error}|无法保存或读取面板宽度：{error}
+Остановить журнал|Stop logging|Protokollierung stoppen|Detener registro|Arrêter la journalisation|停止日志记录
+Отключить и закрыть все RDP/VNC сеансы|Disconnect and close all RDP/VNC sessions|Alle RDP/VNC-Sitzungen trennen und schließen|Desconectar y cerrar todas las sesiones RDP/VNC|Déconnecter et fermer toutes les sessions RDP/VNC|断开并关闭所有 RDP/VNC 会话
+Потяните вверх или вниз: высота чата ИИ|Drag up or down to resize the AI chat|Ziehen Sie nach oben oder unten, um die Höhe des KI-Chats zu ändern|Arrastre hacia arriba o abajo para cambiar la altura del chat de IA|Faites glisser vers le haut ou le bas pour ajuster la hauteur du chat IA|向上或向下拖动以调整 AI 聊天高度
+Потяните для изменения размера панелей · двойной щелчок — поровну|Drag to resize the panels · Double-click to make them equal|Ziehen zum Ändern der Bereichsgröße · Doppelklick für gleiche Größe|Arrastre para cambiar el tamaño de los paneles · Doble clic para igualarlos|Faites glisser pour redimensionner les panneaux · Double-cliquez pour les égaliser|拖动以调整面板大小 · 双击使其等宽
+Потяните для изменения ширины · двойной щелчок — поровну|Drag to change the width · Double-click to make panels equal|Ziehen zum Ändern der Breite · Doppelklick für gleich große Bereiche|Arrastre para cambiar el ancho · Doble clic para igualar los paneles|Faites glisser pour modifier la largeur · Double-cliquez pour égaliser les panneaux|拖动以调整宽度 · 双击使面板等宽
+Сохранить журнал терминала|Save terminal log|Terminalprotokoll speichern|Guardar registro del terminal|Enregistrer le journal du terminal|保存终端日志
+Удалить сохранённое подключение|Delete saved connection|Gespeicherte Verbindung löschen|Eliminar conexión guardada|Supprimer la connexion enregistrée|删除已保存的连接
+Чаще синхронизировать с диском|Sync to disk more often|Häufiger mit dem Datenträger synchronisieren|Sincronizar con el disco con más frecuencia|Synchroniser plus souvent sur le disque|更频繁地同步到磁盘

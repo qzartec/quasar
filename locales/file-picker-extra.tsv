@@ -1,0 +1,14 @@
+Выбор файла|Select file|Datei auswählen|Seleccionar archivo|Sélectionner un fichier|选择文件
+Выбор файлов|Select files|Dateien auswählen|Seleccionar archivos|Sélectionner des fichiers|选择文件
+Выбор папки|Select folder|Ordner auswählen|Seleccionar carpeta|Sélectionner un dossier|选择文件夹
+Выбор места сохранения|Choose save location|Speicherort auswählen|Elegir ubicación de guardado|Choisir l’emplacement d’enregistrement|选择保存位置
+Текущая папка|Current folder|Aktueller Ordner|Carpeta actual|Dossier actuel|当前文件夹
+Имя файла|File name|Dateiname|Nombre de archivo|Nom du fichier|文件名
+Тип файлов|File type|Dateityp|Tipo de archivo|Type de fichier|文件类型
+Все файлы|All files|Alle Dateien|Todos los archivos|Tous les fichiers|所有文件
+Выбрать папку|Select folder|Ordner auswählen|Seleccionar carpeta|Sélectionner un dossier|选择文件夹
+Имя файла должно быть одним именем без разделителей пути.|The file name must be a single name without path separators.|Der Dateiname muss ein einzelner Name ohne Pfadtrennzeichen sein.|El nombre de archivo debe ser un único nombre sin separadores de ruta.|Le nom du fichier doit être un nom simple, sans séparateur de chemin.|文件名必须是单个名称，不能包含路径分隔符。
+Не удалось прочитать папку: {error}|Could not read the folder: {error}|Der Ordner konnte nicht gelesen werden: {error}|No se pudo leer la carpeta: {error}|Impossible de lire le dossier : {error}|无法读取文件夹：{error}
+В папке слишком много элементов.|The folder contains too many items.|Der Ordner enthält zu viele Elemente.|La carpeta contiene demasiados elementos.|Le dossier contient trop d’éléments.|文件夹中项目过多。
+Загрузка папки…|Loading folder…|Ordner wird geladen…|Cargando carpeta…|Chargement du dossier…|正在加载文件夹…
+Папка пуста|Folder is empty|Ordner ist leer|La carpeta está vacía|Le dossier est vide|文件夹为空

@@ -1,0 +1,12 @@
+Telnet доступен только через локальный адрес loopback|Telnet is available only through the local loopback address|Telnet доступен только через локальный адрес обратной петли|Telnet ist nur über die lokale Loopback-Adresse verfügbar|Telnet solo está disponible mediante la dirección local de bucle invertido|Telnet est disponible uniquement via l’adresse loopback locale|Telnet 仅可通过本地回环地址使用
+Встроенная карта доступна в Windows-сборке.|The embedded map is available in the Windows build.|Die eingebettete Karte ist in der Windows-Version verfügbar.|El mapa integrado está disponible en la compilación de Windows.|La carte intégrée est disponible dans la version Windows.|内嵌地图在 Windows 版本中可用。
+Встроенная карта: {error}|Embedded map: {error}|Eingebettete Karte: {error}|Mapa integrado: {error}|Carte intégrée : {error}|内嵌地图：{error}
+Загрузка встроенной карты…|Loading embedded map…|Eingebettete Karte wird geladen…|Cargando mapa integrado…|Chargement de la carte intégrée…|正在加载内嵌地图…
+Закрыть окно|Close window|Fenster schließen|Cerrar ventana|Fermer la fenêtre|关闭窗口
+Запросить закрытие окна|Request window close|Schließen des Fensters anfordern|Solicitar el cierre de la ventana|Demander la fermeture de la fenêtre|请求关闭窗口
+Не удалось занять адрес Telnet|Could not bind the Telnet address|Die Telnet-Adresse konnte nicht gebunden werden|No se pudo vincular la dirección Telnet|Impossible de lier l’adresse Telnet|无法绑定 Telnet 地址
+Не удалось открыть локальную оболочку|Could not open the local shell|Die lokale Shell konnte nicht geöffnet werden|No se pudo abrir la shell local|Impossible d’ouvrir le shell local|无法打开本地 shell
+Некорректная подкоманда Telnet|Invalid Telnet subcommand|Ungültiger Telnet-Unterbefehl|Subcomando Telnet no válido|Sous-commande Telnet non valide|Telnet 子命令无效
+Некорректное имя типа терминала|Invalid terminal type name|Ungültiger Name des Terminaltyps|Nombre de tipo de terminal no válido|Nom de type de terminal non valide|终端类型名称无效
+Окна: {}|Windows: {}|Fenster: {}|Ventanas: {}|Fenêtres : {}|窗口：{}
+Подкоманда Telnet превышает допустимую длину|The Telnet subcommand exceeds the allowed length|Der Telnet-Unterbefehl überschreitet die zulässige Länge|El subcomando Telnet supera la longitud permitida|La sous-commande Telnet dépasse la longueur autorisée|Telnet 子命令超过允许的长度

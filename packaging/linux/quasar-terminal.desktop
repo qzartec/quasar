@@ -1,0 +1,27 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=QUASAR Terminal
+GenericName=Remote access workspace
+GenericName[ru]=Пространство удалённых подключений
+Comment=Terminals, SSH, SFTP, RDP, VNC, tunnels and local tools
+Comment[ru]=Терминалы, SSH, SFTP, RDP, VNC, туннели и локальные инструменты
+Exec=quasar-terminal %u
+Icon=codebase
+Terminal=false
+StartupNotify=false
+StartupWMClass=codebase
+Categories=Network;RemoteAccess;Utility;
+Keywords=ssh;sftp;scp;rdp;vnc;telnet;serial;terminal;tunnel;sshfs;
+Keywords[ru]=ssh;sftp;терминал;туннель;удалённый;рабочий стол;
+MimeType=x-scheme-handler/ssh;
+Actions=new-window;
+
+[Desktop Action new-window]
+Name=New Window
+Name[ru]=Новое окно
+Name[de]=Neues Fenster
+Name[es]=Nueva ventana
+Name[fr]=Nouvelle fenêtre
+Name[zh_CN]=新建窗口
+Exec=quasar-terminal --new-window

@@ -1,0 +1,16 @@
+Windows не вернула список сокетов: {}|Windows did not return the socket list: {}|Windows hat die Socketliste nicht zurückgegeben: {}|Windows no devolvió la lista de sockets: {}|Windows n’a pas renvoyé la liste des sockets : {}|Windows 未返回套接字列表：{}
+ss не вернула список сокетов: {}|ss did not return the socket list: {}|ss hat die Socketliste nicht zurückgegeben: {}|ss no devolvió la lista de sockets: {}|ss n’a pas renvoyé la liste des sockets : {}|ss 未返回套接字列表：{}
+Без соединения|Unconnected|Nicht verbunden|Sin conexión|Non connecté|未连接
+Выгрузить в XLSX|Export to XLSX|Als XLSX exportieren|Exportar a XLSX|Exporter en XLSX|导出为 XLSX
+Закрывается|Closing|Wird geschlossen|Cerrando|Fermeture en cours|正在关闭
+Локальный адрес|Local address|Lokale Adresse|Dirección local|Adresse locale|本地地址
+Не удалось запустить ss из пакета iproute|Could not start ss from the iproute package|ss aus dem Paket iproute konnte nicht gestartet werden|No se pudo iniciar ss del paquete iproute|Impossible de lancer ss du paquet iproute|无法启动 iproute 软件包中的 ss
+Не удалось запустить средства просмотра портов Windows|Could not start Windows port viewing tools|Die Windows-Tools zur Portanzeige konnten nicht gestartet werden|No se pudieron iniciar las herramientas de visualización de puertos de Windows|Impossible de lancer les outils Windows de visualisation des ports|无法启动 Windows 端口查看工具
+Не удалось начать обновление: {error}|Could not start the refresh: {error}|Die Aktualisierung konnte nicht gestartet werden: {error}|No se pudo iniciar la actualización: {error}|Impossible de démarrer l’actualisation : {error}|无法开始刷新：{error}
+Не удалось прочитать список сокетов Windows|Could not read the Windows socket list|Die Windows-Socketliste konnte nicht gelesen werden|No se pudo leer la lista de sockets de Windows|Impossible de lire la liste des sockets Windows|无法读取 Windows 套接字列表
+Ожидает|Waiting|Wartet|En espera|En attente|等待中
+Ожидает закрытия|Waiting to close|Wartet auf Schließen|Esperando cierre|En attente de fermeture|等待关闭
+Просмотр портов доступен в Windows и Linux|Port viewing is available on Windows and Linux|Die Portanzeige ist unter Windows und Linux verfügbar|La visualización de puertos está disponible en Windows y Linux|La visualisation des ports est disponible sous Windows et Linux|端口查看适用于 Windows 和 Linux
+Удалённый адрес|Remote address|Remoteadresse|Dirección remota|Adresse distante|远程地址
+Установлено|Established|Hergestellt|Establecida|Établie|已建立
+Чтение списка прервано|Reading the list was interrupted|Das Lesen der Liste wurde unterbrochen|Se interrumpió la lectura de la lista|La lecture de la liste a été interrompue|列表读取已中断

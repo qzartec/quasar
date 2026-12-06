@@ -1,0 +1,13 @@
+Имя зарезервировано для временной передачи|The name is reserved for a temporary transfer|Der Name ist für eine temporäre Übertragung reserviert|El nombre está reservado para una transferencia temporal|Le nom est réservé à un transfert temporaire|该名称保留用于临时传输
+Истекло время ожидания пакета TFTP|Timed out waiting for a TFTP packet|Zeitüberschreitung beim Warten auf ein TFTP-Paket|Se agotó el tiempo de espera de un paquete TFTP|Délai d’attente d’un paquet TFTP expiré|等待 TFTP 数据包超时
+Клиент завершил передачу TFTP|The client ended the TFTP transfer|Der Client hat die TFTP-Übertragung beendet|El cliente finalizó la transferencia TFTP|Le client a terminé le transfert TFTP|客户端已结束 TFTP 传输
+Короткий запрос TFTP|TFTP request is too short|TFTP-Anfrage ist zu kurz|La solicitud TFTP es demasiado corta|La requête TFTP est trop courte|TFTP 请求过短
+Не удалось занять адрес TFTP|Could not bind the TFTP address|TFTP-Adresse konnte nicht gebunden werden|No se pudo vincular la dirección TFTP|Impossible de lier l’adresse TFTP|无法绑定 TFTP 地址
+Не удалось открыть папку TFTP|Could not open the TFTP folder|TFTP-Ordner konnte nicht geöffnet werden|No se pudo abrir la carpeta TFTP|Impossible d’ouvrir le dossier TFTP|无法打开 TFTP 文件夹
+Некорректные параметры TFTP|Invalid TFTP settings|Ungültige TFTP-Einstellungen|Configuración TFTP no válida|Paramètres TFTP non valides|TFTP 设置无效
+Некорректный запрос TFTP|Invalid TFTP request|Ungültige TFTP-Anfrage|Solicitud TFTP no válida|Requête TFTP non valide|TFTP 请求无效
+Нет режима TFTP|Missing TFTP mode|TFTP-Modus fehlt|Falta el modo TFTP|Mode TFTP manquant|缺少 TFTP 模式
+Поддерживается относительное имя в режиме octet|A relative name in octet mode is supported|Ein relativer Name im octet-Modus wird unterstützt|Se admite un nombre relativo en modo octet|Un nom relatif est pris en charge en mode octet|支持 octet 模式下的相对名称
+Сервер TFTP остановлен|TFTP server stopped|TFTP-Server gestoppt|Servidor TFTP detenido|Serveur TFTP arrêté|TFTP 服务器已停止
+Файл вырос во время передачи TFTP|The file grew during TFTP transfer|Die Datei ist während der TFTP-Übertragung gewachsen|El archivo aumentó de tamaño durante la transferencia TFTP|La taille du fichier a augmenté pendant le transfert TFTP|文件在 TFTP 传输过程中增大
+Файл превышает предел TFTP|The file exceeds the TFTP limit|Die Datei überschreitet das TFTP-Limit|El archivo supera el límite TFTP|Le fichier dépasse la limite TFTP|文件超过 TFTP 限制

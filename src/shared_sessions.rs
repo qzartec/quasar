@@ -1,0 +1,395 @@
+
+use crate::session::Session;
+use eframe::egui;
+use serde::{Deserialize, Serialize};
+use std::{
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, TryRecvError},
+    thread,
+    time::{Duration, Instant},
+};
+
+const FILE: &str = "shared-sessions.json";
+const REFRESH: Duration = Duration::from_secs(30);
+const MAX_ENTRIES: usize = 4096;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Location {
+    pub path: PathBuf,
+    pub label: String,
+    pub enabled: bool,
+}
+
+impl Default for Location {
+    fn default() -> Self {
+        Self {
+            path: PathBuf::new(),
+            label: String::new(),
+            enabled: true,
+        }
+    }
+}
+
+impl Location {
+    fn display_label(&self) -> String {
+        let label = self.label.trim();
+        if !label.is_empty() {
+            return label.to_owned();
+        }
+        self.path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| self.path.display().to_string())
+    }
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+struct File {
+    locations: Vec<Location>,
+}
+
+struct Loaded {
+    entries: Vec<(String, Session)>,
+    errors: Vec<String>,
+}
+
+#[derive(Default)]
+pub struct Manager {
+    pub visible: bool,
+    locations: Vec<Location>,
+    entries: Vec<(String, Session)>,
+    errors: Vec<String>,
+    pending: Option<Receiver<Loaded>>,
+    last_refresh: Option<Instant>,
+    refresh_again: bool,
+    message: String,
+    error: String,
+    picker: Option<(
+        crate::file_picker_broker::Ticket,
+        crate::ui_dialogs::OwnerIdentity,
+        u64,
+        Option<usize>,
+    )>,
+    picker_generation: u64,
+}
+
+impl Manager {
+    pub fn new() -> Self {
+        let (locations, error) = match crate::storage::load::<File>(FILE) {
+            Ok(file) => (file.locations, String::new()),
+            Err(error) => (
+                Vec::new(),
+                crate::tr_format!("msg.38fd21a595ac27ea", error = error),
+            ),
+        };
+        let mut manager = Self {
+            locations,
+            error,
+            ..Self::default()
+        };
+        manager.refresh();
+        manager
+    }
+
+    fn persist(&mut self) {
+        match crate::storage::save(
+            FILE,
+            &File {
+                locations: self.locations.clone(),
+            },
+        ) {
+            Ok(()) => {}
+            Err(error) => self.error = crate::tr_format!("msg.e2d9c6b9732651e4", error = error),
+        }
+    }
+
+    pub fn refresh(&mut self) {
+        if self.pending.is_some() {
+            self.refresh_again = true;
+            return;
+        }
+        let locations: Vec<(String, PathBuf)> = self
+            .locations
+            .iter()
+            .filter(|location| location.enabled && !location.path.as_os_str().is_empty())
+            .map(|location| (location.display_label(), location.path.clone()))
+            .collect();
+        if locations.is_empty() {
+            self.entries.clear();
+            self.errors.clear();
+            self.last_refresh = Some(Instant::now());
+            self.refresh_again = false;
+            return;
+        }
+        self.error.clear();
+        let (send, receive) = mpsc::channel();
+        match thread::Builder::new()
+            .name("codebase-shared-sessions".into())
+            .spawn(move || {
+                let mut loaded = Loaded {
+                    entries: Vec::new(),
+                    errors: Vec::new(),
+                };
+                for (label, path) in locations {
+                    match crate::session_catalog::read_catalog(&path) {
+                        Ok(profiles) => {
+                            for profile in profiles {
+                                if loaded.entries.len() >= MAX_ENTRIES {
+                                    loaded.errors.push(crate::tr_format!(
+                                        "msg.ba81e73740cb3cc4",
+                                        MAX_ENTRIES = MAX_ENTRIES,
+                                        label = label
+                                    ));
+                                    break;
+                                }
+                                loaded.entries.push((label.clone(), profile));
+                            }
+                        }
+                        Err(error) => loaded.errors.push(format!("{label}: {error:#}")),
+                    }
+                }
+                let _ = send.send(loaded);
+            }) {
+            Ok(_) => self.pending = Some(receive),
+            Err(error) => {
+                self.error = crate::tr_format!("msg.890841e4f6f33ace", error = error);
+                self.last_refresh = Some(Instant::now());
+            }
+        }
+    }
+
+    pub fn poll(&mut self) {
+        if let Some(receiver) = &self.pending {
+            match receiver.try_recv() {
+                Ok(loaded) => {
+                    self.pending = None;
+                    self.entries = loaded.entries;
+                    self.errors = loaded.errors;
+                    self.last_refresh = Some(Instant::now());
+                    self.message = crate::tr_format!("msg.7ad493a252937d2e", self.entries.len());
+                    if self.refresh_again {
+                        self.refresh_again = false;
+                        self.refresh();
+                    }
+                }
+                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Disconnected) => {
+                    self.pending = None;
+                    self.error = crate::i18n::text("msg.34f415d61e850202").into();
+                }
+            }
+        }
+        if self.pending.is_none()
+            && self
+                .last_refresh
+                .is_none_or(|last| last.elapsed() >= REFRESH)
+        {
+            self.refresh();
+        }
+    }
+
+    pub fn grouped(&self, filter: &str) -> Vec<(&str, Vec<&Session>)> {
+        let mut groups: std::collections::BTreeMap<&str, Vec<&Session>> =
+            std::collections::BTreeMap::new();
+        for (label, profile) in &self.entries {
+            if !filter.is_empty()
+                && ![&profile.name, &profile.host, &profile.group, &profile.user]
+                    .iter()
+                    .any(|value| value.to_lowercase().contains(filter))
+            {
+                continue;
+            }
+            groups.entry(label.as_str()).or_default().push(profile);
+        }
+        groups.into_iter().collect()
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &egui::Context,
+        broker: Option<&mut crate::file_picker_broker::Broker>,
+    ) {
+        if !self.visible {
+            self.picker = None;
+            return;
+        }
+        let mut selected_changed = false;
+        if let Some((ticket, owner, generation, index)) = &self.picker {
+            if let Some(result) = ticket.try_take() {
+                if crate::ui_dialogs::owner_identity_live(ctx, *owner)
+                    && *generation == self.picker_generation
+                {
+                    match result {
+                        crate::file_picker_broker::Reply::Selected(selection) => {
+                            if let Some(path) = selection.paths.into_iter().next() {
+                                match index {
+                                    Some(index) => {
+                                        if let Some(location) = self.locations.get_mut(*index) {
+                                            location.path = path;
+                                            selected_changed = true;
+                                        }
+                                    }
+                                    None => {
+                                        if self.locations.len() < 16 {
+                                            self.locations.push(Location {
+                                                path,
+                                                ..Location::default()
+                                            });
+                                            selected_changed = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        crate::file_picker_broker::Reply::Failed(error) => {
+                            self.error = crate::i18n::phrase(
+                                "msg.c6b9df78c0d73c03",
+                                &[("error", error.to_string())],
+                            )
+                        }
+                        crate::file_picker_broker::Reply::Cancelled => {}
+                    }
+                }
+                self.picker = None;
+            }
+        }
+        if selected_changed {
+            self.picker_generation = self.picker_generation.wrapping_add(1);
+            self.persist();
+            self.refresh();
+        }
+        let mut open = true;
+        let mut picker_request = None;
+        let picker_idle = self.picker.is_none();
+        crate::ui_dialogs::Window::new("msg.dd15c906b1a757ac")
+            .open(&mut open)
+            .default_width(560.0)
+            .show(ctx, |ui| {
+                ui.small(crate::i18n::text("msg.65ae05a80e4314a2"));
+                let mut changed = false;
+                let mut remove = None;
+                for (index, location) in self.locations.iter_mut().enumerate() {
+                    ui.push_id(index, |ui| {
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut location.enabled, "").changed();
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if crate::ui_widgets::icon_button(
+                                    ui,
+                                    crate::ui_widgets::Icon::Close,
+                                    crate::i18n::text("msg.15bcf6c84ff4ecc5"),
+                                    false,
+                                    true,
+                                )
+                                .on_hover_text(crate::i18n::text("msg.15bcf6c84ff4ecc5"))
+                                .clicked()
+                                {
+                                    remove = Some(index);
+                                }
+                                if ui
+                                    .add_enabled(
+                                        picker_idle,
+                                        egui::Button::new(crate::i18n::text(
+                                            "msg.a413d0a1c6ad9bde",
+                                        )),
+                                    )
+                                    .clicked()
+                                {
+                                    picker_request = Some((ui.ctx().viewport_id(), Some(index)));
+                                }
+                                changed |= ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut location.label)
+                                            .hint_text(crate::i18n::text("msg.d45e66ab5535c3a6"))
+                                            .desired_width(f32::INFINITY)
+                                            .char_limit(64),
+                                    )
+                                    .changed();
+                            });
+                        });
+                        ui.small(location.path.display().to_string());
+                    });
+                }
+                if let Some(index) = remove {
+                    self.locations.remove(index);
+                    changed = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui
+                        .add_enabled(
+                            picker_idle && self.locations.len() < 16,
+                            egui::Button::new(crate::i18n::text("msg.db8f7a0c4fba7f41")),
+                        )
+                        .clicked()
+                    {
+                        picker_request = Some((ui.ctx().viewport_id(), None));
+                    }
+                    if ui
+                        .add_enabled(
+                            self.pending.is_none(),
+                            egui::Button::new(crate::i18n::text("msg.eb3c6de3f4ba09b7")),
+                        )
+                        .clicked()
+                    {
+                        self.refresh();
+                    }
+                    if self.pending.is_some() {
+                        ui.spinner();
+                    }
+                });
+                if changed {
+                    self.picker_generation = self.picker_generation.wrapping_add(1);
+                    self.picker = None;
+                    self.persist();
+                    self.refresh();
+                }
+                ui.separator();
+                ui.label(crate::tr_format!(
+                    "msg.2b00071380864ba4",
+                    self.entries.len()
+                ));
+                crate::ui_widgets::error_notification(ui, self.errors.join("\n"));
+                if !self.message.is_empty() {
+                    ui.label(&self.message);
+                }
+                crate::ui_widgets::error_notification(ui, &self.error);
+            });
+        self.visible = open;
+        if !self.visible {
+            self.picker = None;
+            return;
+        }
+        if let Some((viewport, index)) = picker_request {
+            if let (Some(owner), Some(broker)) =
+                (crate::ui_dialogs::owner_identity(ctx, viewport), broker)
+            {
+                broker.activate_owner(owner);
+                let request = crate::file_picker::Request {
+                    id: egui::Id::new("shared-sessions-picker"),
+                    owner: viewport,
+                    title: Some("msg.5375f6942e037803"),
+                    mode: crate::file_picker::Mode::OpenFile,
+                    directory: directories::BaseDirs::new()
+                        .map(|dirs| dirs.home_dir().to_path_buf())
+                        .unwrap_or_default(),
+                    suggested_name: Default::default(),
+                    filters: vec![crate::file_picker::Filter {
+                        label: "JSON",
+                        extensions: vec!["json".into()],
+                    }],
+                };
+                match broker.client().submit(request, owner) {
+                    Ok(ticket) => {
+                        self.picker = Some((ticket, owner, self.picker_generation, index))
+                    }
+                    Err(_) => self.error = crate::i18n::text("msg.cc993a7d4be5ccd4").into(),
+                }
+            } else {
+                self.error = crate::i18n::text("msg.cc993a7d4be5ccd4").into();
+            }
+        }
+    }
+}
+
+

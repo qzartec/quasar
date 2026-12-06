@@ -1,0 +1,32 @@
+Serial · {} · {} бод|Serial · {} · {} baud|Seriell · {} · {} Baud|Serie · {} · {} baudios|Série · {} · {} bauds|串口 · {} · {} 波特
+{} · {} бод · {}{}{}|{} · {} baud · {}{}{}|{} · {} Baud · {}{}{}|{} · {} baudios · {}{}{}|{} · {} bauds · {}{}{}|{} · {} 波特 · {}{}{}
+{} бод · {} бит данных · {} стоп-бит(а)|{} baud · {} data bits · {} stop bits|{} Baud · {} Datenbits · {} Stoppbits|{} baudios · {} bits de datos · {} bits de parada|{} bauds · {} bits de données · {} bits d’arrêt|{} 波特 · {} 数据位 · {} 停止位
+Без преобразования|No conversion|Keine Umwandlung|Sin conversión|Sans conversion|不转换
+Выбирать устройство при каждом запуске|Select a device on every startup|Gerät bei jedem Start auswählen|Seleccionar dispositivo en cada inicio|Sélectionner un appareil à chaque démarrage|每次启动时选择设备
+Именованные каналы Windows доступны в Windows|Windows named pipes are available on Windows|Benannte Windows-Pipes sind unter Windows verfügbar|Las canalizaciones con nombre de Windows están disponibles en Windows|Les canaux nommés Windows sont disponibles sous Windows|Windows 命名管道可在 Windows 上使用
+Именованный канал Windows|Windows named pipe|Benannte Windows-Pipe|Canalización con nombre de Windows|Canal nommé Windows|Windows 命名管道
+Именованный канал Windows доступен только в Windows|Windows named pipes are available only on Windows|Benannte Windows-Pipes sind nur unter Windows verfügbar|Las canalizaciones con nombre de Windows solo están disponibles en Windows|Les canaux nommés Windows sont disponibles uniquement sous Windows|Windows 命名管道仅在 Windows 上可用
+Именованный канал · {}|Named pipe · {}|Benannte Pipe · {}|Canalización con nombre · {}|Canal nommé · {}|命名管道 · {}
+Именованный канал не принимает данные|The named pipe is not accepting data|Die benannte Pipe nimmt keine Daten an|La canalización con nombre no acepta datos|Le canal nommé n’accepte pas de données|命名管道不接受数据
+Имя канала Windows|Windows pipe name|Windows-Pipename|Nombre de la canalización de Windows|Nom du canal Windows|Windows 管道名称
+Использовать {}|Use {}|{} verwenden|Usar {}|Utiliser {}|使用 {}
+Канал · {}|Pipe · {}|Pipe · {}|Canalización · {}|Canal · {}|管道 · {}
+Линии DTR/RTS доступны только для Serial|DTR/RTS lines are available only for Serial|DTR/RTS-Leitungen sind nur für Serial verfügbar|Las líneas DTR/RTS solo están disponibles para conexiones serie|Les lignes DTR/RTS sont disponibles uniquement pour Serial|DTR/RTS 线路仅适用于 Serial
+Не удалось открыть порт {}. Проверьте доступ к устройству и его занятость|Could not open port {}. Check device access and whether it is in use|Port {} konnte nicht geöffnet werden. Prüfen Sie den Gerätezugriff und ob es belegt ist|No se pudo abrir el puerto {}. Compruebe el acceso al dispositivo y si está ocupado|Impossible d’ouvrir le port {}. Vérifiez l’accès au périphérique et s’il est occupé|无法打开端口 {}。请检查设备访问权限以及设备是否被占用
+Некорректные параметры последовательного порта|Invalid serial port settings|Ungültige Einstellungen für den seriellen Port|Configuración del puerto serie no válida|Paramètres du port série non valides|串口设置无效
+Открыть во вкладке|Open in tab|In Tab öffnen|Abrir en pestaña|Ouvrir dans un onglet|在选项卡中打开
+Поиск портов завершился без ответа|Port discovery ended without a response|Portsuche ohne Antwort beendet|La búsqueda de puertos terminó sin respuesta|La recherche de ports s’est terminée sans réponse|端口搜索结束但未收到响应
+Поиск устройств…|Searching for devices…|Geräte werden gesucht…|Buscando dispositivos…|Recherche des appareils…|正在搜索设备…
+Последовательный порт или локальный именованный канал Windows|Serial port or local Windows named pipe|Serieller Port oder lokale benannte Windows-Pipe|Puerto serie o canalización con nombre local de Windows|Port série ou canal nommé Windows local|串口或本地 Windows 命名管道
+Последовательный порт не принимает данные|The serial port is not accepting data|Der serielle Port nimmt keine Daten an|El puerto serie no acepta datos|Le port série n’accepte pas de données|串口不接受数据
+Сеанс Serial / COM завершён.|The Serial / COM session has ended.|Die Serial-/COM-Sitzung wurde beendet.|La sesión serie / COM ha finalizado.|La session Serial / COM est terminée.|Serial / COM 会话已结束。
+Сеанс именованного канала завершён.|The named pipe session has ended.|Die Sitzung der benannten Pipe wurde beendet.|La sesión de la canalización con nombre ha finalizado.|La session du canal nommé est terminée.|命名管道会话已结束。
+Сетевая очередь переполнена: принимающая сторона не читает данные|The network queue is full: the receiver is not reading data|Die Netzwerkwarteschlange ist voll: Die Gegenstelle liest keine Daten|La cola de red está llena: el receptor no lee datos|La file réseau est pleine : le destinataire ne lit pas les données|网络队列已满：接收端未读取数据
+Сначала завершите текущий выбор устройства|Finish the current device selection first|Schließen Sie zuerst die aktuelle Geräteauswahl ab|Finalice primero la selección actual de dispositivo|Terminez d’abord la sélection actuelle du périphérique|请先完成当前设备选择
+Соединение не принимает данные|The connection is not accepting data|Die Verbindung nimmt keine Daten an|La conexión no acepta datos|La connexion n’accepte pas de données|连接不接受数据
+Терминальное подключение|Terminal connection|Terminalverbindung|Conexión de terminal|Connexion de terminal|终端连接
+Терминальные подключения|Terminal connections|Terminalverbindungen|Conexiones de terminal|Connexions de terminal|终端连接
+Тип терминала|Terminal type|Terminaltyp|Tipo de terminal|Type de terminal|终端类型
+Укажите сервер и порт|Enter the server and port|Geben Sie Server und Port ein|Indique el servidor y el puerto|Indiquez le serveur et le port|请输入服务器和端口
+Управление линиями неприменимо к именованному каналу|Line control does not apply to a named pipe|Leitungssteuerung ist auf eine benannte Pipe nicht anwendbar|El control de líneas no se aplica a una canalización con nombre|La commande des lignes ne s’applique pas à un canal nommé|线路控制不适用于命名管道
+выбор устройства при запуске|select device at startup|Gerät beim Start auswählen|seleccionar dispositivo al inicio|sélectionner l’appareil au démarrage|启动时选择设备

@@ -1,0 +1,30 @@
+Адрес и порт|Address and port|Adresse und Port|Dirección y puerto|Adresse et port|地址和端口
+Адрес и порт TCP|TCP address and port|TCP-Adresse und Port|Dirección y puerto TCP|Adresse et port TCP|TCP 地址和端口
+Адрес и порт UDP|UDP address and port|UDP-Adresse und Port|Dirección y puerto UDP|Adresse et port UDP|UDP 地址和端口
+Время работы, мин|Uptime, min|Laufzeit, Min.|Tiempo de actividad, min|Durée de fonctionnement, min|运行时间，分钟
+Запустить FTP|Start FTP|FTP starten|Iniciar FTP|Démarrer FTP|启动 FTP
+Запустить HTTP|Start HTTP|HTTP starten|Iniciar HTTP|Démarrer HTTP|启动 HTTP
+Запустить TFTP|Start TFTP|TFTP starten|Iniciar TFTP|Démarrer TFTP|启动 TFTP
+Запустить Telnet|Start Telnet|Telnet starten|Iniciar Telnet|Démarrer Telnet|启动 Telnet
+Локальные серверы|Local servers|Lokale Server|Servidores locales|Serveurs locaux|本地服务器
+Не удалось запустить FTP: {error:#}|Could not start FTP: {error:#}|FTP konnte nicht gestartet werden: {error:#}|No se pudo iniciar FTP: {error:#}|Impossible de démarrer FTP : {error:#}|无法启动 FTP：{error:#}
+Не удалось запустить HTTP: {error:#}|Could not start HTTP: {error:#}|HTTP konnte nicht gestartet werden: {error:#}|No se pudo iniciar HTTP: {error:#}|Impossible de démarrer HTTP : {error:#}|无法启动 HTTP：{error:#}
+Не удалось запустить TFTP: {error:#}|Could not start TFTP: {error:#}|TFTP konnte nicht gestartet werden: {error:#}|No se pudo iniciar TFTP: {error:#}|Impossible de démarrer TFTP : {error:#}|无法启动 TFTP：{error:#}
+Не удалось запустить Telnet: {error:#}|Could not start Telnet: {error:#}|Telnet konnte nicht gestartet werden: {error:#}|No se pudo iniciar Telnet: {error:#}|Impossible de démarrer Telnet : {error:#}|无法启动 Telnet：{error:#}
+Остановить FTP|Stop FTP|FTP stoppen|Detener FTP|Arrêter FTP|停止 FTP
+Остановить HTTP|Stop HTTP|HTTP stoppen|Detener HTTP|Arrêter HTTP|停止 HTTP
+Остановить TFTP|Stop TFTP|TFTP stoppen|Detener TFTP|Arrêter TFTP|停止 TFTP
+Остановить Telnet|Stop Telnet|Telnet stoppen|Detener Telnet|Arrêter Telnet|停止 Telnet
+Остановлен|Stopped|Gestoppt|Detenido|Arrêté|已停止
+Открывает один сеанс локальной оболочки через 127.0.0.1 или ::1.|Opens one local shell session through 127.0.0.1 or ::1.|Öffnet eine lokale Shell-Sitzung über 127.0.0.1 oder ::1.|Abre una sesión de intérprete local mediante 127.0.0.1 o ::1.|Ouvre une session de shell local via 127.0.0.1 ou ::1.|通过 127.0.0.1 或 ::1 打开一个本地 Shell 会话。
+Папка FTP|FTP folder|FTP-Ordner|Carpeta FTP|Dossier FTP|FTP 文件夹
+Папка TFTP|TFTP folder|TFTP-Ordner|Carpeta TFTP|Dossier TFTP|TFTP 文件夹
+Папка для раздачи файлов|Folder for sharing files|Ordner für die Dateifreigabe|Carpeta para compartir archivos|Dossier de partage des fichiers|用于共享文件的文件夹
+Подключения к этому серверу используют обычный FTP без шифрования.|Connections to this server use plain FTP without encryption.|Verbindungen zu diesem Server verwenden unverschlüsseltes FTP.|Las conexiones a este servidor usan FTP sin cifrar.|Les connexions à ce serveur utilisent FTP sans chiffrement.|与此服务器的连接使用未加密的普通 FTP。
+Разрешить загрузку и изменение файлов|Allow uploads and file changes|Hochladen und Ändern von Dateien erlauben|Permitir subir y modificar archivos|Autoriser l’envoi et la modification des fichiers|允许上传和修改文件
+Разрешить приём новых файлов|Allow receiving new files|Empfang neuer Dateien erlauben|Permitir recibir archivos nuevos|Autoriser la réception de nouveaux fichiers|允许接收新文件
+Сервер завершил работу|The server stopped|Der Server wurde beendet|El servidor se ha detenido|Le serveur s’est arrêté|服务器已停止
+Сервер запущен|The server is running|Der Server läuft|El servidor está en ejecución|Le serveur est en cours d’exécution|服务器正在运行
+Скопировать адрес|Copy address|Adresse kopieren|Copiar dirección|Copier l’adresse|复制地址
+Скопировать код доступа|Copy access code|Zugangscode kopieren|Copiar código de acceso|Copier le code d’accès|复制访问代码
+Укажите абсолютный путь к папке|Specify an absolute path to the folder|Geben Sie einen absoluten Pfad zum Ordner an|Indique una ruta absoluta a la carpeta|Indiquez un chemin absolu vers le dossier|请指定文件夹的绝对路径

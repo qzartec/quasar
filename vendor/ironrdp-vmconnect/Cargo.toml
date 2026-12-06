@@ -1,0 +1,44 @@
+[package]
+name = "ironrdp-vmconnect"
+version = "0.2.0"
+readme = "README.md"
+description = "Hyper-V VM console (vmconnect) connection ordering for IronRDP"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/Devolutions/IronRDP"
+repository = "https://github.com/Devolutions/IronRDP"
+authors = ["Devolutions Inc. <infos@devolutions.net>"]
+keywords = ["rdp", "hyper-v", "credssp"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+[features]
+# Internal (PRIVATE!) feature used to expose native CredSSP helpers to the shared integration tests.
+# Don't rely on this whatsoever. It may disappear at any time.
+__test = []
+
+[dependencies]
+ironrdp-async = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.12" } # public
+ironrdp-connector = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.12" } # public
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.3", features = ["alloc"] } # public
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.11" } # public
+tracing = { version = "0.1", features = ["log"] }
+
+[target.'cfg(windows)'.dependencies]
+ironrdp-dvc = { version = "0.10.0", git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" } # public
+sha2 = "0.10"
+subtle = "2"
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authentication_Identity",
+    "Win32_Security_Credentials",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+] }
+windows-registry = "0.6"
+

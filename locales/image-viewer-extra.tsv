@@ -1,0 +1,9 @@
+Вписать|Fit|Einpassen|Ajustar|Ajuster|适应窗口
+Выберите обычный файл изображения|Select a regular image file|Wählen Sie eine reguläre Bilddatei|Seleccione un archivo de imagen normal|Sélectionnez un fichier image ordinaire|请选择普通图像文件
+Не удалось декодировать изображение|Could not decode the image|Das Bild konnte nicht dekodiert werden|No se pudo decodificar la imagen|Impossible de décoder l’image|无法解码图像
+Не удалось начать открытие: {error}|Could not start opening: {error}|Das Öffnen konnte nicht gestartet werden: {error}|No se pudo iniciar la apertura: {error}|Impossible de commencer l’ouverture : {error}|无法开始打开：{error}
+Откройте файл или перетащите изображение в окно Qzartec Terminal.|Open a file or drag an image into the Qzartec Terminal window.|Öffnen Sie eine Datei oder ziehen Sie ein Bild in das Qzartec Terminal-Fenster.|Abra un archivo o arrastre una imagen a la ventana de Qzartec Terminal.|Ouvrez un fichier ou faites glisser une image dans la fenêtre Qzartec Terminal.|请打开文件或将图像拖到 Qzartec Terminal 窗口中。
+Открытие изображения прервано|Opening the image was interrupted|Das Öffnen des Bildes wurde unterbrochen|Se interrumpió la apertura de la imagen|L’ouverture de l’image a été interrompue|打开图像已中断
+Открыть изображение|Open image|Bild öffnen|Abrir imagen|Ouvrir l’image|打开图像
+Открыть файл…|Open file…|Datei öffnen…|Abrir archivo…|Ouvrir un fichier…|打开文件…
+Файл изображения превышает 64 МиБ|The image file exceeds 64 MiB|Die Bilddatei überschreitet 64 MiB|El archivo de imagen supera 64 MiB|Le fichier image dépasse 64 Mio|图像文件超过 64 MiB

@@ -1,0 +1,30 @@
+OpenSSH · закрытый и открытый ключ|OpenSSH · private and public key|OpenSSH · privater und öffentlicher Schlüssel|OpenSSH · clave privada y pública|OpenSSH · clé privée et clé publique|OpenSSH · 私钥和公钥
+RSA · {bits} бит|RSA · {bits} bits|RSA · {bits} Bit|RSA · {bits} bits|RSA · {bits} bits|RSA · {bits} 位
+Введите пароль и повторите его без изменений|Enter the password and repeat it exactly|Geben Sie das Passwort ein und wiederholen Sie es unverändert|Introduzca la contraseña y repítala sin cambios|Saisissez le mot de passe et répétez-le à l’identique|请输入密码并完全相同地重复输入
+Выберите свободное имя вместо {}|Choose an unused name instead of {}|Wählen Sie statt {} einen noch nicht verwendeten Namen|Elija un nombre libre en lugar de {}|Choisissez un nom disponible à la place de {}|请选择未使用的名称，而不是 {}
+Генератор SSH-ключей|SSH key generator|SSH-Schlüsselgenerator|Generador de claves SSH|Générateur de clés SSH|SSH 密钥生成器
+Генерация ключа прервана|Key generation was interrupted|Die Schlüsselgenerierung wurde unterbrochen|Se interrumpió la generación de la clave|La génération de la clé a été interrompue|密钥生成已中断
+Закрытый ключ · {}|Private key · {}|Privater Schlüssel · {}|Clave privada · {}|Clé privée · {}|私钥 · {}
+Закрытый ключ не сохранён. Открытый ключ остался в {}|The private key was not saved. The public key remains in {}|Der private Schlüssel wurde nicht gespeichert. Der öffentliche Schlüssel verbleibt in {}|No se guardó la clave privada. La clave pública permanece en {}|La clé privée n’a pas été enregistrée. La clé publique reste dans {}|私钥未保存。公钥仍位于 {}
+Заменить открытый ключ?|Replace the public key?|Öffentlichen Schlüssel ersetzen?|¿Sustituir la clave pública?|Remplacer la clé publique ?|替换公钥？
+Защитить закрытый ключ паролем|Protect the private key with a passphrase|Privaten Schlüssel mit einer Passphrase schützen|Proteger la clave privada con una frase de contraseña|Protéger la clé privée par une phrase secrète|使用口令保护私钥
+Комментарий должен быть одной строкой|The comment must be a single line|Der Kommentar muss aus einer Zeile bestehen|El comentario debe ocupar una sola línea|Le commentaire doit tenir sur une seule ligne|注释必须为单行
+Комментарий к открытому ключу|Public key comment|Kommentar zum öffentlichen Schlüssel|Comentario de la clave pública|Commentaire de la clé publique|公钥注释
+Не удалось запустить генерацию: {error}|Could not start key generation: {error}|Die Schlüsselgenerierung konnte nicht gestartet werden: {error}|No se pudo iniciar la generación de la clave: {error}|Impossible de démarrer la génération de la clé : {error}|无法启动密钥生成：{error}
+Не удалось зашифровать закрытый ключ|Could not encrypt the private key|Der private Schlüssel konnte nicht verschlüsselt werden|No se pudo cifrar la clave privada|Impossible de chiffrer la clé privée|无法加密私钥
+Не удалось создать ключ {algorithm}|Could not generate the {algorithm} key|Der {algorithm}-Schlüssel konnte nicht erzeugt werden|No se pudo generar la clave {algorithm}|Impossible de générer la clé {algorithm}|无法生成 {algorithm} 密钥
+Не удалось сохранить открытый ключ|Could not save the public key|Der öffentliche Schlüssel konnte nicht gespeichert werden|No se pudo guardar la clave pública|Impossible d’enregistrer la clé publique|无法保存公钥
+Нет имени ключа|Missing key name|Schlüsselname fehlt|Falta el nombre de la clave|Nom de clé manquant|缺少密钥名称
+Нет папки для ключа|Missing key folder|Schlüsselordner fehlt|Falta la carpeta de la clave|Dossier de clé manquant|缺少密钥文件夹
+Открытый ключ · {}|Public key · {}|Öffentlicher Schlüssel · {}|Clave pública · {}|Clé publique · {}|公钥 · {}
+Параметры ключа|Key parameters|Schlüsselparameter|Parámetros de la clave|Paramètres de la clé|密钥参数
+Повторите пароль|Repeat passphrase|Passphrase wiederholen|Repita la frase de contraseña|Répétez la phrase secrète|重复输入口令
+Скопировать открытый ключ|Copy public key|Öffentlichen Schlüssel kopieren|Copiar clave pública|Copier la clé publique|复制公钥
+Скопировать отпечаток|Copy fingerprint|Fingerabdruck kopieren|Copiar huella|Copier l’empreinte|复制指纹
+Создать и сохранить…|Generate and save…|Erzeugen und speichern…|Generar y guardar…|Générer et enregistrer…|生成并保存…
+Сохранить закрытый ключ SSH|Save SSH private key|Privaten SSH-Schlüssel speichern|Guardar clave privada SSH|Enregistrer la clé privée SSH|保存 SSH 私钥
+Сохранённая пара ключей|Saved key pair|Gespeichertes Schlüsselpaar|Par de claves guardado|Paire de clés enregistrée|已保存的密钥对
+Тип ключа|Key type|Schlüsseltyp|Tipo de clave|Type de clé|密钥类型
+Укажите имя закрытого ключа|Specify a name for the private key|Geben Sie einen Namen für den privaten Schlüssel an|Indique un nombre para la clave privada|Indiquez un nom pour la clé privée|请指定私钥名称
+Файл {} уже существует. Заменить его новой парой ключей?|File {} already exists. Replace it with the new key pair?|Die Datei {} ist bereits vorhanden. Durch das neue Schlüsselpaar ersetzen?|El archivo {} ya existe. ¿Sustituirlo por el nuevo par de claves?|Le fichier {} existe déjà. Le remplacer par la nouvelle paire de clés ?|文件 {} 已存在。是否用新密钥对替换？
+Файлы и отпечаток появятся после сохранения. Существующие файлы не перезаписываются.|Files and fingerprint appear after saving. Existing files are not overwritten.|Dateien und Fingerabdruck erscheinen nach dem Speichern. Vorhandene Dateien werden nicht überschrieben.|Los archivos y la huella aparecerán después de guardar. Los archivos existentes no se sobrescriben.|Les fichiers et l’empreinte apparaîtront après l’enregistrement. Les fichiers existants ne sont pas écrasés.|保存后将显示文件和指纹。不会覆盖现有文件。

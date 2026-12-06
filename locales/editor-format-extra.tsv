@@ -1,0 +1,8 @@
+DTD не поддерживается: внешние сущности не загружаются|DTD is not supported: external entities are not loaded|DTD wird nicht unterstützt: Externe Entitäten werden nicht geladen|DTD no es compatible: no se cargan entidades externas|Les DTD ne sont pas prises en charge : les entités externes ne sont pas chargées|不支持 DTD：不会加载外部实体
+XML должен содержать один завершённый корневой элемент|XML must contain one complete root element|XML muss genau ein abgeschlossenes Wurzelelement enthalten|El XML debe contener un único elemento raíz completo|Le XML doit contenir un seul élément racine complet|XML 必须包含一个完整的根元素
+Лишний закрывающий XML-тег|Unexpected closing XML tag|Unerwartetes schließendes XML-Tag|Etiqueta de cierre XML inesperada|Balise de fermeture XML inattendue|多余的 XML 结束标记
+Некорректный JSON|Invalid JSON|Ungültiges JSON|JSON no válido|JSON non valide|JSON 无效
+Некорректный XML|Invalid XML|Ungültiges XML|XML no válido|XML non valide|XML 无效
+Некорректный XML-атрибут|Invalid XML attribute|Ungültiges XML-Attribut|Atributo XML no válido|Attribut XML non valide|XML 属性无效
+Текст вне корневого XML-элемента|Text outside the XML root element|Text außerhalb des XML-Wurzelelements|Texto fuera del elemento raíz XML|Texte en dehors de l’élément racine XML|XML 根元素之外存在文本
+Форматированный документ превышает 4 МиБ|The formatted document exceeds 4 MiB|Das formatierte Dokument überschreitet 4 MiB|El documento formateado supera los 4 MiB|Le document formaté dépasse 4 Mio|格式化后的文档超过 4 MiB

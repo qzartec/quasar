@@ -1,0 +1,20 @@
+Не удалось прочитать профили FTP: {error:#}|Could not read FTP profiles: {error:#}|FTP-Profile konnten nicht gelesen werden: {error:#}|No se han podido leer los perfiles FTP: {error:#}|Impossible de lire les profils FTP : {error:#}|无法读取 FTP 配置：{error:#}
+Не удалось сохранить профили FTP: {error:#}|Could not save FTP profiles: {error:#}|FTP-Profile konnten nicht gespeichert werden: {error:#}|No se han podido guardar los perfiles FTP: {error:#}|Impossible d’enregistrer les profils FTP : {error:#}|无法保存 FTP 配置：{error:#}
+Некорректный путь: {error}|Invalid path: {error}|Ungültiger Pfad: {error}|Ruta no válida: {error}|Chemin non valide : {error}|路径无效：{error}
+Агент Qzartec Terminal завершился: {status}|The Qzartec Terminal agent exited: {status}|Der Qzartec Terminal-Agent wurde beendet: {status}|El agente de Qzartec Terminal ha finalizado: {status}|L’agent Qzartec Terminal s’est arrêté : {status}|Qzartec Terminal 代理已退出：{status}
+Не удалось проверить SSH-агент: {error}|Could not check the SSH agent: {error}|Der SSH-Agent konnte nicht überprüft werden: {error}|No se ha podido comprobar el agente SSH: {error}|Impossible de vérifier l’agent SSH : {error}|无法检查 SSH 代理：{error}
+Не удалось открыть лицензии: {error}|Could not open the licenses: {error}|Die Lizenzen konnten nicht geöffnet werden: {error}|No se han podido abrir las licencias: {error}|Impossible d’ouvrir les licences : {error}|无法打开许可证：{error}
+Не удалось переподключиться: {error:#}|Could not reconnect: {error:#}|Die Verbindung konnte nicht wiederhergestellt werden: {error:#}|No se ha podido restablecer la conexión: {error:#}|Impossible de rétablir la connexion : {error:#}|无法重新连接：{error:#}
+Вкладка {}: выбор устройства отменён|Tab {}: device selection canceled|Tab {}: Geräteauswahl abgebrochen|Pestaña {}: selección de dispositivo cancelada|Onglet {} : sélection de périphérique annulée|标签页 {}：已取消选择设备
+Вкладка {}: {error:#}|Tab {}: {error:#}|Tab {}: {error:#}|Pestaña {}: {error:#}|Onglet {} : {error:#}|标签页 {}：{error:#}
+Состояние вкладок: {error:#}|Tab state: {error:#}|Tabzustand: {error:#}|Estado de las pestañas: {error:#}|État des onglets : {error:#}|标签页状态：{error:#}
+Ярлык SSH: {error:#}|SSH shortcut: {error:#}|SSH-Verknüpfung: {error:#}|Acceso directo SSH: {error:#}|Raccourci SSH : {error:#}|SSH 快捷方式：{error:#}
+Стартовый макрос: {error:#}|Startup macro: {error:#}|Startmakro: {error:#}|Macro de inicio: {error:#}|Macro de démarrage : {error:#}|启动宏：{error:#}
+Запись ввода: {error:#}|Input recording: {error:#}|Eingabeaufzeichnung: {error:#}|Grabación de entrada: {error:#}|Enregistrement des entrées : {error:#}|输入录制：{error:#}
+Восстановление вкладок · открыто {opened}|Restoring tabs · {opened} opened|Tabs werden wiederhergestellt · {opened} geöffnet|Restaurando pestañas · {opened} abiertas|Restauration des onglets · {opened} ouverts|正在恢复标签页 · 已打开 {opened} 个
+Общие · {label}|Shared · {label}|Gemeinsam · {label}|Compartidos · {label}|Partagés · {label}|共享 · {label}
+Удалить «{}» ({})?|Delete “{}” ({})?|„{}“ ({}) löschen?|¿Eliminar «{}» ({})?|Supprimer « {} » ({}) ?|删除“{}”（{}）？
+Удалить «{}» ({}@{}:{})?|Delete “{}” ({}@{}:{})?|„{}“ ({}@{}:{}) löschen?|¿Eliminar «{}» ({}@{}:{})?|Supprimer « {} » ({}@{}:{}) ?|删除“{}”（{}@{}:{}）？
+Сеансов: {}|Sessions: {}|Sitzungen: {}|Sesiones: {}|Sessions : {}|会话数：{}
+Не удалось обновить подключение: {error:#}|Could not update the connection: {error:#}|Die Verbindung konnte nicht aktualisiert werden: {error:#}|No se ha podido actualizar la conexión: {error:#}|Impossible de mettre à jour la connexion : {error:#}|无法更新连接：{error:#}
+Не удалось открыть ssh-add: {error:#}|Could not start ssh-add: {error:#}|ssh-add konnte nicht gestartet werden: {error:#}|No se ha podido iniciar ssh-add: {error:#}|Impossible de démarrer ssh-add : {error:#}|无法启动 ssh-add：{error:#}

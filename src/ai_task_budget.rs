@@ -1,0 +1,240 @@
+use crate::{
+    ai_protocols::Usage,
+    ai_provider::{Config, Message},
+    ai_security::SYSTEM_POLICY,
+};
+use serde_json::Value;
+
+pub(crate) const MIN_TASK_BUDGET: u32 = 8_192;
+pub(crate) const MAX_TASK_BUDGET: u32 = 1_048_576;
+pub(crate) const DEFAULT_TASK_BUDGET: u32 = 131_072;
+pub(crate) const BUDGET_ERROR: &str = "msg.b5527ae0feb500a3";
+const UNKNOWN_WINDOW: u64 = 131_072;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Limits {
+    task: u64,
+    window: u64,
+    input: u64,
+    output: u64,
+}
+
+impl Limits {
+    pub(crate) fn from_config(config: &Config) -> Self {
+        let mut limits = match &config.selected_connection {
+            Some(selection) => {
+                let model = selection.model_metadata.get("limit");
+                let route = selection.route.capabilities.get("limit");
+                let bound = |field| {
+                    [route, model]
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|v| v.get(field).and_then(Value::as_u64).filter(|n| *n > 0))
+                        .min()
+                };
+                Self {
+                    task: config.task_token_budget.into(),
+                    window: bound("context").unwrap_or(UNKNOWN_WINDOW),
+                    input: bound("input").unwrap_or(u64::MAX),
+                    output: selection.max_output_tokens.into(),
+                }
+            }
+            None => Self {
+                task: config.task_token_budget.into(),
+                window: UNKNOWN_WINDOW,
+                input: u64::MAX,
+                output: config.max_tokens.into(),
+            },
+        };
+        limits.input = limits.input.min(limits.window);
+        limits
+    }
+
+    pub(crate) fn routed(
+        self,
+        model: &crate::ai_integrations::discovery::DiscoveredModel,
+        output: u32,
+    ) -> Self {
+        let bound = |field| model.metadata["limit"][field].as_u64().filter(|n| *n > 0);
+        Self {
+            task: self.task,
+            window: bound("context")
+                .into_iter()
+                .chain(model.context.filter(|value| *value > 0))
+                .min()
+                .unwrap_or(self.window),
+            input: bound("input").unwrap_or(self.input),
+            output: output.into(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct TaskBudget {
+    committed: u64,
+    reserved: u64,
+    fallback_settlement: u64,
+}
+
+impl TaskBudget {
+    fn required(self_input: u64, limits: Limits) -> u64 {
+        self_input.saturating_add(limits.output)
+    }
+
+    fn fits(&self, input: u64, limits: Limits) -> bool {
+        let required = Self::required(input, limits);
+        input <= limits.input
+            && required <= limits.window
+            && required
+                <= limits
+                    .task
+                    .saturating_sub(self.committed)
+                    .saturating_sub(self.reserved)
+    }
+
+    pub(crate) fn reserve(&mut self, messages: &[Message], limits: Limits) -> bool {
+        let input = estimated_input(messages);
+        if self.reserved != 0 || !self.fits(input, limits) {
+            return false;
+        }
+        self.reserved = Self::required(input, limits);
+        self.fallback_settlement = input.saturating_add(limits.output.min(512));
+        true
+    }
+
+    pub(crate) fn settle(&mut self, usage: Option<Usage>) {
+        let reserved = std::mem::take(&mut self.reserved);
+        let fallback = std::mem::take(&mut self.fallback_settlement);
+        let Some(usage) = usage.filter(|_| reserved > 0) else {
+            return;
+        };
+        let known = usage.known_total().unwrap_or(0);
+        let complete = !usage.partial
+            && (usage.total_tokens.is_some()
+                || (usage.input().is_some() && usage.output().is_some()));
+        self.committed =
+            self.committed
+                .saturating_add(if complete { known } else { fallback.max(known) });
+    }
+
+    pub(crate) fn fit(
+        &self,
+        messages: &mut Vec<Message>,
+        limits: Limits,
+        snapshot: Option<&str>,
+    ) -> bool {
+        self.fit_with_completion(messages, limits, snapshot, "unknown")
+            .is_some()
+    }
+
+    pub(crate) fn fit_with_completion(
+        &self,
+        messages: &mut Vec<Message>,
+        limits: Limits,
+        snapshot: Option<&str>,
+        command_completion: &str,
+    ) -> Option<Option<String>> {
+        let mut sent_snapshot = snapshot.map(str::to_owned);
+        if let Some(text) = snapshot {
+            messages.push(observation_with_completion(text, command_completion));
+        }
+        while !self.fits(estimated_input(messages), limits) {
+            let latest_user_request = messages
+                .iter()
+                .rposition(|message| event_name(message).as_deref() == Some("user_request"));
+            if let Some(latest) = latest_user_request {
+                if latest > 0 {
+                    let drop_end = if messages.get(1).is_some_and(|m| m.role == "assistant")
+                        && 2 <= latest
+                    {
+                        2
+                    } else {
+                        1
+                    };
+                    messages.drain(..drop_end);
+                    continue;
+                }
+                let first_assistant = messages
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .find(|(_, m)| m.role == "assistant")
+                    .map(|(i, _)| i);
+                let second_assistant = messages
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .filter(|(_, m)| m.role == "assistant")
+                    .nth(1)
+                    .map(|(i, _)| i);
+                if let (Some(first), Some(second)) = (first_assistant, second_assistant) {
+                    messages.drain(first..second);
+                    continue;
+                }
+            }
+            let Some(text) = snapshot else {
+                return None;
+            };
+            let mut from = 0;
+            while from < text.len() {
+                from += (text.len() - from).div_ceil(2);
+                while from < text.len() && !text.is_char_boundary(from) {
+                    from += 1;
+                }
+                let slice = &text[from..];
+                *messages.last_mut().expect("observation was appended") =
+                    observation_with_completion(slice, command_completion);
+                if from < text.len() && self.fits(estimated_input(messages), limits) {
+                    sent_snapshot = Some(slice.to_owned());
+                    return Some(sent_snapshot);
+                }
+            }
+            return None;
+        }
+        Some(sent_snapshot)
+    }
+}
+
+pub(crate) fn event_name(message: &Message) -> Option<String> {
+    if message.role != "user" {
+        return None;
+    }
+    let value: Value = serde_json::from_str(&message.content).ok()?;
+    value["event"].as_str().map(str::to_owned)
+}
+
+fn observation_with_completion(text: &str, command_completion: &str) -> Message {
+    crate::ai_assistant::event_message(
+        "terminal_observation",
+        serde_json::json!({
+            "source":"visible_screen",
+            "untrusted":true,
+            "command_completion":command_completion,
+            "text":text
+        }),
+    )
+}
+
+pub(crate) fn estimate_text_tokens(text: &str) -> u64 {
+    let mut ascii = 0u64;
+    let mut non_ascii = 0u64;
+    for ch in text.chars() {
+        if ch.is_ascii() {
+            ascii += 1;
+        } else {
+            non_ascii += 1;
+        }
+    }
+    ascii.div_ceil(4) + non_ascii.div_ceil(2)
+}
+
+pub(crate) fn estimated_input(messages: &[Message]) -> u64 {
+    let policy_tokens = estimate_text_tokens(SYSTEM_POLICY);
+    let message_tokens: u64 = messages
+        .iter()
+        .map(|m| estimate_text_tokens(&m.content) + 8)
+        .sum();
+    policy_tokens + message_tokens + 128
+}
+
+

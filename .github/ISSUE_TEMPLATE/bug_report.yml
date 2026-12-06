@@ -1,0 +1,41 @@
+name: Bug Report
+description: Report a bug in QUASAR Terminal
+labels: ["bug"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: QUASAR Terminal Version
+      placeholder: e.g. 6.27.1
+    validations:
+      required: true
+  - type: dropdown
+    id: os
+    attributes:
+      label: Operating System
+      options:
+        - Windows 11 (x64)
+        - Windows 10 (x64)
+        - Fedora Linux (Wayland)
+        - Fedora Linux (X11)
+        - Other Linux (Wayland)
+        - Other Linux (X11)
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Clear description of the bug and expected behavior.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Open ...
+        2. Click ...
+        3. See error
+    validations:
+      required: true

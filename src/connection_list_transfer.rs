@@ -1,0 +1,337 @@
+use anyhow::{ensure, Result};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeSet, HashSet},
+    io::Write,
+    net::IpAddr,
+    path::Path,
+};
+
+const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+const FORMAT: &str = "batat-saved-connections";
+
+type Identity = (String, String, String);
+
+trait TransferProfile {
+    fn group(&self) -> &str;
+    fn identity(&self) -> Identity;
+    fn strip_local_credentials(&mut self) {}
+    fn validate_import(&self) -> Result<()>;
+}
+
+fn identity(name: &str, address: &str, user: &str) -> Identity {
+    let address = address.trim();
+    let ip = address
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(address);
+    let address = ip
+        .parse::<IpAddr>()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|_| address.to_ascii_lowercase());
+    (name.trim().into(), address, user.trim().into())
+}
+
+macro_rules! profile_identity {
+    ($address:ident, $username:ident) => {
+        fn group(&self) -> &str {
+            &self.group
+        }
+        fn identity(&self) -> Identity {
+            identity(&self.name, &self.$address, &self.$username)
+        }
+    };
+}
+
+impl TransferProfile for crate::session::Session {
+    profile_identity!(host, user);
+
+    fn strip_local_credentials(&mut self) {
+        crate::session_catalog::sanitize_profile(self);
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        crate::session_catalog::validate_host_endpoint(&self.host)?;
+        crate::session_catalog::validate_user(&self.user)?;
+        crate::session_catalog::validate_jump(&self.jump)?;
+        crate::session_catalog::validate_key(&self.key)?;
+        self.validate_endpoint()?;
+        self.validate_file_proxy()?;
+        self.validate_command()
+    }
+}
+
+impl TransferProfile for crate::ftp_ui::Profile {
+    profile_identity!(host, user);
+
+    fn strip_local_credentials(&mut self) {
+        self.key.clear();
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        ensure!(!self.user.is_empty() && !self.host.is_empty() && self.port != 0);
+        ensure!(!self
+            .host
+            .chars()
+            .any(|ch| ch.is_whitespace() || ch.is_control()));
+        crate::ftp::validate_arg(&self.user)?;
+        if self.protocol == crate::ftp_ui::Protocol::Sftp {
+            self.ssh_profile().validate_endpoint()?;
+        }
+        Ok(())
+    }
+}
+
+impl TransferProfile for crate::rdp_transport::Profile {
+    profile_identity!(host, username);
+
+    fn strip_local_credentials(&mut self) {
+        self.smartcard_login = false;
+        self.smartcard_fingerprint.clear();
+        self.gateway_smartcard_fingerprint = None;
+        self.shared_folder.clear();
+        self.shared_folder_read_only = false;
+        self.extra_folders.clear();
+        self.drive_letters.clear();
+        self.printer = false;
+        self.printer_queue.clear();
+        self.printer_driver.clear();
+        self.ports = false;
+        self.port_names = None;
+        self.all_ports = false;
+        self.smartcard = false;
+        self.local_monitors.clear();
+        self.all_local_monitors = false;
+        self.primary_local_monitor = None;
+        self.ssh_forward_port = None;
+        self.vmconnect = None;
+        self.alternate_shell.clear();
+        self.work_dir.clear();
+        self.remote_app = None;
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl TransferProfile for crate::vnc::Profile {
+    profile_identity!(host, username);
+
+    fn strip_local_credentials(&mut self) {
+        if let Some(ssh) = &mut self.ssh {
+            ssh.strip_local_credentials();
+        }
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl TransferProfile for crate::network_shares::Profile {
+    profile_identity!(host, user);
+
+    fn validate_import(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl TransferProfile for crate::ports::Profile {
+    fn group(&self) -> &str {
+        &self.group
+    }
+
+    fn identity(&self) -> Identity {
+        identity(&self.name, self.transfer_address(), "")
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        self.validate()
+    }
+}
+
+impl TransferProfile for crate::s3_browser::Profile {
+    fn group(&self) -> &str {
+        &self.group
+    }
+
+    fn identity(&self) -> Identity {
+        identity(&self.name, &format!("{}/{}", self.region, self.bucket), "")
+    }
+
+    fn strip_local_credentials(&mut self) {
+        self.credential_name = None;
+    }
+
+    fn validate_import(&self) -> Result<()> {
+        ensure!(!self.region.is_empty());
+        ensure!(self
+            .region
+            .bytes()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-'));
+        Ok(())
+    }
+}
+
+macro_rules! profile_lists {
+    ($($kind:ident: $ty:ty => $save:path),+ $(,)?) => {
+        #[derive(Default, Serialize, Deserialize)]
+        #[serde(default, deny_unknown_fields)]
+        pub(super) struct Profiles {
+            $(#[serde(skip_serializing_if = "Vec::is_empty")]
+            pub(super) $kind: Vec<$ty>,)+
+        }
+
+        impl Profiles {
+            pub(super) fn groups(&self) -> BTreeSet<String> {
+                let mut groups = BTreeSet::new();
+                $(groups.extend(self.$kind.iter().map(|profile| profile.group().trim().to_owned()));)+
+                groups
+            }
+
+            fn retain_groups(&mut self, groups: &BTreeSet<String>) {
+                $(
+                    self.$kind.retain(|profile| groups.contains(profile.group().trim()));
+                    self.$kind.iter_mut().for_each(TransferProfile::strip_local_credentials);
+                )+
+            }
+
+            fn retain_new(&mut self, existing: &Self) -> Result<usize> {
+                let mut duplicates = 0;
+                $(
+                    let mut seen: HashSet<_> =
+                        existing.$kind.iter().map(TransferProfile::identity).collect();
+                    self.$kind.retain(|profile| {
+                        let unique = seen.insert(profile.identity());
+                        duplicates += usize::from(!unique);
+                        unique
+                    });
+                    for profile in &mut self.$kind {
+                        profile.strip_local_credentials();
+                        profile.validate_import()?;
+                    }
+                )+
+                Ok(duplicates)
+            }
+
+            pub(super) fn len(&self) -> usize {
+                0 $(+ self.$kind.len())+
+            }
+
+            fn commit(self, existing: &Self, duplicates: usize) -> ImportOutcome {
+                let mut outcome = ImportOutcome {
+                    appended: Self::default(),
+                    duplicates,
+                    saved_all: false,
+                    errors: Vec::new(),
+                };
+                $(
+                    if !self.$kind.is_empty() {
+                        match append(&existing.$kind, &self.$kind, $save) {
+                            Ok(()) => outcome.appended.$kind = self.$kind,
+                            Err(error) => {
+                                outcome
+                                    .errors
+                                    .push((stringify!($kind).to_owned(), format!("{error:#}")));
+                            }
+                        }
+                    }
+                )+
+                outcome.saved_all = outcome.errors.is_empty();
+                outcome
+            }
+        }
+    };
+}
+
+profile_lists! {
+    ssh: crate::session::Session => crate::session::save,
+    ftp: crate::ftp_ui::Profile => save_ftp,
+    rdp: crate::rdp_transport::Profile => save_rdp,
+    vnc: crate::vnc::Profile => save_vnc,
+    shares: crate::network_shares::Profile => save_shares,
+    ports: crate::ports::Profile => save_ports,
+    s3: crate::s3_browser::Profile => save_s3,
+}
+
+fn append<T: Clone>(
+    existing: &[T],
+    incoming: &[T],
+    save: impl FnOnce(&[T], &[T]) -> Result<()>,
+) -> Result<()> {
+    let mut updated = existing.to_vec();
+    updated.extend_from_slice(incoming);
+    save(existing, &updated)
+}
+
+fn save_ftp(old: &[crate::ftp_ui::Profile], new: &[crate::ftp_ui::Profile]) -> Result<()> {
+    crate::saved_connections::save_with_lock("ftp-profiles.json", "ftp-profiles.lock", old, new)
+}
+
+macro_rules! save_profiles {
+    ($($save:ident($ty:path, $file:literal)),+ $(,)?) => {
+        $(fn $save(old: &[$ty], new: &[$ty]) -> Result<()> {
+            crate::saved_connections::save($file, old, new)
+        })+
+    };
+}
+save_profiles! {
+    save_rdp(crate::rdp_transport::Profile, "rdp-profiles.json"),
+    save_vnc(crate::vnc::Profile, "vnc-profiles.json"),
+    save_shares(crate::network_shares::Profile, "network-shares.json"),
+    save_ports(crate::ports::Profile, "terminal-profiles.json"),
+    save_s3(crate::s3_browser::Profile, "s3-profiles.json"),
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Document {
+    format: String,
+    version: u32,
+    profiles: Profiles,
+}
+
+pub(super) struct ImportOutcome {
+    pub(super) appended: Profiles,
+    pub(super) duplicates: usize,
+    pub(super) saved_all: bool,
+    pub(super) errors: Vec<(String, String)>,
+}
+
+pub(super) fn export(path: &Path, mut profiles: Profiles, groups: &BTreeSet<String>) -> Result<()> {
+    profiles.retain_groups(groups);
+    ensure!(profiles.len() != 0);
+    let bytes = serde_json::to_vec_pretty(&Document {
+        format: FORMAT.into(),
+        version: 1,
+        profiles,
+    })?;
+    ensure!(bytes.len() <= MAX_DOCUMENT);
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(directory)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist_noclobber(path).map_err(|error| error.error)?;
+    Ok(())
+}
+
+pub(super) fn import(path: &Path, existing: &Profiles) -> Result<ImportOutcome> {
+    let raw = crate::storage::read_profile_bytes(path)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            crate::i18n::text("msg.78095640b961cb63"),
+        )
+    })?;
+    let bytes = zeroize::Zeroizing::new(raw);
+    ensure!(bytes.len() <= MAX_DOCUMENT);
+    let mut document: Document = serde_json::from_slice(&bytes)?;
+    ensure!(document.format == FORMAT && document.version == 1 && document.profiles.len() != 0);
+    let duplicates = document.profiles.retain_new(existing)?;
+    Ok(document.profiles.commit(existing, duplicates))
+}
+
+

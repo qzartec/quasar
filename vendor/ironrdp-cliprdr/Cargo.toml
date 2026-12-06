@@ -1,0 +1,30 @@
+[package]
+name = "ironrdp-cliprdr"
+version = "0.9.0"
+readme = "README.md"
+description = "CLIPRDR static channel for clipboard implemented as described in MS-RDPECLIP"
+edition = "2024"
+rust-version = "1.94"
+license = "MIT OR Apache-2.0"
+homepage = "https://github.com/Devolutions/IronRDP"
+repository = "https://github.com/Devolutions/IronRDP"
+authors = ["Devolutions Inc. <infos@devolutions.net>", "Teleport <goteleport.com>"]
+keywords = ["rdp", "remote-desktop", "network", "client", "protocol"]
+categories = ["network-programming"]
+
+[lib]
+doctest = false
+
+[features]
+# Internal (PRIVATE!) features used to aid testing.
+# Don't rely on these whatsoever. They may disappear at any time.
+__test = ["dep:visibility"]
+
+[dependencies]
+ironrdp-core = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.3" }
+ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.11" }
+ironrdp-svc = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", version = "0.10" }
+tracing = { version = "0.1", features = ["log"] }
+bitflags = "2.11"
+visibility = { version = "0.1", optional = true }
+

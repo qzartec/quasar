@@ -1,0 +1,23 @@
+255, 0xFF, 0o377 или 0b11111111|255, 0xFF, 0o377 or 0b11111111|255, 0xFF, 0o377 oder 0b11111111|255, 0xFF, 0o377 o 0b11111111|255, 0xFF, 0o377 ou 0b11111111|255、0xFF、0o377 或 0b11111111
+Восьмеричная|Octal|Oktal|Octal|Octal|八进制
+Вычислить|Calculate|Berechnen|Calcular|Calculer|计算
+Двоичная|Binary|Binär|Binario|Binaire|二进制
+Деление на ноль|Division by zero|Division durch null|División por cero|Division par zéro|除数为零
+Десятичная|Decimal|Dezimal|Decimal|Décimal|十进制
+История вычислений|Calculation history|Berechnungsverlauf|Historial de cálculos|Historique des calculs|计算历史
+Калькулятор|Calculator|Taschenrechner|Calculadora|Calculatrice|计算器
+Лишние символы после выражения|Unexpected characters after the expression|Unerwartete Zeichen nach dem Ausdruck|Caracteres inesperados después de la expresión|Caractères inattendus après l’expression|表达式后存在多余字符
+Не закрыта скобка|Closing parenthesis is missing|Schließende Klammer fehlt|Falta el paréntesis de cierre|La parenthèse fermante est manquante|缺少右括号
+Неизвестная функция или константа: {name}|Unknown function or constant: {name}|Unbekannte Funktion oder Konstante: {name}|Función o constante desconocida: {name}|Fonction ou constante inconnue : {name}|未知函数或常量：{name}
+Некорректное целое число для выбранной системы счисления|Invalid integer for the selected number base|Ungültige Ganzzahl für das ausgewählte Zahlensystem|Número entero no válido para la base seleccionada|Entier non valide pour la base sélectionnée|所选进制的整数无效
+Некорректное число|Invalid number|Ungültige Zahl|Número no válido|Nombre non valide|数字无效
+Ожидалась открывающая скобка|Opening parenthesis expected|Öffnende Klammer erwartet|Se esperaba un paréntesis de apertura|Une parenthèse ouvrante est attendue|应为左括号
+Ожидалось число|Number expected|Zahl erwartet|Se esperaba un número|Un nombre est attendu|应为数字
+После e ожидается целый показатель степени|An integer exponent is expected after e|Nach e wird ein ganzzahliger Exponent erwartet|Se espera un exponente entero después de e|Un exposant entier est attendu après e|e 后应为整数指数
+Результат не является конечным действительным числом|The result is not a finite real number|Das Ergebnis ist keine endliche reelle Zahl|El resultado no es un número real finito|Le résultat n’est pas un nombre réel fini|结果不是有限实数
+Системы счисления|Number bases|Zahlensysteme|Bases numéricas|Bases numériques|进制
+Скопировать|Copy|Kopieren|Copiar|Copier|复制
+Скопировать результат|Copy result|Ergebnis kopieren|Copiar resultado|Copier le résultat|复制结果
+Слишком много вложенных операций|Too many nested operations|Zu viele verschachtelte Operationen|Demasiadas operaciones anidadas|Trop d’opérations imbriquées|嵌套运算过多
+Число превышает 128 бит|The number exceeds 128 bits|Die Zahl überschreitet 128 Bit|El número supera los 128 bits|Le nombre dépasse 128 bits|数字超过 128 位
+Шестнадцатеричная|Hexadecimal|Hexadezimal|Hexadecimal|Hexadécimal|十六进制

@@ -1,0 +1,52 @@
+QZARTEC TERMINAL — ARTWORK, FONTS AND GEOGRAPHIC DATA
+Audit date: 2026-11-15. This notice covers visual assets bundled by this project.
+Software dependency notices are separate. These permissions have conditions;
+this document does not replace their full licence texts or assert legal clearance.
+
+Noto Sans SC Regular Version 2.004 (embedded Chinese UI fallback, unmodified)
+  Copyright 2014-2021 Adobe; Noto contributors.
+  SIL Open Font License 1.1. Full terms: LICENSE-NotoSansCJK.txt.
+  Commercial software embedding and redistribution permitted under the OFL;
+  the font may not be sold by itself. Font bytes and font names are unchanged.
+  https://github.com/notofonts/noto-cjk/tree/main/Sans/SubsetOTF/SC
+
+DejaVu Sans (embedded UI font, unmodified)
+  Bitstream, Inc. copyright 2003; Arev glyphs copyright 2006 Tavmjong Bah.
+  DejaVu changes public domain. Full Bitstream/Arev notices in LICENSE-DejaVu.txt.
+  Bundling with a commercial software package is permitted; fonts must not be
+  sold by themselves, and notices/reserved font-name conditions remain in force.
+  https://github.com/dejavu-fonts/dejavu-fonts
+
+Additional egui 0.29.1 embedded fonts (unmodified exact upstream binaries)
+  Hack Regular 3.003: Copyright 2018 Source Foundry Authors, MIT; underlying
+  Bitstream Vera copyright 2003, Bitstream licence. See LICENSE-Hack.txt.
+  Ubuntu Light 0.83: Copyright 2011 Canonical Ltd.; Ubuntu Font Licence 1.0.
+  Ubuntu/Canonical are registered trademarks. See LICENSE-Ubuntu.txt.
+  Noto Emoji 1.05: Copyright 2013 Google Inc.; SIL Open Font Licence 1.1.
+  Noto is a trademark of Google Inc. See LICENSE-NotoEmoji.txt.
+  emoji-icon-font 1.1: Copyright 2014 John Slegers; MIT.
+  See LICENSE-emoji-icon-font.txt.
+  These font licences allow embedding in a commercial program under their
+  respective conditions. No font names or font binaries were modified.
+  https://github.com/emilk/egui/tree/0.29.1/crates/epaint_default_fonts/fonts
+
+Natural Earth 1:110m land polygons (particle-globe continent outlines)
+  Public-domain geographic data. Primary authors Tom Patterson and
+  Nathaniel Vaughn Kelso and other contributors. Commercial use, modification
+  and redistribution are expressly permitted. Attribution is not required.
+  Made with Natural Earth — https://www.naturalearthdata.com/.
+  earth-land.json retains exterior rings and rounds coordinates to four decimals.
+  Terms snapshot: UPSTREAM-Natural-Earth-Terms.html.
+  https://www.naturalearthdata.com/about/terms-of-use/
+
+Project-created visual elements
+  assets/codebase.svg (Quartz application icon source), its PNG/ICO exports,
+  geometric controls, directory-tree Explorer and folder icons drawn by ui_widgets.rs and the animated globe rendering
+  are project-created elements. No third-party source is recorded for them.
+  No separate ownership assignment, trademark registration or legal clearance
+  is asserted by this audit. Their distribution follows the project's owner terms.
+
+The original SVG/PNG/map/font files used above are supplied in artwork-sources.
+ASSET-PROVENANCE.json records source URLs, checked date, transformations and
+SHA-256 hashes. Full component notices remain applicable to those files;
+no application EULA may revoke the recipients' rights in third-party assets.

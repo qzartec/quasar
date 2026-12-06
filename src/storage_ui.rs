@@ -1,0 +1,551 @@
+use crate::storage::{self, HomeMode, Location, LocationMode, ShellHome};
+use eframe::egui;
+
+#[derive(Default)]
+enum StorageMessage {
+    #[default]
+    Empty,
+    Phrase(&'static str),
+    Backup(std::path::PathBuf),
+    External(String),
+}
+impl StorageMessage {
+    fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty) || matches!(self, Self::External(value) if value.is_empty())
+    }
+    fn display(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Phrase(key) => crate::i18n::text(key).to_owned(),
+            Self::Backup(path) => crate::tr_format!("msg.9c199a14dea7f735", path.display()),
+            Self::External(value) => value.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    Load,
+    SaveLocation,
+    SaveHome,
+}
+
+struct JobResult {
+    kind: JobKind,
+    outcome: Result<(Location, ShellHome), String>,
+}
+
+#[derive(Default)]
+pub struct Settings {
+    pub visible: bool,
+    pub portable_override: bool,
+    saved: Option<Location>,
+    draft: Location,
+    message: StorageMessage,
+    error: StorageMessage,
+    home_saved: ShellHome,
+    home_draft: ShellHome,
+    home_message: StorageMessage,
+    home_error: StorageMessage,
+    migration: MigrationPanel,
+    loading: Option<(JobKind, std::sync::mpsc::Receiver<JobResult>)>,
+    attempted: bool,
+    qa_migration: bool,
+}
+
+impl Settings {
+    fn poll_loading(&mut self, ctx: Option<&egui::Context>) {
+        let Some((kind, receiver)) = &self.loading else {
+            return;
+        };
+        let kind = *kind;
+        match receiver.try_recv() {
+            Ok(result) => {
+                self.loading = None;
+                match result.outcome {
+                    Ok((location, home)) => match result.kind {
+                        JobKind::Load => {
+                            self.draft = location.clone();
+                            self.saved = Some(location);
+                            self.home_draft = home.clone();
+                            self.home_saved = home;
+                            self.error.clear();
+                            self.home_error.clear();
+                        }
+                        JobKind::SaveLocation => {
+                            self.draft = location.clone();
+                            self.saved = Some(location);
+                            self.error.clear();
+                            self.message = StorageMessage::Phrase("msg.0e90164585c8d696");
+                        }
+                        JobKind::SaveHome => {
+                            self.home_draft = home.clone();
+                            self.home_saved = home;
+                            self.home_error.clear();
+                            self.home_message = StorageMessage::Phrase("msg.26b61c9cb337a406");
+                        }
+                    },
+                    Err(error) => match result.kind {
+                        JobKind::Load => {
+                            self.error = StorageMessage::External(error);
+                        }
+                        JobKind::SaveLocation => {
+                            self.message.clear();
+                            self.error = StorageMessage::External(error);
+                        }
+                        JobKind::SaveHome => {
+                            self.home_message.clear();
+                            self.home_error = StorageMessage::External(error);
+                        }
+                    },
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.loading = None;
+                match kind {
+                    JobKind::Load => {
+                        self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                    JobKind::SaveLocation => {
+                        self.message.clear();
+                        self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                    JobKind::SaveHome => {
+                        self.home_message.clear();
+                        self.home_error = StorageMessage::Phrase("msg.26e03e16c5d56366");
+                    }
+                }
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                if let Some(ctx) = ctx {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+
+    
+    pub fn show(&mut self, ctx: &egui::Context) {
+        if !self.visible {
+            if self.loading.is_none() {
+                self.attempted = false;
+            }
+            return;
+        }
+        self.poll_loading(Some(ctx));
+        if !self.attempted {
+            self.saved = None;
+            self.error.clear();
+            self.home_error.clear();
+            self.attempted = true;
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            self.loading = Some((JobKind::Load, receiver));
+            std::thread::spawn(move || {
+                let outcome =
+                    (|| -> anyhow::Result<_> { Ok((Location::load()?, ShellHome::load()?)) })()
+                        .map_err(|error| format!("{error:#}"));
+                let _ = sender.send(JobResult {
+                    kind: JobKind::Load,
+                    outcome,
+                });
+            });
+        }
+        let mut open = true;
+        crate::ui_dialogs::Window::new("msg.db9b2d0e7b1695b9")
+            .open(&mut open)
+            .default_size([880.0, 495.0])
+            .show(ctx, |ui| {
+                if let Ok(current) = storage::path("") {
+                    ui.label(crate::i18n::text("msg.d1d920ae70af31ce"));
+                    ui.monospace(current.display().to_string());
+                }
+                if self.portable_override {
+                    ui.small(crate::i18n::text("msg.bd7db245bfd2532a"));
+                }
+                ui.separator();
+                let columns = if ui.available_width() >= 720.0 { 2 } else { 1 };
+                if self.loading.is_some() {
+                    ui.spinner();
+                }
+                if self.saved.is_none() && !self.error.is_empty() {
+                    crate::ui_widgets::error_notification(ui, self.error.display());
+                    if storage_action(ui, self.loading.is_none(), "msg.6e64299a84d412e8") {
+                        self.attempted = false;
+                    }
+                }
+                ui.add_enabled_ui(self.loading.is_none() && self.saved.is_some(), |ui| {
+                    crate::ui_widgets::resizable_columns(
+                        ui,
+                        "storage-settings",
+                        columns,
+                        |panels| {
+                            let ui = &mut panels[0];
+                            ui.heading(crate::i18n::text("msg.36556cc2f0280cb2"));
+                            for (mode, label) in [
+                                (
+                                    LocationMode::Profile,
+                                    crate::i18n::text("msg.24b833397acea7db"),
+                                ),
+                                (
+                                    LocationMode::Custom,
+                                    crate::i18n::text("msg.edecb6dca9c722c1"),
+                                ),
+                            ] {
+                                ui.radio_value(&mut self.draft.mode, mode, label);
+                            }
+                            if self.draft.mode == LocationMode::Custom {
+                                let mut text = self.draft.custom.to_string_lossy().into_owned();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut text)
+                                            .hint_text(crate::i18n::text("msg.b7bdbd70ed2ec045"))
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    self.draft.custom = text.into();
+                                }
+                            }
+                            ui.small(crate::i18n::text("msg.7d85bfa0a5d51653"));
+                            let dirty = self.saved.as_ref() != Some(&self.draft);
+                            if storage_save_action(
+                                ui,
+                                (dirty || !self.error.is_empty())
+                                    && self.loading.is_none()
+                                    && self.saved.is_some(),
+                                "msg.b21da02044b6c4ca",
+                                "save-data-location",
+                            ) {
+                                self.message.clear();
+                                self.error.clear();
+                                let location = self.draft.clone();
+                                let home = self.home_saved.clone();
+                                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                                self.loading = Some((JobKind::SaveLocation, receiver));
+                                std::thread::spawn(move || {
+                                    let outcome = location
+                                        .save()
+                                        .map(|()| (location, home))
+                                        .map_err(|error| format!("{error:#}"));
+                                    let _ = sender.send(JobResult {
+                                        kind: JobKind::SaveLocation,
+                                        outcome,
+                                    });
+                                });
+                            }
+                            if !self.message.is_empty() {
+                                ui.label(self.message.display());
+                            }
+                            crate::ui_widgets::error_notification(ui, self.error.display());
+                            ui.separator();
+                            let ui = if columns == 2 {
+                                &mut panels[1]
+                            } else {
+                                &mut panels[0]
+                            };
+                            ui.heading(crate::i18n::text("msg.e957125364c44302"));
+                            for (mode, label) in [
+                                (HomeMode::System, crate::i18n::text("msg.bb86915009ae3156")),
+                                (
+                                    HomeMode::DataDirectory,
+                                    crate::i18n::text("msg.35ca657801208b2a"),
+                                ),
+                                (HomeMode::Custom, crate::i18n::text("msg.de41dda0c768f3fc")),
+                            ] {
+                                ui.radio_value(&mut self.home_draft.mode, mode, label);
+                            }
+                            if self.home_draft.mode == HomeMode::Custom {
+                                let mut text =
+                                    self.home_draft.custom.to_string_lossy().into_owned();
+                                if ui
+                                    .add(
+                                        egui::TextEdit::singleline(&mut text)
+                                            .hint_text(crate::i18n::text("msg.9ec0912f56bb1105"))
+                                            .desired_width(f32::INFINITY),
+                                    )
+                                    .changed()
+                                {
+                                    self.home_draft.custom = text.into();
+                                }
+                            }
+                            let dirty = self.home_saved != self.home_draft;
+                            if storage_save_action(
+                                ui,
+                                (dirty || !self.home_error.is_empty())
+                                    && self.loading.is_none()
+                                    && self.saved.is_some(),
+                                "msg.70fd8abf16d04d45",
+                                "save-shell-home",
+                            ) {
+                                self.home_message.clear();
+                                self.home_error.clear();
+                                let home = self.home_draft.clone();
+                                let location = self.saved.clone().unwrap_or_default();
+                                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                                self.loading = Some((JobKind::SaveHome, receiver));
+                                std::thread::spawn(move || {
+                                    let outcome = home
+                                        .save()
+                                        .map(|()| (location, home))
+                                        .map_err(|error| format!("{error:#}"));
+                                    let _ = sender.send(JobResult {
+                                        kind: JobKind::SaveHome,
+                                        outcome,
+                                    });
+                                });
+                            }
+                            if !self.home_message.is_empty() {
+                                ui.label(self.home_message.display());
+                            }
+                            crate::ui_widgets::error_notification(ui, self.home_error.display());
+                            ui.separator();
+                        },
+                    );
+                });
+                egui::CollapsingHeader::new(crate::i18n::text("msg.840c931b497bc91a"))
+                    .default_open(self.qa_migration)
+                    .show(ui, |ui| self.migration.show(ui));
+            });
+        self.visible = open;
+    }
+}
+
+
+
+fn storage_action(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
+    storage_action_impl(ui, enabled, label, None)
+}
+
+fn storage_save_action(ui: &mut egui::Ui, enabled: bool, label: &str, id: &'static str) -> bool {
+    storage_action_impl(ui, enabled, label, Some(id))
+}
+
+fn storage_action_impl(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: &str,
+    confirmation: Option<&'static str>,
+) -> bool {
+    ui.with_layout(
+        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        |ui| {
+            let response =
+                ui.add_enabled(enabled, egui::Button::new(crate::i18n::text(label)).wrap());
+            
+            if let Some(id) = confirmation {
+                let id = ui.make_persistent_id(id);
+                
+                crate::ui_widgets::confirm_save(ui.ctx(), id, response.clicked())
+            } else {
+                response.clicked()
+            }
+        },
+    )
+    .inner
+}
+
+enum MigrationOutcome {
+    Copied(storage::MigrationReady),
+    Activated,
+}
+
+struct MigrationPanel {
+    source: String,
+    destination: String,
+    result: Option<storage::MigrationReady>,
+    receiver: Option<std::sync::mpsc::Receiver<Result<MigrationOutcome, String>>>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    message: StorageMessage,
+    activated: bool,
+}
+impl Default for MigrationPanel {
+    fn default() -> Self {
+        Self {
+            source: std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|p| p.join("CodeBase-data")))
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            destination: storage::default_directory()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default(),
+            result: None,
+            receiver: None,
+            cancel: Default::default(),
+            message: StorageMessage::default(),
+            activated: false,
+        }
+    }
+}
+impl Drop for MigrationPanel {
+    fn drop(&mut self) {
+        self.cancel
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+impl MigrationPanel {
+    fn start(
+        &mut self,
+        action: impl FnOnce(&std::sync::atomic::AtomicBool) -> anyhow::Result<MigrationOutcome>
+            + Send
+            + 'static,
+    ) {
+        self.message.clear();
+        self.cancel = Default::default();
+        let cancel = self.cancel.clone();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.receiver = Some(receiver);
+        std::thread::spawn(move || {
+            let _ = sender.send(action(&cancel).map_err(|error| format!("{error:#}")));
+        });
+    }
+    fn show(&mut self, ui: &mut egui::Ui) {
+        if let Some(receiver) = &self.receiver {
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.receiver = None;
+                    match result {
+                        Ok(MigrationOutcome::Copied(ready)) => {
+                            self.message = StorageMessage::Backup(ready.backup.clone());
+                            self.result = Some(ready);
+                        }
+                        Ok(MigrationOutcome::Activated) => {
+                            self.activated = true;
+                            self.result = None;
+                            self.message = StorageMessage::Phrase("msg.84f07c3f15a258b0");
+                        }
+                        Err(error) => self.message = StorageMessage::External(error),
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    self.receiver = None;
+                    self.message = StorageMessage::Phrase("msg.7a9afae6ab760270");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(100));
+                }
+            }
+        }
+        let busy = self.receiver.is_some();
+        let enabled = !busy && self.result.is_none() && !self.activated;
+        let columns = if ui.available_width() >= 720.0 { 2 } else { 1 };
+        crate::ui_widgets::resizable_columns(ui, "storage-migration", columns, |panels| {
+            panels[0].label(crate::i18n::text("msg.3032b055a63c6887"));
+            panels[0].add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.source).desired_width(f32::INFINITY),
+            );
+            let target = if columns == 2 {
+                &mut panels[1]
+            } else {
+                &mut panels[0]
+            };
+            target.label(crate::i18n::text("msg.4f0a705833b330b9"));
+            target.add_enabled(
+                enabled,
+                egui::TextEdit::singleline(&mut self.destination).desired_width(f32::INFINITY),
+            );
+        });
+        ui.small(crate::i18n::text("msg.b484405e3af2d916"));
+        if busy {
+            ui.spinner();
+            if storage_action(ui, true, "msg.0c56fbd9536be674") {
+                self.cancel
+                    .store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        } else if !self.activated {
+            if let Some(ready) = self.result.clone() {
+                if storage_action(ui, true, "msg.b8fc287f83b40531") {
+                    self.start(move |cancel| {
+                        ready.activate(cancel)?;
+                        Ok(MigrationOutcome::Activated)
+                    });
+                }
+            } else {
+                if storage_action(
+                    ui,
+                    !self.source.is_empty() && !self.destination.is_empty(),
+                    "msg.ebe27b23dd0260c2",
+                ) {
+                    let source = std::path::PathBuf::from(&self.source);
+                    let destination = std::path::PathBuf::from(&self.destination);
+                    self.start(move |cancel| {
+                        Ok(MigrationOutcome::Copied(storage::migrate_profile(
+                            &source,
+                            &destination,
+                            cancel,
+                        )?))
+                    });
+                }
+                ui.small(crate::i18n::text("msg.43712f413e405757"));
+                if storage_action(ui, !self.destination.is_empty(), "msg.80ab170af88f704d") {
+                    let destination = std::path::PathBuf::from(&self.destination);
+                    let source =
+                        (!self.source.is_empty()).then(|| std::path::PathBuf::from(&self.source));
+                    self.start(move |cancel| {
+                        anyhow::ensure!(
+                            !cancel.load(std::sync::atomic::Ordering::Relaxed),
+                            crate::i18n::text("msg.23a2a9bfcf74c4a1")
+                        );
+                        storage::activate_external(&destination, source.as_deref())?;
+                        Ok(MigrationOutcome::Activated)
+                    });
+                }
+            }
+        }
+        if !self.message.is_empty() {
+            ui.label(self.message.display());
+        }
+    }
+}
+
+struct Recovery {
+    error: String,
+    panel: MigrationPanel,
+}
+impl eframe::App for Recovery {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.heading(crate::i18n::text("msg.678b859effa94e78"));
+                crate::ui_widgets::error_notification(ui, &self.error);
+                self.panel.show(ui);
+                ui.separator();
+                if storage_action(ui, true, "msg.a7a4033657e89fc9") {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+        });
+    }
+}
+
+pub fn recovery(error: anyhow::Error) -> eframe::Result<()> {
+    let source = error
+        .downcast_ref::<storage::RecoveryRequired>()
+        .and_then(|error| error.source.clone());
+    let mut panel = MigrationPanel::default();
+    if let Some(source) = source {
+        panel.source = source.display().to_string();
+    }
+    let app = Recovery {
+        error: format!("{error:#}"),
+        panel,
+    };
+    let options =
+        crate::desktop_options(egui::ViewportBuilder::default().with_inner_size([880.0, 495.0]));
+    eframe::run_native(
+        crate::i18n::text("msg.2c0d0a88711047a3"),
+        options,
+        Box::new(move |cc| {
+            cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
+            cc.egui_ctx.style_mut(crate::theme::style_scrollbars);
+            Ok(Box::new(app))
+        }),
+    )
+}
+
+

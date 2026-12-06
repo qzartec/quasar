@@ -1,1 +1,170 @@
-# quasar
+<div align="center">
+
+<img src="assets/codebase-256.png" alt="QUASAR Terminal — Native Rust SSH, SFTP, RDP, and VNC Client" width="112" height="112" />
+
+# QUASAR Terminal
+
+**Free, open-source native Rust SSH/SFTP, RDP, and VNC client with a dual-pane file manager, code editor, and network diagnostics for Windows and Linux.**
+
+Built for speed and transparency — no Electron, no account, no subscription, and no telemetry.
+
+[![License](https://img.shields.io/badge/License-Apache--2.0-2ea043?style=flat-square)](LICENSE)
+[![CI](https://github.com/qzartec/quasar/actions/workflows/ci.yml/badge.svg)](https://github.com/qzartec/quasar/actions/workflows/ci.yml)
+[![Latest Release](https://img.shields.io/github/v/release/qzartec/quasar?style=flat-square&color=f0883e)](https://github.com/qzartec/quasar/releases)
+[![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x86__64-1f6feb?style=flat-square)](https://github.com/qzartec/quasar/releases)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
+
+**English** | [Deutsch](docs/i18n/README.de.md) | [Español](docs/i18n/README.es.md) | [Français](docs/i18n/README.fr.md) | [简体中文](docs/i18n/README.zh-CN.md) | [Русский](docs/i18n/README.ru.md)
+
+<br />
+
+<img src="docs/images/quasar-demo.gif" alt="QUASAR Terminal live walkthrough — SSH/SFTP Explorer, Dual-Pane File Manager, Code Editor, AI Assistant, and Network Tools" width="900" />
+
+</div>
+
+---
+
+## Overview
+
+**QUASAR Terminal** is a lightweight, cross-platform remote-access workspace written in native Rust (`egui`) for system administrators, DevOps engineers, and developers on **Windows** and **Linux** (including native **Wayland** and X11).
+
+It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and VNC remote desktop clients, a cross-protocol dual-pane file manager (SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, S3), a syntax-highlighted code editor, local servers, and IPv6-ready network utilities in a single native executable.
+
+- **Native Rust performance:** instant startup, event-driven UI rendering, and near-zero CPU/GPU load while idle.
+- **Free for personal and commercial use:** licensed under **Apache-2.0** with unlimited saved sessions, no cloud lock-in, and no usage tracking.
+- **Security-first design:** offline encrypted credential vault backed by OS-native key storage (Windows DPAPI / Credential Manager and Linux Secret Service), plus an optional AI terminal assistant that is completely disabled by default.
+
+---
+
+## Screenshots
+
+<p align="center">
+  <img src="docs/images/01-workspace-map.png" alt="QUASAR Terminal workspace and interactive server map" width="860" /><br />
+  <sub><b>Workspace &amp; Server Map</b> — saved connections grouped by environment with interactive server topology.</sub>
+</p>
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/02-ssh-explorer-ai.png" alt="SSH Terminal, SFTP Explorer, and Opt-in AI Assistant" /><br />
+      <sub><b>SSH Terminal + SFTP Explorer + Opt-in AI</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/03-file-manager.png" alt="Dual-Pane Cross-Protocol File Manager" /><br />
+      <sub><b>Dual-Pane Cross-Protocol File Manager</b></sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/04-code-editor.png" alt="Code Editor with Syntax Highlighting and Floating Find/Replace" /><br />
+      <sub><b>Code Editor &amp; Floating Find/Replace</b></sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/05-network-ping.png" alt="Multi-Host Ping Monitor with RTT Charts" /><br />
+      <sub><b>Multi-Host Ping Monitor &amp; RTT Charts</b></sub>
+    </td>
+  </tr>
+</table>
+
+---
+
+## Supported Protocols & Capabilities
+
+| Category | Supported Protocols & Features |
+|---|---|
+| **Terminal & Shell** | SSH (libssh2), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Remote Desktop** | RDP (IronRDP: multi-monitor, clipboard control, drive redirection, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
+| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy |
+| **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, safe `sudo` save fallback |
+| **Network Diagnostics** | Multi-host Ping monitor with RTT charts and CSV export, Traceroute with interactive map, TCP port scanner, SSH reachability check, Wake-on-LAN, full IPv6 support |
+| **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
+| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation |
+| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, Fedora RPM), 75%–250% DPI scaling, 6 UI languages |
+
+---
+
+## Key Highlights
+
+### Unified SSH Terminal & SFTP Explorer
+A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Browse remote directories, drag and drop files directly between your desktop and remote hosts, keep the file tree synchronized with `cd` commands, monitor live remote CPU usage, and automatically reconnect after server reboots.
+
+### Dual-Pane Cross-Protocol File Manager
+Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on both Windows and Linux Wayland (`wl_data_device`).
+
+### Built-in Code Editor & Network Utilities
+Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation when editing protected system files. Diagnose connectivity without leaving the workspace using the multi-host Ping monitor, Traceroute map, port scanner, and Wake-on-LAN tools with full IPv6 support.
+
+### Privacy-Preserving Optional AI Assistant
+The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local model server (Ollama, vLLM, LM Studio) or an external OpenAI-compatible provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
+
+---
+
+## Installation
+
+### Pre-built Releases
+Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases):
+
+- **Windows x64:** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (use `--portable` for portable profile storage).
+- **Fedora Linux x86_64:** Download `quasar-terminal-<version>.x86_64.rpm` and install:
+  ```bash
+  sudo dnf install ./quasar-terminal-*.x86_64.rpm
+  ```
+
+### Build from Source
+
+#### Prerequisites
+- **Rust** toolchain matching `rust-version` in [Cargo.toml](Cargo.toml) (or newer)
+- **Linux (Fedora / Ubuntu / Debian):** `gcc`, `g++`, `cmake`, `pkg-config`, OpenSSL development headers, `gtk3`, `webkit2gtk4.1`, `libxcb`, `wayland`, `libxkbcommon`, `alsa`, and `dbus`
+
+```bash
+git clone https://github.com/qzartec/quasar.git
+cd quasar
+cargo build --release --locked
+```
+
+On Linux, install the compiled binary and `.desktop` launcher locally with:
+```bash
+./packaging/linux/install.sh
+```
+
+---
+
+## Security & Supply-Chain Transparency
+
+- **Open-source & auditable:** full Rust source code published under **Apache-2.0**.
+- **Zero telemetry:** no analytics, crash uploads, or mandatory cloud accounts — all profiles and credentials remain local.
+- **OS-backed secret storage:** encrypted local vault integrated with Windows DPAPI / Credential Manager and Linux Secret Service (`keyring`).
+- **Complete compliance artifacts:** release packages ship with `THIRD-PARTY-NOTICES.txt`, a CycloneDX SBOM (`sbom.cdx.json`), and required MPL-2.0 dependency source archives. No required GPL/AGPL/LGPL dependencies; source-built OpenH264 is excluded.
+- **Vulnerability reporting:** see [SECURITY.md](SECURITY.md).
+
+---
+
+## Frequently Asked Questions
+
+**Is QUASAR Terminal free for commercial and enterprise use?**  
+Yes. QUASAR Terminal is free and open source under the Apache License 2.0, with no session limits, paid tiers, or per-seat fees for individuals or organizations.
+
+**Does QUASAR Terminal send telemetry or require an account?**  
+No. It runs entirely locally without registration or background telemetry. External requests are made only when you initiate a connection or explicitly opt into an online feature (such as map tiles or an AI provider).
+
+**Which platforms and display servers are supported?**  
+QUASAR Terminal runs natively on Windows x64 (Direct3D/WGPU) and Linux x86_64, including native Wayland clipboard and Drag & Drop support alongside X11.
+
+**Can I use a local LLM with the SSH AI assistant?**  
+Yes. The AI assistant is disabled by default; once enabled for a session, it works with local loopback OpenAI-compatible servers (such as Ollama, LM Studio, or vLLM) as well as HTTPS API providers.
+
+---
+
+## Contributing
+
+Bug reports, feature ideas, and pull requests are welcome. Please review [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
+
+---
+
+## License & Attribution
+
+QUASAR Terminal is licensed under the **Apache License, Version 2.0** — see [LICENSE](LICENSE) and [NOTICE](NOTICE).
+
+Per Section 4(d) of the Apache License 2.0, any derivative work or fork that you distribute must retain a readable copy of the attribution notices in [NOTICE](NOTICE).
+
+Copyright © 2026 Andrey Filatov, Egor Filatov.

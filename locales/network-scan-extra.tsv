@@ -1,0 +1,33 @@
+CSV (табуляция)|CSV (tab-separated)|CSV (tabulatorgetrennt)|CSV (separado por tabulaciones)|CSV (séparé par des tabulations)|CSV（制表符分隔）
+IPv4 или диапазон|IPv4 address or range|IPv4-Adresse oder Bereich|Dirección IPv4 o intervalo|Adresse IPv4 ou plage|IPv4 地址或范围
+TCP connect RTT, мс|TCP connect RTT, ms|RTT TCP-подключения, мс|TCP-Verbindungs-RTT, ms|RTT de conexión TCP, ms|RTT de connexion TCP, ms|TCP 连接 RTT，毫秒
+Время UTC|UTC time|UTC-Zeit|Hora UTC|Heure UTC|UTC 时间
+Выберите не больше 1 048 576 проверок за запуск|Select no more than 1,048,576 checks per run|Wählen Sie höchstens 1.048.576 Prüfungen pro Durchlauf|Seleccione como máximo 1 048 576 comprobaciones por ejecución|Sélectionnez au maximum 1 048 576 vérifications par exécution|每次运行请选择不超过 1,048,576 项检查
+Выберите не больше 65535 портов|Select no more than 65535 ports|Wählen Sie höchstens 65535 Ports|Seleccione como máximo 65535 puertos|Sélectionnez au maximum 65535 ports|请选择不超过 65535 个端口
+Выбрано больше 1 048 576 проверок: уменьшите диапазон адресов или портов|More than 1,048,576 checks selected: reduce the address or port range|Mehr als 1.048.576 Prüfungen ausgewählt: Verkleinern Sie den Adress- oder Portbereich|Se han seleccionado más de 1 048 576 comprobaciones: reduzca el intervalo de direcciones o puertos|Plus de 1 048 576 vérifications sélectionnées : réduisez la plage d’adresses ou de ports|选择的检查超过 1,048,576 项：请缩小地址或端口范围
+Выгрузить в XLSX; правой кнопкой — CSV|Export to XLSX; right-click for CSV|Als XLSX exportieren; Rechtsklick für CSV|Exportar a XLSX; clic derecho para CSV|Exporter en XLSX ; clic droit pour CSV|导出为 XLSX；右键导出为 CSV
+Выгрузка сохранена|Export saved|Export gespeichert|Exportación guardada|Exportation enregistrée|导出已保存
+Диапазон портов TCP|TCP port range|TCP-Portbereich|Intervalo de puertos TCP|Plage de ports TCP|TCP 端口范围
+Достоверность|Confidence|Zuverlässigkeit|Fiabilidad|Fiabilité|可信度
+Конец диапазона меньше начала|The end of the range is less than its start|Das Ende des Bereichs ist kleiner als sein Anfang|El final del intervalo es menor que el inicio|La fin de la plage est inférieure à son début|范围结束值小于起始值
+Конец диапазона портов меньше начала|The end of the port range is less than its start|Das Ende des Portbereichs ist kleiner als sein Anfang|El final del intervalo de puertos es menor que el inicio|La fin de la plage de ports est inférieure à son début|端口范围结束值小于起始值
+Метод|Method|Methode|Método|Méthode|方法
+Не удалось начать проверку: {error}|Could not start the check: {error}|Die Prüfung konnte nicht gestartet werden: {error}|No se pudo iniciar la comprobación: {error}|Impossible de démarrer la vérification : {error}|无法开始检查：{error}
+Некорректная длина префикса IPv4|Invalid IPv4 prefix length|Ungültige IPv4-Präfixlänge|Longitud de prefijo IPv4 no válida|Longueur de préfixe IPv4 non valide|IPv4 前缀长度无效
+Некорректный IPv4-адрес|Invalid IPv4 address|Ungültige IPv4-Adresse|Dirección IPv4 no válida|Adresse IPv4 non valide|IPv4 地址无效
+Некорректный номер порта|Invalid port number|Ungültige Portnummer|Número de puerto no válido|Numéro de port non valide|端口号无效
+Номер порта должен быть от 1 до 65535|The port number must be between 1 and 65535|Die Portnummer muss zwischen 1 und 65535 liegen|El número de puerto debe estar entre 1 y 65535|Le numéro de port doit être compris entre 1 et 65535|端口号必须在 1 至 65535 之间
+Ожидание ответа, мс|Response timeout, ms|Antwortzeitlimit, ms|Tiempo de espera de respuesta, ms|Délai de réponse, ms|响应超时，毫秒
+Получать приветствие службы (без отправки команд)|Retrieve service banner (without sending commands)|Dienstbanner abrufen (ohne Befehle zu senden)|Obtener el banner del servicio (sin enviar comandos)|Obtenir la bannière du service (sans envoyer de commandes)|获取服务横幅（不发送命令）
+Порт подтверждён; имя службы предположительно|Port confirmed; service name is inferred|Порт подтверждён; название службы определено предположительно|Port bestätigt; Dienstname wurde abgeleitet|Puerto confirmado; el nombre del servicio es estimado|Port confirmé ; nom du service supposé|端口已确认；服务名称为推测值
+Приветствие службы|Service banner|Dienstbanner|Banner del servicio|Bannière du service|服务横幅
+Проверено {done} из {} · Открытых портов: {}|Checked {done} of {} · Open ports: {}|{done} von {} geprüft · Offene Ports: {}|Comprobados {done} de {} · Puertos abiertos: {}|{done} sur {} vérifiés · Ports ouverts : {}|已检查 {done} / {} · 开放端口：{}
+Проверка прервана|Check interrupted|Prüfung unterbrochen|Comprobación interrumpida|Vérification interrompue|检查已中断
+Проверка прервана: {error}|Check interrupted: {error}|Prüfung unterbrochen: {error}|Comprobación interrumpida: {error}|Vérification interrompue : {error}|检查已中断：{error}
+Сканировать|Scan|Scannen|Escanear|Analyser|扫描
+Слишком большой диапазон|Range is too large|Der Bereich ist zu groß|El intervalo es demasiado grande|La plage est trop grande|范围过大
+Служба (по номеру)|Service (by port number)|Dienst (nach Portnummer)|Servicio (por número de puerto)|Service (selon le numéro de port)|服务（按端口号）
+Состояние|Status|Status|Estado|État|状态
+Укажите диапазон портов от 1 до 65535: начало не больше конца|Specify a port range from 1 to 65535; the start must not exceed the end|Geben Sie einen Portbereich von 1 bis 65535 an; der Anfang darf nicht größer als das Ende sein|Indique un intervalo de puertos de 1 a 65535; el inicio no debe superar el final|Indiquez une plage de ports de 1 à 65535 ; le début ne doit pas dépasser la fin|请指定 1 至 65535 的端口范围；起始值不得大于结束值
+Укажите до 4096 индивидуальных адресов IPv4|Specify up to 4096 individual IPv4 addresses|Укажите до 4096 отдельных IPv4-адресов|Geben Sie bis zu 4096 einzelne IPv4-Adressen an|Indique hasta 4096 direcciones IPv4 individuales|Indiquez jusqu’à 4096 adresses IPv4 individuelles|请指定最多 4096 个单独的 IPv4 地址
+Укажите подсеть от /20 до /32|Specify a subnet from /20 to /32|Geben Sie ein Subnetz von /20 bis /32 an|Indique una subred de /20 a /32|Indiquez un sous-réseau de /20 à /32|请指定 /20 至 /32 的子网

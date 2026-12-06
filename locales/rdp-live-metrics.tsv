@@ -1,0 +1,2 @@
+Задержка {latency} мс|Latency: {latency} ms|Latenz: {latency} ms|Latencia: {latency} ms|Latence : {latency} ms|延迟：{latency} 毫秒
+Задержка {latency} мс · пропускная способность {bandwidth} Кбит/с|Latency: {latency} ms · bandwidth: {bandwidth} Kbit/s|Latenz: {latency} ms · Bandbreite: {bandwidth} kbit/s|Latencia: {latency} ms · ancho de banda: {bandwidth} kbit/s|Latence : {latency} ms · bande passante : {bandwidth} kbit/s|延迟：{latency} 毫秒 · 带宽：{bandwidth} Kbit/s

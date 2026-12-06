@@ -1,0 +1,15 @@
+Windows не создала ярлык SSH|Windows did not create the SSH shortcut|Windows hat die SSH-Verknüpfung nicht erstellt|Windows no creó el acceso directo SSH|Windows n’a pas créé le raccourci SSH|Windows 未创建 SSH 快捷方式
+Заменить ярлык?|Replace the shortcut?|Verknüpfung ersetzen?|¿Sustituir el acceso directo?|Remplacer le raccourci ?|替换快捷方式？
+Недопустимый символ в пути к Qzartec Terminal|Invalid character in the Qzartec Terminal path|Ungültiges Zeichen im Qzartec Terminal-Pfad|Carácter no válido en la ruta de Qzartec Terminal|Caractère non valide dans le chemin Qzartec Terminal|Qzartec Terminal 路径中包含无效字符
+Недоступен генератор случайных чисел|Random number generator unavailable|Zufallszahlengenerator nicht verfügbar|Generador de números aleatorios no disponible|Générateur de nombres aléatoires indisponible|随机数生成器不可用
+Некорректный идентификатор ярлыка|Invalid shortcut identifier|Ungültige Verknüpfungskennung|Identificador de acceso directo no válido|Identifiant de raccourci non valide|快捷方式标识符无效
+Нет папки ярлыка|Shortcut folder is missing|Verknüpfungsordner fehlt|Falta la carpeta del acceso directo|Dossier du raccourci manquant|缺少快捷方式文件夹
+После добавления расширения файл {} уже существует. Заменить?|After adding the extension, file {} already exists. Replace it?|Nach dem Hinzufügen der Erweiterung ist die Datei {} bereits vorhanden. Ersetzen?|Después de añadir la extensión, el archivo {} ya existe. ¿Sustituirlo?|Après ajout de l’extension, le fichier {} existe déjà. Le remplacer ?|添加扩展名后，文件 {} 已存在。是否替换？
+Путь к Qzartec Terminal должен быть в UTF-8 для ярлыка|The Qzartec Terminal path must be UTF-8 for the shortcut|Der Pfad zu Qzartec Terminal muss für die Verknüpfung gültig in UTF-8 kodiert sein|La ruta de Qzartec Terminal debe estar en UTF-8 para el acceso directo|Le chemin Qzartec Terminal doit être en UTF-8 pour le raccourci|快捷方式的 Qzartec Terminal 路径必须使用 UTF-8
+Создание ярлыка прервано|Shortcut creation was interrupted|Die Erstellung der Verknüpfung wurde unterbrochen|Se interrumpió la creación del acceso directo|La création du raccourci a été interrompue|快捷方式创建已中断
+Создание ярлыка уже запущено|Shortcut creation is already in progress|Die Erstellung der Verknüpfung läuft bereits|La creación del acceso directo ya está en curso|La création du raccourci est déjà en cours|正在创建快捷方式
+Сохранить ярлык SSH|Save SSH shortcut|SSH-Verknüpfung speichern|Guardar acceso directo SSH|Enregistrer le raccourci SSH|保存 SSH 快捷方式
+Укажите имя ярлыка|Specify a shortcut name|Geben Sie einen Namen für die Verknüpfung an|Indique un nombre para el acceso directo|Indiquez un nom pour le raccourci|请指定快捷方式名称
+Ярлык|Shortcut|Verknüpfung|Acceso directo|Raccourci|快捷方式
+Ярлык создан: {}|Shortcut created: {}|Verknüpfung erstellt: {}|Acceso directo creado: {}|Raccourci créé : {}|快捷方式已创建：{}
+Ярлыки доступны в Windows и Linux|Shortcuts are available on Windows and Linux|Verknüpfungen sind unter Windows und Linux verfügbar|Los accesos directos están disponibles en Windows y Linux|Les raccourcis sont disponibles sous Windows et Linux|快捷方式可在 Windows 和 Linux 上使用

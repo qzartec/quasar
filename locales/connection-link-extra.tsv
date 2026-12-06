@@ -1,0 +1,10 @@
+IPv6-адрес в ссылке должен быть заключён в скобки|An IPv6 address in a link must be enclosed in brackets|Eine IPv6-Adresse in einem Link muss in eckige Klammern eingeschlossen sein|Una dirección IPv6 en un enlace debe estar entre corchetes|Une adresse IPv6 dans un lien doit être placée entre crochets|链接中的 IPv6 地址必须用方括号括起
+В ссылке отсутствует схема|The link has no scheme|Das Schema im Link fehlt|Falta el esquema del enlace|Le schéma du lien est absent|链接缺少方案
+Для подключения требуется ссылка ssh://|A connection requires an ssh:// link|Für die Verbindung ist ein ssh://-Link erforderlich|La conexión requiere un enlace ssh://|La connexion nécessite un lien ssh://|连接需要 ssh:// 链接
+Некорректное имя пользователя в ссылке SSH|Invalid username in the SSH link|Ungültiger Benutzername im SSH-Link|Usuario no válido en el enlace SSH|Nom d’utilisateur non valide dans le lien SSH|SSH 链接中的用户名无效
+Некорректное имя сервера в ссылке SSH|Invalid server name in the SSH link|Ungültiger Servername im SSH-Link|Nombre de servidor no válido en el enlace SSH|Nom de serveur non valide dans le lien SSH|SSH 链接中的服务器名称无效
+Некорректный адрес SSH|Invalid SSH address|Ungültige SSH-Adresse|Dirección SSH no válida|Adresse SSH non valide|SSH 地址无效
+Некорректный порт SSH|Invalid SSH port|Ungültiger SSH-Port|Puerto SSH no válido|Port SSH non valide|SSH 端口无效
+Ссылка SSH должна содержать только адрес подключения|The SSH link must contain only the connection address|Der SSH-Link darf nur die Verbindungsadresse enthalten|El enlace SSH solo debe contener la dirección de conexión|Le lien SSH ne doit contenir que l’adresse de connexion|SSH 链接只能包含连接地址
+Ссылка слишком длинная|The link is too long|Der Link ist zu lang|El enlace es demasiado largo|Le lien est trop long|链接过长
+Этот формат ссылки MobaXterm пока не поддерживается|This MobaXterm link format is not yet supported|Dieses MobaXterm-Linkformat wird noch nicht unterstützt|Este formato de enlace de MobaXterm aún no es compatible|Ce format de lien MobaXterm n’est pas encore pris en charge|尚不支持此 MobaXterm 链接格式

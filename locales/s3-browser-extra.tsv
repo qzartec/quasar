@@ -1,0 +1,40 @@
+AWS S3 не начал передачу вовремя|AWS S3 did not start the transfer in time|AWS S3 hat die Übertragung nicht rechtzeitig gestartet|AWS S3 no inició la transferencia a tiempo|AWS S3 n’a pas démarré le transfert à temps|AWS S3 未及时开始传输
+AWS S3 не ответил вовремя|AWS S3 did not respond in time|AWS S3 hat nicht rechtzeitig geantwortet|AWS S3 no respondió a tiempo|AWS S3 n’a pas répondu à temps|AWS S3 未及时响应
+AWS S3 перестал передавать данные|AWS S3 stopped sending data|AWS S3 hat die Datenübertragung eingestellt|AWS S3 dejó de transmitir datos|AWS S3 a cessé de transmettre des données|AWS S3 已停止传输数据
+{bytes} из {total} Б|{bytes} of {total} B|{bytes} von {total} B|{bytes} de {total} B|{bytes} sur {total} o|{bytes} / {total} 字节
+{size} Б|{size} B|{size} B|{size} B|{size} o|{size} 字节
+{verb} {bytes} Б|{verb} {bytes} B|{verb} {bytes} B|{verb} {bytes} B|{verb} {bytes} o|{verb} {bytes} 字节
+Введите идентификатор и секретный ключ AWS.|Enter the AWS access key ID and secret access key.|Geben Sie die AWS-Zugriffsschlüssel-ID und den geheimen Zugriffsschlüssel ein.|Introduzca el ID de clave de acceso y la clave de acceso secreta de AWS.|Saisissez l’identifiant de clé d’accès et la clé d’accès secrète AWS.|请输入 AWS 访问密钥 ID 和秘密访问密钥。
+Загружено|Uploaded|Hochgeladen|Subido|Envoyé|已上传
+Загрузить ещё|Load more|Mehr laden|Cargar más|Charger plus|加载更多
+Загрузить файл…|Upload file…|Datei hochladen…|Subir archivo…|Envoyer un fichier…|上传文件…
+Загрузка отменена.|Upload canceled.|Hochladen abgebrochen.|Subida cancelada.|Envoi annulé.|上传已取消。
+Идентификатор ключа|Access key ID|Zugriffsschlüssel-ID|ID de clave de acceso|Identifiant de clé d’accès|访问密钥 ID
+Клиент AWS S3 завершился.|The AWS S3 client stopped.|Der AWS S3-Client wurde beendet.|El cliente AWS S3 se detuvo.|Le client AWS S3 s’est arrêté.|AWS S3 客户端已停止。
+Клиент AWS S3 недоступен.|The AWS S3 client is unavailable.|Der AWS S3-Client ist nicht verfügbar.|El cliente AWS S3 no está disponible.|Le client AWS S3 est indisponible.|AWS S3 客户端不可用。
+Корзина|Bucket|Bucket|Bucket|Compartiment|存储桶
+Корзины|Buckets|Buckets|Buckets|Compartiments|存储桶
+На уровень выше|Up one level|Eine Ebene nach oben|Subir un nivel|Monter d’un niveau|返回上一级
+Не найдена папка назначения|Destination folder not found|Zielordner nicht gefunden|No se encontró la carpeta de destino|Dossier de destination introuvable|找不到目标文件夹
+Не удалось загрузить профили S3: {error:#}|Could not load S3 profiles: {error:#}|S3-Profile konnten nicht geladen werden: {error:#}|No se pudieron cargar los perfiles S3: {error:#}|Impossible de charger les profils S3 : {error:#}|无法加载 S3 配置：{error:#}
+Не удалось запустить клиент S3: {error}|Could not start the S3 client: {error}|Der S3-Client konnte nicht gestartet werden: {error}|No se pudo iniciar el cliente S3: {error}|Impossible de démarrer le client S3 : {error}|无法启动 S3 客户端：{error}
+Не удалось настроить S3 proxy|Could not configure the S3 proxy|Der S3-Proxy konnte nicht konfiguriert werden|No se pudo configurar el proxy S3|Impossible de configurer le proxy S3|无法配置 S3 代理
+Не удалось открыть объект S3|Could not open the S3 object|Das S3-Objekt konnte nicht geöffnet werden|No se pudo abrir el objeto S3|Impossible d’ouvrir l’objet S3|无法打开 S3 对象
+Не удалось получить объекты S3|Could not retrieve S3 objects|S3-Objekte konnten nicht abgerufen werden|No se pudieron obtener los objetos S3|Impossible de récupérer les objets S3|无法获取 S3 对象
+Не удалось получить список корзин S3|Could not list S3 buckets|S3-Buckets konnten nicht aufgelistet werden|No se pudo obtener la lista de buckets S3|Impossible de récupérer la liste des compartiments S3|无法获取 S3 存储桶列表
+Объект загружен: {key}|Object uploaded: {key}|Objekt hochgeladen: {key}|Objeto subido: {key}|Objet envoyé : {key}|对象已上传：{key}
+Объект получен не полностью|The object was not received completely|Das Objekt wurde nicht vollständig empfangen|El objeto no se recibió por completo|L’objet n’a pas été reçu intégralement|对象未完整接收
+Ошибка потока объекта S3|S3 object stream error|Fehler im S3-Objektstream|Error del flujo del objeto S3|Erreur du flux de l’objet S3|S3 对象流错误
+Регион AWS|AWS region|AWS-Region|Región de AWS|Région AWS|AWS 区域
+Секретный ключ|Secret access key|Geheimer Zugriffsschlüssel|Clave de acceso secreta|Clé d’accès secrète|秘密访问密钥
+Скачано|Downloaded|Heruntergeladen|Descargado|Téléchargé|已下载
+Скачать…|Download…|Herunterladen…|Descargar…|Télécharger…|下载…
+Скачивание отменено.|Download canceled.|Herunterladen abgebrochen.|Descarga cancelada.|Téléchargement annulé.|下载已取消。
+Сначала отключите текущее S3-соединение|Disconnect the current S3 connection first|Trennen Sie zuerst die aktuelle S3-Verbindung|Desconecte primero la conexión S3 actual|Déconnectez d’abord la connexion S3 actuelle|请先断开当前 S3 连接
+Сохранить объект AWS S3|Save AWS S3 object|AWS S3-Objekt speichern|Guardar objeto de AWS S3|Enregistrer l’objet AWS S3|保存 AWS S3 对象
+Список пуст.|The list is empty.|Die Liste ist leer.|La lista está vacía.|La liste est vide.|列表为空。
+Токен сеанса|Session token|Sitzungstoken|Token de sesión|Jeton de session|会话令牌
+Укажите регион AWS|Specify an AWS region|Geben Sie eine AWS-Region an|Indique una región de AWS|Indiquez une région AWS|请指定 AWS 区域
+Укажите регион AWS, например eu-central-1.|Specify an AWS region, for example eu-central-1.|Geben Sie eine AWS-Region an, zum Beispiel eu-central-1.|Indique una región de AWS, por ejemplo eu-central-1.|Indiquez une région AWS, par exemple eu-central-1.|请指定 AWS 区域，例如 eu-central-1。
+Файл сохранён в {}|File saved to {}|Datei gespeichert unter {}|Archivo guardado en {}|Fichier enregistré dans {}|文件已保存到 {}
+Хранилище AWS S3|AWS S3 storage|AWS S3-Speicher|Almacenamiento AWS S3|Stockage AWS S3|AWS S3 存储

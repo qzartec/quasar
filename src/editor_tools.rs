@@ -1,0 +1,2199 @@
+use eframe::egui::{
+    self,
+    text::{CCursor, CCursorRange},
+};
+use std::ops::Range;
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    mpsc::{self, Receiver},
+    Arc,
+};
+type Highlight = (
+    String,
+    String,
+    crate::theme::ColorTheme,
+    egui::text::LayoutJob,
+);
+const MATCH_LIMIT: usize = 100_000;
+const DEFAULT_FONT_SIZE: f32 = 14.0;
+const MIN_FONT_SIZE: f32 = 8.0;
+const MAX_FONT_SIZE: f32 = 40.0;
+
+fn retarget_layout(
+    job: &egui::text::LayoutJob,
+    text: &str,
+    foreground: egui::Color32,
+    font_size: f32,
+) -> egui::text::LayoutJob {
+    if job.text == text {
+        return job.clone();
+    }
+    let old = &job.text;
+    let mut prefix = old
+        .bytes()
+        .zip(text.bytes())
+        .take_while(|(a, b)| a == b)
+        .count();
+    while !old.is_char_boundary(prefix) || !text.is_char_boundary(prefix) {
+        prefix -= 1;
+    }
+    let (mut old_end, mut new_end) = (old.len(), text.len());
+    while old_end > prefix
+        && new_end > prefix
+        && old.as_bytes()[old_end - 1] == text.as_bytes()[new_end - 1]
+    {
+        old_end -= 1;
+        new_end -= 1;
+    }
+    while !old.is_char_boundary(old_end) || !text.is_char_boundary(new_end) {
+        old_end += 1;
+        new_end += 1;
+    }
+    let mut result = job.clone();
+    result.text = text.to_owned();
+    result.sections.clear();
+    for section in &job.sections {
+        let end = section.byte_range.end.min(prefix);
+        if section.byte_range.start < end {
+            let mut section = section.clone();
+            section.byte_range.end = end;
+            result.sections.push(section);
+        }
+    }
+    if prefix < new_end {
+        let format = job
+            .sections
+            .iter()
+            .find(|section| section.byte_range.contains(&prefix.saturating_sub(1)))
+            .or(job.sections.first())
+            .map(|section| section.format.clone())
+            .unwrap_or_else(|| egui::TextFormat {
+                font_id: egui::FontId::monospace(font_size),
+                color: foreground,
+                ..Default::default()
+            });
+        result.sections.push(egui::text::LayoutSection {
+            leading_space: 0.,
+            byte_range: prefix..new_end,
+            format,
+        });
+    }
+    for section in &job.sections {
+        let start = section.byte_range.start.max(old_end);
+        if start < section.byte_range.end {
+            let mut section = section.clone();
+            section.byte_range =
+                (start - old_end + new_end)..(section.byte_range.end - old_end + new_end);
+            result.sections.push(section);
+        }
+    }
+    result
+}
+
+#[derive(Debug, Default)]
+enum ToolStatus {
+    #[default]
+    Empty,
+    Phrase(&'static str),
+    Matches(usize),
+    Replacements(usize),
+    Format(crate::editor_format::FormatError),
+    External(String),
+}
+
+impl ToolStatus {
+    fn display(&self) -> String {
+        match self {
+            Self::Empty => String::new(),
+            Self::Phrase(key) => crate::i18n::text(key).to_owned(),
+            Self::Matches(count) => crate::tr_format!("msg.f7fac1269082a21e", count),
+            Self::Replacements(count) => crate::tr_format!("msg.9b5ca29482684e47", count = count),
+            Self::Format(error) => error.display(),
+            Self::External(value) => value.clone(),
+        }
+    }
+}
+
+struct SearchCache {
+    text_revision: u64,
+    find: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    matches: Vec<Range<usize>>,
+    regex_error: Option<String>,
+}
+
+#[derive(Default)]
+pub struct TextTools {
+    search_open: bool,
+    focus_find: bool,
+    search_offset: egui::Vec2,
+    search_bubble_size: egui::Vec2,
+    replace_done: usize,
+    replace_total: usize,
+    find: String,
+    replacement: String,
+    case_sensitive: bool,
+    whole_word: bool,
+    regex: bool,
+    wrap: bool,
+    line_numbers: bool,
+    font_size: f32,
+    language: Option<String>,
+    goto: String,
+    selection: Range<usize>,
+    pending_selection: Option<Range<usize>>,
+    undo: Vec<String>,
+    redo: Vec<String>,
+    last: Option<String>,
+    text_revision: u64,
+    search_cache: Option<SearchCache>,
+    
+    status: ToolStatus,
+    layout_cache: Option<Highlight>,
+    parsing: Option<(
+        String,
+        String,
+        crate::theme::ColorTheme,
+        CancelOnDrop,
+        Receiver<Highlight>,
+    )>,
+    formatting: Option<(
+        String,
+        Receiver<Result<String, crate::editor_format::FormatError>>,
+    )>,
+}
+
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
+impl TextTools {
+    fn open_search(&mut self) {
+        if !self.search_open {
+            self.search_offset = egui::Vec2::ZERO;
+            self.replace_done = 0;
+            self.replace_total = 0;
+        }
+        self.search_open = true;
+    }
+
+    fn close_search(&mut self) {
+        self.search_open = false;
+        self.search_offset = egui::Vec2::ZERO;
+        self.replace_done = 0;
+        self.replace_total = 0;
+    }
+
+    fn reset_replace_progress(&mut self) {
+        self.replace_done = 0;
+        self.replace_total = 0;
+    }
+
+    
+    
+    
+    
+    
+    
+    pub fn reset(&mut self) {
+        if let Some((_, _, _, cancel, _)) = &self.parsing {
+            cancel.0.store(true, Ordering::Relaxed);
+        }
+        let font_size = self.font_size;
+        *self = Self::default();
+        self.line_numbers = true;
+        self.font_size = font_size;
+    }
+    pub(crate) fn effective_font_size(&self) -> f32 {
+        if self.font_size > 0.0 && self.font_size.is_finite() {
+            self.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+        } else {
+            crate::ssh_view_zoom::editor_zoom_or_average("default")
+                .unwrap_or(DEFAULT_FONT_SIZE)
+                .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
+        }
+    }
+    fn remember(&mut self, before: &str) {
+        if self.undo.last().is_none_or(|s| s != before) {
+            self.undo.push(before.to_owned());
+        }
+        while self.undo.len() > 64
+            || self.undo.iter().map(String::len).sum::<usize>() > 32 * 1024 * 1024
+        {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+    }
+    fn sync_text_revision(&mut self, text: &str) {
+        if self.last.as_deref() != Some(text) {
+            self.last = Some(text.to_owned());
+            self.text_revision = self.text_revision.wrapping_add(1);
+        }
+    }
+    fn change(&mut self, text: &mut String, value: String) -> bool {
+        if value.len() > super::MAX_BYTES as usize {
+            self.status = ToolStatus::Phrase("msg.0cc9a3f9b7485486");
+            return false;
+        }
+        if *text != value {
+            self.remember(text);
+            *text = value;
+            self.last = Some(text.clone());
+            self.text_revision = self.text_revision.wrapping_add(1);
+            self.selection.start = floor_char_boundary(text, self.selection.start);
+            self.selection.end = floor_char_boundary(text, self.selection.end);
+            self.pending_selection = Some(self.selection.clone());
+        }
+        true
+    }
+    fn history(&mut self, text: &mut String, redo: bool) {
+        if redo {
+            if let Some(previous) = self.redo.pop() {
+                self.undo.push(std::mem::replace(text, previous));
+            }
+        } else if let Some(previous) = self.undo.pop() {
+            self.redo.push(std::mem::replace(text, previous));
+        }
+        self.last = Some(text.clone());
+        self.text_revision = self.text_revision.wrapping_add(1);
+        self.selection = 0..0;
+        self.pending_selection = Some(0..0);
+    }
+    fn expression(&self) -> Result<regex::Regex, regex::Error> {
+        let pattern = if self.whole_word {
+            format!(r"\b(?:{})\b", self.find)
+        } else {
+            self.find.clone()
+        };
+        regex::RegexBuilder::new(&pattern)
+            .case_insensitive(!self.case_sensitive)
+            .size_limit(2 * 1024 * 1024)
+            .build()
+    }
+    fn ensure_search_cache(&mut self, text: &str) {
+        self.sync_text_revision(text);
+        let hit = self.search_cache.as_ref().is_some_and(|cache| {
+            cache.text_revision == self.text_revision
+                && cache.find == self.find
+                && cache.case_sensitive == self.case_sensitive
+                && cache.whole_word == self.whole_word
+                && cache.regex == self.regex
+        });
+        if hit {
+            return;
+        }
+        
+        let (matches, regex_error) = if self.find.is_empty() {
+            (Vec::new(), None)
+        } else if self.regex {
+            match self.expression() {
+                Ok(re) => (
+                    re.find_iter(text)
+                        .take(MATCH_LIMIT)
+                        .map(|m| m.range())
+                        .collect(),
+                    None,
+                ),
+                Err(error) => (Vec::new(), Some(error.to_string())),
+            }
+        } else {
+            (
+                find_ranges(text, &self.find, self.case_sensitive, self.whole_word),
+                None,
+            )
+        };
+        self.search_cache = Some(SearchCache {
+            text_revision: self.text_revision,
+            find: self.find.clone(),
+            case_sensitive: self.case_sensitive,
+            whole_word: self.whole_word,
+            regex: self.regex,
+            matches,
+            regex_error,
+        });
+    }
+    fn matches(&mut self, text: &str) -> &[Range<usize>] {
+        self.ensure_search_cache(text);
+        self.search_cache
+            .as_ref()
+            .map_or(&[], |cache| cache.matches.as_slice())
+    }
+    fn regex_error(&mut self, text: &str) -> Option<&str> {
+        self.ensure_search_cache(text);
+        self.search_cache
+            .as_ref()
+            .and_then(|cache| cache.regex_error.as_deref())
+    }
+    fn replace_matches(&self, text: &str, all: bool) -> Result<(String, usize), ToolStatus> {
+        if self.find.is_empty() {
+            return Ok((text.to_owned(), 0));
+        }
+        if self.regex {
+            let re = self
+                .expression()
+                .map_err(|e| ToolStatus::External(e.to_string()))?;
+            let matches = re
+                .captures_iter(text)
+                .take(MATCH_LIMIT)
+                .map(|captures| (captures.get_match().range(), captures));
+            self.build_replacement(
+                text,
+                all,
+                matches,
+                "msg.5debec272832408c",
+                |captures, out| {
+                    captures.expand(&self.replacement, out);
+                },
+            )
+        } else {
+            let matches = find_ranges(text, &self.find, self.case_sensitive, self.whole_word)
+                .into_iter()
+                .map(|range| (range, ()));
+            self.build_replacement(text, all, matches, "msg.a2c46e6aeb5a874c", |(), out| {
+                out.push_str(&self.replacement);
+            })
+        }
+    }
+    fn build_replacement<T>(
+        &self,
+        text: &str,
+        all: bool,
+        matches: impl Iterator<Item = (Range<usize>, T)>,
+        limit_message: &'static str,
+        mut append: impl FnMut(T, &mut String),
+    ) -> Result<(String, usize), ToolStatus> {
+        let mut result = String::with_capacity(text.len());
+        let mut end = 0;
+        let mut count = 0;
+        for (range, matched) in matches {
+            if !all && range != self.selection {
+                continue;
+            }
+            count += 1;
+            if count == MATCH_LIMIT {
+                return Err(ToolStatus::Phrase(limit_message));
+            }
+            result.push_str(&text[end..range.start]);
+            append(matched, &mut result);
+            if result.len() > super::MAX_BYTES as usize {
+                return Err(ToolStatus::Phrase("msg.0cc9a3f9b7485486"));
+            }
+            end = range.end;
+            if !all {
+                break;
+            }
+        }
+        if result.len() + text.len() - end > super::MAX_BYTES as usize {
+            return Err(ToolStatus::Phrase("msg.0cc9a3f9b7485486"));
+        }
+        result.push_str(&text[end..]);
+        Ok((result, count))
+    }
+    fn directional_counts(&self, matches: &[Range<usize>]) -> (usize, usize) {
+        if matches.is_empty() {
+            return (0, 0);
+        }
+        if let Some(idx) = matches.iter().position(|r| *r == self.selection) {
+            return (idx, matches.len() - 1 - idx);
+        }
+        let pos = self.selection.start;
+        let above = matches.iter().filter(|r| r.end <= pos).count();
+        let below = matches.iter().filter(|r| r.start >= pos).count();
+        (above, below)
+    }
+
+    fn navigate(&mut self, text: &str, backwards: bool) {
+        self.ensure_search_cache(text);
+        let matches = self
+            .search_cache
+            .as_ref()
+            .map_or(&[][..], |cache| cache.matches.as_slice());
+        let found = if backwards {
+            matches
+                .iter()
+                .rev()
+                .find(|r| r.start < self.selection.start)
+                .cloned()
+        } else {
+            matches
+                .iter()
+                .find(|r| r.start >= self.selection.end && **r != self.selection)
+                .cloned()
+        };
+        let count = matches.len();
+        if let Some(found) = found {
+            self.pending_selection = Some(found.clone());
+            self.selection = found;
+        }
+        self.status = ToolStatus::Matches(count);
+    }
+}
+
+fn word(ch: char) -> bool {
+    ch.is_alphanumeric() || ch == '_'
+}
+
+pub fn find_ranges(text: &str, needle: &str, case: bool, whole: bool) -> Vec<Range<usize>> {
+    if needle.is_empty() {
+        return vec![];
+    }
+    let valid_word = |range: &Range<usize>| {
+        !whole
+            || !(text[..range.start].chars().next_back().is_some_and(word)
+                || text[range.end..].chars().next().is_some_and(word))
+    };
+    if case {
+        return text
+            .match_indices(needle)
+            .map(|(start, matched)| start..start + matched.len())
+            .filter(valid_word)
+            .take(MATCH_LIMIT)
+            .collect();
+    }
+    let mut folded = String::with_capacity(text.len());
+    let mut boundaries = Vec::with_capacity(text.len() + 1);
+    for (offset, ch) in text.char_indices() {
+        folded.extend(ch.to_lowercase());
+        boundaries.resize(folded.len(), offset);
+    }
+    boundaries.push(text.len());
+    let needle: String = needle.chars().flat_map(char::to_lowercase).collect();
+    folded
+        .match_indices(&needle)
+        .filter_map(|(start, value)| {
+            let end = start + value.len();
+            if start > 0 && boundaries[start] == boundaries[start - 1]
+                || end < boundaries.len() - 1 && boundaries[end] == boundaries[end - 1]
+            {
+                return None;
+            }
+            Some(boundaries[start]..boundaries[end])
+        })
+        .filter(valid_word)
+        .take(MATCH_LIMIT)
+        .collect()
+}
+
+fn byte_at(text: &str, index: usize) -> usize {
+    text.char_indices()
+        .nth(index)
+        .map(|(i, _)| i)
+        .unwrap_or(text.len())
+}
+fn floor_char_boundary(text: &str, index: usize) -> usize {
+    let mut end = index.min(text.len());
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    end
+}
+fn char_at(text: &str, index: usize) -> usize {
+    text[..floor_char_boundary(text, index)].chars().count()
+}
+fn selected_lines(text: &str, selection: &Range<usize>) -> Range<usize> {
+    let sel_start = floor_char_boundary(text, selection.start);
+    let sel_end = floor_char_boundary(text, selection.end);
+    let start = text[..sel_start].rfind('\n').map_or(0, |i| i + 1);
+    let edge = if sel_end > sel_start && text[..sel_end].ends_with('\n') {
+        sel_end - 1
+    } else {
+        sel_end
+    };
+    let end = text[edge..].find('\n').map_or(text.len(), |i| edge + i + 1);
+    start..end
+}
+
+fn format_for_path(path: &str) -> Option<bool> {
+    match std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "json" => Some(false),
+        "xml" | "svg" | "xhtml" | "xsl" | "xslt" => Some(true),
+        _ => None,
+    }
+}
+
+fn comment_prefix(path: &str) -> Option<&'static str> {
+    let extension = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    match extension.as_str() {
+        "rs" | "c" | "h" | "cpp" | "hpp" | "js" | "ts" | "tsx" | "jsx" | "java" | "cs" | "go"
+        | "swift" | "kt" => Some("//"),
+        "py" | "sh" | "bash" | "ps1" | "rb" | "pl" | "r" | "yaml" | "yml" | "toml" | "conf" => {
+            Some("#")
+        }
+        "sql" | "lua" => Some("--"),
+        "ini" => Some(";"),
+        _ => None,
+    }
+}
+fn toggle_comments(text: &str, selection: &Range<usize>, prefix: &str) -> String {
+    let range = selected_lines(text, selection);
+    let remove = text[range.clone()]
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .all(|line| line.trim_start().starts_with(prefix));
+    let replacement = text[range.clone()]
+        .split_inclusive('\n')
+        .map(|line| {
+            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            if line.trim().is_empty() {
+                line.to_owned()
+            } else if remove {
+                let rest = line[indent..].strip_prefix(prefix).unwrap();
+                format!(
+                    "{}{}",
+                    &line[..indent],
+                    rest.strip_prefix(' ').unwrap_or(rest)
+                )
+            } else {
+                format!("{}{prefix} {}", &line[..indent], &line[indent..])
+            }
+        })
+        .collect::<String>();
+    let mut result = text.to_owned();
+    result.replace_range(range, &replacement);
+    result
+}
+fn reflow_paragraph(text: &str, selection: &Range<usize>) -> String {
+    let range = if selection.is_empty() {
+        let start = text[..selection.start]
+            .rfind("\n\n")
+            .map_or(0, |index| index + 2);
+        let end = text[selection.end..]
+            .find("\n\n")
+            .map_or(text.len(), |index| selection.end + index);
+        start..end
+    } else {
+        selected_lines(text, selection)
+    };
+    let mut formatted = String::new();
+    let mut column = 0usize;
+    for line in text[range.clone()].split_inclusive('\n') {
+        if line.trim().is_empty() {
+            if column > 0 {
+                formatted.push('\n');
+                column = 0;
+            }
+            formatted.push_str(line);
+            continue;
+        }
+        for word in line.split_whitespace() {
+            let width = word.chars().count();
+            if column > 0 && column + 1 + width > 80 {
+                formatted.push('\n');
+                column = 0;
+            }
+            if column > 0 {
+                formatted.push(' ');
+                column += 1;
+            }
+            formatted.push_str(word);
+            column += width;
+        }
+    }
+    if text[range.clone()].ends_with('\n') && !formatted.ends_with('\n') {
+        formatted.push('\n');
+    }
+    let mut result = text.to_owned();
+    result.replace_range(range, &formatted);
+    result
+}
+
+fn edit_action(text: &str, selection: &Range<usize>, action: u8) -> String {
+    let range = selected_lines(text, selection);
+    let mut result = text.to_owned();
+    match action {
+        0 => {
+            let part = &text[range.clone()];
+            result.insert_str(
+                range.end,
+                &if part.ends_with('\n') {
+                    part.to_owned()
+                } else {
+                    format!("\n{part}")
+                },
+            );
+        }
+        1 => {
+            result.replace_range(range, "");
+        }
+        2 | 3 => {
+            let replacement = text[range.clone()]
+                .split_inclusive('\n')
+                .map(|line| {
+                    if action == 2 {
+                        format!("    {line}")
+                    } else {
+                        line.strip_prefix("    ")
+                            .or_else(|| line.strip_prefix('\t'))
+                            .unwrap_or(line)
+                            .to_owned()
+                    }
+                })
+                .collect::<String>();
+            result.replace_range(range, &replacement);
+        }
+        4 | 5 => {
+            let value = if action == 4 {
+                text[selection.clone()].to_uppercase()
+            } else {
+                text[selection.clone()].to_lowercase()
+            };
+            result.replace_range(selection.clone(), &value);
+        }
+        _ => {
+            result = text
+                .split_inclusive('\n')
+                .map(|line| {
+                    format!(
+                        "{}{}",
+                        line.trim_end_matches([' ', '\t', '\n', '\r']),
+                        if line.ends_with('\n') { "\n" } else { "" }
+                    )
+                })
+                .collect();
+        }
+    }
+    result
+}
+
+fn contrasting_text_color(fg: egui::Color32, bg: egui::Color32) -> egui::Color32 {
+    let blend = |c: u8, base: u8, a: f32| -> f32 {
+        (c as f32 * a + base as f32 * (1.0 - a)) / 255.0
+    };
+    let a = bg.a() as f32 / 255.0;
+    let br = blend(bg.r(), 18, a);
+    let bg_g = blend(bg.g(), 22, a);
+    let bb = blend(bg.b(), 26, a);
+    let lum = |r: f32, g: f32, b: f32| -> f32 {
+        let lin = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+        0.2126 * lin(r) + 0.7152 * lin(g) + 0.0722 * lin(b)
+    };
+    let l_bg = lum(br, bg_g, bb);
+    let l_fg = lum(fg.r() as f32 / 255.0, fg.g() as f32 / 255.0, fg.b() as f32 / 255.0);
+    let ratio = (l_bg.max(l_fg) + 0.05) / (l_bg.min(l_fg) + 0.05);
+    if ratio >= 3.8 {
+        return fg;
+    }
+    let dark = egui::Color32::from_rgb(12, 14, 18);
+    let light = egui::Color32::WHITE;
+    let l_dark = lum(12.0 / 255.0, 14.0 / 255.0, 18.0 / 255.0);
+    let l_light = 1.0_f32;
+    let c_dark = (l_bg.max(l_dark) + 0.05) / (l_bg.min(l_dark) + 0.05);
+    let c_light = (l_bg.max(l_light) + 0.05) / (l_bg.min(l_light) + 0.05);
+    if c_dark >= c_light { dark } else { light }
+}
+
+fn ensure_selection_contrast(
+    job: &mut egui::text::LayoutJob,
+    selection: &Range<usize>,
+    selection_bg: egui::Color32,
+) {
+    if selection.start >= selection.end
+        || selection.end > job.text.len()
+        || !job.text.is_char_boundary(selection.start)
+        || !job.text.is_char_boundary(selection.end)
+    {
+        return;
+    }
+    let mut sections = Vec::with_capacity(job.sections.len() + 2);
+    for section in &job.sections {
+        let s_start = section.byte_range.start;
+        let s_end = section.byte_range.end;
+        if s_end <= selection.start || s_start >= selection.end {
+            sections.push(section.clone());
+            continue;
+        }
+        if s_start < selection.start {
+            let mut before = section.clone();
+            before.byte_range = s_start..selection.start;
+            sections.push(before);
+        }
+        let mut mid = section.clone();
+        mid.byte_range = s_start.max(selection.start)..s_end.min(selection.end);
+        mid.format.color = contrasting_text_color(mid.format.color, selection_bg);
+        sections.push(mid);
+        if s_end > selection.end {
+            let mut after = section.clone();
+            after.byte_range = selection.end..s_end;
+            sections.push(after);
+        }
+    }
+    job.sections = sections;
+}
+
+fn mark_matches(
+    job: &mut egui::text::LayoutJob,
+    matches: &[Range<usize>],
+    color: egui::Color32,
+    active: Option<&Range<usize>>,
+    active_color: egui::Color32,
+) {
+    let mut sections = Vec::with_capacity(job.sections.len() + matches.len() * 2);
+    let mut next = 0;
+    for section in &job.sections {
+        let mut start = section.byte_range.start;
+        while next < matches.len() && matches[next].end <= start {
+            next += 1;
+        }
+        let mut index = next;
+        while start < section.byte_range.end {
+            while index < matches.len() && matches[index].end <= start {
+                index += 1;
+            }
+            let found = matches.get(index);
+            let highlighted = found.is_some_and(|range| range.start <= start && range.end > start);
+            let end = found.map_or(section.byte_range.end, |range| {
+                if highlighted {
+                    range.end.min(section.byte_range.end)
+                } else {
+                    range.start.min(section.byte_range.end)
+                }
+            });
+            if end <= start {
+                break;
+            }
+            let mut part = section.clone();
+            part.byte_range = start..end;
+            if highlighted {
+                let is_active = active.is_some_and(|range| found == Some(range));
+                let bg = if is_active { active_color } else { color };
+                part.format.background = bg;
+                part.format.color = contrasting_text_color(part.format.color, bg);
+            }
+            sections.push(part);
+            start = end;
+        }
+    }
+    job.sections = sections;
+}
+
+pub fn show_text(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    path: &str,
+    id: egui::Id,
+    enabled: bool,
+    tools: &mut TextTools,
+) -> egui::Response {
+    show_text_with_actions(ui, text, path, id, enabled, tools, |_| {})
+}
+
+pub(super) fn show_text_with_actions(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    path: &str,
+    id: egui::Id,
+    enabled: bool,
+    tools: &mut TextTools,
+    mut document_actions: impl FnMut(&mut egui::Ui),
+) -> egui::Response {
+    let content_width = ui.available_width().min(ui.clip_rect().width()).max(40.0);
+    let search_label_width = [
+        crate::i18n::text("msg.d8e089117c701780"),
+        crate::i18n::text("msg.0ec0213c15d24d1b"),
+    ]
+    .iter()
+    .map(|label| {
+        ui.painter()
+            .layout_no_wrap(
+                (*label).into(),
+                egui::TextStyle::Body.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size()
+            .x
+    })
+    .fold(0_f32, f32::max);
+    let text_width = |text: &str, style: egui::TextStyle| {
+        ui.painter()
+            .layout_no_wrap(
+                text.to_owned(),
+                style.resolve(ui.style()),
+                ui.visuals().text_color(),
+            )
+            .size()
+            .x
+    };
+    let button_width = |text: &str| {
+        (text_width(text, egui::TextStyle::Button) + 2. * ui.spacing().button_padding.x)
+            .max(ui.spacing().interact_size.y)
+    };
+    let checkbox_width = |text: &str| {
+        (text_width(text, egui::TextStyle::Button)
+            + ui.spacing().icon_width
+            + ui.spacing().icon_spacing)
+            .max(ui.spacing().interact_size.x)
+    };
+    let count_width = text_width(
+        &crate::tr_format!("msg.1ca6ebdfd47d65b3", 100_000, suffix = "+"),
+        egui::TextStyle::Body,
+    );
+    let find_tail = button_width("↑")
+        + button_width("↓")
+        + count_width
+        + checkbox_width(crate::i18n::text("msg.cd72c01edcedd108"))
+        + checkbox_width(crate::i18n::text("msg.ce78a90dcd951aeb"))
+        + checkbox_width(crate::i18n::text("msg.446f6b10082e584c"))
+        + crate::ui_widgets::CONTROL
+        + 6. * ui.spacing().item_spacing.x;
+    let replace_tail = [
+        crate::i18n::text("msg.c20163fda1931290"),
+        crate::i18n::text("msg.d3cf3aa773a3a05f"),
+        crate::i18n::text("msg.e4cbb636ae699075"),
+    ]
+    .iter()
+    .map(|label| button_width(label))
+    .sum::<f32>()
+        + 2. * ui.spacing().item_spacing.x;
+    let field_gap = ui.spacing().item_spacing.x;
+    let field_width = |row_width: f32, tail: f32| {
+        let inline = row_width - search_label_width - 2. * field_gap - tail;
+        let outer = if inline >= 120. {
+            inline
+        } else {
+            row_width - search_label_width - field_gap
+        };
+        (outer - 8.).max(24.)
+    };
+    ui.set_max_width(content_width);
+    if let Some((source, receiver)) = tools.formatting.as_ref().filter(|_| enabled) {
+        match receiver.try_recv() {
+            Ok(result) => {
+                let unchanged = source == text;
+                tools.formatting = None;
+                match result {
+                    Ok(value) if unchanged => {
+                        if tools.change(text, value) {
+                            tools.selection = 0..0;
+                            tools.pending_selection = Some(0..0);
+                            tools.status = ToolStatus::Phrase("msg.24da9a489014c1f8");
+                        }
+                    }
+                    Ok(_) => tools.status = ToolStatus::Phrase("msg.c840af59d1e5084b"),
+                    Err(error) => tools.status = ToolStatus::Format(error),
+                }
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                tools.formatting = None;
+                tools.status = ToolStatus::Phrase("msg.ca718c07801dde43");
+            }
+            Err(mpsc::TryRecvError::Empty) => ui
+                .ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50)),
+        }
+    }
+    tools.sync_text_revision(text);
+    tools.selection.start = tools.selection.start.min(text.len());
+    tools.selection.end = tools.selection.end.min(text.len());
+    if !text.is_char_boundary(tools.selection.start) || !text.is_char_boundary(tools.selection.end)
+    {
+        tools.selection = 0..0;
+    }
+    let focused = ui.memory(|memory| memory.has_focus(id));
+    if enabled {
+        let find_or_goto_focused = ui.memory(|m| {
+            m.has_focus(id.with("find"))
+                || m.has_focus(id.with("replacement"))
+                || m.has_focus(id.with("goto"))
+        });
+        let editor_rect = ui
+            .ctx()
+            .data(|data| data.get_temp::<egui::Rect>(id.with("editor-viewport")));
+        let editor_hovered = editor_rect.is_some_and(|rect| {
+            ui.input(|input| {
+                input
+                    .pointer
+                    .hover_pos()
+                    .or_else(|| input.pointer.latest_pos())
+                    .is_some_and(|pos| rect.contains(pos))
+            })
+        });
+        let (steps, reset_zoom) = ui.input_mut(|input| {
+            let mut reset = false;
+            if !find_or_goto_focused {
+                input.events.retain(|event| {
+                    if let egui::Event::Key {
+                        key: egui::Key::Num0,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd {
+                            reset = true;
+                            return false;
+                        }
+                    }
+                    true
+                });
+            }
+            let steps = crate::terminal_input::take_font_zoom_for(
+                &mut input.events,
+                !find_or_goto_focused,
+                editor_hovered,
+            );
+            (steps, reset)
+        });
+        let zoom_key = if path.trim().is_empty() { "default" } else { path };
+        if tools.font_size <= 0.0 {
+            if let Some(saved) = crate::ssh_view_zoom::editor_zoom_or_average(zoom_key) {
+                tools.font_size = saved;
+            }
+        }
+        if reset_zoom {
+            tools.font_size = DEFAULT_FONT_SIZE;
+            crate::ssh_view_zoom::record_editor_zoom(zoom_key, tools.font_size);
+        }
+        if steps != 0.0 {
+            tools.font_size =
+                (tools.effective_font_size() + steps).clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
+            crate::ssh_view_zoom::record_editor_zoom(zoom_key, tools.font_size);
+        }
+    }
+    let font_size = tools.effective_font_size();
+    let find_or_goto_focused = ui.memory(|m| {
+        m.has_focus(id.with("find"))
+            || m.has_focus(id.with("replacement"))
+            || m.has_focus(id.with("goto"))
+    });
+    if enabled && (focused || find_or_goto_focused || tools.search_open) {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            tools.open_search();
+            tools.focus_find = true;
+            ui.memory_mut(|m| m.request_focus(id.with("find")));
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)) {
+            tools.open_search();
+            ui.memory_mut(|m| m.request_focus(id.with("replacement")));
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
+            tools.navigate(text, true);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
+            tools.navigate(text, false);
+        }
+    }
+    let find_or_goto_escaped = ui.memory(|m| {
+        m.focused().is_none()
+            && (m.had_focus_last_frame(id.with("find"))
+                || m.had_focus_last_frame(id.with("replacement"))
+                || m.had_focus_last_frame(id.with("goto")))
+    });
+    if (tools.search_open || find_or_goto_focused || find_or_goto_escaped)
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+    {
+        tools.close_search();
+        ui.memory_mut(|m| m.request_focus(id));
+    }
+    let mut goto_focus_requested = false;
+    if enabled && focused {
+        if ui.input_mut(|i| {
+            i.consume_key(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            )
+        }) {
+            tools.history(text, true);
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Z)) {
+            tools.history(text, false);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)) {
+            tools.history(text, true);
+        }
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
+            ui.memory_mut(|m| m.request_focus(id.with("goto")));
+            goto_focus_requested = true;
+        }
+    }
+    let compact = ui.available_height() < 420.;
+    let footer_reserve = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(id.with("footer-reserve")))
+        .unwrap_or(0.);
+    let toolbar_height =
+        (ui.available_height() - footer_reserve - 40. - ui.spacing().item_spacing.y * 2.)
+            .clamp(32., 112.);
+    let shortcut = |ui: &mut egui::Ui, modifiers, key| {
+        enabled && focused && ui.input_mut(|input| input.consume_key(modifiers, key))
+    };
+    let clipboard = |ui: &mut egui::Ui, cut: bool| {
+        if !enabled || !focused {
+            return false;
+        }
+        ui.input_mut(|input| {
+            let mut found = false;
+            input.events.retain(|event| {
+                let take = if cut {
+                    matches!(event, egui::Event::Cut)
+                } else {
+                    matches!(event, egui::Event::Copy)
+                };
+                found |= take;
+                !take
+            });
+            let key = if cut { egui::Key::X } else { egui::Key::C };
+            let pressed = input.consume_key(egui::Modifiers::CTRL, key);
+            found || pressed
+        })
+    };
+    let mut document_edge = None;
+    let keep_find_focus = find_or_goto_focused;
+    let mut toolbar = |ui: &mut egui::Ui| {
+        ui.add_enabled_ui(enabled, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.set_max_width(
+                    ui.available_width()
+                        .min(content_width)
+                        .min(ui.clip_rect().width()),
+                );
+                use crate::ui_widgets::{icon_button, Icon};
+                document_actions(ui);
+                let undo = icon_button(
+                    ui,
+                    Icon::Undo,
+                    crate::i18n::text("msg.0273b95e0ee75ca8"),
+                    false,
+                    !tools.undo.is_empty(),
+                );
+                
+                if undo.clicked() {
+                    tools.history(text, false);
+                }
+                let response = icon_button(
+                    ui,
+                    Icon::Redo,
+                    crate::i18n::text("msg.3a8599bd655fb873"),
+                    false,
+                    !tools.redo.is_empty(),
+                );
+                
+                if response.clicked() {
+                    tools.history(text, true);
+                }
+                ui.separator();
+                if icon_button(
+                    ui,
+                    Icon::Cut,
+                    crate::i18n::text("msg.e351b5508bd37292"),
+                    false,
+                    !text.is_empty(),
+                )
+                .clicked()
+                    || clipboard(ui, true)
+                {
+                    let range = if tools.selection.is_empty() {
+                        selected_lines(text, &tools.selection)
+                    } else {
+                        tools.selection.clone()
+                    };
+                    ui.ctx().copy_text(text[range.clone()].to_owned());
+                    let mut value = text.clone();
+                    value.replace_range(range.clone(), "");
+                    let start = range.start;
+                    tools.change(text, value);
+                    tools.pending_selection = Some(start..start);
+                }
+                if icon_button(
+                    ui,
+                    Icon::Copy,
+                    crate::i18n::text("msg.49585ce5481ce0aa"),
+                    false,
+                    !text.is_empty(),
+                )
+                .clicked()
+                    || clipboard(ui, false)
+                {
+                    let range = if tools.selection.is_empty() {
+                        selected_lines(text, &tools.selection)
+                    } else {
+                        tools.selection.clone()
+                    };
+                    ui.ctx().copy_text(text[range].to_owned());
+                }
+                if icon_button(
+                    ui,
+                    Icon::Download,
+                    crate::i18n::text("msg.aebd1a8bf3ae212c"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    ui.memory_mut(|m| m.request_focus(id));
+                    ui.ctx()
+                        .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                }
+                if icon_button(
+                    ui,
+                    Icon::Tabs,
+                    crate::i18n::text("msg.e1494ed013edfaf8"),
+                    false,
+                    true,
+                )
+                .clicked()
+                    || shortcut(ui, egui::Modifiers::COMMAND, egui::Key::A)
+                {
+                    tools.pending_selection = Some(0..text.len());
+                }
+                ui.separator();
+                for (icon, tip, action) in [
+                    (Icon::Copy, crate::i18n::text("msg.5037778e15c5defd"), 0),
+                    (Icon::Delete, crate::i18n::text("msg.ba44c07fa29c9a6b"), 1),
+                    (
+                        Icon::ChevronRight,
+                        crate::i18n::text("msg.08307ba784ec3d8c"),
+                        2,
+                    ),
+                    (
+                        Icon::ChevronLeft,
+                        crate::i18n::text("msg.7528145484dea60f"),
+                        3,
+                    ),
+                    (Icon::Close, crate::i18n::text("msg.c39afb7687813d36"), 6),
+                ] {
+                    let key = match action {
+                        0 => (egui::Modifiers::CTRL | egui::Modifiers::SHIFT, egui::Key::D),
+                        1 => (egui::Modifiers::ALT, egui::Key::Delete),
+                        2 => (egui::Modifiers::NONE, egui::Key::Tab),
+                        3 => (egui::Modifiers::SHIFT, egui::Key::Tab),
+                        _ => (egui::Modifiers::CTRL | egui::Modifiers::ALT, egui::Key::T),
+                    };
+                    if icon_button(
+                        ui,
+                        icon,
+                        tip,
+                        false,
+                        action < 4 || action == 6 || !tools.selection.is_empty(),
+                    )
+                    .clicked()
+                        || shortcut(ui, key.0, key.1)
+                    {
+                        let line_index = if action == 6 {
+                            Some(
+                                text[..floor_char_boundary(text, tools.selection.start)]
+                                    .bytes()
+                                    .filter(|&b| b == b'\n')
+                                    .count(),
+                            )
+                        } else {
+                            None
+                        };
+                        let range = selected_lines(text, &tools.selection);
+                        let result = edit_action(text, &tools.selection, action);
+                        tools.change(text, result);
+                        let target = if let Some(line_index) = line_index {
+                            text.split_inclusive('\n')
+                                .take(line_index)
+                                .map(str::len)
+                                .sum::<usize>()
+                                .min(text.len())
+                        } else {
+                            floor_char_boundary(text, range.start)
+                        };
+                        tools.selection = target..target;
+                        tools.pending_selection = Some(target..target);
+                    }
+                }
+                let format = format_for_path(path);
+                let format_button = icon_button(
+                    ui,
+                    Icon::Refresh,
+                    crate::i18n::text("msg.daeae0a85b3d8d0c"),
+                    false,
+                    format.is_some() && tools.formatting.is_none(),
+                );
+                
+                if format_button.clicked()
+                    || (format.is_some()
+                        && tools.formatting.is_none()
+                        && shortcut(
+                            ui,
+                            egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                            egui::Key::F,
+                        ))
+                {
+                    let xml = format.unwrap();
+                    let source = text.clone();
+                    let copy = source.clone();
+                    let (send, receive) = mpsc::channel();
+                    match std::thread::Builder::new()
+                        .name("editor-format".into())
+                        .spawn(move || {
+                            let result = if xml {
+                                crate::editor_format::xml(&copy)
+                            } else {
+                                crate::editor_format::json(&copy)
+                            };
+                            let _ = send.send(result);
+                        }) {
+                        Ok(_) => {
+                            tools.formatting = Some((source, receive));
+                            tools.status = ToolStatus::Phrase("msg.0b997a1bf646be80");
+                            ui.ctx().request_repaint();
+                        }
+                        Err(error) => tools.status = ToolStatus::External(error.to_string()),
+                    }
+                }
+                ui.separator();
+                let response = icon_button(
+                    ui,
+                    Icon::Search,
+                    crate::i18n::text("msg.912a0b1aba20c896"),
+                    tools.search_open,
+                    true,
+                );
+                
+                if response.clicked() {
+                    if tools.search_open {
+                        tools.close_search();
+                    } else {
+                        tools.open_search();
+                        tools.focus_find = true;
+                        ui.memory_mut(|m| m.request_focus(id.with("find")));
+                    }
+                }
+                if icon_button(
+                    ui,
+                    Icon::Edit,
+                    crate::i18n::text("msg.c9607522b113cedb"),
+                    tools.search_open && tools.regex,
+                    true,
+                )
+                .clicked()
+                    || shortcut(
+                        ui,
+                        egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                        egui::Key::R,
+                    )
+                {
+                    tools.open_search();
+                    tools.focus_find = true;
+                    tools.regex = true;
+                    ui.memory_mut(|m| m.request_focus(id.with("find")));
+                }
+                if icon_button(
+                    ui,
+                    Icon::DocumentStart,
+                    crate::i18n::text("msg.d7c9d485c5c2e8c8"),
+                    false,
+                    true,
+                )
+                .clicked()
+                    || shortcut(ui, egui::Modifiers::CTRL, egui::Key::Home)
+                {
+                    tools.pending_selection = Some(0..0);
+                    document_edge = Some(egui::Align::TOP);
+                }
+                if icon_button(
+                    ui,
+                    Icon::DocumentEnd,
+                    crate::i18n::text("msg.bf6fa13506fdace9"),
+                    false,
+                    true,
+                )
+                .clicked()
+                    || shortcut(ui, egui::Modifiers::CTRL, egui::Key::End)
+                {
+                    tools.pending_selection = Some(text.len()..text.len());
+                    document_edge = Some(egui::Align::BOTTOM);
+                }
+                let goto = ui.add(
+                    egui::TextEdit::singleline(&mut tools.goto)
+                        .id(id.with("goto"))
+                        .hint_text(crate::i18n::text("msg.d06d15a8bb3233ac"))
+                        .desired_width(55.0),
+                );
+                crate::ui_widgets::text_edit_context_menu(&goto, enabled);
+                if icon_button(
+                    ui,
+                    Icon::Play,
+                    crate::i18n::text("msg.dcaec07e489fbb90"),
+                    false,
+                    true,
+                )
+                .clicked()
+                    || goto.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                {
+                    match tools.goto.parse::<usize>() {
+                        Ok(line) if line > 0 => {
+                            let offset = text
+                                .split_inclusive('\n')
+                                .take(line - 1)
+                                .map(str::len)
+                                .sum::<usize>()
+                                .min(text.len());
+                            tools.pending_selection = Some(offset..offset);
+                        }
+                        _ => tools.status = ToolStatus::Phrase("msg.eedee63bbf12d839"),
+                    }
+                }
+                ui.separator();
+                if icon_button(
+                    ui,
+                    Icon::Transfer,
+                    crate::i18n::text("msg.5f61bedad3cbe9a2"),
+                    tools.wrap,
+                    true,
+                )
+                .clicked()
+                    || shortcut(ui, egui::Modifiers::ALT, egui::Key::S)
+                {
+                    tools.wrap = !tools.wrap;
+                }
+                if ui
+                    .add_enabled(
+                        !tools.wrap,
+                        egui::Button::new(crate::i18n::text("msg.73bb069a0523a68c"))
+                            .selected(tools.line_numbers),
+                    )
+                    .on_hover_text(crate::i18n::text("msg.7beca2e20fccf87e"))
+                    .clicked()
+                    || (!tools.wrap && shortcut(ui, egui::Modifiers::ALT, egui::Key::N))
+                {
+                    tools.line_numbers = !tools.line_numbers;
+                }
+                if tools.wrap {
+                    tools.line_numbers = false;
+                }
+            });
+        });
+        if let Some(focused) = ui.memory(|memory| memory.focused()) {
+            if let Some(response) = ui.ctx().read_response(focused) {
+                if response.layer_id == ui.layer_id() && ui.min_rect().contains_rect(response.rect)
+                {
+                    crate::ui_widgets::reveal_focused(ui, &response);
+                }
+            }
+        }
+    };
+    if compact {
+        let controls = ui
+            .scope(|ui| {
+                ui.spacing_mut().scroll.floating = false;
+                egui::ScrollArea::vertical()
+                    .id_salt(id.with("tools-scroll"))
+                    .animated(false)
+                    .auto_shrink([false, true])
+                    .max_width(content_width)
+                    .max_height(toolbar_height)
+                    .min_scrolled_height(32.)
+                    .show(ui, &mut toolbar)
+            })
+            .inner;
+        
+    } else {
+        toolbar(ui);
+    }
+    let scroll_to_selection = tools.pending_selection.is_some();
+    let refocus_editor = if let Some(range) = tools.pending_selection.take() {
+        let mut state = egui::text_edit::TextEditState::load(ui.ctx(), id).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(
+            CCursor::new(char_at(text, range.start)),
+            CCursor::new(char_at(text, range.end)),
+        )));
+        state.store(ui.ctx(), id);
+        !keep_find_focus
+    } else {
+        false
+    };
+    let path_ext = std::path::Path::new(path)
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_else(|| path.rsplit(['/', '\\']).next().unwrap_or("txt"))
+        .to_lowercase();
+    let language = tools.language.clone().unwrap_or(path_ext);
+    let colors = crate::theme::active_colors(ui.ctx());
+    let wrap = tools.wrap;
+    if let Some((in_source, in_syntax, in_palette, cancel, receiver)) = &tools.parsing {
+        match receiver.try_recv() {
+            Ok(result) => {
+                tools.parsing = None;
+                tools.layout_cache = Some(result);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                tools.parsing = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {
+                if in_source != text || in_syntax != &language || in_palette != &colors {
+                    cancel.0.store(true, Ordering::Relaxed);
+                    tools.parsing = None;
+                } else {
+                    ui.ctx()
+                        .request_repaint_after(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    }
+    let current = tools
+        .layout_cache
+        .as_ref()
+        .is_some_and(|(source, syntax, palette, _)| {
+            source == text && syntax == &language && palette == &colors
+        });
+    if !current && tools.parsing.is_none() {
+        let source = text.clone();
+        let syntax = language.clone();
+        let palette = colors.clone();
+        let thread_source = source.clone();
+        let thread_syntax = syntax.clone();
+        let thread_palette = palette.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let thread_cancel = Arc::clone(&cancel);
+        let (send, receive) = mpsc::channel();
+        if std::thread::Builder::new()
+            .name("editor-syntax".into())
+            .spawn(move || {
+                if let Some(job) = crate::editor_syntax::layout_colors_cancellable(
+                    &thread_palette,
+                    &thread_source,
+                    &thread_syntax,
+                    f32::INFINITY,
+                    &thread_cancel,
+                ) {
+                    let _ = send.send((thread_source, thread_syntax, thread_palette, job));
+                }
+            })
+            .is_ok()
+        {
+            tools.parsing = Some((source, syntax, palette, CancelOnDrop(cancel), receive));
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+    let mut cached = if let Some((_, syntax, palette, job)) = tools
+        .layout_cache
+        .as_ref()
+        .filter(|(_, syntax, palette, _)| syntax == &language && palette == &colors)
+    {
+        let _ = (syntax, palette);
+        retarget_layout(job, text, crate::theme::rgb(colors.foreground), font_size)
+    } else {
+        egui::text::LayoutJob::simple(
+            text.clone(),
+            egui::FontId::monospace(font_size),
+            crate::theme::rgb(colors.foreground),
+            f32::INFINITY,
+        )
+    };
+    for section in &mut cached.sections {
+        section.format.font_id.size = font_size;
+    }
+    if tools.search_open && !tools.find.is_empty() {
+        tools.ensure_search_cache(text);
+        let matches = tools
+            .search_cache
+            .as_ref()
+            .map_or(&[][..], |cache| cache.matches.as_slice());
+        let active = (!tools.selection.is_empty()).then_some(&tools.selection);
+        mark_matches(
+            &mut cached,
+            matches,
+            crate::theme::rgb(colors.selection).gamma_multiply(0.45),
+            active,
+            crate::theme::rgb(colors.selection),
+        );
+    }
+    let before = text.clone();
+    let editor_height =
+        (ui.available_height() - footer_reserve - ui.spacing().item_spacing.y).max(32.);
+    let editor_scroll = ui
+        .scope(|ui| {
+            ui.spacing_mut().scroll.floating = false;
+            egui::ScrollArea::both()
+                .animated(false)
+                .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+                .id_salt(id.with("scroll"))
+                .auto_shrink([false; 2])
+                .max_width(content_width)
+                .max_height(editor_height)
+                .min_scrolled_height(if compact { 32. } else { 64. })
+                .show(ui, |ui| {
+                    ui.scope(|ui| {
+                        ui.visuals_mut().selection.bg_fill = crate::theme::rgb(colors.selection);
+                        ui.visuals_mut().selection.stroke.color =
+                            crate::theme::rgb(colors.foreground);
+                        ui.visuals_mut().widgets.active.fg_stroke.color =
+                            crate::theme::rgb(colors.cursor);
+                        ui.visuals_mut().text_cursor.blink = false;
+                        ui.visuals_mut().text_cursor.preview = false;
+                        ui.visuals_mut().text_cursor.stroke.color =
+                            crate::theme::rgb(colors.cursor);
+                        let document_left = ui.cursor().left();
+                        ui.horizontal_top(|ui| {
+                            if tools.line_numbers {
+                                let count = text.split('\n').count();
+                                let digits = count.to_string().len();
+                                let numbers = (1..=count)
+                                    .map(|i| format!("{i:>digits$}"))
+                                    .collect::<Vec<_>>()
+                                    .join("\n");
+                                egui::Frame::none()
+                                    .fill(ui.visuals().faint_bg_color)
+                                    .inner_margin(egui::vec2(6.0, 4.0))
+                                    .show(ui, |ui| {
+                                        ui.add(egui::Label::new(
+                                            egui::RichText::new(numbers)
+                                                .font(egui::FontId::monospace(font_size))
+                                                .color(crate::theme::rgb(colors.syntax.comment)),
+                                        ));
+                                    });
+                            }
+                            let selection_for_contrast = tools.selection.clone();
+                            let mut layouter = |ui: &egui::Ui, value: &str, width: f32| {
+                                let mut job = if value == before {
+                                    let mut job = cached.clone();
+                                    ensure_selection_contrast(
+                                        &mut job,
+                                        &selection_for_contrast,
+                                        ui.visuals().selection.bg_fill,
+                                    );
+                                    job
+                                } else {
+                                    retarget_layout(
+                                        &cached,
+                                        value,
+                                        crate::theme::rgb(colors.foreground),
+                                        font_size,
+                                    )
+                                };
+                                job.wrap.max_width = if wrap { width } else { f32::INFINITY };
+                                ui.fonts(|fonts| fonts.layout_job(job))
+                            };
+                            let output = ui
+                                .add_enabled_ui(enabled, |ui| {
+                                    egui::TextEdit::multiline(text)
+                                        .id(id)
+                                        .code_editor()
+                                        .font(egui::FontId::monospace(font_size))
+                                        .layouter(&mut layouter)
+                                        .min_size(egui::vec2(0., (editor_height - 8.).max(16.)))
+                                        .desired_rows(1)
+                                        .desired_width(ui.available_width().max(40.0))
+                                        .show(ui)
+                                })
+                                .inner;
+                            if output.response.drag_stopped_by(egui::PointerButton::Primary) {
+                                if let Some(range) = output.cursor_range {
+                                    let selected = range.slice_str(text);
+                                    if !selected.is_empty() {
+                                        crate::ui_widgets::copy_text_with_toast(
+                                            ui.ctx(),
+                                            selected.to_owned(),
+                                        );
+                                    }
+                                }
+                            }
+                            output.response.context_menu(|ui| {
+                                for (key, shortcut, requires_edit, cmd) in [
+                                    ("msg.1ea87aea0a4f1c25", "Ctrl+X", true, egui::ViewportCommand::RequestCut),
+                                    ("msg.1ecddf40bfeb28ab", "Ctrl+C", false, egui::ViewportCommand::RequestCopy),
+                                    ("msg.ec79f4d0c884351f", "Ctrl+V", true, egui::ViewportCommand::RequestPaste),
+                                ] {
+                                    if ui
+                                        .add_enabled(
+                                            !requires_edit || enabled,
+                                            egui::Button::new(crate::i18n::text(key))
+                                                .shortcut_text(shortcut),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                        output.response.request_focus();
+                                        ui.ctx().send_viewport_cmd(cmd);
+                                    }
+                                }
+                                ui.separator();
+                                if ui
+                                    .add(
+                                        egui::Button::new(crate::i18n::text("msg.694df0097fdefe5a"))
+                                            .shortcut_text("Ctrl+A"),
+                                    )
+                                    .clicked()
+                                {
+                                    ui.close_menu();
+                                    output.response.request_focus();
+                                    if let Some(mut state) =
+                                        egui::TextEdit::load_state(ui.ctx(), output.response.id)
+                                    {
+                                        state.cursor.set_char_range(Some(
+                                            egui::text::CCursorRange::two(
+                                                egui::text::CCursor::new(0),
+                                                egui::text::CCursor::new(text.chars().count()),
+                                            ),
+                                        ));
+                                        state.store(ui.ctx(), output.response.id);
+                                    }
+                                }
+                            });
+                            if let Some(edge) = document_edge {
+                                let y = if edge == egui::Align::TOP {
+                                    output.response.rect.top()
+                                } else {
+                                    output.response.rect.bottom()
+                                };
+                                let target = egui::Rect::from_min_size(
+                                    egui::pos2(document_left, y),
+                                    egui::Vec2::ZERO,
+                                );
+                                ui.scroll_to_rect(target, Some(edge));
+                            } else if scroll_to_selection {
+                                if let Some(cursor) = output
+                                    .cursor_range
+                                    .or_else(|| output.state.cursor.range(&output.galley))
+                                {
+                                    let primary = output
+                                        .galley
+                                        .pos_from_cursor(&cursor.primary)
+                                        .translate(output.galley_pos.to_vec2());
+                                    let secondary = output
+                                        .galley
+                                        .pos_from_cursor(&cursor.secondary)
+                                        .translate(output.galley_pos.to_vec2());
+                                    let match_rect = primary.union(secondary);
+                                    if !ui.clip_rect().contains_rect(match_rect) {
+                                        ui.scroll_to_rect(
+                                            match_rect.expand(4.),
+                                            Some(egui::Align::Center),
+                                        );
+                                    } else {
+                                        ui.scroll_to_rect(match_rect.expand(2.), None);
+                                    }
+                                }
+                            }
+                            output
+                        })
+                        .inner
+                    })
+                    .inner
+                })
+        })
+        .inner;
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(id.with("editor-viewport"), editor_scroll.inner_rect));
+    if tools.search_open {
+        let viewport = editor_scroll.inner_rect;
+        let max_bubble_w = (viewport.width() - 16.0).clamp(240.0, 620.0);
+        let bubble_w = if tools.search_bubble_size.x > 40.0 {
+            tools.search_bubble_size.x.min(max_bubble_w)
+        } else {
+            max_bubble_w.min(540.0)
+        };
+        let bubble_h = if tools.search_bubble_size.y > 20.0 {
+            tools.search_bubble_size.y
+        } else {
+            88.0
+        };
+        let base_pos = egui::pos2(
+            (viewport.right() - bubble_w - 8.0).max(viewport.left() + 4.0),
+            viewport.top() + 8.0,
+        );
+        let screen = ui.ctx().screen_rect();
+        let min_x = screen.left() + 4.0;
+        let max_x = (screen.right() - bubble_w - 4.0).max(min_x);
+        let min_y = screen.top() + 4.0;
+        let max_y = (screen.bottom() - bubble_h - 4.0).max(min_y);
+        let pos = egui::pos2(
+            (base_pos.x + tools.search_offset.x).clamp(min_x, max_x),
+            (base_pos.y + tools.search_offset.y).clamp(min_y, max_y),
+        );
+        let mut bubble_mutated = false;
+        let mut bubble_keep_find_focus = false;
+        let mut bubble_close = false;
+        let drag_id = id.with("find-replace-drag");
+        let prev_rect_id = id.with("find-replace-rect");
+        let prev_rect = ui.ctx().data(|d| d.get_temp::<egui::Rect>(prev_rect_id));
+        egui::Area::new(id.with("find-replace-bubble"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos)
+            .interactable(true)
+            .show(ui.ctx(), |ui| {
+                if let Some(bg_rect) = prev_rect {
+                    let drag = ui.interact(bg_rect, drag_id, egui::Sense::click_and_drag());
+                    if drag.double_clicked() {
+                        tools.search_offset = egui::Vec2::ZERO;
+                        ui.ctx().request_repaint();
+                    } else if drag.dragged() {
+                        tools.search_offset += drag.drag_delta();
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                        ui.ctx().request_repaint();
+                    } else if drag.hovered() {
+                        ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                    }
+                }
+                let frame_resp = egui::Frame::popup(ui.style())
+                    .rounding(8.0)
+                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .show(ui, |ui| {
+                        ui.set_max_width(max_bubble_w - 20.0);
+                        let row_width = (max_bubble_w - 20.0).max(200.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(row_width);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            let find_width = field_width(row_width, find_tail).clamp(96.0, 260.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(search_label_width, ui.spacing().interact_size.y),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(search_label_width);
+                                    crate::ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.d8e089117c701780"),
+                                    );
+                                },
+                            );
+                            let find_input = ui.add(
+                                egui::TextEdit::singleline(&mut tools.find)
+                                    .id(id.with("find"))
+                                    .desired_width(find_width)
+                                    .return_key(None),
+                            );
+                            if std::mem::take(&mut tools.focus_find) {
+                                find_input.request_focus();
+                            }
+                            crate::ui_widgets::text_edit_context_menu(&find_input, enabled);
+                            let find_paste_bubble_id = id.with("find-paste-bubble");
+                            let mut opened_find_paste_this_frame = false;
+                            if find_input.double_clicked_by(egui::PointerButton::Primary) {
+                                let pos = ui
+                                    .ctx()
+                                    .pointer_latest_pos()
+                                    .unwrap_or_else(|| find_input.rect.center());
+                                ui.ctx().data_mut(|d| d.insert_temp(find_paste_bubble_id, pos));
+                                opened_find_paste_this_frame = true;
+                            }
+                            if let Some(bubble_pos) =
+                                ui.ctx().data(|d| d.get_temp::<egui::Pos2>(find_paste_bubble_id))
+                            {
+                                let paste_label = crate::i18n::text("msg.051272a3fc9579ce");
+                                let screen = ui.ctx().screen_rect();
+                                let est = egui::vec2(170.0, 32.0);
+                                let bpos =
+                                    crate::ui_widgets::cursor_toast_position(bubble_pos, est, screen);
+                                let mut dismiss =
+                                    ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                                let area_resp = egui::Area::new(id.with("find-paste-bubble-area"))
+                                    .order(egui::Order::Tooltip)
+                                    .fixed_pos(bpos)
+                                    .show(ui.ctx(), |ui| {
+                                        egui::Frame::popup(ui.style())
+                                            .inner_margin(egui::Margin::same(6.0))
+                                            .show(ui, |ui| {
+                                                if ui.button(paste_label).clicked() {
+                                                    find_input.request_focus();
+                                                    ui.ctx().send_viewport_cmd(
+                                                        egui::ViewportCommand::RequestPaste,
+                                                    );
+                                                    dismiss = true;
+                                                }
+                                            });
+                                    });
+                                if !opened_find_paste_this_frame
+                                    && ui.ctx().input(|i| {
+                                        i.pointer.any_pressed()
+                                            && i.pointer.press_origin().is_some_and(|p| {
+                                                !area_resp.response.rect.contains(p)
+                                            })
+                                    })
+                                {
+                                    dismiss = true;
+                                }
+                                if dismiss {
+                                    ui.ctx()
+                                        .data_mut(|d| d.remove::<egui::Pos2>(find_paste_bubble_id));
+                                }
+                            }
+                            let paste_h = ui.spacing().interact_size.y;
+                            if crate::ui_widgets::sized_icon_button(
+                                ui,
+                                crate::ui_widgets::Icon::Paste,
+                                crate::i18n::text("msg.051272a3fc9579ce"),
+                                false,
+                                enabled,
+                                paste_h,
+                                0.0,
+                            )
+                            .clicked()
+                            {
+                                find_input.request_focus();
+                                ui.ctx()
+                                    .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+                            }
+                            if find_input.changed() {
+                                tools.reset_replace_progress();
+                                if !tools.find.is_empty() {
+                                    tools.ensure_search_cache(text);
+                                    let found = {
+                                        let matches = tools
+                                            .search_cache
+                                            .as_ref()
+                                            .map_or(&[][..], |cache| cache.matches.as_slice());
+                                        if !matches.contains(&tools.selection) {
+                                            matches
+                                                .iter()
+                                                .find(|r| r.start >= tools.selection.start)
+                                                .or_else(|| matches.first())
+                                                .cloned()
+                                        } else {
+                                            None
+                                        }
+                                    };
+                                    if let Some(found) = found {
+                                        tools.pending_selection = Some(found.clone());
+                                        tools.selection = found;
+                                        bubble_mutated = true;
+                                    }
+                                }
+                                bubble_keep_find_focus = true;
+                            }
+                            if find_input.has_focus() {
+                                let find_enter = ui.input_mut(|i| {
+                                    let shift_held = i.modifiers.shift;
+                                    let mut found = None;
+                                    i.events.retain(|event| {
+                                        if found.is_none() {
+                                            if let egui::Event::Key {
+                                                key: egui::Key::Enter,
+                                                pressed: true,
+                                                modifiers,
+                                                ..
+                                            } = event
+                                            {
+                                                if !modifiers.ctrl
+                                                    && !modifiers.alt
+                                                    && !modifiers.command
+                                                {
+                                                    found = Some(modifiers.shift || shift_held);
+                                                    return false;
+                                                }
+                                            }
+                                        }
+                                        true
+                                    });
+                                    found
+                                });
+                                if let Some(backwards) = find_enter {
+                                    tools.navigate(text, backwards);
+                                    bubble_mutated = true;
+                                    bubble_keep_find_focus = true;
+                                }
+                            }
+                            
+                            tools.ensure_search_cache(text);
+                            let (above_count, below_count) = {
+                                let current_matches = tools
+                                    .search_cache
+                                    .as_ref()
+                                    .map_or(&[][..], |cache| cache.matches.as_slice());
+                                tools.directional_counts(current_matches)
+                            };
+                            let paint_dir_badge = |ui: &egui::Ui, rect: egui::Rect, n: usize| {
+                                if n == 0 {
+                                    return;
+                                }
+                                let badge = if n > 99 {
+                                    "99+".to_owned()
+                                } else {
+                                    n.to_string()
+                                };
+                                ui.painter().text(
+                                    egui::pos2(rect.right() - 2.0, rect.top() + 1.0),
+                                    egui::Align2::RIGHT_TOP,
+                                    badge,
+                                    egui::FontId::proportional(10.5),
+                                    egui::Color32::BLACK,
+                                );
+                            };
+                            let find_prev = ui
+                                .add_enabled(
+                                    above_count > 0,
+                                    if above_count > 0 {
+                                        crate::ui_widgets::primary_button(ui, "↑")
+                                            .min_size(egui::vec2(36.0, paste_h))
+                                    } else {
+                                        egui::Button::new("↑").min_size(egui::vec2(36.0, paste_h))
+                                    },
+                                )
+                                .on_hover_text(crate::i18n::text("msg.0f8d28be6789178e"));
+                            paint_dir_badge(ui, find_prev.rect, above_count);
+                            if find_prev.clicked() {
+                                tools.navigate(text, true);
+                                bubble_mutated = true;
+                            }
+                            let find_next = ui
+                                .add_enabled(
+                                    below_count > 0,
+                                    crate::ui_widgets::primary_button(ui, "↓")
+                                        .min_size(egui::vec2(36.0, paste_h)),
+                                )
+                                .on_hover_text(crate::i18n::text("msg.74d0adde062f3ecf"));
+                            paint_dir_badge(ui, find_next.rect, below_count);
+                            
+                            if find_next.clicked() {
+                                tools.navigate(text, false);
+                                bubble_mutated = true;
+                            }
+                            let _ = count_width;
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let close_search = crate::ui_widgets::icon_button(
+                                        ui,
+                                        crate::ui_widgets::Icon::Close,
+                                        crate::i18n::text("msg.9c3cae5b8eebb90b"),
+                                        false,
+                                        true,
+                                    )
+                                    .on_hover_text(crate::i18n::text("msg.9c3cae5b8eebb90b"));
+                                    
+                                    if close_search.clicked()
+                                        || (enabled
+                                            && ui.input_mut(|input| {
+                                                input.consume_key(
+                                                    egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                                                    egui::Key::F,
+                                                )
+                                            }))
+                                    {
+                                        bubble_close = true;
+                                    }
+                                },
+                            );
+                        });
+                        ui.horizontal(|ui| {
+                            if ui
+                                .checkbox(
+                                    &mut tools.case_sensitive,
+                                    crate::i18n::text("msg.cd72c01edcedd108"),
+                                )
+                                .changed()
+                            {
+                                tools.reset_replace_progress();
+                                bubble_mutated = true;
+                            }
+                            if ui
+                                .checkbox(
+                                    &mut tools.whole_word,
+                                    crate::i18n::text("msg.ce78a90dcd951aeb"),
+                                )
+                                .changed()
+                            {
+                                tools.reset_replace_progress();
+                                bubble_mutated = true;
+                            }
+                            let regex = ui
+                                .checkbox(
+                                    &mut tools.regex,
+                                    crate::i18n::text("msg.446f6b10082e584c"),
+                                )
+                                .on_hover_text(crate::i18n::text("msg.c1320ab42a370499"));
+                            if regex.changed() {
+                                tools.reset_replace_progress();
+                                bubble_mutated = true;
+                            }
+                            
+                        });
+                        if tools.regex && !tools.find.is_empty() {
+                            if let Some(error) = tools.regex_error(text) {
+                                crate::ui_widgets::error_notification(
+                                    ui,
+                                    crate::tr_format!("msg.b5f0a9af7256cab6", error = error),
+                                );
+                            }
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            ui.set_max_width(row_width);
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+                            let replacement_width =
+                                field_width(row_width, replace_tail).clamp(96.0, 260.0);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(search_label_width, ui.spacing().interact_size.y),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.set_min_width(search_label_width);
+                                    crate::ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.0ec0213c15d24d1b"),
+                                    );
+                                },
+                            );
+                            let replacement_input = ui.add_enabled(
+                                enabled,
+                                egui::TextEdit::singleline(&mut tools.replacement)
+                                    .id(id.with("replacement"))
+                                    .desired_width(replacement_width),
+                            );
+                            crate::ui_widgets::text_edit_context_menu(&replacement_input, enabled);
+                            
+                            let has_query = !tools.find.is_empty();
+                            if ui
+                                .add_enabled(
+                                    enabled && has_query,
+                                    egui::Button::new(crate::i18n::text("msg.c20163fda1931290")),
+                                )
+                                .clicked()
+                                && enabled
+                            {
+                                let before_count = tools.matches(text).len();
+                                if tools.replace_total == 0 && before_count > 0 {
+                                    tools.replace_total = before_count;
+                                    tools.replace_done = 0;
+                                }
+                                match tools.replace_matches(text, false) {
+                                    Ok((value, count)) => {
+                                        if count > 0 {
+                                            let new_end = (tools.selection.end as isize
+                                                + value.len() as isize
+                                                - text.len() as isize)
+                                                .max(tools.selection.start as isize)
+                                                as usize;
+                                            tools.change(text, value);
+                                            tools.selection.end =
+                                                floor_char_boundary(text, new_end);
+                                            tools.replace_done =
+                                                tools.replace_done.saturating_add(count);
+                                            if tools.replace_done > tools.replace_total {
+                                                tools.replace_total = tools.replace_done;
+                                            }
+                                        }
+                                        tools.navigate(text, false);
+                                        bubble_mutated = true;
+                                    }
+                                    Err(error) => tools.status = error,
+                                }
+                            }
+                            let replace_all_key = enabled
+                                && ui.memory(|m| {
+                                    m.has_focus(id.with("find"))
+                                        || m.has_focus(id.with("replacement"))
+                                })
+                                && ui.input_mut(|i| {
+                                    i.consume_key(
+                                        egui::Modifiers::COMMAND | egui::Modifiers::ALT,
+                                        egui::Key::Enter,
+                                    )
+                                });
+                            let replace_all = ui
+                                .add_enabled(
+                                    enabled && has_query,
+                                    egui::Button::new(crate::i18n::text("msg.d3cf3aa773a3a05f")),
+                                )
+                                .on_hover_text(crate::i18n::text("msg.16bd54238967b080"));
+                            
+                            
+                            if enabled && has_query && (replace_all.clicked() || replace_all_key) {
+                                match tools.replace_matches(text, true) {
+                                    Ok((value, count)) => {
+                                        tools.change(text, value);
+                                        tools.selection = 0..0;
+                                        tools.replace_done =
+                                            tools.replace_done.saturating_add(count);
+                                        tools.replace_total = tools.replace_done;
+                                        tools.status = ToolStatus::Replacements(count);
+                                        bubble_mutated = true;
+                                    }
+                                    Err(error) => tools.status = error,
+                                }
+                            }
+                        });
+                    });
+                let rect = frame_resp.response.rect;
+                let border_label = if tools.replace_total > 0 {
+                    if tools.replace_done < tools.replace_total {
+                        crate::tr_format!(
+                            "msg.6b86e5720f6451cc",
+                            done = tools.replace_done,
+                            total = tools.replace_total
+                        )
+                    } else {
+                        crate::tr_format!("msg.6a441be043509be2", total = tools.replace_total)
+                    }
+                } else {
+                    let count = tools.matches(text).len();
+                    crate::tr_format!(
+                        "msg.1ca6ebdfd47d65b3",
+                        count,
+                        suffix = if count == MATCH_LIMIT { "+" } else { "" }
+                    )
+                };
+                if !border_label.is_empty() {
+                    let font = egui::FontId::proportional(10.5);
+                    let color = if tools.replace_total > 0 {
+                        egui::Color32::from_rgb(122, 224, 152)
+                    } else {
+                        egui::Color32::from_rgb(200, 212, 220)
+                    };
+                    let galley =
+                        ui.painter()
+                            .layout_no_wrap(border_label, font, color);
+                    let g_size = galley.size();
+                    let gx = (rect.right() - g_size.x - 12.0).max(rect.left() + 8.0);
+                    let gy = rect.top() - g_size.y * 0.5;
+                    let notch = egui::Rect::from_min_size(
+                        egui::pos2(gx - 4.0, gy - 1.0),
+                        egui::vec2(g_size.x + 8.0, g_size.y + 2.0),
+                    );
+                    ui.painter()
+                        .rect_filled(notch, 2.0, ui.style().visuals.window_fill);
+                    ui.painter().galley(egui::pos2(gx, gy), galley, color);
+                }
+                tools.search_bubble_size = rect.size();
+                ui.ctx().data_mut(|d| d.insert_temp(prev_rect_id, rect));
+            });
+        if bubble_close {
+            tools.close_search();
+            ui.ctx().request_repaint();
+        }
+        if bubble_keep_find_focus {
+            ui.memory_mut(|m| m.request_focus(id.with("find")));
+        }
+        if bubble_mutated {
+            ui.ctx().request_repaint();
+        }
+    }
+    let find_or_goto_focused_after = ui.memory(|m| {
+        m.has_focus(id.with("find"))
+            || m.has_focus(id.with("replacement"))
+            || m.has_focus(id.with("goto"))
+    });
+    let suppress_escape_id = egui::Id::new(("suppress-escape-close", ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|d| {
+        d.insert_temp(
+            suppress_escape_id,
+            tools.search_open || find_or_goto_focused_after || goto_focus_requested,
+        )
+    });
+    let output = editor_scroll.inner;
+    if refocus_editor {
+        output.response.request_focus();
+    }
+    if output.response.changed() {
+        tools.remember(&before);
+        tools.last = Some(text.clone());
+        tools.text_revision = tools.text_revision.wrapping_add(1);
+    }
+    if let Some(cursor) = output.cursor_range {
+        let range = cursor.as_ccursor_range();
+        let start = range.primary.index.min(range.secondary.index);
+        let end = range.primary.index.max(range.secondary.index);
+        tools.selection = byte_at(text, start)..byte_at(text, end);
+    }
+    let status = tools.status.display();
+    if !status.is_empty() {
+        output.response.clone().on_hover_text(status);
+    }
+    output.response
+}
+
+

@@ -1,0 +1,6 @@
+SSH pump уже зарегистрирован|The SSH pump is already registered|Обработчик SSH уже зарегистрирован|Die SSH-Verarbeitung ist bereits registriert|El proceso SSH ya está registrado|Le processus SSH est déjà enregistré|SSH 传输任务已注册
+SSH · подключено|SSH · Connected|SSH · Verbunden|SSH · Conectado|SSH · Connecté|SSH · 已连接
+SSH-терминал закрыт|The SSH terminal is closed|Das SSH-Terminal ist geschlossen|El terminal SSH está cerrado|Le terminal SSH est fermé|SSH 终端已关闭
+Не удалось прочитать домашний каталог: {error:#}|Could not read the home directory: {error:#}|Das Home-Verzeichnis konnte nicht gelesen werden: {error:#}|No se pudo leer el directorio personal: {error:#}|Impossible de lire le dossier personnel : {error:#}|无法读取主目录：{error:#}
+Нет ключа SSH|SSH key is missing|SSH-Schlüssel fehlt|Falta la clave SSH|La clé SSH est absente|缺少 SSH 密钥
+Повторный вход в SSH pump|Reentrant SSH pump call|Повторный вызов обработчика SSH до завершения предыдущего|Erneuter Aufruf der SSH-Verarbeitung vor Abschluss des vorherigen Aufrufs|Llamada reentrante al proceso SSH|Appel réentrant du processus SSH|SSH 传输任务被重入调用

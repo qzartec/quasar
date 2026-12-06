@@ -1,0 +1,103 @@
+SSH-сеанс завершён|The SSH session has ended|Die SSH-Sitzung wurde beendet|La sesión SSH ha finalizado|La session SSH est terminée|SSH 会话已结束
+SSH-сеанс недоступен|The SSH session is unavailable|Die SSH-Sitzung ist nicht verfügbar|La sesión SSH no está disponible|La session SSH est indisponible|SSH 会话不可用
+{:.1} ГиБ|{:.1} GiB|{:.1} GiB|{:.1} GiB|{:.1} Gio|{:.1} GiB
+{:.1} МиБ|{:.1} MiB|{:.1} MiB|{:.1} MiB|{:.1} Mio|{:.1} MiB
+{:.1} КиБ|{:.1} KiB|{:.1} KiB|{:.1} KiB|{:.1} Kio|{:.1} KiB
+{value} Б|{value} B|{value} B|{value} B|{value} o|{value} B
+{direction} {name} · SCP совместимость|{direction} {name} · SCP compatibility|{direction} {name} · совместимость с SCP|{direction} {name} · SCP-Kompatibilität|{direction} {name} · Compatibilidad SCP|{direction} {name} · Compatibilité SCP|{direction} {name} · SCP 兼容模式
+{protocol} подключён|{protocol} connected|{protocol} verbunden|{protocol} conectado|{protocol} connecté|{protocol} 已连接
+Абсолютный путь на сервере|Absolute path on the server|Absoluter Pfad auf dem Server|Ruta absoluta en el servidor|Chemin absolu sur le serveur|服务器上的绝对路径
+Аутентификация сохранённым паролем…|Authenticating with the saved password…|Authentifizierung mit gespeichertem Passwort…|Autenticando con la contraseña guardada…|Authentification avec le mot de passe enregistré…|正在使用已保存的密码认证…
+Аутентификация…|Authenticating…|Authentifizierung…|Autenticando…|Authentification…|正在认证…
+В SSH-редакторе есть несохранённые изменения|The SSH editor has unsaved changes|Im SSH-Editor gibt es ungespeicherte Änderungen|Hay cambios sin guardar en el editor SSH|L’éditeur SSH contient des modifications non enregistrées|SSH 编辑器中有未保存的更改
+В очереди|Queued|In der Warteschlange|En cola|En file d’attente|已排队
+Введите восьмеричные права доступа|Enter permissions in octal notation|Введите права доступа в восьмеричном формате|Geben Sie die Berechtigungen in Oktalschreibweise ein|Introduzca los permisos en notación octal|Saisissez les autorisations en notation octale|请输入八进制权限值
+Введите одно имя без разделителей пути и нулевого символа|Enter a single name without path separators or null characters|Geben Sie einen einzelnen Namen ohne Pfadtrennzeichen oder Nullzeichen ein|Introduzca un único nombre sin separadores de ruta ni caracteres nulos|Saisissez un seul nom, sans séparateur de chemin ni caractère nul|请输入单个名称，不得包含路径分隔符或空字符
+Вернитесь к SSH-подключению, из которого открыт файл|Return to the SSH connection used to open this file|Wechseln Sie zur SSH-Verbindung zurück, über die diese Datei geöffnet wurde|Vuelva a la conexión SSH desde la que abrió este archivo|Revenez à la connexion SSH utilisée pour ouvrir ce fichier|请返回打开此文件时使用的 SSH 连接
+Включая все вложенные файлы и папки|Including all files and subfolders|Einschließlich aller Dateien und Unterordner|Incluidos todos los archivos y subcarpetas|Y compris tous les fichiers et sous-dossiers|包括所有文件和子文件夹
+Восстановлена · ожидает запуска|Restored · Waiting to start|Wiederhergestellt · Wartet auf Start|Restaurada · Pendiente de inicio|Restaurée · En attente de démarrage|已恢复 · 等待开始
+Вход по SSH|SSH sign-in|SSH-Anmeldung|Inicio de sesión SSH|Connexion SSH|SSH 登录
+Выполняется|Running|Wird ausgeführt|En curso|En cours|正在执行
+Для сохранения требуется вход root через su|Saving requires signing in as root using su|Zum Speichern ist eine Anmeldung als root über su erforderlich|Para guardar debe iniciar sesión como root mediante su|L’enregistrement nécessite une connexion en tant que root via su|保存需要通过 su 以 root 身份登录
+Дождитесь завершения сохранения файла|Wait for the file to finish saving|Warten Sie, bis die Datei gespeichert ist|Espere a que termine de guardarse el archivo|Attendez la fin de l’enregistrement du fichier|请等待文件保存完成
+Дождитесь завершения файловой операции|Wait for the file operation to finish|Warten Sie, bis der Dateivorgang abgeschlossen ist|Espere a que termine la operación de archivos|Attendez la fin de l’opération sur les fichiers|请等待文件操作完成
+Есть изменения|Unsaved changes|Ungespeicherte Änderungen|Cambios sin guardar|Modifications non enregistrées|有未保存的更改
+Загрузить →|Upload →|Hochladen →|Subir →|Envoyer →|上传 →
+Закрыть без сохранения|Close without saving|Ohne Speichern schließen|Cerrar sin guardar|Fermer sans enregistrer|关闭而不保存
+Закрыть редактор и потерять изменения?|Close the editor and discard changes?|Editor schließen und Änderungen verwerfen?|¿Cerrar el editor y descartar los cambios?|Fermer l’éditeur et abandonner les modifications ?|关闭编辑器并放弃更改？
+Изменение на сервере|Remote change|Änderung auf dem Server|Cambio en el servidor|Modification sur le serveur|服务器端更改
+Имя изменено. Обновить данные этого подключения в хранилище и сохранённых подключениях?|The username has changed. Update this connection in the vault and saved connections?|Имя пользователя изменено. Обновить данные этого подключения в хранилище и сохранённых подключениях?|Der Benutzername wurde geändert. Diese Verbindung im Tresor und in den gespeicherten Verbindungen aktualisieren?|El nombre de usuario ha cambiado. ¿Actualizar esta conexión en el almacén y en las conexiones guardadas?|Le nom d’utilisateur a changé. Mettre à jour cette connexion dans le coffre-fort et les connexions enregistrées ?|用户名已更改。是否更新密码库和已保存连接中的此连接信息？
+Имя нового каталога|New directory name|Name des neuen Verzeichnisses|Nombre del nuevo directorio|Nom du nouveau dossier|新目录名称
+Имя:|Name:|Name:|Nombre:|Nom :|名称：
+Каталог на сервере|Directory on the server|Verzeichnis auf dem Server|Directorio en el servidor|Dossier sur le serveur|服务器上的目录
+Ключ отклонён|Key rejected|Schlüssel abgelehnt|Clave rechazada|Clé refusée|密钥已被拒绝
+Ключ сервера {} изменился|The host key for {} has changed|Der Hostschlüssel für {} hat sich geändert|La clave de host de {} ha cambiado|La clé d’hôte de {} a changé|{} 的主机密钥已更改
+Локальный каталог: {error:#}|Local directory: {error:#}|Lokales Verzeichnis: {error:#}|Directorio local: {error:#}|Dossier local : {error:#}|本地目录：{error:#}
+Не подключено|Not connected|Nicht verbunden|Sin conexión|Non connecté|未连接
+Не сохранять|Don’t save|Nicht speichern|No guardar|Ne pas enregistrer|不保存
+Не удалось добавить операцию: {e}|Could not add the operation: {e}|Der Vorgang konnte nicht hinzugefügt werden: {e}|No se pudo añadir la operación: {e}|Impossible d’ajouter l’opération : {e}|无法添加操作：{e}
+Не удалось обновить очередь на диске: {error:#}|Could not update the queue on disk: {error:#}|Die Warteschlange auf dem Datenträger konnte nicht aktualisiert werden: {error:#}|No se pudo actualizar la cola en disco: {error:#}|Impossible de mettre à jour la file d’attente sur le disque : {error:#}|无法更新磁盘上的队列：{error:#}
+Не удалось сохранить настройки передачи: {error:#}|Could not save transfer settings: {error:#}|Die Übertragungseinstellungen konnten nicht gespeichert werden: {error:#}|No se pudo guardar la configuración de transferencia: {error:#}|Impossible d’enregistrer les paramètres de transfert : {error:#}|无法保存传输设置：{error:#}
+Не удалось сохранить передачу в очереди: {error:#}|Could not save the transfer in the queue: {error:#}|Die Übertragung konnte nicht in der Warteschlange gespeichert werden: {error:#}|No se pudo guardar la transferencia en la cola: {error:#}|Impossible d’enregistrer le transfert dans la file d’attente : {error:#}|无法将传输保存到队列：{error:#}
+Несохранённые изменения|Unsaved changes|Ungespeicherte Änderungen|Cambios sin guardar|Modifications non enregistrées|未保存的更改
+Новое имя для {from}|New name for {from}|Neuer Name für {from}|Nuevo nombre para {from}|Nouveau nom pour {from}|{from} 的新名称
+Обновить и продолжить|Update and continue|Aktualisieren und fortfahren|Actualizar y continuar|Mettre à jour et continuer|更新并继续
+Ожидает запуска|Waiting to start|Wartet auf Start|Pendiente de inicio|En attente de démarrage|等待开始
+Ожидается вход в SSH-сеанс|Waiting for SSH sign-in|Wartet auf SSH-Anmeldung|Esperando el inicio de sesión SSH|En attente de connexion SSH|等待 SSH 登录
+Ожидается пароль закрытого ключа|Waiting for the private key passphrase|Wartet auf die Passphrase des privaten Schlüssels|Esperando la frase de contraseña de la clave privada|En attente de la phrase secrète de la clé privée|等待私钥口令
+Ожидается проверка ключа сервера|Waiting for host key verification|Wartet auf Prüfung des Hostschlüssels|Esperando la verificación de la clave de host|En attente de vérification de la clé d’hôte|等待验证主机密钥
+Отклонить|Reject|Ablehnen|Rechazar|Refuser|拒绝
+Открытие файла|Opening file|Datei wird geöffnet|Abriendo archivo|Ouverture du fichier|正在打开文件
+Открыть в редакторе|Open in editor|Im Editor öffnen|Abrir en el editor|Ouvrir dans l’éditeur|在编辑器中打开
+Открыть каталог|Open directory|Verzeichnis öffnen|Abrir directorio|Ouvrir le dossier|打开目录
+Отмена входа…|Canceling sign-in…|Anmeldung wird abgebrochen…|Cancelando el inicio de sesión…|Annulation de la connexion…|正在取消登录…
+Отмена изменения|Cancel change|Änderung abbrechen|Cancelar cambio|Annuler la modification|取消更改
+Очередь не сохраняется: {error:#}|The queue cannot be saved: {error:#}|Не удалось сохранить очередь: {error:#}|Die Warteschlange kann nicht gespeichert werden: {error:#}|No se puede guardar la cola: {error:#}|Impossible d’enregistrer la file d’attente : {error:#}|无法保存队列：{error:#}
+Ошибка соединения|Connection error|Verbindungsfehler|Error de conexión|Erreur de connexion|连接错误
+Пароль root|Root password|Root-Passwort|Contraseña de root|Mot de passe root|root 密码
+Пароль будет зашифрован в хранилище паролей.|The password will be encrypted in the password vault.|Das Passwort wird im Passworttresor verschlüsselt gespeichert.|La contraseña se guardará cifrada en el almacén de contraseñas.|Le mot de passe sera chiffré dans le coffre-fort de mots de passe.|密码将加密保存在密码库中。
+Пароль хранится только в памяти до закрытия этого редактора; в хранилище не записывается.|The password stays in memory only until this editor closes; it is not saved in the vault.|Das Passwort bleibt nur bis zum Schließen dieses Editors im Arbeitsspeicher und wird nicht im Tresor gespeichert.|La contraseña solo permanece en memoria hasta que se cierra este editor; no se guarda en el almacén.|Le mot de passe reste uniquement en mémoire jusqu’à la fermeture de cet éditeur ; il n’est pas enregistré dans le coffre-fort.|密码仅在此编辑器关闭前保留在内存中，不会写入密码库。
+Пароль:|Password:|Passwort:|Contraseña:|Mot de passe :|密码：
+Первое подключение к {}|First connection to {}|Erste Verbindung zu {}|Primera conexión a {}|Première connexion à {}|首次连接到 {}
+Передать каталог целиком|Transfer the entire directory|Gesamtes Verzeichnis übertragen|Transferir el directorio completo|Transférer le dossier entier|传输整个目录
+Переподключение через {seconds} с · попытка {attempt} из 2|Reconnecting in {seconds} s · Attempt {attempt} of 2|Erneute Verbindung in {seconds} s · Versuch {attempt} von 2|Reconexión en {seconds} s · Intento {attempt} de 2|Reconnexion dans {seconds} s · Tentative {attempt} sur 2|将在 {seconds} 秒后重新连接 · 第 {attempt} 次尝试，共 2 次
+Подготовка|Preparing|Vorbereitung|Preparando|Préparation|正在准备
+Подключение SSH…|Connecting via SSH…|SSH-Verbindung wird hergestellt…|Conectando por SSH…|Connexion SSH…|正在建立 SSH 连接…
+Получите новый отпечаток у администратора по доверенному каналу и введите его ниже.|Obtain the new fingerprint from the administrator through a trusted channel and enter it below.|Fordern Sie den neuen Fingerabdruck beim Administrator über einen vertrauenswürdigen Kanal an und geben Sie ihn unten ein.|Obtenga la nueva huella del administrador por un canal de confianza e introdúzcala a continuación.|Obtenez la nouvelle empreinte auprès de l’administrateur par un canal de confiance, puis saisissez-la ci-dessous.|请通过可信渠道向管理员获取新的指纹，并在下方输入。
+Права для {path} (восьмеричные, например 644)|Permissions for {path} (octal, e.g. 644)|Berechtigungen für {path} (oktal, z. B. 644)|Permisos de {path} (octal, p. ej., 644)|Autorisations de {path} (en octal, p. ex. 644)|{path} 的权限（八进制，例如 644）
+Права не могут превышать 7777|Permissions must not exceed 7777|Der Berechtigungswert darf 7777 nicht überschreiten|El valor de los permisos no puede superar 7777|La valeur des autorisations ne doit pas dépasser 7777|权限值不得大于 7777
+Продолжить без сохранения|Continue without saving|Ohne Speichern fortfahren|Continuar sin guardar|Continuer sans enregistrer|继续而不保存
+Путь на компьютере|Path on this computer|Pfad auf diesem Computer|Ruta en este equipo|Chemin sur cet ordinateur|此计算机上的路径
+Разрешить замену файлов|Allow file replacement|Ersetzen von Dateien erlauben|Permitir sustituir archivos|Autoriser le remplacement des fichiers|允许替换文件
+Редактор · {}{}|Editor · {}{}|Editor · {}{}|Editor · {}{}|Éditeur · {}{}|编辑器 · {}{}
+Сверка сохранённой части|Verifying the saved portion|Gespeicherter Teil wird überprüft|Verificando la parte guardada|Vérification de la partie enregistrée|正在校验已保存的部分
+Сервер ожидает ответа|The server is waiting for a response|Der Server wartet auf eine Antwort|El servidor espera una respuesta|Le serveur attend une réponse|服务器正在等待响应
+Сжать в tar.gz|Compress to tar.gz|Als tar.gz komprimieren|Comprimir en tar.gz|Compresser en tar.gz|压缩为 tar.gz
+Скачать в локальную панель|Download to the local pane|In das lokale Dateifenster herunterladen|Descargar al panel local|Télécharger dans le panneau local|下载到本地面板
+Скачивание|Downloading|Wird heruntergeladen|Descargando|Téléchargement|正在下载
+Сначала сохраните или закройте текущий файл|Save or close the current file first|Speichern oder schließen Sie zuerst die aktuelle Datei|Guarde o cierre primero el archivo actual|Enregistrez ou fermez d’abord le fichier actuel|请先保存或关闭当前文件
+Соединение закрыто|Connection closed|Verbindung geschlossen|Conexión cerrada|Connexion fermée|连接已关闭
+Сохранение файла|Saving file|Datei wird gespeichert|Guardando archivo|Enregistrement du fichier|正在保存文件
+Сохранение…|Saving…|Wird gespeichert…|Guardando…|Enregistrement…|正在保存…
+Сохранено|Saved|Gespeichert|Guardado|Enregistré|已保存
+Сохраните или закройте редактор перед сменой сервера в эксплорере|Save or close the editor before switching servers in the explorer|Сохраните или закройте редактор перед сменой сервера в проводнике|Speichern oder schließen Sie den Editor, bevor Sie im Explorer den Server wechseln|Guarde o cierre el editor antes de cambiar de servidor en el explorador|Enregistrez ou fermez l’éditeur avant de changer de serveur dans l’explorateur|在资源管理器中切换服务器之前，请保存或关闭编辑器
+Сохранить изменения в {}?|Save changes to {}?|Änderungen an {} speichern?|¿Guardar los cambios en {}?|Enregistrer les modifications de {} ?|保存对 {} 的更改？
+Сохранить на сервер · Ctrl+S|Save to server · Ctrl+S|Auf Server speichern · Strg+S|Guardar en el servidor · Ctrl+S|Enregistrer sur le serveur · Ctrl+S|保存到服务器 · Ctrl+S
+Сохранить пароль подключения «{}»?|Save the password for connection “{}”?|Passwort für die Verbindung „{}“ speichern?|¿Guardar la contraseña de la conexión «{}»?|Enregistrer le mot de passe de la connexion « {} » ?|保存连接“{}”的密码？
+Сохранить пароль?|Save password?|Passwort speichern?|¿Guardar la contraseña?|Enregistrer le mot de passe ?|保存密码？
+Сохранять время файлов|Preserve file timestamps|Dateizeitstempel beibehalten|Conservar las marcas de tiempo de los archivos|Conserver les horodatages des fichiers|保留文件时间戳
+Удаление дерева|Deleting directory tree|Verzeichnisbaum wird gelöscht|Eliminando árbol de directorios|Suppression de l’arborescence|正在删除目录树
+Удаление необратимо. Отмена остановит операцию, но уже удалённые файлы не восстановятся.|Deletion is permanent. Canceling stops the operation but does not restore files already deleted.|Das Löschen ist endgültig. Ein Abbruch stoppt den Vorgang, stellt aber bereits gelöschte Dateien nicht wieder her.|La eliminación es permanente. Cancelar detiene la operación, pero no recupera los archivos ya eliminados.|La suppression est définitive. L’annulation arrête l’opération, mais ne restaure pas les fichiers déjà supprimés.|删除操作不可逆。取消将停止操作，但无法恢复已经删除的文件。
+Удалить каталог {path}?|Delete directory {path}?|Verzeichnis {path} löschen?|¿Eliminar el directorio {path}?|Supprimer le dossier {path} ?|删除目录 {path}？
+Удалить файл {path}?|Delete file {path}?|Datei {path} löschen?|¿Eliminar el archivo {path}?|Supprimer le fichier {path} ?|删除文件 {path}？
+Удалить каталог и содержимое|Delete directory and contents|Verzeichnis samt Inhalt löschen|Eliminar directorio y contenido|Supprimer le dossier et son contenu|删除目录及其内容
+Удалить пустой каталог|Delete empty directory|Leeres Verzeichnis löschen|Eliminar directorio vacío|Supprimer le dossier vide|删除空目录
+Удалить файл|Delete file|Datei löschen|Eliminar archivo|Supprimer le fichier|删除文件
+Укажите абсолютные пути к файлу или каталогу|Specify absolute paths to the file or directory|Geben Sie absolute Pfade zur Datei oder zum Verzeichnis an|Indique rutas absolutas al archivo o directorio|Indiquez les chemins absolus du fichier ou du dossier|请指定文件或目录的绝对路径
+Файл сохранён: {path}|File saved: {path}|Datei gespeichert: {path}|Archivo guardado: {path}|Fichier enregistré : {path}|文件已保存：{path}
+Файловое подключение|File connection|Dateiverbindung|Conexión de archivos|Connexion de fichiers|文件连接
+Файлы · SSH|Files · SSH|Dateien · SSH|Archivos · SSH|Fichiers · SSH|文件 · SSH
+Файлы · {} · {}@{}|Files · {} · {}@{}|Dateien · {} · {}@{}|Archivos · {} · {}@{}|Fichiers · {} · {}@{}|文件 · {} · {}@{}
+Чтение каталога|Reading directory|Verzeichnis wird gelesen|Leyendo directorio|Lecture du dossier|正在读取目录
+Чтение…|Reading…|Wird gelesen…|Leyendo…|Lecture…|正在读取…
+← Скачать|← Download|← Herunterladen|← Descargar|← Télécharger|← 下载

@@ -1,0 +1,202 @@
+use super::*;
+
+pub(super) const MAGIC: &[u8; 8] = b"BATATHW1";
+const FILE_ERROR: &str = "msg.57e01695163fe00f";
+const KEY_POLICY_ERROR: &str = "msg.21321c79e3e18dd0";
+const HARDWARE_ERROR: &str = "msg.f004bc1a7612d6bb";
+
+#[cfg(windows)]
+#[path = "vault_hardware_process.rs"]
+mod process;
+
+#[cfg(windows)]
+pub(crate) use process::{run_helper, HELPER_ARG};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) enum Provider {
+    SmartCard,
+    Tpm,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Wrapper {
+    provider: Provider,
+    key: String,
+    ciphertext: Vec<u8>,
+}
+
+fn suitable_key<T>(hardware_binding: bool, export_policy: std::result::Result<u32, T>) -> bool {
+    hardware_binding && matches!(export_policy, Ok(0))
+}
+
+fn valid_key_name(key: &str) -> bool {
+    !key.is_empty() && key.len() <= 256 && !key.contains('\0')
+}
+
+pub(super) fn wrap(
+    provider: Provider,
+    key: &str,
+    factor: &[u8; 32],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Vec<u8>> {
+    anyhow::ensure!(valid_key_name(key), crate::i18n::text(KEY_POLICY_ERROR));
+    let ciphertext = crypt(provider, key, factor, false, check_cancelled)?;
+    let mut data = MAGIC.to_vec();
+    serde_json::to_writer(
+        &mut data,
+        &Wrapper {
+            provider,
+            key: key.to_owned(),
+            ciphertext: ciphertext.to_vec(),
+        },
+    )?;
+    anyhow::ensure!(data.len() <= 4096);
+    Ok(data)
+}
+
+pub(super) fn unwrap(
+    data: &[u8],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let wrapper: Wrapper =
+        serde_json::from_slice(data.strip_prefix(MAGIC).context(crate::i18n::text(FILE_ERROR))?)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text(FILE_ERROR)))?;
+    anyhow::ensure!(
+        valid_key_name(&wrapper.key) && (256..=512).contains(&wrapper.ciphertext.len()),
+        crate::i18n::text(FILE_ERROR)
+    );
+    let plaintext = crypt(wrapper.provider, &wrapper.key, &wrapper.ciphertext, true, check_cancelled)?;
+    anyhow::ensure!(plaintext.len() == 32, crate::i18n::text(HARDWARE_ERROR));
+    let mut factor = Zeroizing::new([0; 32]);
+    factor.copy_from_slice(&plaintext);
+    Ok(factor)
+}
+
+#[cfg(windows)]
+use process::crypt;
+
+#[cfg(not(windows))]
+fn crypt(_: Provider, _: &str, _: &[u8], _: bool, _: &impl Fn() -> Result<()>) -> Result<Zeroizing<Vec<u8>>> {
+    bail!(crate::i18n::text(HARDWARE_ERROR))
+}
+
+#[cfg(windows)]
+mod platform {
+    use super::*;
+    use std::ptr::null_mut;
+    use windows_sys::Win32::Security::Cryptography::*;
+
+    struct Handle(usize);
+
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe { NCryptFreeObject(self.0) };
+            }
+        }
+    }
+
+    fn property(handle: &Handle, name: windows_sys::core::PCWSTR) -> Result<u32> {
+        let mut value = 0u32;
+        let mut len = 0u32;
+        let status = unsafe {
+            NCryptGetProperty(
+                handle.0,
+                name,
+                (&mut value as *mut u32).cast(),
+                4,
+                &mut len,
+                0,
+            )
+        };
+        anyhow::ensure!(status == 0 && len == 4);
+        Ok(value)
+    }
+
+    fn hardware_binding(key: &Handle, provider: Provider) -> bool {
+        let property = match provider {
+            Provider::SmartCard => NCRYPT_SMARTCARD_GUID_PROPERTY,
+            Provider::Tpm => NCRYPT_PCP_TPM2BNAME_PROPERTY,
+        };
+        let mut bytes = [0u8; 128];
+        let mut size = 0;
+        let status = unsafe {
+            NCryptGetProperty(key.0, property, bytes.as_mut_ptr(), bytes.len() as u32, &mut size, 0)
+        };
+        let valid_size = match provider {
+            Provider::SmartCard => size == 16,
+            Provider::Tpm => (20..=bytes.len() as u32).contains(&size),
+        };
+        status == 0 && valid_size && bytes[..size as usize].iter().any(|&byte| byte != 0)
+    }
+
+    #[derive(Debug)]
+    pub(super) enum Failure {
+        UnsuitableKey,
+        Unavailable,
+    }
+
+    pub(super) fn crypt(
+        provider: Provider,
+        name: &str,
+        input: &[u8],
+        decrypt: bool,
+    ) -> std::result::Result<Zeroizing<Vec<u8>>, Failure> {
+        let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+        let provider_name = match provider {
+            Provider::SmartCard => MS_SMART_CARD_KEY_STORAGE_PROVIDER,
+            Provider::Tpm => MS_PLATFORM_CRYPTO_PROVIDER,
+        };
+        let mut storage = Handle(0);
+        let status = unsafe { NCryptOpenStorageProvider(&mut storage.0, provider_name, 0) };
+        if status != 0 || storage.0 == 0 {
+            return Err(Failure::Unavailable);
+        }
+        let mut key = Handle(0);
+        let status = unsafe { NCryptOpenKey(storage.0, &mut key.0, name.as_ptr(), 0, 0) };
+        if status != 0 || key.0 == 0 {
+            return Err(Failure::Unavailable);
+        }
+        let hardware_provider = property(&storage, NCRYPT_IMPL_TYPE_PROPERTY)
+            .is_ok_and(|flags| flags & NCRYPT_IMPL_HARDWARE_FLAG != 0);
+        let supported_length = property(&key, NCRYPT_LENGTH_PROPERTY)
+            .is_ok_and(|bits| (2048..=4096).contains(&bits));
+        if !hardware_provider || !supported_length || !suitable_key(
+            hardware_binding(&key, provider),
+            property(&key, NCRYPT_EXPORT_POLICY_PROPERTY),
+        ) {
+            return Err(Failure::UnsuitableKey);
+        }
+        let padding = BCRYPT_OAEP_PADDING_INFO {
+            pszAlgId: BCRYPT_SHA256_ALGORITHM,
+            pbLabel: null_mut(),
+            cbLabel: 0,
+        };
+        let mut result = Zeroizing::new(vec![0; 512]);
+        let mut len = 0;
+        let operation = if decrypt {
+            NCryptDecrypt
+        } else {
+            NCryptEncrypt
+        };
+        let status = unsafe {
+            operation(
+                key.0,
+                input.as_ptr(),
+                input.len() as u32,
+                (&padding as *const BCRYPT_OAEP_PADDING_INFO).cast(),
+                result.as_mut_ptr(),
+                result.len() as u32,
+                &mut len,
+                NCRYPT_PAD_OAEP_FLAG,
+            )
+        };
+        let valid_length = if decrypt { len == 32 } else { (256..=512).contains(&len) };
+        if status != 0 || !valid_length {
+            return Err(Failure::Unavailable);
+        }
+        result.truncate(len as usize);
+        Ok(result)
+    }
+}

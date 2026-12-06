@@ -1,0 +1,2732 @@
+use crate::storage;
+use anyhow::{bail, Context, Result};
+use ironrdp_client::{
+    config::{ClipboardPolicy, ClipboardType, Config, ConfigBuilder, Destination, TransportKind},
+    output_channel::output_channel,
+    rdp::{RdpClient, RdpInputEvent, RdpInputSender, RdpOutputEvent},
+};
+use ironrdp_pdu::{
+    gcc::ConnectionType,
+    input::fast_path::{FastPathInputEvent, KeyboardFlags},
+    rdp::{capability_sets::MajorPlatformType, client_info::PerformanceFlags},
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    fs::OpenOptions,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Mutex,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+fn install_auth_network_gate() {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        ironrdp_client::rdp::install_qzartec_auth_network_gate(|| {
+            crate::network_proxy::require_direct_transport("", "RDP")
+                .map_err(|_| "RDP authentication HTTP is unavailable with the current QUASAR proxy settings")
+        });
+    });
+}
+
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+pub(crate) const CLIENT_BUILD: u32 = 1000;
+pub const DESKTOP_SCALES: [u32; 9] = [100, 125, 150, 175, 200, 250, 300, 400, 500];
+
+fn load_color_depth<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<u32, D::Error> {
+    Ok(normalize_color_depth(u32::deserialize(de)?))
+}
+
+fn default_color_depth() -> u32 {
+    32
+}
+
+fn normalize_color_depth(value: u32) -> u32 {
+    match value {
+        24 => default_color_depth(),
+        value => value,
+    }
+}
+
+fn load_scale<'de, D: serde::Deserializer<'de>>(de: D) -> std::result::Result<u32, D::Error> {
+    Ok(nearest_scale(u32::deserialize(de)?))
+}
+
+fn nearest_scale(value: u32) -> u32 {
+    DESKTOP_SCALES
+        .into_iter()
+        .min_by_key(|scale| scale.abs_diff(value))
+        .unwrap_or(100)
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum GatewayMode {
+    #[default]
+    Disabled,
+    Always,
+    Detect,
+}
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum Link {
+    #[default]
+    Adaptive,
+    Fast,
+    Slow,
+}
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum AudioQuality {
+    #[default]
+    Dynamic,
+    Medium,
+    High,
+}
+#[derive(Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub enum CredentialGuard {
+    #[default]
+    Disabled,
+    Negotiate,
+    Kerberos,
+    Ntlm,
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folder {
+    pub path: String,
+    pub read_only: bool,
+}
+
+fn one() -> u8 {
+    1
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RemoteApp {
+    pub program: String,
+    pub arguments: String,
+    pub directory: String,
+}
+
+impl RemoteApp {
+    pub fn validate(&self) -> Result<()> {
+        if self.program.trim().is_empty()
+            || [
+                (&self.program, 260),
+                (&self.directory, 260),
+                (&self.arguments, 8000),
+            ]
+            .into_iter()
+            .any(|(value, max)| {
+                value.encode_utf16().count() > max || value.chars().any(char::is_control)
+            })
+        {
+            bail!(RdpText("msg.d320862cd927bc48"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardDirection {
+    #[default]
+    Both,
+    ToServer,
+    FromServer,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClipboardSettings {
+    pub direction: ClipboardDirection,
+    pub text: bool,
+    pub images: bool,
+    pub files: bool,
+}
+
+impl Default for ClipboardSettings {
+    fn default() -> Self {
+        Self {
+            direction: ClipboardDirection::Both,
+            text: true,
+            images: true,
+            files: true,
+        }
+    }
+}
+
+impl ClipboardSettings {
+    fn policy(self) -> ClipboardPolicy {
+        ClipboardPolicy {
+            to_server: self.direction != ClipboardDirection::FromServer,
+            from_server: self.direction != ClipboardDirection::ToServer,
+            text: self.text,
+            images: self.images,
+            files: self.files,
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Profile {
+    pub name: String,
+    pub group: String,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub domain: String,
+    pub width: u16,
+    pub height: u16,
+    #[serde(deserialize_with = "load_scale")]
+    pub scale: u32,
+    pub nla: bool,
+    pub fullscreen_shortcuts: bool,
+    pub relative_mouse: bool,
+    pub digitizer_input: bool,
+    pub clipboard: bool,
+    pub clipboard_settings: ClipboardSettings,
+    pub sound: bool,
+    pub sound_on_server: bool,
+    pub audio_quality: AudioQuality,
+    pub microphone: bool,
+    pub graphics_pipeline: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub persistent_graphics_cache: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub classic_glyphs: bool,
+    pub administrative: bool,
+    pub reconnect_attempts: u32,
+    pub gateway_mode: GatewayMode,
+    pub gateway_endpoint: String,
+    pub gateway_same_account: bool,
+    pub gateway_username: String,
+    pub gateway_domain: String,
+    pub gateway_rpch: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) gateway_smartcard_fingerprint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ssh_forward_port: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) vmconnect: Option<crate::rdp_vmconnect::VmConnectProfile>,
+    pub shared_folder: String,
+    #[serde(default)]
+    pub shared_folder_read_only: bool,
+    #[serde(default)]
+    pub extra_folders: Vec<Folder>,
+    pub drive_letters: Vec<char>,
+    #[serde(default)]
+    pub printer: bool,
+    pub printer_queue: String,
+    pub printer_driver: String,
+    #[serde(default)]
+    pub ports: bool,
+    #[serde(default)]
+    pub port_names: Option<String>,
+    pub all_ports: bool,
+    #[serde(default)]
+    pub smartcard: bool,
+    pub smartcard_login: bool,
+    pub smartcard_fingerprint: String,
+    pub link: Link,
+    #[serde(deserialize_with = "load_color_depth")]
+    pub color_depth: u32,
+    pub lossy: bool,
+    #[serde(default = "one")]
+    pub monitor_columns: u8,
+    #[serde(default = "one")]
+    pub monitor_rows: u8,
+    pub local_monitors: Vec<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub all_local_monitors: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_local_monitor: Option<String>,
+    #[serde(default)]
+    pub alternate_shell: String,
+    #[serde(default)]
+    pub work_dir: String,
+    pub remote_app: Option<RemoteApp>,
+    #[serde(default)]
+    pub keyboard_layout: u32,
+    pub wallpaper: bool,
+    pub themes: bool,
+    pub font_smoothing: bool,
+    pub composition: bool,
+    pub window_drag: bool,
+    pub menu_animations: bool,
+    pub credential_guard: CredentialGuard,
+    pub client_name: String,
+    pub load_balance_info: String,
+    pub keepalive_seconds: u32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub force_slow_path_input: bool,
+    pub compatibility: bool,
+    pub bulk_compression: bool,
+    pub prefer_udp: bool,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            name: crate::i18n::text("msg.97c6e4a76258a6f0").into(),
+            group: String::new(),
+            host: String::new(),
+            port: 3389,
+            username: String::new(),
+            domain: String::new(),
+            width: 1920,
+            height: 1080,
+            scale: 100,
+            nla: true,
+            fullscreen_shortcuts: false,
+            relative_mouse: false,
+            digitizer_input: false,
+            clipboard: true,
+            clipboard_settings: ClipboardSettings::default(),
+            sound: false,
+            sound_on_server: false,
+            audio_quality: AudioQuality::Dynamic,
+            microphone: false,
+            graphics_pipeline: false,
+            persistent_graphics_cache: false,
+            classic_glyphs: false,
+            administrative: false,
+            reconnect_attempts: 3,
+            gateway_mode: GatewayMode::Disabled,
+            gateway_endpoint: String::new(),
+            gateway_same_account: true,
+            gateway_username: String::new(),
+            gateway_domain: String::new(),
+            gateway_rpch: false,
+            gateway_smartcard_fingerprint: None,
+            ssh_forward_port: None,
+            vmconnect: None,
+            shared_folder: String::new(),
+            link: Link::Adaptive,
+            color_depth: default_color_depth(),
+            lossy: false,
+            shared_folder_read_only: false,
+            extra_folders: Vec::new(),
+            drive_letters: Vec::new(),
+            printer: false,
+            printer_queue: String::new(),
+            printer_driver: String::new(),
+            ports: false,
+            port_names: Some(String::new()),
+            all_ports: false,
+            smartcard: false,
+            smartcard_login: false,
+            smartcard_fingerprint: String::new(),
+            monitor_columns: 1,
+            monitor_rows: 1,
+            local_monitors: Vec::new(),
+            all_local_monitors: false,
+            primary_local_monitor: None,
+            alternate_shell: String::new(),
+            work_dir: String::new(),
+            remote_app: None,
+            keyboard_layout: 0,
+            wallpaper: true,
+            themes: true,
+            font_smoothing: true,
+            composition: true,
+            window_drag: true,
+            menu_animations: true,
+            credential_guard: CredentialGuard::Disabled,
+            client_name: "QUASAR".into(),
+            load_balance_info: String::new(),
+            keepalive_seconds: 0,
+            force_slow_path_input: false,
+            compatibility: false,
+            bulk_compression: true,
+            prefer_udp: false,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+pub(crate) struct SavedProfile {
+    #[serde(default = "default_color_depth")]
+    color_depth: u32,
+    #[serde(flatten)]
+    profile: Profile,
+}
+
+impl SavedProfile {
+    pub(crate) fn into_profile(self) -> (Profile, bool) {
+        let mut profile = self.profile;
+        let normalized = normalize_color_depth(self.color_depth);
+        profile.color_depth = normalized;
+        (profile, normalized != self.color_depth)
+    }
+}
+
+impl Profile {
+    pub(crate) fn validate_import(&self) -> Result<()> {
+        self.validate_settings(false)
+    }
+
+
+    pub(crate) fn manual_location_available(&self) -> bool {
+        self.nla && self.vmconnect.is_none() && self.remote_app.is_none()
+            && self.gateway_mode == GatewayMode::Disabled
+            && self.ssh_forward_port.is_none()
+    }
+
+    pub fn clipboard_enabled(&self) -> bool {
+        let settings = self.clipboard_settings;
+        self.clipboard && (settings.text || settings.images || settings.files)
+    }
+
+    pub fn allows_clipboard_text_fallback(&self) -> bool {
+        !self.clipboard
+            || (self.clipboard_settings.text
+                && self.clipboard_settings.direction != ClipboardDirection::FromServer)
+    }
+
+    pub fn has_clipboard_restrictions(&self) -> bool {
+        self.clipboard && self.clipboard_settings != ClipboardSettings::default()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        self.validate_settings(true)
+    }
+
+    fn validate_settings(&self, require_username: bool) -> Result<()> {
+        if self.host.trim().is_empty()
+            || self
+                .host
+                .chars()
+                .any(|c| c.is_whitespace() || c.is_control())
+            || self.port == 0
+        {
+            bail!(RdpText("msg.760ffefde84f63ed"));
+        }
+        if self.width < 200
+            || self.height < 200
+            || self.width as usize * self.height as usize > 64 * 1024 * 1024
+        {
+            bail!(RdpText("msg.a319729e24f8e28a"));
+        }
+        if !DESKTOP_SCALES.contains(&self.scale) {
+            bail!(RdpText("msg.b56725c76356f335"));
+        }
+        if require_username && self.nla && self.vmconnect.is_none() && self.username.is_empty() {
+            bail!(RdpText("msg.e957b555d568d18f"));
+        }
+        if self.vmconnect.is_some()
+            && (!cfg!(windows)
+                || !self.host.eq_ignore_ascii_case("localhost")
+                || (!cfg!(test) && self.port != crate::rdp_vmconnect::VMCONNECT_PORT)
+                || !self.nla
+                || self.gateway_mode != GatewayMode::Disabled
+                || self.ssh_forward_port.is_some()
+                || self.credential_guard != CredentialGuard::Disabled
+                || self.smartcard_login
+                || self.remote_app.is_some()
+                || !self.load_balance_info.is_empty())
+        {
+            bail!(RdpText("msg.178c28483f0a2dcf"));
+        }
+        if self.smartcard_login {
+            if !cfg!(windows) || !self.nla || self.credential_guard != CredentialGuard::Disabled {
+                bail!(RdpText("msg.3feacde3a89db959"));
+            }
+            if !self.smartcard {
+                bail!(RdpText("msg.c917a8951f1b8ca2"));
+            }
+            if self.gateway_mode != GatewayMode::Disabled && self.gateway_same_account && self.gateway_rpch {
+                bail!(RdpText("msg.43d0eb259e0cee6a"));
+            }
+            if self.smartcard_upn().is_none() {
+                bail!(RdpText("msg.35c7c1cf548638e0"));
+            }
+            if self.smartcard_hash().is_none() {
+                bail!(RdpText("msg.4f302e0c31313538"));
+            }
+        }
+        if self.gateway_smartcard_fingerprint.is_some() {
+            if !self.can_select_gateway_smartcard() {
+                bail!(RdpText("msg.08a2a7755d5b1d35"));
+            }
+            if self.gateway_smartcard_upn().is_none() {
+                bail!(RdpText("msg.9986a5a644fb57f4"));
+            }
+            if self.gateway_smartcard_hash().is_none() {
+                bail!(RdpText("msg.bcd468c31deaaa98"));
+            }
+        }
+        if self.gateway_mode != GatewayMode::Disabled && self.gateway_endpoint.trim().is_empty() {
+            bail!(RdpText("msg.910abfa221a84515"));
+        }
+        if let Some(port) = self.ssh_forward_port {
+            if port == 0 {
+                bail!(RdpText("msg.23f5cc01a6a224ec"));
+            }
+            if self.gateway_mode != GatewayMode::Disabled {
+                bail!(RdpText("msg.ec995af3dca1434b"));
+            }
+        }
+        if ![16, 32].contains(&self.color_depth) {
+            bail!(RdpText("msg.b364dc254234f1ef"));
+        }
+        if self.credential_guard != CredentialGuard::Disabled && !self.nla {
+            bail!(RdpText("msg.c1889f06dcc13d4e"));
+        }
+        if self.credential_guard != CredentialGuard::Disabled
+            && self.gateway_mode != GatewayMode::Disabled
+        {
+            bail!(RdpText("msg.7b1a9111d054bd0a"));
+        }
+        if self.credential_guard != CredentialGuard::Disabled && !self.load_balance_info.is_empty()
+        {
+            bail!(RdpText("msg.7b1a9111d054bd0a"));
+        }
+        if self.load_balance_info.len() > ironrdp_pdu::nego::MAX_ROUTING_TOKEN_LENGTH
+            || self
+                .load_balance_info
+                .bytes()
+                .any(|byte| !matches!(byte, b' '..=b'~'))
+        {
+            bail!(RdpText("msg.7b9f612f60f251b9"));
+        }
+        if self.client_name.trim().is_empty()
+            || self.client_name.encode_utf16().count() > 15
+            || self.client_name.chars().any(char::is_control)
+        {
+            bail!(RdpText("msg.32dc5af1eb87e1a9"));
+        }
+        if self.extra_folders.len() > 8 {
+            bail!(RdpText("msg.fe7b13e700dda188"));
+        }
+        #[cfg(windows)]
+        {
+            if self.drive_letters.len() > 26
+                || self
+                    .drive_letters
+                    .iter()
+                    .any(|letter| !letter.is_ascii_uppercase())
+            {
+                bail!(RdpText("msg.374ec27f31054a76"));
+            }
+            if self.printer
+                && [&self.printer_queue, &self.printer_driver]
+                    .into_iter()
+                    .any(|value| {
+                        value.encode_utf16().count() > 255 || value.chars().any(char::is_control)
+                    })
+            {
+                bail!(RdpText("msg.cc0b5b44438c8322"));
+            }
+            if self.ports && !self.redirects_all_ports() {
+                if let Some(names) = &self.port_names {
+                    parse_port_names(names)?;
+                }
+            }
+        }
+        if !(1..=4).contains(&self.monitor_columns) || !(1..=4).contains(&self.monitor_rows) {
+            bail!(RdpText("msg.33728d57c9eff7c8"));
+        }
+        let (width, height) = (u32::from(self.width), u32::from(self.height));
+        let total_width = width * u32::from(self.monitor_columns);
+        let total_height = height * u32::from(self.monitor_rows);
+        if !self.uses_local_monitors()
+            && (total_width > 16384
+                || total_height > 16384
+                || u64::from(total_width) * u64::from(total_height) > 64 * 1024 * 1024)
+        {
+            bail!(RdpText("msg.3fa81e093701a7e1"));
+        }
+        if let Some(app) = &self.remote_app {
+            app.validate()?;
+        } else {
+            if self.alternate_shell.chars().count() > 512
+                || self.alternate_shell.chars().any(char::is_control)
+            {
+                bail!(RdpText("msg.faf799e8285b7d1a"));
+            }
+            if self.work_dir.chars().count() > 512 || self.work_dir.chars().any(char::is_control) {
+                bail!(RdpText("msg.945c37a9e0b91deb"));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn desktop_width(&self) -> u16 {
+        self.width.saturating_mul(u16::from(self.monitor_columns))
+    }
+    pub fn desktop_height(&self) -> u16 {
+        self.height.saturating_mul(u16::from(self.monitor_rows))
+    }
+    pub fn uses_local_monitors(&self) -> bool {
+        self.all_local_monitors || !self.local_monitors.is_empty()
+    }
+
+    pub fn uses_virtual_monitor_grid(&self) -> bool {
+        !self.uses_local_monitors() && (self.monitor_columns > 1 || self.monitor_rows > 1)
+    }
+
+    pub(crate) fn digitizer_enabled(&self) -> bool {
+        cfg!(windows)
+            && self.digitizer_input
+            && !self.compatibility
+            && self.remote_app.is_none()
+            && self.vmconnect.is_none()
+    }
+
+    pub(crate) fn relative_mouse_enabled(&self) -> bool {
+        cfg!(windows)
+            && self.relative_mouse
+            && !self.compatibility
+            && self.remote_app.is_none()
+            && self.vmconnect.is_none()
+    }
+
+    pub fn graphics_pipeline_enabled(&self) -> bool {
+        !self.compatibility && (self.graphics_pipeline || self.remote_app.is_some())
+    }
+
+    pub fn graphics_cache_available(&self) -> bool {
+        self.graphics_pipeline_enabled() && self.load_balance_info.trim().is_empty()
+    }
+
+    pub fn classic_glyphs_available(&self) -> bool {
+        self.color_depth == 32 && !self.graphics_pipeline_enabled() && self.remote_app.is_none()
+    }
+
+    fn graphics_cache_path(&self) -> Option<std::path::PathBuf> {
+        if !self.persistent_graphics_cache || !self.graphics_cache_available() {
+            return None;
+        }
+        let profile = crate::storage::path("").ok()?;
+        let mut scope = Sha256::new();
+        scope.update(profile.as_os_str().as_encoded_bytes());
+        scope.update([0]);
+        let settings = serde_json::to_vec(&(
+            self.credential_key(),
+            self.gateway_mode,
+            self.gateway_rpch,
+            self.nla,
+            self.credential_guard,
+            self.smartcard_login,
+            self.smartcard_fingerprint.as_str(),
+            self.administrative,
+            self.remote_app.as_ref(),
+            self.vmconnect.as_ref(),
+        )).ok()?;
+        scope.update(settings);
+        let filename = format!("{:x}.bin", scope.finalize());
+
+        Some(profile.join("rdp-egfx-v1").join(filename))
+    }
+
+    pub fn allow_udp_sideband(&self) -> bool {
+        self.prefer_udp
+            && !self.compatibility
+            && self.gateway_mode == GatewayMode::Disabled
+            && self.ssh_forward_port.is_none()
+            && self.vmconnect.is_none()
+    }
+
+    pub(crate) fn requires_password(&self) -> bool {
+        self.nla && self.vmconnect.is_none() && !self.smartcard_login
+    }
+
+    pub(crate) fn requires_gateway_password(&self) -> bool {
+        self.gateway_mode != GatewayMode::Disabled
+            && !self.gateway_same_account
+            && !self.uses_gateway_smartcard()
+    }
+
+    pub(crate) fn uses_vault_password(&self) -> bool {
+        self.vmconnect.is_none() && (!self.smartcard_login || self.requires_gateway_password())
+    }
+
+    pub(crate) fn needs_credentials_prompt(&self, credentials: &crate::vault::Credentials) -> bool {
+        self.smartcard_login
+            || self.uses_gateway_smartcard()
+            || (self.requires_password() && credentials.password.is_empty())
+            || (self.requires_gateway_password() && credentials.gateway_password.is_empty())
+    }
+
+    pub fn physical_size(&self) -> (u32, u32) {
+        let millimeters = |pixels| (u32::from(pixels) * 254 / 960).clamp(10, 10_000);
+        (millimeters(self.width), millimeters(self.height))
+    }
+
+    fn device_scale(scale: u32) -> u32 {
+        match scale {
+            100..=125 => 100,
+            150..=175 => 140,
+            _ => 180,
+        }
+    }
+
+    pub fn monitor_layout(&self) -> Result<ironrdp_pdu::gcc::ClientMonitorData> {
+        self.validate()?;
+        let columns = i32::from(self.monitor_columns);
+        let rows = i32::from(self.monitor_rows);
+        let (width, height) = (i32::from(self.width), i32::from(self.height));
+        let mut monitors = Vec::with_capacity((columns * rows) as usize);
+        for row in 0..rows {
+            for column in 0..columns {
+                let left = column * width;
+                let top = row * height;
+                monitors.push(ironrdp_pdu::gcc::Monitor {
+                    left,
+                    top,
+                    right: left + width - 1,
+                    bottom: top + height - 1,
+                    flags: if left == 0 && top == 0 {
+                        ironrdp_pdu::gcc::MonitorFlags::PRIMARY
+                    } else {
+                        ironrdp_pdu::gcc::MonitorFlags::empty()
+                    },
+                });
+            }
+        }
+        Ok(ironrdp_pdu::gcc::ClientMonitorData { monitors })
+    }
+
+    pub fn folders(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
+        std::iter::once((self.shared_folder.as_str(), self.shared_folder_read_only))
+            .filter(|(path, _)| !path.trim().is_empty())
+            .chain(
+                self.extra_folders
+                    .iter()
+                    .filter(|folder| !folder.path.trim().is_empty())
+                    .map(|folder| (folder.path.as_str(), folder.read_only)),
+            )
+    }
+
+    pub fn folder_name(index: usize) -> String {
+        if index == 0 {
+            "QUASAR".into()
+        } else {
+            format!("QUASAR {}", index + 1)
+        }
+    }
+
+    fn smartcard_upn(&self) -> Option<String> {
+        Self::card_upn(&self.username, &self.domain)
+    }
+
+    pub(crate) fn can_select_gateway_smartcard(&self) -> bool {
+        cfg!(windows)
+            && self.gateway_mode != GatewayMode::Disabled
+            && !self.gateway_same_account
+            && !self.gateway_rpch
+            && self.ssh_forward_port.is_none()
+            && self.vmconnect.is_none()
+    }
+
+    pub(crate) fn uses_gateway_smartcard(&self) -> bool {
+        self.gateway_smartcard_fingerprint.is_some()
+    }
+
+    fn gateway_smartcard_upn(&self) -> Option<String> {
+        Self::card_upn(&self.gateway_username, &self.gateway_domain)
+    }
+
+    fn card_upn(username: &str, domain: &str) -> Option<String> {
+        let username = username.trim();
+        let upn = if username.contains('@') {
+            username.to_owned()
+        } else {
+            format!("{username}@{}", domain.trim())
+        };
+        let (name, realm) = upn.split_once('@')?;
+        (!name.is_empty() && !realm.is_empty() && !realm.contains('@')
+            && !upn.chars().any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\\' | '/'))
+            && upn.encode_utf16().count() < 1024).then_some(upn)
+    }
+
+    fn smartcard_hash(&self) -> Option<String> {
+        Self::card_hash(&self.smartcard_fingerprint)
+    }
+
+    fn gateway_smartcard_hash(&self) -> Option<String> {
+        Self::card_hash(self.gateway_smartcard_fingerprint.as_deref()?)
+    }
+
+    fn card_hash(fingerprint: &str) -> Option<String> {
+        let hash: String = fingerprint.chars()
+            .filter(|ch| !ch.is_ascii_whitespace() && *ch != ':')
+            .collect();
+        (hash.is_empty() || (hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())))
+            .then_some(hash)
+    }
+
+    pub fn rdpdr_enabled(&self) -> bool {
+        #[cfg(windows)]
+        return self.folders().next().is_some()
+            || !self.drive_letters.is_empty()
+            || self.printer
+            || self.smartcard
+            || (self.ports
+                && (self.redirects_all_ports()
+                    || self
+                        .port_names
+                        .as_ref()
+                        .is_some_and(|names| !names.trim().is_empty())));
+        #[cfg(target_os = "linux")]
+        return !self.shared_folder.trim().is_empty();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        false
+    }
+
+    #[cfg(windows)]
+    pub fn redirects_all_ports(&self) -> bool {
+        self.all_ports || self.port_names.is_none()
+    }
+
+    pub fn credential_key(&self) -> String {
+        let gateway_username =
+            if self.gateway_mode != GatewayMode::Disabled && !self.gateway_same_account {
+                self.gateway_login()
+            } else {
+                self.gateway_username.clone()
+            };
+        let bytes = serde_json::to_vec(&(
+            "rdp",
+            &self.host,
+            self.port,
+            &self.username,
+            &self.domain,
+            &self.gateway_endpoint,
+            &gateway_username,
+            self.gateway_same_account,
+        ))
+        .unwrap_or_default();
+        let mut key = Sha256::new();
+        key.update(bytes);
+        if let Some(fingerprint) = &self.gateway_smartcard_fingerprint {
+            let role = serde_json::to_vec(&(
+                "gateway-smartcard",
+                self.gateway_smartcard_upn().unwrap_or_default().to_lowercase(),
+                Self::card_hash(fingerprint).unwrap_or_else(|| fingerprint.clone()).to_ascii_lowercase(),
+            )).unwrap_or_default();
+            key.update([0]);
+            key.update(role);
+        }
+        format!("{:x}", key.finalize())
+    }
+
+    fn gateway_login(&self) -> String {
+        let (user, domain) = if self.gateway_same_account {
+            (&self.username, &self.domain)
+        } else {
+            (&self.gateway_username, &self.gateway_domain)
+        };
+        if domain.is_empty() || user.contains(['\\', '@']) {
+            user.clone()
+        } else {
+            format!("{domain}\\{user}")
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct LocalMonitor {
+    pub name: String,
+    pub width: u16,
+    pub height: u16,
+    pub(crate) rdp_id: Option<u32>,
+    left: i32,
+    top: i32,
+    primary: bool,
+    attributes: ironrdp_pdu::gcc::ExtendedMonitorInfo,
+}
+
+#[cfg(windows)]
+pub fn local_monitors() -> Vec<LocalMonitor> {
+    use ironrdp_pdu::gcc::{ExtendedMonitorInfo, MonitorOrientation};
+    use windows_sys::Win32::{
+        Foundation::{BOOL, LPARAM, RECT},
+        Graphics::Gdi::*,
+        UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+    };
+
+    unsafe extern "system" fn enumerate(
+        handle: HMONITOR,
+        _: HDC,
+        _: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let mut info: MONITORINFOEXW = std::mem::zeroed();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(handle, &mut info.monitorInfo) == 0 {
+                return 1;
+            }
+            let rect = info.monitorInfo.rcMonitor;
+            let (Ok(width), Ok(height)) = (
+                u16::try_from(rect.right - rect.left),
+                u16::try_from(rect.bottom - rect.top),
+            ) else {
+                return 1;
+            };
+            if width == 0 || height == 0 {
+                return 1;
+            }
+            let mut mode: DEVMODEW = std::mem::zeroed();
+            mode.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+            let orientation =
+                if EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode)
+                    != 0
+                {
+                    match mode.Anonymous1.Anonymous2.dmDisplayOrientation {
+                        DMDO_90 => MonitorOrientation::Portrait,
+                        DMDO_180 => MonitorOrientation::LandscapeFlipped,
+                        DMDO_270 => MonitorOrientation::PortraitFlipped,
+                        _ => MonitorOrientation::Landscape,
+                    }
+                } else if width < height {
+                    MonitorOrientation::Portrait
+                } else {
+                    MonitorOrientation::Landscape
+                };
+            let mut dpi_x = 96;
+            let mut dpi_y = 96;
+            if GetDpiForMonitor(handle, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) < 0 {
+                dpi_x = 96;
+            }
+            let scale = nearest_scale(dpi_x.saturating_mul(100) / 96);
+            let physical_size = |measured, pixels| match measured {
+                10..=10_000 => measured as u32,
+                _ => (u32::from(pixels) * 254 / 960).clamp(10, 10_000),
+            };
+            let display: Vec<u16> = "DISPLAY\0".encode_utf16().collect();
+            let dc = CreateICW(
+                display.as_ptr(),
+                info.szDevice.as_ptr(),
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            let (mw, mh) = if dc.is_null() {
+                (0, 0)
+            } else {
+                let size = (
+                    GetDeviceCaps(dc, HORZSIZE as i32),
+                    GetDeviceCaps(dc, VERTSIZE as i32),
+                );
+                DeleteDC(dc);
+                size
+            };
+            let entries = &mut *(data as *mut Vec<LocalMonitor>);
+            entries.push(LocalMonitor {
+                name: String::from_utf16_lossy(
+                    info.szDevice
+                        .split(|unit| *unit == 0)
+                        .next()
+                        .unwrap_or_default(),
+                ),
+                width,
+                height,
+                rdp_id: None,
+                left: rect.left,
+                top: rect.top,
+                primary: info.monitorInfo.dwFlags & 1 != 0,
+                attributes: ExtendedMonitorInfo {
+                    physical_width: physical_size(mw, width),
+                    physical_height: physical_size(mh, height),
+                    orientation,
+                    desktop_scale_factor: scale,
+                    device_scale_factor: Profile::device_scale(scale),
+                },
+            });
+            1
+        }
+    }
+
+    let mut entries: Vec<LocalMonitor> = Vec::new();
+    unsafe {
+        EnumDisplayMonitors(
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            Some(enumerate),
+            (&mut entries as *mut Vec<LocalMonitor>) as LPARAM,
+        )
+    };
+    for index in 0.. {
+        let mut device = DISPLAY_DEVICEW {
+            cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+            ..unsafe { std::mem::zeroed() }
+        };
+        if unsafe { EnumDisplayDevicesW(std::ptr::null(), index, &mut device, 0) } == 0 {
+            break;
+        }
+        if device.StateFlags & DISPLAY_DEVICE_ATTACHED_TO_DESKTOP == 0 {
+            continue;
+        }
+        let name = String::from_utf16_lossy(
+            device.DeviceName.split(|unit| *unit == 0).next().unwrap_or_default()
+        );
+        if let Some(monitor) = entries.iter_mut().find(|entry| entry.name == name) {
+            let dc = unsafe {
+                CreateDCW(device.DeviceName.as_ptr(), device.DeviceName.as_ptr(), std::ptr::null(), std::ptr::null())
+            };
+            if !dc.is_null() {
+                unsafe { DeleteDC(dc) };
+                monitor.rdp_id = Some(index);
+            }
+        }
+    }
+    entries.sort_by_key(|monitor| (!monitor.primary, monitor.left, monitor.top));
+    entries
+}
+
+#[cfg(windows)]
+pub(crate) fn local_monitor_names(ids: &[u32], available: Vec<LocalMonitor>) -> Option<Vec<String>> {
+    let names = ids.iter()
+        .map(|id| available.iter().find(|monitor| monitor.rdp_id == Some(*id)).map(|monitor| monitor.name.clone()))
+        .collect::<Option<Vec<_>>>()?;
+    let profile = Profile {
+        local_monitors: names,
+        ..Profile::default()
+    };
+    profile_local_monitors(&profile, available).ok()?;
+    Some(profile.local_monitors)
+}
+
+#[cfg(windows)]
+pub(crate) fn profile_local_monitors(
+    profile: &Profile,
+    mut available: Vec<LocalMonitor>,
+) -> Result<Vec<LocalMonitor>> {
+    if !profile.all_local_monitors {
+        available.retain(|monitor| profile.local_monitors.contains(&monitor.name));
+        if available.len() != profile.local_monitors.len() {
+            bail!(RdpText("msg.99379237b59c3804"));
+        }
+    }
+    if available.is_empty() || available.len() > 16 {
+        bail!(RdpText("msg.99379237b59c3804"));
+    }
+    if let Some(primary) = &profile.primary_local_monitor {
+        let index = available.iter().position(|monitor| monitor.name == *primary)
+            .ok_or(RdpText("msg.99379237b59c3804"))?;
+        available[..=index].rotate_right(1);
+    }
+    if !local_monitors_contiguous(&available) {
+        bail!(RdpText("msg.a44524b02f9758fe"));
+    }
+    Ok(available)
+}
+
+#[cfg(windows)]
+fn local_monitors_contiguous(monitors: &[LocalMonitor]) -> bool {
+    fn adjacent(a: &LocalMonitor, b: &LocalMonitor) -> bool {
+        let (a_right, b_right) = (a.left + i32::from(a.width), b.left + i32::from(b.width));
+        let (a_bottom, b_bottom) = (a.top + i32::from(a.height), b.top + i32::from(b.height));
+        let touch_horizontally = a_right == b.left || b_right == a.left;
+        let touch_vertically = a_bottom == b.top || b_bottom == a.top;
+        (touch_horizontally && a.top.max(b.top) < a_bottom.min(b_bottom))
+            || (touch_vertically && a.left.max(b.left) < a_right.min(b_right))
+    }
+
+    let mut visited = [false; 16];
+    let mut pending = vec![0];
+    visited[0] = true;
+    while let Some(index) = pending.pop() {
+        for (neighbor, monitor) in monitors.iter().enumerate() {
+            if !visited[neighbor] && adjacent(&monitors[index], monitor) {
+                visited[neighbor] = true;
+                pending.push(neighbor);
+            }
+        }
+    }
+    visited[..monitors.len()].iter().all(|entry| *entry)
+}
+
+#[cfg(windows)]
+fn physical_layout(
+    profile: &Profile,
+    available: Vec<LocalMonitor>,
+) -> Result<(
+    ironrdp_pdu::gcc::ClientMonitorData,
+    ironrdp_pdu::gcc::ClientMonitorExtendedData,
+    u16,
+    u16,
+)> {
+    use ironrdp_pdu::gcc::{ClientMonitorData, ClientMonitorExtendedData, Monitor, MonitorFlags};
+    let available = profile_local_monitors(profile, available)?;
+    let (origin_x, origin_y) = (available[0].left, available[0].top);
+    let mut monitors = Vec::with_capacity(available.len());
+    let mut attributes = Vec::with_capacity(available.len());
+    for (index, display) in available.into_iter().enumerate() {
+        let left = display.left - origin_x;
+        let top = display.top - origin_y;
+        monitors.push(Monitor {
+            left,
+            top,
+            right: left + i32::from(display.width) - 1,
+            bottom: top + i32::from(display.height) - 1,
+            flags: if index == 0 {
+                MonitorFlags::PRIMARY
+            } else {
+                MonitorFlags::empty()
+            },
+        });
+        attributes.push(display.attributes);
+    }
+    let width = monitors.iter().map(|m| m.right).max().unwrap_or(0)
+        - monitors.iter().map(|m| m.left).min().unwrap_or(0)
+        + 1;
+    let height = monitors.iter().map(|m| m.bottom).max().unwrap_or(0)
+        - monitors.iter().map(|m| m.top).min().unwrap_or(0)
+        + 1;
+    if !(200..=16384).contains(&width)
+        || !(200..=16384).contains(&height)
+        || i64::from(width) * i64::from(height) > 64 * 1024 * 1024
+    {
+        bail!(RdpText("msg.3fa81e093701a7e1"));
+    }
+    Ok((
+        ClientMonitorData { monitors },
+        ClientMonitorExtendedData {
+            extended_monitors_info: attributes,
+        },
+        width as u16,
+        height as u16,
+    ))
+}
+
+pub struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub pixels: Vec<u32>,
+}
+
+#[derive(Default)]
+struct FrameMailbox {
+    latest: Option<Frame>,
+    cursor: Option<RdpOutputEvent>,
+    dimensions: (u16, u16),
+}
+
+impl FrameMailbox {
+    fn update_geometry(&mut self, size: (u16, u16)) {
+        if self.dimensions != size {
+            self.latest = None;
+            self.dimensions = size;
+        }
+    }
+}
+
+async fn relay_engine_events(
+    mut engine_events: ironrdp_client::output_channel::OutputEventReceiver,
+    control_sender: tokio::sync::mpsc::Sender<RdpOutputEvent>,
+    latest_frame: Arc<Mutex<FrameMailbox>>,
+    fault_sender: mpsc::Sender<Fault>,
+    relay_input: ironrdp_client::rdp::RdpInputSender,
+    worker_stop: Arc<AtomicBool>,
+) {
+    let mut desktop_size = None;
+    while let Some(event) = engine_events.recv().await {
+        crate::rdp_trace::protocol_event(&event, worker_stop.load(Ordering::Acquire));
+        match event {
+            RdpOutputEvent::Image {
+                buffer,
+                width,
+                height,
+            } => {
+                if !supported_frame_size(width.get(), height.get()) {
+                    let _ = fault_sender.send(Fault::ScreenLimit);
+                    relay_input.request_close();
+                    continue;
+                }
+                crate::rdp_trace::desktop_size(&mut desktop_size, width.get(), height.get());
+                let mut mailbox = latest_frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                mailbox.dimensions = (width.get(), height.get());
+                mailbox.latest = Some(Frame {
+                    width: width.get(),
+                    height: height.get(),
+                    pixels: buffer,
+                });
+            }
+            RdpOutputEvent::DesktopGeometry { width, height } => {
+                if !supported_frame_size(width, height) {
+                    let _ = fault_sender.send(Fault::ScreenLimit);
+                    relay_input.request_close();
+                    continue;
+                }
+                crate::rdp_trace::desktop_size(&mut desktop_size, width, height);
+                latest_frame.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .update_geometry((width, height));
+            }
+            RdpOutputEvent::PointerPosition { .. } => {}
+            event @ (RdpOutputEvent::PointerBitmap(_)
+            | RdpOutputEvent::PointerDefault
+            | RdpOutputEvent::PointerHidden) => {
+                latest_frame.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .cursor = Some(event);
+            }
+            event => {
+                if control_sender.send(event).await.is_err() {
+                    relay_input.request_close();
+                    break;
+                }
+            }
+        }
+    }
+}
+
+fn supported_frame_size(width: u16, height: u16) -> bool {
+    width != 0 && height != 0 && usize::from(width) * usize::from(height) <= 64 * 1024 * 1024
+}
+pub enum Trust {
+    Once,
+    Remember,
+    Reject,
+}
+pub struct CertificateRequest {
+    pub endpoint: String,
+    pub fingerprint: String,
+    pub previous: Option<String>,
+    pub reason: String,
+    pub identity: Option<CertificateIdentity>,
+    pub can_remember: bool,
+    pub answer: mpsc::Sender<Trust>,
+    pub(crate) waiter: ironrdp_tls::CertificateDecisionToken,
+    pub(crate) handshake: Option<ironrdp_tls::CertificateDecisionToken>,
+}
+
+impl CertificateRequest {
+    pub(crate) fn is_cancelled(&self) -> bool {
+        self.waiter.is_cancelled()
+            || self.handshake.as_ref().is_some_and(ironrdp_tls::CertificateDecisionToken::is_cancelled)
+    }
+}
+
+pub struct CertificateIdentity {
+    pub subject: String,
+    pub issuer: String,
+    pub names: String,
+    pub valid_from: String,
+    pub valid_to: String,
+}
+
+fn certificate_identity(der: &[u8]) -> Option<(CertificateIdentity, bool)> {
+    use x509_cert::{
+        der::Decode as _,
+        ext::pkix::{name::GeneralName, SubjectAltName},
+        Certificate,
+    };
+
+    let cert = Certificate::from_der(der).ok()?;
+    let tbs = cert.tbs_certificate();
+    let validity = tbs.validity();
+    let names = tbs
+        .get_extension::<SubjectAltName>()
+        .ok()
+        .flatten()
+        .map(|(_, san)| {
+            san.0
+                .into_iter()
+                .filter_map(|name| match name {
+                    GeneralName::DnsName(name) => Some(name.to_string()),
+                    GeneralName::IpAddress(address) => match address.as_bytes() {
+                        bytes if bytes.len() == 4 => <[u8; 4]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::Ipv4Addr::from(ip).to_string()),
+                        bytes if bytes.len() == 16 => <[u8; 16]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::Ipv6Addr::from(ip).to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let within_validity = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .is_ok_and(|now| {
+            now >= validity.not_before.to_unix_duration()
+                && now <= validity.not_after.to_unix_duration()
+        });
+    Some((
+        CertificateIdentity {
+            subject: tbs.subject().to_string(),
+            issuer: tbs.issuer().to_string(),
+            names,
+            valid_from: validity.not_before.to_string(),
+            valid_to: validity.not_after.to_string(),
+        },
+        within_validity,
+    ))
+}
+
+fn normalize_endpoint(endpoint: &str) -> String {
+    endpoint.trim().to_ascii_lowercase()
+}
+
+const CERTIFICATE_WAIT_TIMEOUT: Duration = Duration::from_secs(180);
+
+#[derive(Serialize, Deserialize)]
+struct CertificatePin {
+    endpoint: String,
+    fingerprint: String,
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+fn check_certificate(
+    der: &[u8],
+    endpoint: &str,
+    reason: &str,
+    requests: &mpsc::SyncSender<CertificateRequest>,
+    stop: &AtomicBool,
+) -> Result<bool> {
+    let verify = || check_certificate_with_timeout(
+        der,
+        endpoint,
+        reason,
+        requests,
+        stop,
+        CERTIFICATE_WAIT_TIMEOUT,
+    );
+    if tokio::runtime::Handle::try_current().is_ok_and(|runtime| {
+        runtime.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread
+    }) {
+        tokio::task::block_in_place(verify)
+    } else {
+        verify()
+    }
+}
+
+fn check_certificate_with_timeout(
+    der: &[u8],
+    endpoint: &str,
+    reason: &str,
+    requests: &mpsc::SyncSender<CertificateRequest>,
+    stop: &AtomicBool,
+    wait_timeout: Duration,
+) -> Result<bool> {
+    let handshake = ironrdp_tls::CertificateDecisionToken::current();
+    let cancelled = || stop.load(Ordering::Acquire)
+        || handshake.as_ref().is_some_and(ironrdp_tls::CertificateDecisionToken::is_cancelled);
+    if cancelled() {
+        return Ok(false);
+    }
+    let fingerprint = format!("SHA256:{:x}", Sha256::digest(der));
+    let normalized_endpoint = normalize_endpoint(endpoint);
+    let pins: Vec<CertificatePin> = storage::load("rdp-certificates.json")?;
+    let previous = pins
+        .iter()
+        .find(|p| normalize_endpoint(&p.endpoint) == normalized_endpoint);
+    let (identity, can_remember) = match certificate_identity(der) {
+        Some((identity, eligible)) => (Some(identity), eligible),
+        None => (None, false),
+    };
+    if can_remember && previous.is_some_and(|pin| pin.fingerprint == fingerprint) {
+        return Ok(!cancelled());
+    }
+    let waiter = ironrdp_tls::CertificateDecisionScope::default();
+    let (answer, receive) = mpsc::channel();
+    requests
+        .try_send(CertificateRequest {
+            endpoint: endpoint.into(),
+            fingerprint: fingerprint.clone(),
+            previous: previous.map(|pin| pin.fingerprint.clone()),
+            reason: reason.into(),
+            identity,
+            can_remember,
+            answer,
+            waiter: waiter.token(),
+            handshake: handshake.clone(),
+        })
+        .map_err(|_| anyhow::anyhow!(RdpText("msg.0775bc5287b9a444")))?;
+    let deadline = Instant::now() + wait_timeout;
+    let decision = loop {
+        if cancelled() || Instant::now() >= deadline {
+            return Ok(false);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receive.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(decision) => break decision,
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(_) => return Ok(false),
+        }
+    };
+    if cancelled() || Instant::now() >= deadline {
+        return Ok(false);
+    }
+    match decision {
+        Trust::Reject => Ok(false),
+        Trust::Once => Ok(true),
+        Trust::Remember if !can_remember => Ok(false),
+        Trust::Remember => {
+            let path = storage::path("rdp-certificates.lock")?;
+            std::fs::create_dir_all(path.parent().context(RdpText("msg.7ca0732c3d94c411"))?)?;
+            let lock = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(path)?;
+            storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+            if cancelled() || Instant::now() >= deadline {
+                return Ok(false);
+            }
+            let mut pins: Vec<CertificatePin> = storage::load("rdp-certificates.json")?;
+            pins.retain(|p| normalize_endpoint(&p.endpoint) != normalized_endpoint);
+            pins.push(CertificatePin {
+                endpoint: normalized_endpoint,
+                fingerprint,
+                reason: Some(reason.into()),
+            });
+            storage::save("rdp-certificates.json", &pins)?;
+            Ok(true)
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct RdpText(pub &'static str);
+impl std::fmt::Display for RdpText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::text(self.0))
+    }
+}
+impl std::error::Error for RdpText {}
+#[derive(Debug)]
+enum RdpPathError {
+    Unavailable(String),
+    NotDirectory(String),
+    UncUnsupported(String),
+}
+impl std::fmt::Display for RdpPathError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let text = match self {
+            Self::Unavailable(path) => crate::tr_format!("msg.64102ce65713aae0", path = path),
+            Self::NotDirectory(path) => crate::tr_format!("msg.1f57a92c3f3132c2", path = path),
+            Self::UncUnsupported(path) => crate::tr_format!("msg.b2237cf4fd6269da", path = path),
+        };
+        f.write_str(&text)
+    }
+}
+impl std::error::Error for RdpPathError {}
+pub enum Fault {
+    Redirection(anyhow::Error),
+    Route(&'static str),
+    Certificate(anyhow::Error),
+    #[cfg(windows)]
+    SmartCard(anyhow::Error),
+    ScreenLimit,
+    Worker(std::io::Error),
+    WorkerPanic,
+}
+impl Fault {
+    pub fn display(&self) -> String {
+        match self {
+            Self::Redirection(error) => format!("{error:#}"),
+            Self::Route(key) => crate::i18n::text(key).into(),
+            Self::Certificate(error) => crate::tr_format!("msg.b5cf637fe23a9ac0", error = error),
+            #[cfg(windows)]
+            Self::SmartCard(error) => format!("{error:#}"),
+            Self::ScreenLimit => crate::i18n::text("msg.e18c0d5ce919895f").into(),
+            Self::Worker(error) => crate::tr_format!("msg.446592e3db1e9dc6", error = error),
+            Self::WorkerPanic => crate::i18n::text("msg.de3052d02dce0f37").into(),
+        }
+    }
+}
+#[derive(Clone, Default)]
+pub(crate) struct SessionParameters {
+    pub(crate) virtual_desktop_origin: (i32, i32),
+    pub client_name: String,
+    pub keepalive_interval: Option<Duration>,
+    pub system_timezone: bool,
+    pub persistent_graphics_cache: bool,
+    pub timezone: ironrdp_pdu::rdp::client_info::TimezoneInfo,
+}
+
+pub struct Connection {
+    pub(crate) parameters: SessionParameters,
+    pub events: tokio::sync::mpsc::Receiver<RdpOutputEvent>,
+    pub certificates: mpsc::Receiver<CertificateRequest>,
+    pub faults: mpsc::Receiver<Fault>,
+    frame: Arc<Mutex<FrameMailbox>>,
+    input: RdpInputSender,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        self.input.request_close();
+    }
+}
+
+#[cfg(windows)]
+struct GatewayCardRequest {
+    endpoint: String,
+    upn: String,
+    fingerprint: String,
+    pin: Zeroizing<String>,
+}
+
+#[cfg(windows)]
+impl GatewayCardRequest {
+    fn new(profile: &Profile, pin: Zeroizing<String>, password: &str) -> Result<Option<Self>> {
+        if !profile.uses_gateway_smartcard() {
+            return Ok(None);
+        }
+        if !password.is_empty() {
+            bail!(RdpText("msg.8939f356e4fc73e7"));
+        }
+        if pin.is_empty() || pin.encode_utf16().count() > 128 || pin.chars().any(char::is_control) {
+            bail!(RdpText("msg.211fad8e7fe4900d"));
+        }
+        let upn = profile.gateway_smartcard_upn().ok_or(RdpText("msg.9986a5a644fb57f4"))?;
+        let fingerprint = profile.gateway_smartcard_hash().ok_or(RdpText("msg.bcd468c31deaaa98"))?;
+        Ok(Some(Self {
+            endpoint: profile.gateway_endpoint.clone(),
+            upn,
+            fingerprint,
+            pin,
+        }))
+    }
+}
+
+struct WorkerSignals {
+    trace: bool,
+    stop: Arc<AtomicBool>,
+    certificates: mpsc::Receiver<CertificateRequest>,
+    fault_sender: mpsc::Sender<Fault>,
+    faults: mpsc::Receiver<Fault>,
+}
+
+impl WorkerSignals {
+    fn new(certificates: mpsc::Receiver<CertificateRequest>) -> Self {
+        let (fault_sender, faults) = mpsc::channel();
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            trace: false,
+            certificates,
+            fault_sender,
+            faults,
+        }
+    }
+}
+
+#[cfg(windows)]
+fn parse_port_names(names: &str) -> Result<ironrdp_rdpdr_native::WindowsPortRedirection> {
+    use ironrdp_rdpdr_native::{PortSelection, WindowsPortRedirection};
+    let mut serial = std::collections::BTreeSet::new();
+    let mut parallel = std::collections::BTreeSet::new();
+    for name in names
+        .split(|c: char| c.is_ascii_whitespace() || c == ',' || c == ';')
+        .filter(|name| !name.is_empty())
+    {
+        let name = name.to_ascii_uppercase();
+        let (number, set) = if let Some(number) = name.strip_prefix("COM") {
+            (number, &mut serial)
+        } else if let Some(number) = name.strip_prefix("LPT") {
+            (number, &mut parallel)
+        } else {
+            bail!(RdpText("msg.15599927c1ebefc9"));
+        };
+        if !(1..=4).contains(&number.len()) || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+            bail!(RdpText("msg.15599927c1ebefc9"));
+        }
+        set.insert(name);
+        if serial.len() + parallel.len() > 32 {
+            bail!(RdpText("msg.15599927c1ebefc9"));
+        }
+    }
+    Ok(WindowsPortRedirection {
+        serial: PortSelection::Named(serial.into_iter().collect()),
+        parallel: PortSelection::Named(parallel.into_iter().collect()),
+    })
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[derive(Debug)]
+pub(crate) struct RejectedFolder {
+    pub resolved: Option<std::path::PathBuf>,
+    pub error: anyhow::Error,
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+impl RejectedFolder {
+    fn new(error: impl Into<anyhow::Error>) -> Self {
+        Self { resolved: None, error: error.into() }
+    }
+
+    fn changed(resolved: std::path::PathBuf) -> Self {
+        Self {
+            resolved: Some(resolved),
+            error: RdpText("msg.ddf68cb837fbc30a").into(),
+        }
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn inspect_shared_folder(
+    path: &str,
+    _read_only: bool,
+) -> std::result::Result<std::path::PathBuf, RejectedFolder> {
+    use std::path::{Component, Path, PathBuf, Prefix};
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+
+    let selected = Path::new(path);
+    let Some(Component::Prefix(prefix)) = selected.components().next() else {
+        return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
+    };
+    let drive = match prefix.kind() {
+        Prefix::Disk(letter) => letter,
+        Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _) => {
+            return Err(RejectedFolder::new(RdpPathError::UncUnsupported(path.to_owned())));
+        }
+        _ => return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a"))),
+    };
+    if !selected.is_absolute() || selected.parent().is_none() {
+        return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
+    }
+    const DRIVE_REMOTE: u32 = 4;
+    let drive_root = [u16::from(drive), u16::from(b':'), u16::from(b'\\'), 0];
+    if unsafe { GetDriveTypeW(drive_root.as_ptr()) } == DRIVE_REMOTE {
+        return Err(RejectedFolder::new(RdpPathError::UncUnsupported(path.to_owned())));
+    }
+    let root = std::fs::canonicalize(selected)
+        .with_context(|| RdpPathError::Unavailable(path.to_owned()))
+        .map_err(RejectedFolder::new)?;
+    let text = root.to_str()
+        .ok_or_else(|| RejectedFolder::new(RdpText("msg.e71cbf02335d4525")))?;
+    let plain = text.strip_prefix(r"\\?\").unwrap_or(text);
+    if plain.as_bytes().get(1) != Some(&b':') {
+        return Err(RejectedFolder {
+            resolved: Some(root),
+            error: RdpPathError::UncUnsupported(path.to_owned()).into(),
+        });
+    }
+    let root = PathBuf::from(plain);
+    if !root.is_dir() {
+        return Err(RejectedFolder::new(RdpPathError::NotDirectory(path.to_owned())));
+    }
+    if root.parent().is_none()
+        || !plain.trim_end_matches(['\\', '/'])
+            .eq_ignore_ascii_case(&path.replace('/', "\\").trim_end_matches('\\'))
+    {
+        return Err(RejectedFolder::changed(root));
+    }
+    Ok(root)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn inspect_shared_folder(
+    path: &str,
+    read_only: bool,
+) -> std::result::Result<std::path::PathBuf, RejectedFolder> {
+    let selected = std::path::Path::new(path.trim());
+    if read_only {
+        return Err(RejectedFolder::new(RdpText("msg.1b51ad690d2616ff")));
+    }
+    if !selected.is_absolute() || selected.parent().is_none() {
+        return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
+    }
+    let root = std::fs::canonicalize(selected)
+        .with_context(|| RdpPathError::Unavailable(path.to_owned()))
+        .map_err(RejectedFolder::new)?;
+    if !root.is_dir() {
+        return Err(RejectedFolder::new(RdpPathError::NotDirectory(path.to_owned())));
+    }
+    if root.parent().is_none() || root != selected {
+        return Err(RejectedFolder::changed(root));
+    }
+    Ok(root)
+}
+
+#[cfg(windows)]
+fn windows_rdpdr_factory(
+    profile: &Profile,
+) -> Result<ironrdp_rdpdr_native::WindowsRdpdrBackendFactory> {
+    let mut drives = Vec::new();
+    for (index, (path, read_only)) in profile.folders().enumerate() {
+        let root = inspect_shared_folder(path, read_only).map_err(|failure| failure.error)?;
+        let name = Profile::folder_name(index);
+        let device_id = ironrdp_rdpdr_native::FIRST_NAMED_DRIVE_DEVICE_ID
+            + u32::try_from(index).context(RdpText("msg.cc579bca9d2ec2c1"))?;
+        drives.push(ironrdp_rdpdr_native::RedirectedDrive::new(
+            device_id,
+            name,
+            root,
+            read_only,
+        )?);
+    }
+    use ironrdp_rdpdr_native::LogicalDrive;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    let selected_letters: std::collections::BTreeSet<_> = profile.drive_letters.iter()
+        .map(|letter| letter.to_ascii_uppercase())
+        .collect();
+    for drive in selected_letters.into_iter().filter_map(LogicalDrive::from_letter) {
+        let root = drive.root_path();
+        let wide = [drive.letter() as u16, u16::from(b':'), u16::from(b'\\'), 0];
+        if !matches!(unsafe { GetDriveTypeW(wide.as_ptr()) }, 2 | 3 | 5 | 6) {
+            continue;
+        }
+        drives.push(ironrdp_rdpdr_native::RedirectedDrive::new(
+            drive.device_id(), drive.display_name(), root, profile.shared_folder_read_only,
+        )?);
+    }
+    let mut factory = ironrdp_rdpdr_native::WindowsRdpdrBackendFactory::from_drives(drives)?;
+    if profile.printer {
+        use ironrdp_rdpdr_native::{WindowsPrinterRedirection, WindowsPrinterSelection};
+        let queue = profile.printer_queue.trim();
+        if queue.is_empty() {
+            factory = factory.with_default_printer(true);
+        } else {
+            let mut selection =
+                WindowsPrinterRedirection::new(WindowsPrinterSelection::Named(vec![
+                    queue.to_owned()
+                ]));
+            let driver = profile.printer_driver.trim();
+            if !driver.is_empty() {
+                selection = selection.with_driver(queue, driver);
+            }
+            factory = factory.with_printer_redirection(selection);
+        }
+    }
+    if profile.ports {
+        let selection = if profile.redirects_all_ports() {
+            ironrdp_rdpdr_native::WindowsPortRedirection::all()
+        } else {
+            parse_port_names(profile.port_names.as_deref().unwrap_or_default())?
+        };
+        factory = factory.with_port_redirection(selection);
+    }
+    if profile.smartcard {
+        factory = factory.with_smartcard(true);
+    }
+    Ok(factory)
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_rdpdr_shared_folder(profile: &Profile) -> Result<&str> {
+    let path = profile.shared_folder.trim();
+    if path.is_empty() {
+        bail!(RdpText("msg.bb6d833c4d74f8be"));
+    }
+    if profile.shared_folder_read_only {
+        bail!(RdpText("msg.1b51ad690d2616ff"));
+    }
+    Ok(path)
+}
+
+fn rdpdr_factory(
+    profile: &Profile,
+) -> Result<Box<dyn ironrdp_client::rdp::RdpdrBackendFactory + Send>> {
+    #[cfg(windows)]
+    return Ok(Box::new(windows_rdpdr_factory(profile)?));
+    #[cfg(target_os = "linux")]
+    {
+        let path = linux_rdpdr_shared_folder(profile)?;
+        let root = inspect_shared_folder(path, false).map_err(|failure| failure.error)?;
+        Ok(Box::new(
+            ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory::new(
+                root.to_str()
+                    .context(RdpText("msg.6e905ce2d287f20f"))?
+                    .into(),
+            )
+            .with_drive(1, "QUASAR".into()),
+        ))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = profile;
+        bail!(RdpText("msg.412cc99a245a186a"));
+    }
+}
+
+#[derive(Debug)]
+struct ProxyIoError {
+    source: anyhow::Error,
+    using_proxy: bool,
+}
+impl std::fmt::Display for ProxyIoError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.source)
+    }
+}
+impl std::error::Error for ProxyIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.source.as_ref())
+    }
+}
+
+pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> &'static str {
+    use ironrdp_client::rdp::ConnectorErrorKind;
+    use std::error::Error as _;
+    match error.kind() {
+        ConnectorErrorKind::Credssp(_) | ConnectorErrorKind::AccessDenied => {
+            return "msg.68bde03e794bfbcf"
+        }
+        ConnectorErrorKind::Negotiation(_) => return "msg.6ed4da1ff2f47a5f",
+        _ => {}
+    }
+    let mut cause = error.source();
+    while let Some(error) = cause {
+        if error.is::<rustls::Error>() {
+            return "msg.6db3d415068c3ed0";
+        }
+        if let Some(error) = error.downcast_ref::<ProxyIoError>() {
+            return if error.using_proxy {
+                "msg.ef529dbd11ffebf2"
+            } else {
+                "msg.fa570eaaf1a7f101"
+            };
+        }
+        if let Some(error) = error.downcast_ref::<SshForwardError>() {
+            return error.label();
+        }
+        if error.is::<ironrdp_client::ServerRedirectionDisabled>() {
+            return "msg.79eecf4b62d81d3b";
+        }
+        cause = error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .map(|error| error as &(dyn std::error::Error + 'static))
+            .or_else(|| error.source());
+    }
+    if ironrdp_client::rdp::is_retryable_connection_error(error) {
+        "msg.fa570eaaf1a7f101"
+    } else {
+        "msg.243c5cebe7d85fa5"
+    }
+}
+
+async fn proxy_tcp_stream(
+    host: String,
+    port: u16,
+    timeout: Option<Duration>,
+) -> std::io::Result<tokio::net::TcpStream> {
+    routed_tcp_stream(host, port, timeout)
+        .await
+        .map(|(stream, _)| stream)
+}
+
+async fn routed_tcp_stream(
+    host: String,
+    port: u16,
+    timeout: Option<Duration>,
+) -> std::io::Result<(tokio::net::TcpStream, bool)> {
+    tokio::task::spawn_blocking(move || {
+        let (using_proxy, result) = crate::network_proxy::connect_with_route(
+            &host,
+            port,
+            timeout.unwrap_or(CONNECT_TIMEOUT),
+        );
+        result
+            .map(|stream| (stream, !using_proxy))
+            .map_err(|source| ProxyIoError {
+                source,
+                using_proxy,
+            })
+    })
+    .await
+    .map_err(|_| std::io::Error::other(RdpText("msg.70f5095c6c5bc2e5")))?
+    .map_err(std::io::Error::other)
+    .and_then(|(stream, direct)| {
+        stream.set_nonblocking(true)?;
+        Ok((tokio::net::TcpStream::from_std(stream)?, direct))
+    })
+}
+
+#[derive(Debug)]
+enum SshForwardError {
+    WrongDestination,
+    Connect(std::io::Error),
+}
+
+impl SshForwardError {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::WrongDestination => "msg.553495b451e981b7",
+            Self::Connect(_) => "msg.c88dca68491a81da",
+        }
+    }
+}
+
+impl std::fmt::Display for SshForwardError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        RdpText(self.label()).fmt(f)
+    }
+}
+
+impl std::error::Error for SshForwardError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::WrongDestination => None,
+            Self::Connect(error) => Some(error),
+        }
+    }
+}
+
+pub(crate) fn routed_tcp_connector() -> ironrdp_client::config::TcpConnector {
+    Arc::new(|host, port, timeout| Box::pin(routed_tcp_stream(host, port, timeout)))
+}
+
+fn tcp_connector(profile: &Profile) -> ironrdp_client::config::TcpConnector {
+    if profile.vmconnect.is_some() {
+        let port = profile.port;
+        return Arc::new(move |host, destination_port, timeout| {
+            Box::pin(async move {
+                if !host.eq_ignore_ascii_case("localhost") || port != destination_port {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, port);
+                let socket = tokio::time::timeout(
+                    timeout.unwrap_or(CONNECT_TIMEOUT),
+                    tokio::net::TcpStream::connect(loopback),
+                )
+                .await
+                .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                Ok((socket, true))
+            })
+        });
+    }
+    let Some(local_port) = profile.ssh_forward_port else {
+        return Arc::new(|host, port, timeout| Box::pin(routed_tcp_stream(host, port, timeout)));
+    };
+    let destination = Destination::from_parts(&profile.host, profile.port);
+    Arc::new(move |host, port, timeout| {
+        let matches_destination =
+            destination.name().eq_ignore_ascii_case(&host) && destination.port() == port;
+        Box::pin(async move {
+            if !matches_destination {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    SshForwardError::WrongDestination,
+                ));
+            }
+            let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, local_port);
+            let stream = tokio::time::timeout(
+                timeout.unwrap_or(CONNECT_TIMEOUT),
+                tokio::net::TcpStream::connect(loopback),
+            )
+            .await
+            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
+            .and_then(|result| result)
+            .map_err(|error| std::io::Error::new(error.kind(), SshForwardError::Connect(error)))?;
+            Ok((stream, false))
+        })
+    })
+}
+
+
+
+pub(crate) fn guard_engine<T>(work: impl FnOnce() -> T) -> std::result::Result<T, RdpText> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
+        .map_err(|_| RdpText("msg.de3052d02dce0f37"))
+}
+
+pub(crate) fn initialize_tls_provider() {
+    install_auth_network_gate();
+    if rustls::crypto::CryptoProvider::get_default().is_none() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+    }
+}
+
+fn run_worker(faults: &mpsc::Sender<Fault>, work: impl FnOnce()) {
+    if guard_engine(work).is_err() {
+        let _ = faults.send(Fault::WorkerPanic);
+    }
+}
+
+#[cfg(windows)]
+fn windows_timezone() -> Option<ironrdp_pdu::rdp::client_info::TimezoneInfo> {
+    use windows_sys::Win32::System::Time::{
+        GetTimeZoneInformation, TIME_ZONE_ID_INVALID, TIME_ZONE_INFORMATION,
+    };
+
+    let mut zone = std::mem::MaybeUninit::<TIME_ZONE_INFORMATION>::uninit();
+    let phase = unsafe { GetTimeZoneInformation(zone.as_mut_ptr()) };
+    if phase == TIME_ZONE_ID_INVALID {
+        return None;
+    }
+    Some(windows_timezone_info(unsafe { zone.assume_init() }, phase))
+}
+
+#[cfg(windows)]
+fn windows_timezone_info(
+    zone: windows_sys::Win32::System::Time::TIME_ZONE_INFORMATION,
+    phase: u32,
+) -> ironrdp_pdu::rdp::client_info::TimezoneInfo {
+    use ironrdp_pdu::rdp::client_info::{
+        DayOfWeek, DayOfWeekOccurrence, Month, OptionalSystemTime, SystemTime, TimezoneInfo,
+    };
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+
+    fn transition(time: SYSTEMTIME) -> Option<SystemTime> {
+        const MONTHS: [Month; 12] = [
+            Month::January,
+            Month::February,
+            Month::March,
+            Month::April,
+            Month::May,
+            Month::June,
+            Month::July,
+            Month::August,
+            Month::September,
+            Month::October,
+            Month::November,
+            Month::December,
+        ];
+        const DAYS: [DayOfWeek; 7] = [
+            DayOfWeek::Sunday,
+            DayOfWeek::Monday,
+            DayOfWeek::Tuesday,
+            DayOfWeek::Wednesday,
+            DayOfWeek::Thursday,
+            DayOfWeek::Friday,
+            DayOfWeek::Saturday,
+        ];
+        const OCCURRENCES: [DayOfWeekOccurrence; 5] = [
+            DayOfWeekOccurrence::First,
+            DayOfWeekOccurrence::Second,
+            DayOfWeekOccurrence::Third,
+            DayOfWeekOccurrence::Fourth,
+            DayOfWeekOccurrence::Last,
+        ];
+        if time.wYear != 0
+            || time.wHour > 23
+            || time.wMinute > 59
+            || time.wSecond > 59
+            || time.wMilliseconds > 999
+        {
+            return None;
+        }
+        Some(SystemTime {
+            month: *MONTHS.get(usize::from(time.wMonth.checked_sub(1)?))?,
+            day_of_week: *DAYS.get(usize::from(time.wDayOfWeek))?,
+            day: *OCCURRENCES.get(usize::from(time.wDay.checked_sub(1)?))?,
+            hour: time.wHour,
+            minute: time.wMinute,
+            second: time.wSecond,
+            milliseconds: time.wMilliseconds,
+        })
+    }
+
+    let name = |name: &[u16]| {
+        String::from_utf16_lossy(name.split(|unit| *unit == 0).next().unwrap_or_default())
+    };
+    let standard_date = transition(zone.StandardDate);
+    let daylight_date = transition(zone.DaylightDate);
+    if phase != 0 && standard_date.is_some() && daylight_date.is_some() {
+        return TimezoneInfo {
+            bias: zone.Bias,
+            standard_name: name(&zone.StandardName),
+            standard_date: OptionalSystemTime(standard_date),
+            standard_bias: zone.StandardBias,
+            daylight_name: name(&zone.DaylightName),
+            daylight_date: OptionalSystemTime(daylight_date),
+            daylight_bias: zone.DaylightBias,
+        };
+    }
+    let (active_name, adjustment) = match phase {
+        1 => (name(&zone.StandardName), zone.StandardBias),
+        2 => (name(&zone.DaylightName), zone.DaylightBias),
+        _ => (name(&zone.StandardName), 0),
+    };
+    TimezoneInfo {
+        bias: zone.Bias.saturating_add(adjustment),
+        standard_name: active_name,
+        ..TimezoneInfo::default()
+    }
+}
+
+impl Connection {
+    
+
+    
+
+    
+
+    
+
+    pub fn start(
+        profile: &Profile,
+        password: Zeroizing<String>,
+        gateway_password: Zeroizing<String>,
+    ) -> Result<Self> {
+        Self::start_with_card(profile, password, gateway_password, Zeroizing::default())
+    }
+
+    pub fn start_with_card(
+        profile: &Profile,
+        password: Zeroizing<String>,
+        gateway_password: Zeroizing<String>,
+        card_pin: Zeroizing<String>,
+    ) -> Result<Self> {
+        Self::start_with_devices(
+            profile, password, gateway_password, card_pin, Zeroizing::default(),
+            #[cfg(windows)]
+            None,
+            #[cfg(windows)]
+            false,
+            #[cfg(windows)]
+            false,
+        )
+    }
+
+    pub(crate) fn start_with_devices(
+        profile: &Profile,
+        password: Zeroizing<String>,
+        gateway_password: Zeroizing<String>,
+        card_pin: Zeroizing<String>,
+        gateway_card_pin: Zeroizing<String>,
+        #[cfg(windows)] camera: Option<crate::rdp_camera::CameraGrant>,
+        #[cfg(windows)] webauthn: bool,
+        #[cfg(windows)] usb: bool,
+    ) -> Result<Self> {
+        Self::start_with_location(
+            profile, password, gateway_password, card_pin, gateway_card_pin,
+            #[cfg(windows)] camera,
+            #[cfg(windows)] webauthn,
+            #[cfg(windows)] usb,
+            false,
+            false,
+            #[cfg(windows)] None,
+        )
+    }
+
+    pub(crate) fn start_with_location(
+        profile: &Profile,
+        password: Zeroizing<String>,
+        gateway_password: Zeroizing<String>,
+        card_pin: Zeroizing<String>,
+        gateway_card_pin: Zeroizing<String>,
+        #[cfg(windows)] camera: Option<crate::rdp_camera::CameraGrant>,
+        #[cfg(windows)] webauthn: bool,
+        #[cfg(windows)] usb: bool,
+        location_requested: bool,
+        trace: bool,
+        #[cfg(windows)] webauthn_parent_hwnd: Option<isize>,
+    ) -> Result<Self> {
+        profile.validate()?;
+        if location_requested && !profile.manual_location_available() {
+            bail!(RdpText("msg.bd5994fb1644f4e4"));
+        }
+        #[cfg(not(windows))]
+        let usb = false;
+        if usb && (profile.vmconnect.is_some() || profile.remote_app.is_some()) {
+            bail!(RdpText("msg.93c1057fab4153b4"));
+        }
+        #[cfg(windows)]
+        let gateway_card_request = GatewayCardRequest::new(profile, gateway_card_pin, &gateway_password)?;
+        #[cfg(not(windows))]
+        drop(gateway_card_pin);
+        #[cfg(windows)]
+        let camera = camera.map(|grant| {
+            if profile.vmconnect.is_some() {
+                bail!(RdpText("msg.62623ffb1cc4dd7f"));
+            }
+            grant.into_config(&profile.credential_key())
+                .ok_or_else(|| RdpText("msg.62623ffb1cc4dd7f").into())
+        }).transpose()?;
+        #[cfg(windows)]
+        let camera_requested = camera.is_some();
+        #[cfg(not(windows))]
+        let camera_requested = false;
+        #[cfg(not(windows))]
+        let webauthn = false;
+        if webauthn && profile.vmconnect.is_some() {
+            bail!(RdpText("msg.0acc0634c9be3866"));
+        }
+        if profile.smartcard_login {
+            if card_pin.is_empty() || card_pin.encode_utf16().count() > 128 || card_pin.chars().any(char::is_control) {
+                bail!(RdpText("msg.af09cac102e50942"));
+            }
+        } else if profile.requires_password() && password.is_empty() {
+            bail!(RdpText("msg.451db1a741922100"));
+        }
+        #[cfg(windows)]
+        let card_request = profile.smartcard_login.then(|| (
+            profile.smartcard_upn().expect("validated UPN"),
+            profile.smartcard_hash().expect("validated certificate fingerprint"),
+            card_pin,
+            profile.gateway_mode != GatewayMode::Disabled && profile.gateway_same_account,
+        ));
+        initialize_tls_provider();
+        static GATEWAY_CONNECTOR: std::sync::Once = std::sync::Once::new();
+        GATEWAY_CONNECTOR.call_once(|| {
+            ironrdp_client::config::set_gateway_tcp_connector(Arc::new(|host, port| {
+                Box::pin(proxy_tcp_stream(host, port, Some(CONNECT_TIMEOUT)))
+            }));
+        });
+        let (certificate_sender, certificates) = mpsc::sync_channel(4);
+        let mut signals = WorkerSignals::new(certificates);
+        signals.trace = trace;
+        let verify_stop = signals.stop.clone();
+        let verify_faults = signals.fault_sender.clone();
+        let trusted_for_session = Mutex::new(std::collections::HashSet::new());
+        let callback: ironrdp_tls::CertificateValidationCallback =
+            Arc::new(move |der, endpoint, reason| {
+                let handshake = ironrdp_tls::CertificateDecisionToken::current();
+                let cancelled = || verify_stop.load(Ordering::Acquire)
+                    || handshake.as_ref().is_some_and(ironrdp_tls::CertificateDecisionToken::is_cancelled);
+                if cancelled() {
+                    return false;
+                }
+                let identity = (normalize_endpoint(endpoint), Sha256::digest(der), reason.to_owned());
+                if trusted_for_session.lock().is_ok_and(|trusted| trusted.contains(&identity)) {
+                    return !cancelled();
+                }
+                match check_certificate(der, endpoint, reason, &certificate_sender, &verify_stop) {
+                    Ok(true) if !cancelled() => {
+                        if let Ok(mut trusted) = trusted_for_session.lock() {
+                            trusted.insert(identity);
+                        }
+                        true
+                    }
+                    Ok(_) => false,
+                    Err(error) => {
+                        let _ = verify_faults.send(Fault::Certificate(error));
+                        false
+                    }
+                }
+            });
+        let mut performance = PerformanceFlags::empty();
+        if !profile.wallpaper {
+            performance |= PerformanceFlags::DISABLE_WALLPAPER;
+        }
+        if !profile.themes {
+            performance |= PerformanceFlags::DISABLE_THEMING;
+        }
+        if !profile.window_drag {
+            performance |= PerformanceFlags::DISABLE_FULLWINDOWDRAG;
+        }
+        if !profile.menu_animations {
+            performance |= PerformanceFlags::DISABLE_MENUANIMATIONS;
+        }
+        if profile.font_smoothing {
+            performance |= PerformanceFlags::ENABLE_FONT_SMOOTHING;
+        }
+        if profile.composition {
+            performance |= PerformanceFlags::ENABLE_DESKTOP_COMPOSITION;
+        }
+        let guard = match profile.credential_guard {
+            CredentialGuard::Disabled => ironrdp_client::config::RemoteGuardMode::Disabled,
+            CredentialGuard::Negotiate => ironrdp_client::config::RemoteGuardMode::Negotiate,
+            CredentialGuard::Kerberos => ironrdp_client::config::RemoteGuardMode::Kerberos,
+            CredentialGuard::Ntlm => ironrdp_client::config::RemoteGuardMode::Ntlm,
+        };
+        let mut builder = ConfigBuilder::new()
+            .with_destination(Destination::from_parts(&profile.host, profile.port))
+            .with_username(if profile.vmconnect.is_some() { "" } else { &profile.username })
+            .with_password(if profile.smartcard_login || profile.vmconnect.is_some() { "" } else { password.as_str() })
+            .with_domain(if profile.vmconnect.is_some() { "" } else { &profile.domain })
+            .with_client_name(profile.client_name.trim())
+            .with_client_build(CLIENT_BUILD)
+            .with_client_dir("QUASAR")
+            .with_desktop_width(profile.desktop_width())
+            .with_desktop_height(profile.desktop_height())
+            .with_desktop_scale_factor(profile.scale)
+            .with_device_scale_factor(Profile::device_scale(profile.scale))
+            .with_desktop_physical_size(profile.physical_size().0, profile.physical_size().1)
+            .with_tls(!profile.nla || profile.vmconnect.is_some())
+            .with_credssp(profile.nla)
+            .with_autologon(profile.vmconnect.is_none() && (profile.smartcard_login || !password.is_empty()))
+            .with_certificate_validation(ironrdp_tls::CertificateValidation::Strict)
+            .with_server_pointer(true)
+            .with_pointer_software_rendering(false)
+            .with_compression(profile.bulk_compression)
+            .with_compression_type(profile.bulk_compression.then_some(
+                ironrdp_pdu::rdp::client_info::CompressionType::K64,
+            ))
+            .with_h264_decoder(None)
+            .with_relative_mouse_input(profile.relative_mouse_enabled())
+            .with_graphics_pipeline(profile.graphics_pipeline_enabled())
+            .with_egfx_persistent_cache(profile.graphics_cache_path())
+            .with_administrative_session(profile.administrative)
+            .with_connection_type(match profile.link {
+                Link::Adaptive => ConnectionType::Autodetect,
+                Link::Fast => ConnectionType::Lan,
+                Link::Slow => ConnectionType::Modem,
+            })
+            .with_color_depth(profile.color_depth)
+            .with_lossy_compression(profile.lossy)
+            .with_performance_flags(performance)
+            .with_remote_guard_mode(guard)
+            .with_rdpdr(profile.rdpdr_enabled())
+            .with_smartcard(cfg!(windows) && profile.smartcard)
+            .with_printers(cfg!(windows) && profile.printer)
+            .with_ports(cfg!(windows) && profile.ports)
+            .with_sound(profile.sound)
+            .with_audio_quality_mode(match profile.audio_quality {
+                AudioQuality::Dynamic => ironrdp_client::config::AudioQualityMode::Dynamic,
+                AudioQuality::Medium => ironrdp_client::config::AudioQualityMode::Medium,
+                AudioQuality::High => ironrdp_client::config::AudioQualityMode::High,
+            })
+            .with_audio_capture(profile.microphone)
+            .with_clipboard(if profile.clipboard_enabled() {
+                ClipboardType::Enable
+            } else {
+                ClipboardType::Disable
+            })
+            .with_clipboard_policy(profile.clipboard_settings.policy())
+            .with_tcp_connect_attempt_timeout(CONNECT_TIMEOUT)
+            .with_server_redirection_disabled(
+                profile.ssh_forward_port.is_some() || profile.vmconnect.is_some() || camera_requested || webauthn || usb || location_requested,
+            )
+            .with_location_redirection(location_requested)
+            .with_udp_transport(profile.allow_udp_sideband())
+            .with_tcp_connector(tcp_connector(profile));
+        if profile.classic_glyphs && profile.classic_glyphs_available() {
+            builder = builder
+                .with_experimental_classic_glyphs(true)
+                .with_codecs(vec!["remotefx:off".to_owned()]);
+        }
+        if !webauthn && profile.credential_guard == CredentialGuard::Disabled {
+            builder = builder.with_certificate_validation_callback(callback);
+        }
+        #[cfg(windows)]
+        {
+            builder = builder.with_webauthn(webauthn).with_runtime_usb(usb);
+            if let Some(hwnd) = webauthn_parent_hwnd.filter(|_| webauthn) {
+                builder = builder.with_webauthn_parent_hwnd(hwnd);
+            }
+        }
+        #[cfg(windows)]
+        if let Some(camera) = camera {
+            builder = builder.with_cameras(camera);
+        }
+        #[cfg(windows)]
+        if let Some(vm) = &profile.vmconnect {
+            let mode = match vm.mode {
+                crate::rdp_vmconnect::VmConnectMode::Basic => ironrdp_client::config::VmConnectMode::Basic,
+                crate::rdp_vmconnect::VmConnectMode::Enhanced => ironrdp_client::config::VmConnectMode::Enhanced,
+            };
+            builder = builder
+                .with_vmconnect_mode(vm.id.as_str(), mode)
+                .with_vmconnect_current_user(true);
+        }
+        if profile.sound_on_server {
+            builder = builder.with_server_audio();
+        }
+        if profile.keepalive_seconds != 0 {
+            builder = builder.with_input_keepalive_interval(Duration::from_secs(
+                profile.keepalive_seconds.into(),
+            ));
+        }
+        if !profile.load_balance_info.is_empty() {
+            builder = builder.with_load_balance_info(&profile.load_balance_info);
+        }
+        #[cfg(windows)]
+        let system_timezone = {
+            builder = builder.with_platform(MajorPlatformType::WINDOWS);
+            if let Some(zone) = windows_timezone() {
+                builder = builder.with_timezone_info(zone);
+                true
+            } else {
+                false
+            }
+        };
+        #[cfg(not(windows))]
+        let system_timezone = {
+            builder = builder.with_platform(MajorPlatformType::UNIX);
+            false
+        };
+        #[cfg(windows)]
+        if profile.uses_local_monitors() {
+            let (layout, extended, width, height) =
+                physical_layout(profile, local_monitors())?;
+            let primary = &extended.extended_monitors_info[0];
+            builder = builder
+                .with_desktop_width(width)
+                .with_desktop_height(height)
+                .with_desktop_orientation(primary.orientation)
+                .with_desktop_scale_factor(primary.desktop_scale_factor)
+                .with_device_scale_factor(primary.device_scale_factor)
+                .with_desktop_physical_size(primary.physical_width, primary.physical_height)
+                .with_monitor_layout(layout)
+                .with_monitor_extended_layout(extended);
+        }
+        if profile.uses_virtual_monitor_grid() {
+            builder = builder.with_monitor_layout(profile.monitor_layout()?);
+        }
+        #[cfg(not(windows))]
+        if profile.uses_local_monitors() {
+            bail!(RdpText("msg.99379237b59c3804"));
+        }
+        if let Some(app) = &profile.remote_app {
+            builder = builder.with_remote_application_launch(
+                app.program.clone(),
+                app.arguments.clone(),
+                app.directory.clone(),
+            );
+        } else if profile.vmconnect.is_none() && !profile.alternate_shell.trim().is_empty() {
+            builder = builder.with_alternate_shell(profile.alternate_shell.trim());
+            if !profile.work_dir.trim().is_empty() {
+                builder = builder.with_work_dir(profile.work_dir.trim());
+            }
+        }
+        if profile.keyboard_layout != 0 {
+            builder = builder.with_keyboard_layout(profile.keyboard_layout);
+        }
+        if profile.gateway_mode != GatewayMode::Disabled {
+            builder = builder
+                .with_gateway_username(if profile.uses_gateway_smartcard() {
+                    profile.gateway_smartcard_upn().expect("validated gateway UPN")
+                } else {
+                    profile.gateway_login()
+                })
+                .with_gateway_password(if profile.uses_gateway_smartcard() {
+                    ""
+                } else if profile.gateway_same_account {
+                    if profile.smartcard_login { "" } else { password.as_str() }
+                } else {
+                    gateway_password.as_str()
+                })
+                .with_transport(if profile.gateway_rpch {
+                    TransportKind::GatewayRpch {
+                        endpoint: profile.gateway_endpoint.clone(),
+                        prefer_direct: profile.gateway_mode == GatewayMode::Detect,
+                    }
+                } else {
+                    TransportKind::Gateway {
+                        endpoint: profile.gateway_endpoint.clone(),
+                        prefer_direct: profile.gateway_mode == GatewayMode::Detect,
+                    }
+                });
+        }
+        let config = builder.build().context(RdpText("msg.0eb6fe3855e4757c"))?;
+        drop(password);
+        drop(gateway_password);
+        let redirect_profile = profile.rdpdr_enabled().then(|| profile.clone());
+        let force_slow_path_input = profile.force_slow_path_input;
+        let reconnect_attempts = (!camera_requested && !webauthn && !usb && !location_requested
+            && profile.vmconnect.is_none()
+            && !profile.smartcard_login
+            && !profile.uses_gateway_smartcard()
+            && profile.credential_guard == CredentialGuard::Disabled
+            && profile.reconnect_attempts > 0)
+            .then_some(profile.reconnect_attempts.min(20));
+        Self::spawn_engine(config, signals, system_timezone, move |client, faults| {
+            let mut client = client.with_slow_path_input(force_slow_path_input);
+            if let Some(attempts) = reconnect_attempts {
+                client = client.with_auto_reconnect(attempts);
+            }
+            #[cfg(windows)]
+            if let Some((upn, hash, pin, use_at_gateway)) = card_request {
+                match crate::rdp_smartcard::resolve(&upn, &hash, pin)
+                    .and_then(|card| client.with_windows_smart_card(card, use_at_gateway))
+                {
+                    Ok(configured) => client = configured,
+                    Err(error) => {
+                        let _ = faults.send(Fault::SmartCard(error));
+                        return None;
+                    }
+                }
+            }
+            #[cfg(windows)]
+            if let Some(gateway) = gateway_card_request {
+                match crate::rdp_smartcard::resolve(&gateway.upn, &gateway.fingerprint, gateway.pin)
+                    .and_then(|card| client.with_windows_gateway_smart_card(&gateway.endpoint, card))
+                {
+                    Ok(configured) => client = configured,
+                    Err(error) => {
+                        let _ = faults.send(Fault::SmartCard(error));
+                        return None;
+                    }
+                }
+            }
+            if let Some(profile) = redirect_profile {
+                match rdpdr_factory(&profile) {
+                    Ok(factory) => client = client.with_rdpdr_backend_factory(factory),
+                    Err(error) => {
+                        let _ = faults.send(Fault::Redirection(error));
+                        return None;
+                    }
+                }
+            }
+            Some(client)
+        })
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_entra(
+        session: crate::rdp_entra_worker::ReadyEntraSession,
+        generation: u64,
+    ) -> Result<Self> {
+        use crate::rdp_entra_worker::EntraWorkerError;
+
+        initialize_tls_provider();
+        let config = session
+            .into_connection_config(generation)
+            .map_err(|error| match error {
+                EntraWorkerError::Expired => RdpText("msg.18b7c6a68d079920"),
+                _ => RdpText("msg.9c99accd24ca5a67"),
+            })?;
+        let signals = WorkerSignals::new(mpsc::channel().1);
+        Self::spawn_engine(config, signals, false, |client, _| Some(client))
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn start_restricted_admin(config: Config) -> Result<Self> {
+        initialize_tls_provider();
+        let signals = WorkerSignals::new(mpsc::channel().1);
+        Self::spawn_engine(config, signals, false, |client, _| Some(client))
+    }
+
+    pub(crate) fn start_clean_path(approved: crate::rdp_clean_path::ApprovedRdCleanPath) -> Result<Self> {
+        initialize_tls_provider();
+        let crate::rdp_clean_path::ApprovedRdCleanPath { config, policy, proxy_token } = approved;
+        let signals = WorkerSignals::new(mpsc::channel().1);
+        Self::spawn_engine(config, signals, false, |client, faults| {
+            match client.with_trusted_rdcleanpath(policy, proxy_token) {
+                Ok(client) => Some(client),
+                Err(_) => {
+                    let _ = faults.send(Fault::Route(crate::rdp_clean_path::INVALID_ROUTE));
+                    None
+                }
+            }
+        })
+    }
+
+    fn spawn_engine(
+        config: Config,
+        signals: WorkerSignals,
+        system_timezone: bool,
+        configure: impl FnOnce(RdpClient, &mpsc::Sender<Fault>) -> Option<RdpClient> + Send + 'static,
+    ) -> Result<Self> {
+        let WorkerSignals {
+            trace,
+            stop,
+            certificates,
+            fault_sender,
+            faults,
+        } = signals;
+        install_auth_network_gate();
+        let virtual_desktop_origin = config.connector().monitor_layout.as_ref().map_or((0, 0), |layout| {
+            let x = layout.monitors.iter().map(|monitor| monitor.left).min().unwrap_or(0);
+            let y = layout.monitors.iter().map(|monitor| monitor.top).min().unwrap_or(0);
+            (x, y)
+        });
+        let parameters = SessionParameters {
+            virtual_desktop_origin,
+            client_name: config.connector().client_name.clone(),
+            keepalive_interval: config.input_keepalive_interval(),
+            system_timezone,
+            persistent_graphics_cache: config.channels().egfx_persistent_cache.is_some(),
+            timezone: config.connector().timezone_info.clone(),
+        };
+        let worker_stop = stop.clone();
+        let (engine_sender, engine_events) = output_channel(64);
+        let client = RdpClient::new(config, engine_sender).with_in_place_resize_only();
+        let input = client.input_sender();
+        let relay_input = input.clone();
+        let (control_sender, events) = tokio::sync::mpsc::channel(64);
+        let frame = Arc::new(Mutex::new(FrameMailbox::default()));
+        let latest_frame = frame.clone();
+        let trace_directory = trace.then(|| crate::storage::path("rdp-traces"));
+        let worker = thread::Builder::new()
+            .name("batat-rdp".into())
+            .stack_size(8 * 1024 * 1024)
+            .spawn(move || {
+                let trace = if let Some(directory) = trace_directory {
+                    match directory.map_err(std::io::Error::other).and_then(crate::rdp_trace::Session::start) {
+                        Ok(trace) => Some(trace),
+                        Err(error) => {
+                            let _ = fault_sender.send(Fault::Worker(error));
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                let _scope = trace.as_ref().map(|trace| tracing::dispatcher::set_default(trace.dispatch()));
+                let failure = fault_sender.clone();
+                run_worker(&failure, move || {
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let Some(client) = configure(client, &fault_sender) else {
+                        return;
+                    };
+                    if worker_stop.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let relay_dispatch = tracing::dispatcher::get_default(Clone::clone);
+                    match tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .thread_stack_size(8 * 1024 * 1024)
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(runtime) => runtime.block_on(async move {
+                            let relay = relay_engine_events(
+                                engine_events, control_sender, latest_frame,
+                                fault_sender, relay_input, worker_stop,
+                            );
+                            use tracing::instrument::WithSubscriber;
+                            let relay = tokio::spawn(relay.with_subscriber(relay_dispatch));
+                            client.run().await;
+                            if let Err(error) = relay.await {
+                                tracing::error!(%error, "RDP output relay stopped unexpectedly");
+                            }
+                        }),
+                        Err(error) => {
+                            let _ = fault_sender.send(Fault::Worker(error));
+                        }
+                    }
+                });
+            })?;
+        Ok(Self {
+            parameters,
+            events,
+            certificates,
+            faults,
+            frame,
+            input,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub(crate) fn worker_finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(thread::JoinHandle::is_finished)
+    }
+
+    pub(crate) fn virtual_desktop_origin(&self) -> (i32, i32) {
+        self.parameters.virtual_desktop_origin
+    }
+
+    pub(crate) fn poll_cursor(&self) -> Option<RdpOutputEvent> {
+        self.frame.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cursor.take()
+    }
+
+    pub fn poll_frame(&self, present: bool) -> ((u16, u16), Option<Frame>) {
+        let mut mailbox = self
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (
+            mailbox.dimensions,
+            if present { mailbox.latest.take() } else { None },
+        )
+    }
+    #[cfg(windows)]
+    pub(crate) fn runtime_usb(&self) -> Option<Arc<ironrdp_client::usb::RuntimeUsbControl>> {
+        self.input.runtime_usb()
+    }
+
+    pub(crate) fn send_location(
+        &self, (latitude, longitude, altitude): (f64, f64, i32),
+    ) -> std::result::Result<ironrdp_client::rdp::LocationDelivery, ironrdp_client::rdp::LocationQueueError> {
+        self.input.try_send_location(latitude, longitude, altitude, Duration::from_secs(2))
+    }
+
+    pub fn send(&self, event: RdpInputEvent) -> bool {
+        self.input.try_send(event).is_ok()
+    }
+    pub fn close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.input.request_close();
+    }
+    
+    pub fn graceful_close(&self) {
+        self.stop.store(true, Ordering::Release);
+        self.input.request_graceful_close();
+    }
+
+    pub fn key(&self, code: u16, down: bool) -> bool {
+        self.keys(&[(code, down)])
+    }
+
+    pub fn keys(&self, keys: &[(u16, bool)]) -> bool {
+        self.send(RdpInputEvent::FastPath(
+            keys.iter()
+                .map(|&(code, down)| Self::key_event(code, down))
+                .collect(),
+        ))
+    }
+
+    fn key_event(code: u16, down: bool) -> FastPathInputEvent {
+        let mut flags = if down {
+            KeyboardFlags::empty()
+        } else {
+            KeyboardFlags::RELEASE
+        };
+        if code & 0x100 != 0 {
+            flags |= KeyboardFlags::EXTENDED;
+        }
+        if code & 0x200 != 0 {
+            flags |= KeyboardFlags::EXTENDED1;
+        }
+        FastPathInputEvent::KeyboardEvent(flags, (code & 0xff) as u8)
+    }
+
+    pub fn type_text(&self, text: &str) -> Result<()> {
+        self.type_text_with_held_modifiers(text, &[])
+    }
+
+    pub fn type_text_with_held_modifiers(&self, text: &str, modifiers: &[u16]) -> Result<()> {
+        let units = Zeroizing::new(text.encode_utf16().take(4097).collect::<Vec<u16>>());
+        if units.len() > 4096 {
+            bail!(RdpText("msg.775f78cce466de60"));
+        }
+        let mut packets = Vec::new();
+        let mut normalized: Vec<_> = modifiers
+            .iter()
+            .map(|&key| Self::key_event(key, false))
+            .collect();
+        let mut previous_cr = false;
+        for &unit in units.iter() {
+            if unit == 10 && previous_cr {
+                previous_cr = false;
+                continue;
+            }
+            previous_cr = unit == 13;
+            let (down, up) = match unit {
+                10 | 13 => (
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1c),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x1c),
+                ),
+                9 => (
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x0f),
+                    FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x0f),
+                ),
+                _ => (
+                    FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), unit),
+                    FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, unit),
+                ),
+            };
+            normalized.extend([down, up]);
+        }
+        normalized.extend(modifiers.iter().map(|&key| Self::key_event(key, true)));
+        for chunk in normalized.chunks(200) {
+            let mut events = smallvec::SmallVec::new();
+            events.extend_from_slice(chunk);
+            packets.push(RdpInputEvent::FastPath(events));
+        }
+        let mut permits = Vec::new();
+        for _ in &packets {
+            permits.push(
+                self.input
+                    .try_reserve()
+                    .map_err(|_| anyhow::anyhow!(RdpText("msg.8b0a4762dba2bb65")))?,
+            );
+        }
+        for (permit, packet) in permits.into_iter().zip(packets) {
+            permit.send(packet);
+        }
+        Ok(())
+    }
+}
+
+

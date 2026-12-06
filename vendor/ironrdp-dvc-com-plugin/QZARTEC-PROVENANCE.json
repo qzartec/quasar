@@ -1,0 +1,24 @@
+{
+  "upstream": "https://github.com/Devolutions/IronRDP",
+  "revision": "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4",
+  "crate": "ironrdp-dvc-com-plugin",
+  "license": "MIT OR Apache-2.0",
+  "selected_license": "MIT",
+  "window_service_abi": "https://github.com/microsoft/SampleOutOfProcRdpPlugin/blob/edfaf5ef24c948de784276f5bf8b88dd59c50e50/IWTSPlugin.idl",
+  "upstream_files_sha256": {
+    "Cargo.toml": "298e1188cb0d8b4a38340d281f8b51193163bcd6136535718b52167ff7f43efd",
+    "CHANGELOG.md": "f2cc68a440bfa80a92af27091645c0b51fd94f7c86d26079c241938f1f5c8dda",
+    "LICENSE-APACHE": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30",
+    "LICENSE-MIT": "23f18e03dc49df91622fe2a76176497404e46ced8a715d9d2b67a7446571cca3",
+    "README.md": "9e0b38b3e350d26b705245b7d2c1909ad96c8d157b1424cb0f8609ebb953a1f5",
+    "src/channel.rs": "5a8b404fa5e912674861e2c74763377204d4c935448cd7df182049cfefb77abe",
+    "src/com.rs": "dddac95f371d2338fef4b7f4e0cb5713b2bc0edcd6934edddb204515471c069a",
+    "src/lib.rs": "8fedc2c878331fb2449c0dab38a30875b9ddb7c45d67ef25c6c83b89f05bd276",
+    "src/oneshot.rs": "2eac0adea9d49d1925e9bba9052f890f905fcfeebea681fc27bcc49e7057415d",
+    "src/worker.rs": "647c9719483a04da6c39e067c96bad6763b34b8380d49c6e600c819ef7a1df8f"
+  },
+  "modifications": [
+    "Standalone manifest with dependencies pinned to the original Git revision",
+    "Expose a session-scoped window information service to the explicitly configured Windows DVC plugin"
+  ]
+}

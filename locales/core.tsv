@@ -1,0 +1,94 @@
+# source (Russian) | English | German | Spanish | French | Simplified Chinese
+Открыть локальный терминал|Open local terminal|Lokales Terminal öffnen|Abrir terminal local|Ouvrir un terminal local|打开本地终端
+Новое SSH-подключение|New SSH connection|Neue SSH-Verbindung|Nueva conexión SSH|Nouvelle connexion SSH|新建 SSH 连接
+Иные подключения|Other connections|Weitere Verbindungen|Otras conexiones|Autres connexions|其他连接
+Сохр. подключения|Saved connections|Gespeicherte Verbindungen|Conexiones guardadas|Connexions enregistrées|已保存的连接
+Инструменты|Tools|Werkzeuge|Herramientas|Outils|工具
+Открытые сетевые порты|Open network ports|Offene Netzwerkports|Puertos de red abiertos|Ports réseau ouverts|开放的网络端口
+IP Сканнер портов|IP port scanner|IP-Portscanner|Escáner de puertos IP|Analyseur de ports IP|IP 端口扫描器
+Построение топологии сети|Network topology|Netzwerktopologie|Topología de red|Topologie du réseau|网络拓扑
+Файловый менеджер|File manager|Dateimanager|Administrador de archivos|Gestionnaire de fichiers|文件管理器
+Макросы|Macros|Makros|Macros|Macros|宏
+Планировщик|Scheduler|Aufgabenplanung|Programador de tareas|Planificateur de tâches|任务计划
+ИИ · провайдер и модель|AI · provider and model|KI · Anbieter und Modell|IA · proveedor y modelo|IA · fournisseur et modèle|AI · 提供商与模型
+Внешний вид|Appearance|Darstellung|Apariencia|Apparence|外观
+Расположение данных|Data location|Datenspeicherort|Ubicación de los datos|Emplacement des données|数据存储位置
+Обработчик SSH-ссылок|SSH link handler|SSH-Linkzuordnung|Gestor de enlaces SSH|Gestionnaire de liens SSH|SSH 链接处理程序
+Шрифты терминала|Terminal fonts|Terminalschriftarten|Fuentes del terminal|Polices du terminal|终端字体
+Хранилище паролей|Password vault|Passworttresor|Almacén de contraseñas|Coffre-fort de mots de passe|密码库
+SSH-ключи|SSH keys|SSH-Schlüssel|Claves SSH|Clés SSH|SSH 密钥
+SSH-агент|SSH agent|SSH-Agent|Agente SSH|Agent SSH|SSH 代理
+Лицензии компонентов|Component licenses|Komponentenlizenzen|Licencias de los componentes|Licences des composants|组件许可证
+Поведение и текст|Behavior and text|Verhalten und Text|Comportamiento y texto|Comportement et texte|行为与文本
+Уменьшить движение|Reduce motion|Bewegungen reduzieren|Reducir movimiento|Réduire les animations|减少动态效果
+Мягкое свечение|Soft glow|Sanftes Leuchten|Resplandor suave|Lueur douce|柔和光晕
+Подсвечивать сообщения в терминале|Highlight terminal messages|Terminalmeldungen hervorheben|Resaltar mensajes del terminal|Mettre en évidence les messages du terminal|高亮终端消息
+Двунаправленный текст в терминале|Bidirectional terminal text|Bidirektionaler Text im Terminal|Texto bidireccional en el terminal|Texte bidirectionnel dans le terminal|终端双向文本
+Показывать сигнал терминала|Show terminal bell|Terminalsignal anzeigen|Mostrar aviso visual del terminal|Afficher l’alerte du terminal|显示终端响铃提示
+Воспроизводить звук терминала|Play terminal bell sound|Terminalsignalton abspielen|Reproducir sonido de aviso del terminal|Émettre le signal sonore du terminal|播放终端响铃声音
+Строк истории для новых вкладок|Scrollback lines for new tabs|Verlaufszeilen für neue Tabs|Líneas de historial para pestañas nuevas|Lignes d’historique pour les nouveaux onglets|新标签页的回滚行数
+Ответ ENQ · необязательно|ENQ response · optional|ENQ-Antwort · optional|Respuesta ENQ · opcional|Réponse ENQ · facultative|ENQ 响应 · 可选
+Строка ASCII отправляется в сеанс при получении ENQ. Пустое поле отключает ответ.|Send this ASCII string to the session when ENQ is received. Leave empty to disable the response.|Diese ASCII-Zeichenfolge wird beim Empfang von ENQ an die Sitzung gesendet. Ein leeres Feld deaktiviert die Antwort.|Esta cadena ASCII se envía a la sesión al recibir ENQ. Déjala vacía para desactivar la respuesta.|Cette chaîne ASCII est envoyée à la session à la réception d’ENQ. Laissez le champ vide pour désactiver la réponse.|收到 ENQ 时，将此 ASCII 字符串发送到会话。留空可禁用响应。
+Заставка после простоя, мин|Screensaver idle time, min|Leerlaufzeit bis zum Bildschirmschoner, Min.|Tiempo de inactividad del salvapantallas, min|Délai d’inactivité de l’économiseur d’écran, min|屏保启动前的空闲时间（分钟）
+Шрифт терминала|Terminal font|Terminalschrift|Fuente del terminal|Police du terminal|终端字体
+Акцент|Accent color|Akzentfarbe|Color de acento|Couleur d’accentuation|强调色
+Арктика|Arctic|Arktis|Ártico|Arctique|极地
+Лаванда|Lavender|Lavendel|Lavanda|Lavande|薰衣草
+Аврора|Aurora|Polarlicht|Aurora|Aurore|极光
+Имя|Name|Name|Nombre|Nom|名称
+Название|Name|Name|Nombre|Nom|名称
+Группа|Group|Gruppe|Grupo|Groupe|分组
+Сервер|Server|Server|Servidor|Serveur|服务器
+Порт|Port|Port|Puerto|Port|端口
+Пользователь|Username|Benutzername|Usuario|Nom d’utilisateur|用户名
+Пароль|Password|Passwort|Contraseña|Mot de passe|密码
+Путь|Path|Pfad|Ruta|Chemin|路径
+Файл|File|Datei|Archivo|Fichier|文件
+Каталог|Directory|Verzeichnis|Directorio|Dossier|目录
+Размер|Size|Größe|Tamaño|Taille|大小
+Тип|Type|Typ|Tipo|Type|类型
+Дата изменения|Date modified|Änderungsdatum|Fecha de modificación|Date de modification|修改日期
+Свойства|Properties|Eigenschaften|Propiedades|Propriétés|属性
+Права доступа|Permissions|Zugriffsrechte|Permisos|Autorisations|权限
+Выделить всё|Select all|Alles auswählen|Seleccionar todo|Tout sélectionner|全选
+Снять выделение|Clear selection|Auswahl aufheben|Quitar selección|Désélectionner|取消选择
+Создать каталог|Create directory|Verzeichnis erstellen|Crear directorio|Créer un dossier|创建目录
+Создать файл|Create file|Datei erstellen|Crear archivo|Créer un fichier|创建文件
+Новый каталог|New directory|Neues Verzeichnis|Nuevo directorio|Nouveau dossier|新建目录
+Новый файл|New file|Neue Datei|Nuevo archivo|Nouveau fichier|新建文件
+Переместить|Move|Verschieben|Mover|Déplacer|移动
+Вырезать|Cut|Ausschneiden|Cortar|Couper|剪切
+Вставить|Paste|Einfügen|Pegar|Coller|粘贴
+Редактировать|Edit|Bearbeiten|Editar|Modifier|编辑
+Сохранить как|Save as|Speichern unter|Guardar como|Enregistrer sous|另存为
+Сохранить как…|Save as…|Speichern unter…|Guardar como…|Enregistrer sous…|另存为…
+Заменить|Replace|Ersetzen|Reemplazar|Remplacer|替换
+Заменить всё|Replace all|Alle ersetzen|Reemplazar todo|Tout remplacer|全部替换
+Найти|Find|Suchen|Buscar|Rechercher|查找
+Далее|Next|Weiter|Siguiente|Suivant|下一步
+Назад|Back|Zurück|Atrás|Retour|返回
+Добавить|Add|Hinzufügen|Añadir|Ajouter|添加
+Изменить|Edit|Bearbeiten|Editar|Modifier|编辑
+Очистить|Clear|Leeren|Limpiar|Effacer|清空
+Запустить|Start|Starten|Iniciar|Démarrer|启动
+Остановить|Stop|Stoppen|Detener|Arrêter|停止
+Остановить запись макроса|Stop macro recording|Makroaufzeichnung beenden|Detener la grabación de la macro|Arrêter l’enregistrement de la macro|停止录制宏
+Повторить|Retry|Erneut versuchen|Reintentar|Réessayer|重试
+Продолжить|Continue|Fortfahren|Continuar|Continuer|继续
+Подтвердить|Confirm|Bestätigen|Confirmar|Confirmer|确认
+Отправить|Send|Senden|Enviar|Envoyer|发送
+Экспорт|Export|Exportieren|Exportar|Exporter|导出
+Импорт|Import|Importieren|Importar|Importer|导入
+Подключение|Connection|Verbindung|Conexión|Connexion|连接
+Безопасность|Security|Sicherheit|Seguridad|Sécurité|安全
+Дополнительно|Advanced|Erweitert|Opciones avanzadas|Options avancées|高级
+Параметры|Options|Optionen|Opciones|Options|选项
+Описание|Description|Beschreibung|Descripción|Description|说明
+Статус|Status|Status|Estado|État|状态
+Ошибка|Error|Fehler|Error|Erreur|错误
+Готово|Done|Fertig|Listo|Terminé|完成
+Нет данных|No data|Keine Daten|Sin datos|Aucune donnée|暂无数据
+Включено|Enabled|Aktiviert|Activado|Activé|已启用
+Выключено|Disabled|Deaktiviert|Desactivado|Désactivé|已禁用
+Автоматически|Automatic|Automatisch|Automático|Automatique|自动
+По умолчанию|Default|Standard|Predeterminado|Par défaut|默认

@@ -1,0 +1,63 @@
+SSH-порт|SSH port|SSH-Port|Puerto SSH|Port SSH|SSH 端口
+UDP-порт или диапазон|UDP port or range|UDP-Port oder -Bereich|Puerto o intervalo UDP|Port ou plage UDP|UDP 端口或范围
+WSL доступен в Windows|WSL is available on Windows|WSL ist unter Windows verfügbar|WSL está disponible en Windows|WSL est disponible sous Windows|WSL 在 Windows 上可用
+Авто|Auto|Automatisch|Automático|Automatique|自动
+Аргументы: один на строку|Arguments: one per line|Argumente: eines pro Zeile|Argumentos: uno por línea|Arguments : un par ligne|参数：每行一个
+Аргументы: один на строку, пустые строки пропускаются. Сохраняются в профиле.|Arguments: one per line; empty lines are ignored. Saved in the profile.|Argumente: eines pro Zeile; Leerzeilen werden ignoriert. Werden im Profil gespeichert.|Argumentos: uno por línea; se omiten las líneas vacías. Se guardan en el perfil.|Arguments : un par ligne ; les lignes vides sont ignorées. Ils sont enregistrés dans le profil.|参数：每行一个，空行会被忽略。参数将保存在配置中。
+Браузер|Browser|Browser|Navegador|Navigateur|浏览器
+Браузер запускается в отдельном окне|The browser opens in a separate window|Der Browser wird in einem separaten Fenster geöffnet|El navegador se abre en una ventana independiente|Le navigateur s’ouvre dans une fenêtre distincte|浏览器将在单独的窗口中打开
+Всегда|Always|Immer|Siempre|Toujours|始终
+Дистрибутив|Distribution|Distribution|Distribución|Distribution|发行版
+Дистрибутив WSL; пустое поле — дистрибутив по умолчанию|WSL distribution; leave blank for the default distribution|WSL-Distribution; leer lassen für die Standarddistribution|Distribución WSL; deje el campo vacío para usar la predeterminada|Distribution WSL ; laissez vide pour utiliser la distribution par défaut|WSL 发行版；留空则使用默认发行版
+Для файла или URL используется системное открытие|Files and URLs are opened by the system|Dateien und URLs werden vom System geöffnet|Los archivos y las URL se abren mediante el sistema|Les fichiers et URL sont ouverts par le système|文件和 URL 将由系统打开
+Достигнут предел открытых окон браузера (16)|The limit of 16 open browser windows has been reached|Das Limit von 16 geöffneten Browserfenstern wurde erreicht|Se alcanzó el límite de 16 ventanas del navegador abiertas|La limite de 16 fenêtres de navigateur ouvertes est atteinte|已达到 16 个浏览器窗口的上限
+Другая программа|Other program|Anderes Programm|Otro programa|Autre programme|其他程序
+Запрос открытия передан системе|The open request was sent to the system|Die Öffnungsanforderung wurde an das System übergeben|La solicitud de apertura se envió al sistema|La demande d’ouverture a été transmise au système|打开请求已发送给系统
+Запускать клиент внутри WSL|Run the client inside WSL|Client innerhalb von WSL ausführen|Ejecutar el cliente dentro de WSL|Exécuter le client dans WSL|在 WSL 中运行客户端
+Имя пользователя должно содержать буквы ASCII, цифры, точку, дефис или подчёркивание|The username must contain only ASCII letters, digits, periods, hyphens or underscores|Der Benutzername darf nur ASCII-Buchstaben, Ziffern, Punkte, Bindestriche oder Unterstriche enthalten|El nombre de usuario solo puede contener letras ASCII, números, puntos, guiones o guiones bajos|Le nom d’utilisateur ne peut contenir que des lettres ASCII, des chiffres, des points, des traits d’union ou des traits de soulignement|用户名只能包含 ASCII 字母、数字、句点、连字符或下划线
+Локальная оболочка|Local shell|Lokale Shell|Shell local|Shell local|本地 Shell
+Локальная программа завершена.|The local program has exited.|Das lokale Programm wurde beendet.|El programa local ha finalizado.|Le programme local s’est terminé.|本地程序已退出。
+Найти дистрибутивы|Find distributions|Distributionen suchen|Buscar distribuciones|Rechercher les distributions|查找发行版
+Не удалось запустить WSL|Could not start WSL|WSL konnte nicht gestartet werden|No se pudo iniciar WSL|Impossible de démarrer WSL|无法启动 WSL
+Не удалось получить диагностику WSL|Could not obtain WSL diagnostics|WSL-Diagnosedaten konnten nicht abgerufen werden|No se pudo obtener el diagnóstico de WSL|Impossible d’obtenir les diagnostics WSL|无法获取 WSL 诊断信息
+Не удалось получить список WSL|Could not retrieve the WSL list|Die WSL-Liste konnte nicht abgerufen werden|No se pudo obtener la lista de WSL|Impossible d’obtenir la liste WSL|无法获取 WSL 列表
+Не удалось прочитать список|Could not read the list|Die Liste konnte nicht gelesen werden|No se pudo leer la lista|Impossible de lire la liste|无法读取列表
+Некорректный UTF-16 в ответе WSL|Invalid UTF-16 in the WSL response|Ungültiges UTF-16 in der WSL-Antwort|UTF-16 no válido en la respuesta de WSL|UTF-16 non valide dans la réponse WSL|WSL 响应中包含无效的 UTF-16
+Некорректный диапазон UDP|Invalid UDP range|Ungültiger UDP-Bereich|Intervalo UDP no válido|Plage UDP non valide|UDP 范围无效
+Никогда|Never|Nie|Nunca|Jamais|从不
+Новый профиль|New profile|Neues Profil|Nuevo perfil|Nouveau profil|新建配置
+Оболочки и запуск|Shells and launchers|Shells und Programmstart|Shells y lanzadores|Shells et lanceurs|Shell 与启动器
+Открывается в отдельном окне Qzartec Terminal.|Opens in a separate Qzartec Terminal window.|Wird in einem separaten Qzartec Terminal-Fenster geöffnet.|Se abre en una ventana independiente de Qzartec Terminal.|S’ouvre dans une fenêtre Qzartec Terminal distincte.|在单独的 Qzartec Terminal 窗口中打开。
+Открывается связанной программой операционной системы.|Opens with the associated operating system application.|Wird mit der zugeordneten Anwendung des Betriebssystems geöffnet.|Se abre con la aplicación asociada del sistema operativo.|S’ouvre avec l’application associée du système d’exploitation.|使用操作系统关联的应用程序打开。
+Открытие…|Opening…|Wird geöffnet…|Abriendo…|Ouverture…|正在打开…
+Отменить поиск|Cancel search|Suche abbrechen|Cancelar búsqueda|Annuler la recherche|取消搜索
+Поиск WSL завершился без ответа|The WSL search ended without a response|Die WSL-Suche wurde ohne Antwort beendet|La búsqueda de WSL terminó sin respuesta|La recherche WSL s’est terminée sans réponse|WSL 搜索结束时未收到响应
+Поиск дистрибутивов WSL отменён или превысил время ожидания|The WSL distribution search was canceled or timed out|Die Suche nach WSL-Distributionen wurde abgebrochen oder hat das Zeitlimit überschritten|La búsqueda de distribuciones WSL se canceló o agotó el tiempo de espera|La recherche des distributions WSL a été annulée ou son délai a expiré|WSL 发行版搜索已取消或超时
+Порт SSH должен быть от 1 до 65535|The SSH port must be between 1 and 65535|Der SSH-Port muss zwischen 1 und 65535 liegen|El puerto SSH debe estar entre 1 y 65535|Le port SSH doit être compris entre 1 et 65535|SSH 端口必须介于 1 和 65535 之间
+Предлагать повторный запуск после завершения|Offer to restart after exit|Nach dem Beenden einen Neustart anbieten|Ofrecer reiniciar al finalizar|Proposer de redémarrer après la fermeture|退出后提示重新启动
+Предсказание ввода|Input prediction|Eingabevorhersage|Predicción de entrada|Prédiction de saisie|输入预测
+Программа внутри WSL; пустое поле — оболочка дистрибутива|Program inside WSL; leave blank for the distribution’s shell|Programm in WSL; leer lassen für die Shell der Distribution|Programa dentro de WSL; deje el campo vacío para usar la shell de la distribución|Programme dans WSL ; laissez vide pour utiliser le shell de la distribution|WSL 中的程序；留空则使用发行版的 Shell
+Процесс браузера запущен.|The browser process has started.|Der Browserprozess wurde gestartet.|El proceso del navegador se ha iniciado.|Le processus du navigateur a démarré.|浏览器进程已启动。
+Путь к клиенту; пустое поле — поиск mosh/rsh в PATH|Client path; leave blank to search PATH for mosh/rsh|Clientpfad; leer lassen, um mosh/rsh in PATH zu suchen|Ruta del cliente; deje el campo vacío para buscar mosh/rsh en PATH|Chemin du client ; laissez vide pour rechercher mosh/rsh dans PATH|客户端路径；留空则在 PATH 中查找 mosh/rsh
+Путь к программе; пустое поле — стандартный путь выбранной оболочки|Program path; leave blank for the selected shell’s default path|Programmpfad; leer lassen für den Standardpfad der gewählten Shell|Ruta del programa; deje el campo vacío para usar la ruta predeterminada de la shell seleccionada|Chemin du programme ; laissez vide pour utiliser le chemin par défaut du shell sélectionné|程序路径；留空则使用所选 Shell 的默认路径
+Рабочая папка процесса на этом компьютере|Working directory of the process on this computer|Arbeitsverzeichnis des Prozesses auf diesem Computer|Directorio de trabajo del proceso en este equipo|Dossier de travail du processus sur cet ordinateur|此计算机上进程的工作目录
+Разблокируйте пароль прокси и повторите открытие браузера|Unlock the proxy password and try opening the browser again|Entsperren Sie das Proxy-Passwort und öffnen Sie den Browser erneut|Desbloquee la contraseña del proxy y vuelva a abrir el navegador|Déverrouillez le mot de passe du proxy et réessayez d’ouvrir le navigateur|请解锁代理密码，然后重新打开浏览器
+Сеанс Mosh завершён.|The Mosh session has ended.|Die Mosh-Sitzung wurde beendet.|La sesión Mosh ha finalizado.|La session Mosh est terminée.|Mosh 会话已结束。
+Сеанс RSH завершён.|The RSH session has ended.|Die RSH-Sitzung wurde beendet.|La sesión RSH ha finalizado.|La session RSH est terminée.|RSH 会话已结束。
+Сеанс WSL завершён.|The WSL session has ended.|Die WSL-Sitzung wurde beendet.|La sesión WSL ha finalizado.|La session WSL est terminée.|WSL 会话已结束。
+Системная|System|System|Del sistema|Système|系统
+Системный запуск завершился без ответа|The system launch ended without a response|Der Systemstart wurde ohne Antwort beendet|El inicio mediante el sistema terminó sin respuesta|Le lancement système s’est terminé sans réponse|系统启动结束时未收到响应
+Слишком большой ответ WSL|The WSL response is too large|Die WSL-Antwort ist zu groß|La respuesta de WSL es demasiado grande|La réponse WSL est trop volumineuse|WSL 响应过大
+Сохранить профиль|Save profile|Profil speichern|Guardar perfil|Enregistrer le profil|保存配置
+Сохранённые профили|Saved profiles|Gespeicherte Profile|Perfiles guardados|Profils enregistrés|已保存的配置
+Список WSL получен|WSL list retrieved|WSL-Liste abgerufen|Lista de WSL obtenida|Liste WSL obtenue|已获取 WSL 列表
+Требуется клиент rsh и настроенный доступ на сервере. RSH не шифрует данные.|An rsh client and configured server access are required. RSH does not encrypt data.|Ein rsh-Client und ein eingerichteter Serverzugang sind erforderlich. RSH verschlüsselt keine Daten.|Se requiere un cliente rsh y acceso configurado en el servidor. RSH no cifra los datos.|Un client rsh et un accès configuré sur le serveur sont nécessaires. RSH ne chiffre pas les données.|需要 rsh 客户端和已配置的服务器访问权限。RSH 不加密数据。
+Требуются mosh на клиенте и mosh-server на сервере. Вход через SSH выполняется в терминале.|Mosh is required on the client and mosh-server on the server. SSH sign-in takes place in the terminal.|Mosh auf dem Client und mosh-server auf dem Server sind erforderlich. Die SSH-Anmeldung erfolgt im Terminal.|Se requieren mosh en el cliente y mosh-server en el servidor. El inicio de sesión SSH se realiza en el terminal.|Mosh est nécessaire sur le client et mosh-server sur le serveur. La connexion SSH s’effectue dans le terminal.|客户端需要 mosh，服务器需要 mosh-server。SSH 登录在终端中进行。
+Удалённая команда|Remote command|Remote-Befehl|Comando remoto|Commande distante|远程命令
+Укажите UDP-порт или диапазон вида 60000:61000|Enter a UDP port or a range such as 60000:61000|Geben Sie einen UDP-Port oder einen Bereich wie 60000:61000 an|Indique un puerto UDP o un intervalo como 60000:61000|Indiquez un port UDP ou une plage telle que 60000:61000|请输入 UDP 端口或类似 60000:61000 的范围
+Укажите имя сервера или IP-адрес без пробелов и специальных символов|Enter a server name or IP address without spaces or special characters|Geben Sie einen Servernamen oder eine IP-Adresse ohne Leer- oder Sonderzeichen an|Indique un nombre de servidor o una dirección IP sin espacios ni caracteres especiales|Indiquez un nom de serveur ou une adresse IP sans espaces ni caractères spéciaux|请输入不含空格或特殊字符的服务器名称或 IP 地址
+Укажите исполняемый файл|Specify an executable file|Geben Sie eine ausführbare Datei an|Indique un archivo ejecutable|Indiquez un fichier exécutable|请指定可执行文件
+Укажите команду RSH|Enter an RSH command|Geben Sie einen RSH-Befehl ein|Indique un comando RSH|Saisissez une commande RSH|请输入 RSH 命令
+Укажите файл, папку или URL|Specify a file, folder or URL|Geben Sie eine Datei, einen Ordner oder eine URL an|Indique un archivo, una carpeta o una URL|Indiquez un fichier, un dossier ou une URL|请指定文件、文件夹或 URL
+Файл, папка или URL|File, folder or URL|Datei, Ordner oder URL|Archivo, carpeta o URL|Fichier, dossier ou URL|文件、文件夹或 URL
+дистрибутив по умолчанию|default distribution|Standarddistribution|distribución predeterminada|distribution par défaut|默认发行版

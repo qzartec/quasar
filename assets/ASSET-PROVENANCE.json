@@ -1,0 +1,192 @@
+{
+  "audit_date": "2026-11-15",
+  "scope": "Bundled visual assets and fonts; software dependency licensing is separate. No non-commercial asset licence selected. Permissions remain subject to each licence. No legal-clearance warranty.",
+  "upstream_evidence": {
+    "dejavu_license": "https://raw.githubusercontent.com/dejavu-fonts/dejavu-fonts/master/LICENSE",
+    "natural_earth_terms": "https://www.naturalearthdata.com/about/terms-of-use/",
+    "egui_fonts_tag": "https://github.com/emilk/egui/tree/0.29.1/crates/epaint_default_fonts/fonts",
+    "noto_cjk_license": "https://github.com/notofonts/noto-cjk/blob/main/Sans/LICENSE"
+  },
+  "assets": [
+    {
+      "file": "earth-land.json",
+      "sha256": "3d8f01d6fa0467a6aefd1c6945a709d507fe00b9f453496df17b959eff578a62",
+      "bytes": 95396,
+      "author_or_copyright": "Natural Earth contributors, primary authors Tom Patterson and Nathaniel Vaughn Kelso",
+      "licence": "Public domain",
+      "source": "https://github.com/nvkelso/natural-earth-vector/blob/master/geojson/ne_110m_land.geojson",
+      "changes": "Exterior rings retained, coordinates rounded to four decimals. Exact transformation verified against checked upstream source, 127 rings.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "fonts/DejaVuSans.ttf",
+      "sha256": "7da195a74c55bef988d0d48f9508bd5d849425c1770dba5d7bfc6ce9ed848954",
+      "bytes": 757076,
+      "author_or_copyright": "Bitstream Inc.; Tavmjong Bah; DejaVu contributors",
+      "licence": "Bitstream Vera + Arev; DejaVu changes public domain",
+      "source": "https://github.com/dejavu-fonts/dejavu-fonts",
+      "changes": "Unmodified bundled font. Full bundled license matches upstream current LICENSE lines. Font embedded version/copyright records in FONT-METADATA.json.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "license-sources/fonts/Hack-Regular.ttf",
+      "sha256": "15f55cc0c85a2988d2b4b3a8cdb5d77fdfbaf319e1bb5309d725db9818fb7125",
+      "bytes": 309408,
+      "author_or_copyright": "Copyright2018 Source Foundry Authors; Copyright2003 Bitstream Inc.",
+      "licence": "MIT + Bitstream Vera",
+      "source": "https://github.com/emilk/egui/blob/0.29.1/crates/epaint_default_fonts/fonts/Hack-Regular.ttf",
+      "changes": "Unmodified font from exact epaint_default_fonts0.29.1 Cargo source used by build. Original preserved.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "license-sources/fonts/Ubuntu-Light.ttf",
+      "sha256": "80307b8da7649aa4ee4d484b232140e3ce1ec0ca093073d3c53c8f5a5ced7a70",
+      "bytes": 361676,
+      "author_or_copyright": "Copyright2011 Canonical Ltd.",
+      "licence": "Ubuntu Font Licence1.0",
+      "source": "https://github.com/emilk/egui/blob/0.29.1/crates/epaint_default_fonts/fonts/Ubuntu-Light.ttf",
+      "changes": "Unmodified font from exact epaint_default_fonts0.29.1 Cargo source used by build. Original preserved.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "license-sources/fonts/NotoEmoji-Regular.ttf",
+      "sha256": "415dc6290378574135b64c808dc640c1df7531973290c4970c51fdeb849cb0c5",
+      "bytes": 418804,
+      "author_or_copyright": "Copyright2013 Google Inc.",
+      "licence": "SIL OFL1.1",
+      "source": "https://github.com/emilk/egui/blob/0.29.1/crates/epaint_default_fonts/fonts/NotoEmoji-Regular.ttf",
+      "changes": "Unmodified font from exact epaint_default_fonts0.29.1 Cargo source used by build. Original preserved.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "license-sources/fonts/emoji-icon-font.ttf",
+      "sha256": "3a706840d2f888b83c184f7d41900dbaa0151a806c4d130cc88539d53fedef0a",
+      "bytes": 317864,
+      "author_or_copyright": "Copyright2014 John Slegers",
+      "licence": "MIT",
+      "source": "https://github.com/emilk/egui/blob/0.29.1/crates/epaint_default_fonts/fonts/emoji-icon-font.ttf",
+      "changes": "Unmodified font from exact epaint_default_fonts0.29.1 Cargo source used by build. Original preserved.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "codebase.svg",
+      "sha256": "18c1396db1de210d0586acd3388f4779c6875ed6cce7bbc1f33225d8d9278253",
+      "bytes": 920,
+      "author_or_copyright": "Project-created artwork; no external author/source recorded",
+      "licence": "Project owner terms, no new licence granted by audit",
+      "source": "Local project assets/codebase.svg",
+      "changes": "SVG project source; PNG/ICO exports. Third-party source not recorded; audit is not an ownership assignment.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "codebase-256.png",
+      "sha256": "14a1cdb73fe29d4c5078116d1f3289e0143c1410050c12c1399dcc2f0b235ff7",
+      "bytes": 9413,
+      "author_or_copyright": "Project-created artwork; no external author/source recorded",
+      "licence": "Project owner terms, no new licence granted by audit",
+      "source": "Local project assets/codebase.svg",
+      "changes": "SVG project source; PNG/ICO exports. Third-party source not recorded; audit is not an ownership assignment.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "codebase-512.png",
+      "sha256": "7bb9c2e38c98eafaa2b821ff943713b59cfe1fe583d207835932c00284d86731",
+      "bytes": 20297,
+      "author_or_copyright": "Project-created artwork; no external author/source recorded",
+      "licence": "Project owner terms, no new licence granted by audit",
+      "source": "Local project assets/codebase.svg",
+      "changes": "SVG project source; PNG/ICO exports. Third-party source not recorded; audit is not an ownership assignment.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "codebase.png",
+      "sha256": "7bb9c2e38c98eafaa2b821ff943713b59cfe1fe583d207835932c00284d86731",
+      "bytes": 20297,
+      "author_or_copyright": "Project-created artwork; no external author/source recorded",
+      "licence": "Project owner terms, no new licence granted by audit",
+      "source": "Local project assets/codebase.svg",
+      "changes": "SVG project source; PNG/ICO exports. Third-party source not recorded; audit is not an ownership assignment.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "codebase.ico",
+      "sha256": "773f738afcef26dc442ed2bc4bd8890c458575e9e17dd4509a965b8ccdc8b876",
+      "bytes": 35570,
+      "author_or_copyright": "Project-created artwork; no external author/source recorded",
+      "licence": "Project owner terms, no new licence granted by audit",
+      "source": "Local project assets/codebase.svg",
+      "changes": "SVG project source; PNG/ICO exports. Third-party source not recorded; audit is not an ownership assignment.",
+      "checked_date": "2026-11-12"
+    },
+    {
+      "file": "fonts/NotoSansSC-Regular.otf",
+      "sha256": "faa6c9df652116dde789d351359f3d7e5d2285a2b2a1f04a2d7244df706d5ea9",
+      "bytes": 8331336,
+      "author_or_copyright": "Copyright 2014–2021 Adobe; Noto contributors",
+      "licence": "SIL Open Font License 1.1",
+      "source": "https://github.com/notofonts/noto-cjk/blob/main/Sans/SubsetOTF/SC/NotoSansSC-Regular.otf",
+      "changes": "Unmodified upstream Noto Sans SC Regular OpenType font, Version 2.004, weight 400. Embedded fallback for Chinese UI. Replaces the variable font whose default weight was Thin 100.",
+      "checked_date": "2026-11-15"
+    }
+  ],
+  "licence_evidence_files": [
+    {
+      "file": "licenses/FONT-METADATA.json",
+      "sha256": "17a39873f1f09965ea9a5d21a86d502690eb3e6afbb6cd02a5bbf775478eb45e",
+      "bytes": 11346
+    },
+    {
+      "file": "licenses/LICENSE-emoji-icon-font.txt",
+      "sha256": "b9d2c1d909aa149996fd4c91dcb92b2362a04431640c1d200959da94caf8cde1",
+      "bytes": 1069
+    },
+    {
+      "file": "licenses/LICENSE-Hack.txt",
+      "sha256": "47c0cccbeec7e8614548cc485588b28149e7874188df5f41b36efebcee285c87",
+      "bytes": 3734
+    },
+    {
+      "file": "licenses/LICENSE-NotoEmoji.txt",
+      "sha256": "b5066f2fef32bd2f6df80d920b13bf7a30dbae7283e1a1775780b25f78eeaf7d",
+      "bytes": 4385
+    },
+    {
+      "file": "licenses/LICENSE-Ubuntu.txt",
+      "sha256": "a02000e9319c263bf799cac0936d713f460e023454c403650f275e7b780e7ec7",
+      "bytes": 4748
+    },
+    {
+      "file": "licenses/UPSTREAM-DejaVu.txt",
+      "sha256": "7a083b136e64d064794c3419751e5c7dd10d2f64c108fe5ba161eae5e5958a93",
+      "bytes": 8816
+    },
+    {
+      "file": "licenses/UPSTREAM-egui-vcs.json",
+      "sha256": "1c4618619001b4f90a547236c1c856ee8216f14ac40c1762124af0f8d451bda7",
+      "bytes": 121
+    },
+    {
+      "file": "licenses/UPSTREAM-Natural-Earth-Terms.html",
+      "sha256": "fa6aa6477f26c88087ea13f7bb539607d068bdf6ebdd7fe5ba2ec23d01284f66",
+      "bytes": 37992
+    },
+    {
+      "file": "fonts/LICENSE-NotoSansCJK.txt",
+      "sha256": "6a73f9541c2de74158c0e7cf6b0a58ef774f5a780bf191f2d7ec9cc53efe2bf2",
+      "bytes": 4301
+    }
+  ],
+  "project_drawings": [
+    {
+      "source": "src/ui_widgets.rs::paint_icon",
+      "icons": [
+        "Explorer",
+        "Folder",
+        "NewFolder"
+      ],
+      "licence": "Project owner terms; no public source-code licence granted",
+      "description": "Original geometric directory tree and folder outlines, drawn in code; no external artwork or embedded texture.",
+      "date": "2026-11-15"
+    }
+  ]
+}

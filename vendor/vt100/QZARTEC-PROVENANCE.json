@@ -1,0 +1,12 @@
+{
+  "crate": "vt100",
+  "upstream": "https://github.com/doy/vt100-rust",
+  "revision": "fb0f54ec7222f4805f33cd3ca530229e0a0fe6ad",
+  "modifications": [
+    "Primary-grid bounded cell-based resize reflow preserving explicit spaces, attributes, wide pairs, cursor anchors and configured history bounds; alternate screen keeps fixed-grid policy at the coherent accepted dimensions.",
+    "Early wide-glyph wrapping records a soft-wrap boundary; viewing padded history preserves wrapping metadata.",
+    "Unsafe primary projection is refused without changing grid data, cursors, history or actual dimensions. Screen keeps both grids coherent and exposes requested/actual/refused status. No destructive projection, retained backup or raw transcript is created.",
+    "Pure parser regression matrix included through application tests without adding upstream development dependencies.",
+    "Primary scrollback capacity can be changed in place, evicting only oldest history and clamping the scrollback offset; live/alternate grids, cursor/attributes/modes and partial parser input are preserved. This prevents configure_history from discarding already parsed startup output."
+  ]
+}

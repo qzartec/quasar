@@ -1,0 +1,14 @@
+1024–2048 по стороне, шаг 32|1024–2048 per side, step 32|1024–2048 je Seite, Schritt 32|1024–2048 por lado, paso 32|1024–2048 par côté, pas de 32|每边 1024–2048，步长 32
+512–2048 по стороне, шаг 16; до 2 Мп|512–2048 per side, step 16; up to 2 MP|512–2048 je Seite, Schritt 16; bis zu 2 MP|512–2048 por lado, paso 16; hasta 2 MP|512–2048 par côté, pas de 16 ; jusqu’à 2 Mpx|每边 512–2048，步长 16；最多 2 兆像素
+Выберите обязательный размер: 1K или 2K|Choose a required size: 1K or 2K|Wählen Sie die erforderliche Größe: 1K oder 2K|Seleccione el tamaño obligatorio: 1K o 2K|Choisissez la taille requise : 1K ou 2K|请选择必需的大小：1K 或 2K
+Неизвестно; параметры по умолчанию сервера|Unknown; server defaults|Unbekannt; Serverstandardwerte|Desconocido; valores predeterminados del servidor|Inconnu ; valeurs par défaut du serveur|未知；使用服务器默认值
+Подсказка соотношения сторон; итоговый размер выбирает модель|Aspect ratio hint; the model chooses the final size|Seitenverhältnis als Hinweis; das Modell wählt die endgültige Größe|Indicación de relación de aspecto; el modelo elige el tamaño final|Indication du format ; le modèle choisit la taille finale|宽高比提示；最终大小由模型选择
+Предустановленный пример NVIDIA {} (не ваш файл)|Preset NVIDIA example {} (not your file)|Voreingestelltes NVIDIA-Beispiel {} (nicht Ihre Datei)|Ejemplo predefinido de NVIDIA {} (no es su archivo)|Exemple NVIDIA prédéfini {} (pas votre fichier)|预设 NVIDIA 示例 {}（不是您的文件）
+Размер 1K–4K или соотношение сторон|Size 1K–4K or aspect ratio|Größe 1K–4K oder Seitenverhältnis|Tamaño 1K–4K o relación de aspecto|Taille 1K–4K ou format|1K–4K 大小或宽高比
+Размер исходного предустановленного примера NVIDIA|Size of the original preset NVIDIA example|Größe des ursprünglichen voreingestellten NVIDIA-Beispiels|Tamaño del ejemplo predefinido original de NVIDIA|Taille de l’exemple NVIDIA prédéfini d’origine|原始预设 NVIDIA 示例的大小
+Размер определяется моделью|Size determined by the model|Größe wird vom Modell bestimmt|El tamaño lo determina el modelo|La taille est déterminée par le modèle|大小由模型确定
+Размер по умолчанию модели|Model default size|Standardgröße des Modells|Tamaño predeterminado del modelo|Taille par défaut du modèle|模型默认大小
+Соотношение сторон|Aspect ratio|Seitenverhältnis|Relación de aspecto|Format|宽高比
+Ширина × высота, 256–2048, шаг 16|Width × height, 256–2048, step 16|Breite × Höhe, 256–2048, Schritt 16|Ancho × alto, 256–2048, paso 16|Largeur × hauteur, 256–2048, pas de 16|宽度 × 高度，256–2048，步长 16
+Ширина × высота, шаг 16; от 512² до 2048² пикселей|Width × height, step 16; 512² to 2048² pixels|Breite × Höhe, Schritt 16; 512² bis 2048² Pixel|Ancho × alto, paso 16; de 512² a 2048² píxeles|Largeur × hauteur, pas de 16 ; de 512² à 2048² pixels|宽度 × 高度，步长 16；512² 至 2048² 像素
+1024 × 1024; native hosted preview|1024 × 1024; native hosted preview|1024 × 1024; встроенный пример провайдера|1024 × 1024; native gehostete Vorschau|1024 × 1024; vista previa nativa alojada|1024 × 1024 ; aperçu natif hébergé|1024 × 1024；提供商托管的原生预览

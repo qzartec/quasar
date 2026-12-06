@@ -1,0 +1,25 @@
+VcXsrv завершился при запуске: {status}. {}|VcXsrv exited during startup: {status}. {}|VcXsrv wurde beim Start beendet: {status}. {}|VcXsrv terminó durante el inicio: {status}. {}|VcXsrv s’est arrêté au démarrage : {status}. {}|VcXsrv 在启动时退出：{status}。{}
+VcXsrv не подтвердил готовность дисплея|VcXsrv did not confirm that the display is ready|VcXsrv hat die Bereitschaft des Displays nicht bestätigt|VcXsrv no confirmó que la pantalla estuviera lista|VcXsrv n’a pas confirmé que l’affichage était prêt|VcXsrv 未确认显示已就绪
+Xephyr завершился при запуске: {status}. {}|Xephyr exited during startup: {status}. {}|Xephyr wurde beim Start beendet: {status}. {}|Xephyr terminó durante el inicio: {status}. {}|Xephyr s’est arrêté au démarrage : {status}. {}|Xephyr 在启动时退出：{status}。{}
+Xephyr не открыл дисплей вовремя|Xephyr did not open the display in time|Xephyr hat das Display nicht rechtzeitig geöffnet|Xephyr no abrió la pantalla a tiempo|Xephyr n’a pas ouvert l’affichage à temps|Xephyr 未能及时打开显示
+{SERVER_NAME} завершился: {status}|{SERVER_NAME} exited: {status}|{SERVER_NAME} wurde beendet: {status}|{SERVER_NAME} terminó: {status}|{SERVER_NAME} s’est arrêté : {status}|{SERVER_NAME} 已退出：{status}
+{SERVER_NAME} запущен на {}|{SERVER_NAME} started on {}|{SERVER_NAME} auf {} gestartet|{SERVER_NAME} iniciado en {}|{SERVER_NAME} démarré sur {}|{SERVER_NAME} 已在 {} 启动
+{SERVER_NAME} остановлен.|{SERVER_NAME} stopped.|{SERVER_NAME} wurde gestoppt.|{SERVER_NAME} detenido.|{SERVER_NAME} arrêté.|{SERVER_NAME} 已停止。
+Для Xephyr нужен дисплей X11 или XWayland текущего рабочего стола|Xephyr requires an X11 or XWayland display on the current desktop|Xephyr benötigt ein X11- oder XWayland-Display des aktuellen Desktops|Xephyr requiere una pantalla X11 o XWayland del escritorio actual|Xephyr nécessite un affichage X11 ou XWayland du bureau actuel|Xephyr 需要当前桌面的 X11 或 XWayland 显示
+Запуск X-сервера отменён|X server startup canceled|Start des X-Servers abgebrochen|Inicio del servidor X cancelado|Démarrage du serveur X annulé|X 服务器启动已取消
+Запуск {SERVER_NAME} прерван|{SERVER_NAME} startup interrupted|Start von {SERVER_NAME} unterbrochen|Inicio de {SERVER_NAME} interrumpido|Démarrage de {SERVER_NAME} interrompu|{SERVER_NAME} 启动已中断
+Запуск {SERVER_NAME}…|Starting {SERVER_NAME}…|{SERVER_NAME} wird gestartet…|Iniciando {SERVER_NAME}…|Démarrage de {SERVER_NAME}…|正在启动 {SERVER_NAME}…
+Запуск отменён.|Startup canceled.|Start abgebrochen.|Inicio cancelado.|Démarrage annulé.|启动已取消。
+Истекло время ожидания xauth|xauth timed out|Zeitüberschreitung bei xauth|Se agotó el tiempo de espera de xauth|Délai de xauth expiré|xauth 超时
+Локальный X-сервер ещё запускается|The local X server is still starting|Der lokale X-Server wird noch gestartet|El servidor X local aún se está iniciando|Le serveur X local est encore en cours de démarrage|本地 X 服务器仍在启动
+Локальный X-сервер останавливается|The local X server is stopping|Der lokale X-Server wird gestoppt|El servidor X local se está deteniendo|Le serveur X local est en cours d’arrêt|本地 X 服务器正在停止
+Не удалось записать Xauthority|Could not write Xauthority|Xauthority konnte nicht geschrieben werden|No se pudo escribir Xauthority|Impossible d’écrire Xauthority|无法写入 Xauthority
+Не удалось запустить VcXsrv|Could not start VcXsrv|VcXsrv konnte nicht gestartet werden|No se pudo iniciar VcXsrv|Impossible de démarrer VcXsrv|无法启动 VcXsrv
+Не удалось запустить Xephyr|Could not start Xephyr|Xephyr konnte nicht gestartet werden|No se pudo iniciar Xephyr|Impossible de démarrer Xephyr|无法启动 Xephyr
+Не удалось запустить xauth|Could not start xauth|xauth konnte nicht gestartet werden|No se pudo iniciar xauth|Impossible de démarrer xauth|无法启动 xauth
+Не удалось передать данные xauth|Could not send data to xauth|Daten konnten nicht an xauth gesendet werden|No se pudieron enviar datos a xauth|Impossible d’envoyer les données à xauth|无法向 xauth 发送数据
+Не удалось проверить состояние {SERVER_NAME}: {error}|Could not check {SERVER_NAME} status: {error}|Status von {SERVER_NAME} konnte nicht geprüft werden: {error}|No se pudo comprobar el estado de {SERVER_NAME}: {error}|Impossible de vérifier l’état de {SERVER_NAME} : {error}|无法检查 {SERVER_NAME} 状态：{error}
+Не удалось создать ключ Xauthority|Could not create the Xauthority key|Xauthority-Schlüssel konnte nicht erstellt werden|No se pudo crear la clave Xauthority|Impossible de créer la clé Xauthority|无法创建 Xauthority 密钥
+Остановка {SERVER_NAME}…|Stopping {SERVER_NAME}…|{SERVER_NAME} wird gestoppt…|Deteniendo {SERVER_NAME}…|Arrêt de {SERVER_NAME}…|正在停止 {SERVER_NAME}…
+Отмена запуска…|Canceling startup…|Start wird abgebrochen…|Cancelando inicio…|Annulation du démarrage…|正在取消启动…
+Свободный номер дисплея не найден|No free display number found|Keine freie Displaynummer gefunden|No se encontró ningún número de pantalla libre|Aucun numéro d’affichage disponible|找不到可用的显示编号

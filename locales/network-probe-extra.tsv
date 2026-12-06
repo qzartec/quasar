@@ -1,0 +1,33 @@
+DNS поверх TCP|DNS over TCP|DNS über TCP|DNS sobre TCP|DNS sur TCP|通过 TCP 的 DNS
+FTP поверх TLS|FTP over TLS|FTP über TLS|FTP sobre TLS|FTP sur TLS|通过 TLS 的 FTP
+ICMP backend этой сборки доступен в Windows|The ICMP backend in this build is available on Windows|Модуль ICMP в этой сборке доступен в Windows|Das ICMP-Backend ist in diesem Build unter Windows verfügbar|El backend ICMP de esta compilación está disponible en Windows|Le backend ICMP de cette version est disponible sous Windows|此构建版本的 ICMP 后端可在 Windows 上使用
+ICMP сообщил ошибку|ICMP reported an error|ICMP hat einen Fehler gemeldet|ICMP notificó un error|ICMP a signalé une erreur|ICMP 报告了错误
+IMAP поверх TLS|IMAP over TLS|IMAP über TLS|IMAP sobre TLS|IMAP sur TLS|通过 TLS 的 IMAP
+LDAP поверх TLS|LDAP over TLS|LDAP über TLS|LDAP sobre TLS|LDAP sur TLS|通过 TLS 的 LDAP
+POP3 поверх TLS|POP3 over TLS|POP3 über TLS|POP3 sobre TLS|POP3 sur TLS|通过 TLS 的 POP3
+SMTP поверх TLS|SMTP over TLS|SMTP über TLS|SMTP sobre TLS|SMTP sur TLS|通过 TLS 的 SMTP
+SSH / SFTP: защищённый терминал и файлы|SSH / SFTP: secure terminal and files|SSH / SFTP: sicheres Terminal und Dateien|SSH / SFTP: terminal y archivos seguros|SSH / SFTP : terminal et fichiers sécurisés|SSH / SFTP：安全终端和文件
+Telnet: незашифрованный терминал|Telnet: unencrypted terminal|Telnet: unverschlüsseltes Terminal|Telnet: terminal sin cifrar|Telnet : terminal non chiffré|Telnet：未加密终端
+Веб-сервер HTTP|HTTP web server|HTTP-Webserver|Servidor web HTTP|Serveur web HTTP|HTTP Web 服务器
+Веб-сервер HTTPS / TLS|HTTPS / TLS web server|HTTPS-/TLS-Webserver|Servidor web HTTPS / TLS|Serveur web HTTPS / TLS|HTTPS / TLS Web 服务器
+Данные FTP|FTP data|FTP-Daten|Datos FTP|Données FTP|FTP 数据
+Истёк TTL на промежуточном узле|TTL expired at an intermediate hop|TTL an einer Zwischenstation abgelaufen|TTL agotado en un salto intermedio|TTL expiré sur un saut intermédiaire|TTL 在中间跳点过期
+Истёк срок сборки пакета|Packet reassembly timed out|Zeitüberschreitung bei der Paketzusammensetzung|Se agotó el tiempo de reensamblado del paquete|Le délai de réassemblage du paquet a expiré|数据包重组超时
+Каталог LDAP|LDAP directory|LDAP-Verzeichnis|Directorio LDAP|Annuaire LDAP|LDAP 目录
+Некорректный параметр пакета|Invalid packet parameter|Ungültiger Paketparameter|Parámetro de paquete no válido|Paramètre de paquet non valide|数据包参数无效
+Общая ошибка ICMP|General ICMP error|Allgemeiner ICMP-Fehler|Error general de ICMP|Erreur ICMP générale|ICMP 常规错误
+Ответ получен|Reply received|Antwort empfangen|Respuesta recibida|Réponse reçue|已收到回复
+Отправка почты SMTP|SMTP mail submission|SMTP-Mailversand|Envío de correo SMTP|Envoi de courrier SMTP|SMTP 邮件发送
+Пакет слишком большой|Packet is too large|Das Paket ist zu groß|El paquete es demasiado grande|Le paquet est trop volumineux|数据包过大
+Передача файлов FTP|FTP file transfer|FTP-Dateiübertragung|Transferencia de archivos FTP|Transfert de fichiers FTP|FTP 文件传输
+Получение почты POP3|POP3 mail retrieval|POP3-Mailabruf|Recepción de correo POP3|Récupération du courrier POP3|POP3 邮件接收
+Порт назначения недоступен|Destination port unreachable|Zielport nicht erreichbar|Puerto de destino inaccesible|Port de destination inaccessible|目标端口不可达
+Почта IMAP|IMAP mail|IMAP-Mail|Correo IMAP|Courrier IMAP|IMAP 邮件
+Превышен интервал ожидания|Request timed out|Zeitüberschreitung|Tiempo de espera agotado|Délai d’attente dépassé|请求超时
+Протокол назначения недоступен|Destination protocol unreachable|Zielprotokoll nicht erreichbar|Protocolo de destino inaccesible|Protocole de destination inaccessible|目标协议不可达
+Сетевые файлы SMB|SMB network files|SMB-Netzwerkdateien|Archivos de red SMB|Fichiers réseau SMB|SMB 网络文件
+Сеть назначения недоступна|Destination network unreachable|Zielnetzwerk nicht erreichbar|Red de destino inaccesible|Réseau de destination inaccessible|目标网络不可达
+Служба не определена по номеру порта|Service is unknown for this port number|Für diese Portnummer ist kein Dienst bekannt|No se conoce el servicio para este número de puerto|Service inconnu pour ce numéro de port|无法根据此端口号确定服务
+Удалённый рабочий стол RDP|RDP remote desktop|RDP-Remotedesktop|Escritorio remoto RDP|Bureau à distance RDP|RDP 远程桌面
+Удалённый экран VNC|VNC remote display|VNC-Fernanzeige|Pantalla remota VNC|Affichage distant VNC|VNC 远程显示
+Узел назначения недоступен|Destination host unreachable|Zielhost nicht erreichbar|Host de destino inaccesible|Hôte de destination inaccessible|目标主机不可达

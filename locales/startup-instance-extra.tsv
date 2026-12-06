@@ -1,0 +1,13 @@
+--portable и --temporary нельзя сочетать|--portable and --temporary cannot be combined|--portable und --temporary können nicht kombiniert werden|No se pueden combinar --portable y --temporary|--portable et --temporary ne peuvent pas être combinés|不能同时使用 --portable 和 --temporary
+Каталог команд доступен другим пользователям|The command directory is accessible to other users|Das Befehlsverzeichnis ist für andere Benutzer zugänglich|Otros usuarios pueden acceder al directorio de comandos|Le dossier de commandes est accessible à d’autres utilisateurs|其他用户可以访问命令目录
+Команда запуска не получила имя|The launch command has no name|Der Startbefehl hat keinen Namen|El comando de inicio no tiene nombre|La commande de lancement n’a pas de nom|启动命令缺少名称
+Команда запуска слишком длинная|The launch command is too long|Der Startbefehl ist zu lang|El comando de inicio es demasiado largo|La commande de lancement est trop longue|启动命令过长
+Команда устарела|The command has expired|Der Befehl ist abgelaufen|El comando ha caducado|La commande a expiré|命令已过期
+Недопустимый файл команды|Invalid command file|Ungültige Befehlsdatei|Archivo de comando no válido|Fichier de commande non valide|命令文件无效
+Неизвестный параметр запуска: {}|Unknown launch argument: {}|Unbekanntes Startargument: {}|Argumento de inicio desconocido: {}|Argument de lancement inconnu : {}|未知的启动参数：{}
+Укажите URL после --browser|Specify a URL after --browser|Geben Sie nach --browser eine URL an|Indique una URL después de --browser|Indiquez une URL après --browser|请在 --browser 后指定 URL
+Укажите корректный идентификатор профиля после --ssh-profile|Specify a valid profile identifier after --ssh-profile|Geben Sie nach --ssh-profile eine gültige Profilkennung an|Indique un identificador de perfil válido después de --ssh-profile|Indiquez un identifiant de profil valide après --ssh-profile|请在 --ssh-profile 后指定有效的配置标识符
+Укажите одну команду запуска|Specify one launch command|Geben Sie einen Startbefehl an|Indique un comando de inicio|Indiquez une commande de lancement|请指定一条启动命令
+Укажите путь после --folder|Specify a path after --folder|Geben Sie nach --folder einen Pfad an|Indique una ruta después de --folder|Indiquez un chemin après --folder|请在 --folder 后指定路径
+Укажите путь после --image|Specify a path after --image|Geben Sie nach --image einen Pfad an|Indique una ruta después de --image|Indiquez un chemin après --image|请在 --image 后指定路径
+Укажите ссылку после --protocol-handler|Specify a link after --protocol-handler|Geben Sie nach --protocol-handler einen Link an|Indique un enlace después de --protocol-handler|Indiquez un lien après --protocol-handler|请在 --protocol-handler 后指定链接
