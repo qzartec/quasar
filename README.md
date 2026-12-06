@@ -11,10 +11,14 @@ Built for speed and transparency — no Electron, no account, no subscription, a
 [![License](https://img.shields.io/badge/License-Apache--2.0-2ea043?style=flat-square)](LICENSE)
 [![CI](https://github.com/qzartec/quasar/actions/workflows/ci.yml/badge.svg)](https://github.com/qzartec/quasar/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/qzartec/quasar?style=flat-square&color=f0883e)](https://github.com/qzartec/quasar/releases)
+[![Downloads](https://img.shields.io/github/downloads/qzartec/quasar/total?style=flat-square&color=8957e5)](https://github.com/qzartec/quasar/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x86__64-1f6feb?style=flat-square)](https://github.com/qzartec/quasar/releases)
+[![Discussions](https://img.shields.io/badge/GitHub-Discussions-39c5cf?style=flat-square)](https://github.com/qzartec/quasar/discussions)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 
 **English** | [Deutsch](docs/i18n/README.de.md) | [Español](docs/i18n/README.es.md) | [Français](docs/i18n/README.fr.md) | [简体中文](docs/i18n/README.zh-CN.md) | [Русский](docs/i18n/README.ru.md)
+
+[Screenshots](#screenshots) · [Capabilities](#supported-protocols--capabilities) · [Why Native Rust?](#why-native-rust) · [Installation](#installation) · [Security](#security--supply-chain-transparency) · [Roadmap](ROADMAP.md) · [FAQ](#frequently-asked-questions)
 
 <br />
 
@@ -99,16 +103,36 @@ The built-in AI assistant makes **zero network requests** unless explicitly enab
 
 ---
 
+## Why Native Rust?
+
+| Dimension | QUASAR Terminal | Electron-based Clients | Proprietary Commercial Suites |
+|---|---|---|---|
+| **Runtime & Startup** | Single native Rust (`egui`) binary, instant start | Bundled Chromium + Node.js runtime | Native or .NET/Java, heavier installers |
+| **Idle CPU / GPU Load** | Event-driven wakeup (`~0%` idle CPU/GPU) | Persistent browser/renderer processes | Varies by engine |
+| **Protocols Included** | SSH/SFTP/SCP, RDP, VNC, FTP/FTPS, SMB, NFS, S3, Serial | Usually SSH/SFTP only (RDP/VNC via plugins or missing) | Full suite often gated behind paid tiers |
+| **Linux & Wayland** | First-class Linux support + native Wayland DnD & clipboard | XWayland or Chromium wrapper | Often Windows-only or limited Linux support |
+| **Commercial / Team Use** | **100% free** — unlimited sessions, no per-seat fees | Free core, paid sync/team add-ons | Per-seat license or recurring subscription |
+| **Privacy & Accounts** | Offline-first, zero telemetry, no account required | Often prompts for cloud account / sync | License activation or cloud sync |
+| **License & Auditability** | **Apache-2.0** + CycloneDX SBOM included | Open source (varies) | Closed source |
+
+---
+
 ## Installation
 
 ### Pre-built Releases
-Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases):
+Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates notify you when a new version is available and display full release notes with **Skip**, **Remind later**, and **Update now**:
 
-- **Windows x64:** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (use `--portable` for portable profile storage).
-- **Fedora Linux x86_64:** Download `quasar-terminal-<version>.x86_64.rpm` and install:
+- **Windows x64:** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
+- **Fedora Linux x86_64 (one-line install/upgrade):**
   ```bash
-  sudo dnf install ./quasar-terminal-*.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
   ```
+  Or install a downloaded local RPM:
+  ```bash
+  sudo dnf5 install -y ./quasar-terminal-*.x86_64.rpm
+  ```
+
+> **Package Managers (Coming Soon):** `winget`, `Scoop`, Linux `AppImage`, `Flathub`, `AUR`, and `Fedora COPR` are tracked in [ROADMAP.md](ROADMAP.md).
 
 ### Build from Source
 
@@ -155,9 +179,12 @@ Yes. The AI assistant is disabled by default; once enabled for a session, it wor
 
 ---
 
-## Contributing
+## Contributing & Community
 
-Bug reports, feature ideas, and pull requests are welcome. Please review [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
+Bug reports, feature ideas, and pull requests are welcome!
+- Join [GitHub Discussions](https://github.com/qzartec/quasar/discussions) for questions, tips, and feature requests.
+- See [ROADMAP.md](ROADMAP.md) for planned milestones and package-manager rollouts.
+- Please review [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before submitting changes.
 
 ---
 

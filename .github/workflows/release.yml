@@ -1,9 +1,8 @@
 name: Release
 
+# Manual workflow_dispatch build (official verified Windows/Fedora releases are published
+# to the dedicated windows/linux branches with full SBOM and SHA-256 verification).
 on:
-  push:
-    tags:
-      - "v*"
   workflow_dispatch:
 
 permissions:
