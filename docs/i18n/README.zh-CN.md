@@ -56,7 +56,34 @@
 
 ## 安装方式
 
-前往 [GitHub Releases](https://github.com/qzartec/quasar/releases) 下载 Windows x64 ZIP 或 Fedora Linux RPM 安装包，或从源码编译：
+- **Windows x64 (Scoop)：**
+  ```powershell
+  scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
+  scoop install qzartec/quasar-terminal
+  ```
+- **Windows x64 (`winget` — 正在审核 [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404))：**
+  ```powershell
+  winget install Qzartec.QuasarTerminal
+  ```
+- **Windows x64（便携版 ZIP）：** 前往 [GitHub Releases](https://github.com/qzartec/quasar/releases) 下载 `QUASAR-<版本>-win64.zip`，解压后运行 `QUASAR.exe`。
+- **Fedora Linux x86_64（COPR — 推荐，支持 `dnf` 自动更新）：**
+  ```bash
+  sudo dnf copr enable qzartec/quasar-terminal
+  sudo dnf install quasar-terminal
+  ```
+- **Fedora Linux x86_64（直接安装 RPM）：**
+  ```bash
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
+  ```
+- **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ```
+- **Linux（Flatpak / Flathub — 清单已就绪，待审核）：** `io.github.qzartec.QuasarTerminal`（[qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)）。
+
+从源码编译：
 
 ```bash
 git clone https://github.com/qzartec/quasar.git

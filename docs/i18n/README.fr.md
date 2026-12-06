@@ -56,7 +56,34 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
 
 ## Installation
 
-Téléchargez la dernière version depuis [GitHub Releases](https://github.com/qzartec/quasar/releases) (Windows x64 ZIP / Fedora Linux RPM) ou compilez depuis les sources :
+- **Windows x64 (Scoop) :**
+  ```powershell
+  scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
+  scoop install qzartec/quasar-terminal
+  ```
+- **Windows x64 (`winget` — en attente de validation dans [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)) :**
+  ```powershell
+  winget install Qzartec.QuasarTerminal
+  ```
+- **Windows x64 (ZIP portable) :** Téléchargez `QUASAR-<version>-win64.zip` depuis [GitHub Releases](https://github.com/qzartec/quasar/releases), extrayez-le et lancez `QUASAR.exe`.
+- **Fedora Linux x86_64 (COPR — recommandé, mises à jour automatiques `dnf`) :**
+  ```bash
+  sudo dnf copr enable qzartec/quasar-terminal
+  sudo dnf install quasar-terminal
+  ```
+- **Fedora Linux x86_64 (RPM direct) :**
+  ```bash
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
+  ```
+- **Linux x86_64 (AppImage universel — Ubuntu, Debian, Mint, Arch, Fedora) :**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ```
+- **Linux (Flatpak / Flathub — manifeste prêt, en attente de validation) :** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
+
+Compiler depuis les sources :
 
 ```bash
 git clone https://github.com/qzartec/quasar.git

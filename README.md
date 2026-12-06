@@ -127,19 +127,29 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage). *(`winget` submission: [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404).)*
+- **Windows x64 (`winget` — submission pending review in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)):**
+  ```powershell
+  winget install Qzartec.QuasarTerminal
+  ```
+- **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip` from [GitHub Releases](https://github.com/qzartec/quasar/releases), extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
+- **Fedora Linux x86_64 (COPR — recommended, automatic `dnf` updates):**
+  ```bash
+  sudo dnf copr enable qzartec/quasar-terminal
+  sudo dnf install quasar-terminal
+  ```
+- **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
+  ```bash
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
+  ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
   curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
   chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
   ./QUASAR-Terminal-6.29.0-x86_64.AppImage
   ```
-- **Fedora Linux x86_64 (Native RPM — one-line install/upgrade):**
-  ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
-  ```
+- **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 
-> **More Package Managers:** `Flathub`, `AUR`, `Fedora COPR`, and `Chocolatey` are tracked in [ROADMAP.md](ROADMAP.md).
+> **More Package Managers:** `AUR` (`quasar-terminal-bin`) and `Chocolatey` (`quasar-terminal`) are prepared and tracked in [ROADMAP.md](ROADMAP.md).
 
 ### Build from Source
 

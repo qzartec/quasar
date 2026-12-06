@@ -56,7 +56,34 @@
 
 ## Установка
 
-Скачайте готовый выпуск на странице [GitHub Releases](https://github.com/qzartec/quasar/releases) (Windows x64 ZIP / Fedora Linux RPM) или соберите из исходного кода:
+- **Windows x64 (Scoop):**
+  ```powershell
+  scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
+  scoop install qzartec/quasar-terminal
+  ```
+- **Windows x64 (`winget` — на проверке в [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)):**
+  ```powershell
+  winget install Qzartec.QuasarTerminal
+  ```
+- **Windows x64 (Portable ZIP):** скачайте `QUASAR-<версия>-win64.zip` на [GitHub Releases](https://github.com/qzartec/quasar/releases), распакуйте и запустите `QUASAR.exe`.
+- **Fedora Linux x86_64 (COPR — рекомендуется, автоматические обновления `dnf`):**
+  ```bash
+  sudo dnf copr enable qzartec/quasar-terminal
+  sudo dnf install quasar-terminal
+  ```
+- **Fedora Linux x86_64 (прямой RPM):**
+  ```bash
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
+  ```
+- **Linux x86_64 (универсальный AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ```
+- **Linux (Flatpak / Flathub — манифест готов, ожидает публикации):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
+
+Сборка из исходного кода:
 
 ```bash
 git clone https://github.com/qzartec/quasar.git
