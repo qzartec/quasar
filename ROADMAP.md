@@ -18,12 +18,13 @@ This roadmap outlines completed foundations and upcoming priorities for **QUASAR
 
 Making QUASAR Terminal a one-command install everywhere:
 
-- [ ] **Windows `winget`** (`microsoft/winget-pkgs` manifest)
-- [ ] **Windows `Scoop`** & **Chocolatey** packages
-- [ ] **Linux universal `AppImage`** (`x86_64`) for Ubuntu, Debian, Mint, Arch, and Fedora
-- [ ] **Linux `Flathub` (Flatpak)** desktop store distribution
+- [x] **Windows `Scoop`** official bucket (`qzartec/scoop-bucket`)
+- [x] **Linux universal `AppImage`** (`x86_64`, built on Ubuntu 22.04 for broad glibc compatibility across Ubuntu, Debian, Mint, Arch, and Fedora)
+- [ ] **Windows `winget`** — PR submitted ([microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)), awaiting automated validation & merge
+- [ ] **Linux `Flathub` (Flatpak)** — offline manifest & AppStream metainfo prepared (`qzartec/flathub`), pending PR submission
 - [ ] **Arch Linux `AUR`** (`quasar-terminal-bin`)
 - [ ] **Fedora `COPR`** repository for seamless `dnf` updates
+- [ ] **Windows `Chocolatey`** package
 
 ---
 

@@ -119,20 +119,27 @@ The built-in AI assistant makes **zero network requests** unless explicitly enab
 
 ## Installation
 
-### Pre-built Releases
+### Pre-built Releases & Package Managers
 Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates notify you when a new version is available and display full release notes with **Skip**, **Remind later**, and **Update now**:
 
-- **Windows x64:** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
-- **Fedora Linux x86_64 (one-line install/upgrade):**
+- **Windows x64 (Scoop):**
+  ```powershell
+  scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
+  scoop install qzartec/quasar-terminal
+  ```
+- **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage). *(`winget` submission: [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404).)*
+- **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ```
+- **Fedora Linux x86_64 (Native RPM — one-line install/upgrade):**
   ```bash
   sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
   ```
-  Or install a downloaded local RPM:
-  ```bash
-  sudo dnf5 install -y ./quasar-terminal-*.x86_64.rpm
-  ```
 
-> **Package Managers (Coming Soon):** `winget`, `Scoop`, Linux `AppImage`, `Flathub`, `AUR`, and `Fedora COPR` are tracked in [ROADMAP.md](ROADMAP.md).
+> **More Package Managers:** `Flathub`, `AUR`, `Fedora COPR`, and `Chocolatey` are tracked in [ROADMAP.md](ROADMAP.md).
 
 ### Build from Source
 
