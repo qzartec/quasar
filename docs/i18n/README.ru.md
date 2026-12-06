@@ -61,12 +61,16 @@
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (`winget` — на проверке в [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)):**
+- **Windows x64 (`winget` — проверки и CLA пройдены в [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404), ожидает мержа):**
   ```powershell
   winget install Qzartec.QuasarTerminal
   ```
+- **Windows x64 (`Chocolatey` — автопроверки пройдены на [community.chocolatey.org](https://community.chocolatey.org/packages/quasar-terminal), ожидает модератора):**
+  ```powershell
+  choco install quasar-terminal
+  ```
 - **Windows x64 (Portable ZIP):** скачайте `QUASAR-<версия>-win64.zip` на [GitHub Releases](https://github.com/qzartec/quasar/releases), распакуйте и запустите `QUASAR.exe`.
-- **Fedora Linux x86_64 (COPR — рекомендуется, автоматические обновления `dnf`):**
+- **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — рекомендуется, Fedora 43–45, автообновления `dnf`):**
   ```bash
   sudo dnf copr enable qzartec/quasar-terminal
   sudo dnf install quasar-terminal

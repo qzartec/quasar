@@ -127,12 +127,16 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (`winget` — submission pending review in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)):**
+- **Windows x64 (`winget` — all checks & CLA passed in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404), awaiting final merge):**
   ```powershell
   winget install Qzartec.QuasarTerminal
   ```
+- **Windows x64 (`Chocolatey` — automated checks passed on [community.chocolatey.org](https://community.chocolatey.org/packages/quasar-terminal), awaiting moderator approval):**
+  ```powershell
+  choco install quasar-terminal
+  ```
 - **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip` from [GitHub Releases](https://github.com/qzartec/quasar/releases), extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
-- **Fedora Linux x86_64 (COPR — recommended, automatic `dnf` updates):**
+- **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — recommended, Fedora 43–45 with automatic `dnf` updates):**
   ```bash
   sudo dnf copr enable qzartec/quasar-terminal
   sudo dnf install quasar-terminal
@@ -149,7 +153,7 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 
-> **More Package Managers:** `AUR` (`quasar-terminal-bin`) and `Chocolatey` (`quasar-terminal`) are prepared and tracked in [ROADMAP.md](ROADMAP.md).
+> **More Package Managers:** Arch Linux `AUR` (`quasar-terminal-bin`) is prepared and tracked in [ROADMAP.md](ROADMAP.md).
 
 ### Build from Source
 

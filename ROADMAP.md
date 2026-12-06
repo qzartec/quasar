@@ -19,12 +19,12 @@ This roadmap outlines completed foundations and upcoming priorities for **QUASAR
 Making QUASAR Terminal a one-command install everywhere:
 
 - [x] **Windows `Scoop`** official bucket (`qzartec/scoop-bucket`)
-- [x] **Fedora `COPR`** official repository ([`qzartec/quasar-terminal`](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/)) for seamless `dnf` updates
+- [x] **Fedora `COPR`** official repository ([`qzartec/quasar-terminal`](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/)) — live builds for Fedora 43–45 with automatic `dnf` updates
 - [x] **Linux universal `AppImage`** (`x86_64`, built on Ubuntu 22.04 for broad glibc compatibility across Ubuntu, Debian, Mint, Arch, and Fedora)
-- [ ] **Windows `winget`** — PR submitted ([microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)), awaiting automated validation & merge
+- [ ] **Windows `winget`** — PR validated & CLA signed ([microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)), awaiting final moderator merge
+- [ ] **Windows `Chocolatey`** ([`quasar-terminal`](https://community.chocolatey.org/packages/quasar-terminal)) — automated Validator & Verifier checks passed, awaiting final moderator approval
 - [ ] **Linux `Flathub` (Flatpak)** — offline manifest & AppStream metainfo prepared (`qzartec/flathub`), pending PR submission
 - [ ] **Arch Linux `AUR`** (`quasar-terminal-bin`) — package prepared, pending upload
-- [ ] **Windows `Chocolatey`** (`quasar-terminal`) — package prepared, pending upload
 
 ---
 
