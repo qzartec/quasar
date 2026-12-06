@@ -1,0 +1,66 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.qzartec.QuasarTerminal</id>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>Apache-2.0</project_license>
+  <name>QUASAR Terminal</name>
+  <summary>Native Rust SSH/SFTP, RDP, VNC client, file manager, code editor, and network tools</summary>
+  <developer id="io.github.qzartec">
+    <name>Andrey Filatov, Egor Filatov</name>
+  </developer>
+  <description>
+    <p>
+      QUASAR Terminal is a fast, open-source native Rust remote-access workspace for Linux and Windows.
+      Built without Electron, cloud accounts, or telemetry, it combines everything needed for daily server
+      administration in a single native executable.
+    </p>
+    <ul>
+      <li>Unified SSH terminal emulator with integrated SFTP Explorer, directory sync, jump hosts, and SOCKS5/HTTP proxies</li>
+      <li>Native RDP (IronRDP) and VNC (RFB) remote desktop clients</li>
+      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3</li>
+      <li>Syntax-highlighted code editor with floating Find and Replace and JSON/XML formatting</li>
+      <li>Multi-host Ping monitor, Traceroute map, port scanner, Wake-on-LAN, and full IPv6 support</li>
+      <li>Optional opt-in AI terminal assistant (disabled by default) with secret redaction and manual command confirmation</li>
+    </ul>
+  </description>
+  <launchable type="desktop-id">io.github.qzartec.QuasarTerminal.desktop</launchable>
+  <url type="homepage">https://github.com/qzartec/quasar</url>
+  <url type="bugtracker">https://github.com/qzartec/quasar/issues</url>
+  <url type="vcs-browser">https://github.com/qzartec/quasar</url>
+  <screenshots>
+    <screenshot type="default">
+      <caption>Workspace and interactive server map</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/01-workspace-map.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>SSH terminal with SFTP Explorer and opt-in AI assistant</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/02-ssh-explorer-ai.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Dual-pane cross-protocol file manager</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/03-file-manager.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Code editor with syntax highlighting and floating Find and Replace</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/04-code-editor.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Multi-host Ping monitor with RTT charts</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/05-network-ping.png</image>
+    </screenshot>
+  </screenshots>
+  <content_rating type="oars-1.1" />
+  <releases>
+    <release version="6.29.0" date="2026-12-06">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.29.0-1.fc45</url>
+      <description>
+        <p>Redesigned in-app update banner and release-notes modal with Skip, Remind later, and Update now actions across 6 languages, plus migration to qzartec/quasar.</p>
+      </description>
+    </release>
+  </releases>
+  <categories>
+    <category>System</category>
+    <category>Network</category>
+    <category>TerminalEmulator</category>
+  </categories>
+</component>
