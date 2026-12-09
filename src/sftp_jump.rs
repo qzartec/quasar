@@ -104,6 +104,7 @@ impl Route {
         &mut self,
         session: ssh2::Session,
         next: &Session,
+        keepalive_seconds: u16,
         send: &Sender<Event>,
     ) -> Result<TcpStream> {
         let host = next
@@ -119,6 +120,7 @@ impl Route {
             channel,
             format!("{}:{}", next.host, next.port),
             false,
+            keepalive_seconds,
             send,
         )
     }
@@ -127,6 +129,7 @@ impl Route {
         &mut self,
         session: ssh2::Session,
         command: &str,
+        keepalive_seconds: u16,
         send: &Sender<Event>,
     ) -> Result<TcpStream> {
         let mut channel = session
@@ -141,6 +144,7 @@ impl Route {
             channel,
             crate::i18n::text("msg.1596ea277ae2be50").into(),
             true,
+            keepalive_seconds,
             send,
         )
     }
@@ -151,6 +155,7 @@ impl Route {
         channel: ssh2::Channel,
         endpoint: String,
         diagnostics: bool,
+        keepalive_seconds: u16,
         send: &Sender<Event>,
     ) -> Result<TcpStream> {
         let (client, relay) = socket_pair()?;
@@ -161,9 +166,14 @@ impl Route {
         let worker = thread::Builder::new()
             .name("sftp-jump".into())
             .spawn(move || {
-                if let Err(error) =
-                    relay_channel(relay, channel, &session, &worker_stop, diagnostics)
-                {
+                if let Err(error) = relay_channel(
+                    relay,
+                    channel,
+                    &session,
+                    &worker_stop,
+                    diagnostics,
+                    keepalive_seconds,
+                ) {
                     if !worker_stop.load(Ordering::Relaxed) {
                         let _ = send.send(Event::Notice(crate::tr_format!(
                             "msg.c6defb7862dff90d",
@@ -318,6 +328,7 @@ fn relay_channel(
     session: &ssh2::Session,
     stop: &AtomicBool,
     diagnostics: bool,
+    keepalive_seconds: u16,
 ) -> Result<()> {
     let mut to_server = Pending::new();
     let mut to_client = Pending::new();
@@ -325,16 +336,17 @@ fn relay_channel(
     let mut client_eof_sent = false;
     let mut stderr = channel.stderr();
     let mut error_tail = std::collections::VecDeque::<u8>::new();
-    let mut keepalive = Instant::now();
+    let initial_interval = if keepalive_seconds == 0 {
+        crate::session::DEFAULT_KEEPALIVE_SECONDS
+    } else {
+        keepalive_seconds
+    }
+    .max(2);
+    let mut keepalive = Instant::now() + Duration::from_secs(u64::from(initial_interval));
     while !stop.load(Ordering::Relaxed) {
         if Instant::now() >= keepalive {
-            let seconds = match session.keepalive_send() {
-                Ok(0) => 15,
-                Ok(seconds) => seconds,
-                Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => 1,
-                Err(error) => return Err(error.into()),
-            };
-            keepalive = Instant::now() + Duration::from_secs(u64::from(seconds));
+            let seconds = super::keepalive_retry_seconds(session.keepalive_send())?;
+            keepalive = Instant::now() + Duration::from_secs(seconds);
         }
         let mut progress = to_server.read_from(&mut socket)?;
         progress |= to_server.write_to_channel(&mut channel)?;

@@ -154,7 +154,7 @@ impl Settings {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        (!cfg!(windows) || sshd_program().is_file())
+                        sshd_program().is_file()
                             && self.address.parse::<SocketAddr>().is_ok()
                             && !self.account.trim().is_empty()
                             && (self.password || sanitize_authorized_key(&self.key).is_ok()),
@@ -454,8 +454,20 @@ fn sshd_program() -> PathBuf {
         }
     }
     #[cfg(unix)]
-    if Path::new("/usr/sbin/sshd").is_file() {
-        return "/usr/sbin/sshd".into();
+    {
+        for candidate in ["/usr/sbin/sshd", "/usr/bin/sshd", "/sbin/sshd"] {
+            if Path::new(candidate).is_file() {
+                return candidate.into();
+            }
+        }
+        if let Some(path_var) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_var) {
+                let candidate = dir.join("sshd");
+                if candidate.is_file() {
+                    return candidate;
+                }
+            }
+        }
     }
     #[cfg(windows)]
     {

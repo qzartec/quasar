@@ -8,12 +8,45 @@ const HWND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 #[cfg(windows)]
 const HWND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+#[cfg(target_os = "linux")]
+pub(crate) const LINUX_HELPER_ARG: &str = "--network-webview";
+
 #[derive(Default)]
 pub(crate) struct View {
     #[cfg(windows)]
     inner: Option<Inner>,
     #[cfg(windows)]
     hwnd_wait_started: Option<std::time::Instant>,
+    #[cfg(target_os = "linux")]
+    linux_child: Option<LinuxChild>,
+    #[cfg(target_os = "linux")]
+    linux_closed_by_user: bool,
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxChild {
+    child: std::process::Child,
+    url: String,
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for LinuxChild {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn is_allowed_loopback_map_url(url: &str) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    parsed.scheme() == "http"
+        && parsed.host_str() == Some("127.0.0.1")
+        && parsed.port().is_some()
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
 }
 #[cfg(windows)]
 #[derive(Clone, Copy, PartialEq)]
@@ -46,11 +79,112 @@ impl Drop for Inner {
         }
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn webview_cache_directory() -> Result<std::path::PathBuf> {
     let dir = crate::storage::path("cache/network-webview")?;
     std::fs::create_dir_all(&dir)?;
     Ok(dir)
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_linux_helper(url: &str) -> Result<LinuxChild> {
+    use anyhow::Context;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    anyhow::ensure!(
+        is_allowed_loopback_map_url(url),
+        "Refusing non-loopback network map URL"
+    );
+    let exe = std::env::current_exe().context("Could not locate executable")?;
+    let mut child = Command::new(exe)
+        .arg(LINUX_HELPER_ARG)
+        .env("QZARTEC_UI_LANGUAGE", crate::i18n::language().code())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Could not launch Linux network map window")?;
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(url.as_bytes())
+            .context("Could not send URL to Linux network map window")?;
+    }
+    Ok(LinuxChild {
+        child,
+        url: url.to_owned(),
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn run_linux_helper() -> Result<()> {
+    use anyhow::Context;
+    use gtk::prelude::*;
+    use std::io::Read;
+    use tao::{
+        dpi::LogicalSize,
+        event::{Event, WindowEvent},
+        event_loop::{ControlFlow, EventLoopBuilder},
+        platform::unix::WindowExtUnix,
+        window::WindowBuilder,
+    };
+    use wry::{NewWindowResponse, WebContext, WebViewBuilder, WebViewBuilderExtUnix};
+
+    unsafe {
+        libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+    }
+    let mut url = String::new();
+    std::io::stdin()
+        .lock()
+        .take(4096)
+        .read_to_string(&mut url)
+        .context("Could not read network map URL")?;
+    let url = url.trim().to_owned();
+    anyhow::ensure!(
+        is_allowed_loopback_map_url(&url),
+        "Invalid network map URL"
+    );
+
+    let title = if url.contains("mode=map") {
+        crate::i18n::text("msg.c46aa4cf35cbe90f")
+    } else {
+        crate::i18n::text("msg.571bde60049e9756")
+    };
+    let event_loop = EventLoopBuilder::new().build();
+    let window = WindowBuilder::new()
+        .with_title(title)
+        .with_inner_size(LogicalSize::new(1120.0, 760.0))
+        .build(&event_loop)
+        .context("Could not create Linux network map window")?;
+
+    let container = window
+        .default_vbox()
+        .context("GTK container unavailable for network map window")?;
+    let content_box = gtk::Box::new(gtk::Orientation::Vertical, 0);
+    container.pack_start(&content_box, true, true, 0);
+    content_box.show();
+
+    let cache_dir = webview_cache_directory().ok();
+    let mut context = WebContext::new(cache_dir);
+    let allowed = url.clone();
+    let _webview = WebViewBuilder::new_with_web_context(&mut context)
+        .with_url(&url)
+        .with_devtools(false)
+        .with_navigation_handler(move |next| next == allowed)
+        .with_new_window_req_handler(|_, _| NewWindowResponse::Deny)
+        .with_download_started_handler(|_, _| false)
+        .build_gtk(&content_box)
+        .map_err(|error| anyhow::anyhow!("Could not create Linux WebKitGTK view: {error}"))?;
+
+    event_loop.run(move |event, _, control| {
+        *control = ControlFlow::Wait;
+        if let Event::WindowEvent {
+            event: WindowEvent::CloseRequested,
+            ..
+        } = event
+        {
+            *control = ControlFlow::Exit;
+        }
+    });
 }
 
 #[cfg(windows)]
@@ -172,14 +306,20 @@ impl View {
         let _ = ctx;
     }
 
-    pub(crate) fn hide(&self) {
+    pub(crate) fn hide(&mut self) {
         #[cfg(windows)]
         if let Some(inner) = &self.inner {
             if let Ok(mut state) = inner.placement.lock() {
                 state.visible = false;
             }
         }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_child = None;
+            self.linux_closed_by_user = false;
+        }
     }
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     pub(crate) fn show(&mut self, ui: &mut egui::Ui, url: &str, height: f32) -> Result<()> {
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width(), height),
@@ -292,7 +432,54 @@ impl View {
                 }
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        {
+            let mut exited = false;
+            if let Some(child) = &mut self.linux_child {
+                if child.url != url {
+                    self.linux_child = None;
+                    self.linux_closed_by_user = false;
+                } else if child.child.try_wait()?.is_some() {
+                    exited = true;
+                }
+            }
+            if exited {
+                self.linux_child = None;
+                self.linux_closed_by_user = true;
+            }
+            if self.linux_child.is_none() && !self.linux_closed_by_user {
+                self.linux_child = Some(spawn_linux_helper(url)?);
+            }
+            let mut pane = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(rect)
+                    .layout(egui::Layout::centered_and_justified(
+                        egui::Direction::TopDown,
+                    )),
+            );
+            let mut reopen_err = None;
+            pane.vertical_centered(|ui| {
+                ui.add_space((rect.height() * 0.35).max(8.0));
+                if self.linux_child.is_some() {
+                    ui.label(crate::i18n::text("msg.eda57cdd3e8a71e4"));
+                } else if crate::ui_widgets::primary_action(
+                    ui,
+                    crate::i18n::text("msg.17003285a0a11e81"),
+                )
+                .clicked()
+                {
+                    self.linux_closed_by_user = false;
+                    match spawn_linux_helper(url) {
+                        Ok(child) => self.linux_child = Some(child),
+                        Err(err) => reopen_err = Some(err),
+                    }
+                }
+            });
+            if let Some(err) = reopen_err {
+                return Err(err);
+            }
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = (url, rect);
             ui.label(crate::i18n::text("msg.3462abfa757ddcbf"));

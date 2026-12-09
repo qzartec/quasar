@@ -173,6 +173,8 @@ pub(super) struct BrowserRuntime {
     identity: CacheFileIdentity,
     pub(super) bridge: Option<crate::network_proxy::HttpBridge>,
     pub(super) tree: Mutex<Option<Arc<crate::process_tree::ProcessTree>>>,
+    #[cfg(unix)]
+    unix_pids: Mutex<Vec<i32>>,
     permit: Option<CleanupPermit>,
     uncertain_child: std::sync::atomic::AtomicBool,
 }
@@ -204,6 +206,8 @@ impl BrowserRuntime {
             identity,
             bridge: Some(bridge),
             tree: Mutex::new(None),
+            #[cfg(unix)]
+            unix_pids: Mutex::new(Vec::new()),
             permit: Some(permit),
             uncertain_child: std::sync::atomic::AtomicBool::new(false),
         })
@@ -224,7 +228,21 @@ impl BrowserRuntime {
                 *tree = Some(Arc::new(crate::process_tree::ProcessTree::attach_pid(pid)?));
             }
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
+        {
+            if let Ok(pid) = i32::try_from(pid) {
+                if pid > 1 {
+                    let mut guard = self
+                        .unix_pids
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if !guard.contains(&pid) {
+                        guard.push(pid);
+                    }
+                }
+            }
+        }
+        #[cfg(not(any(windows, unix)))]
         {
             let _ = pid;
         }
@@ -252,6 +270,8 @@ struct RuntimeCleanup {
     identity: CacheFileIdentity,
     bridge: Option<crate::network_proxy::HttpBridge>,
     tree: Option<Arc<crate::process_tree::ProcessTree>>,
+    #[cfg(unix)]
+    unix_pids: Vec<i32>,
     _permit: CleanupPermit,
     uncertain_child: bool,
 }
@@ -274,6 +294,33 @@ impl RuntimeCleanup {
                     message: "Owned browser job unavailable",
                     translation_key: "msg.06ec33de34cef5b6"
                 });
+            }
+            #[cfg(unix)]
+            for &pid in &self.unix_pids {
+                if pid > 1 {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGTERM);
+                    }
+                }
+            }
+            #[cfg(unix)]
+            if !self.unix_pids.is_empty() {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                while Instant::now() < deadline
+                    && self
+                        .unix_pids
+                        .iter()
+                        .any(|&pid| unsafe { libc::kill(pid, 0) } == 0)
+                {
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                for &pid in &self.unix_pids {
+                    if pid > 1 && unsafe { libc::kill(pid, 0) } == 0 {
+                        unsafe {
+                            let _ = libc::kill(pid, libc::SIGKILL);
+                        }
+                    }
+                }
             }
             remove_owned_cache(
                 &self.path,
@@ -332,6 +379,12 @@ impl Drop for BrowserRuntime {
                 identity: self.identity,
                 bridge: self.bridge.take(),
                 tree,
+                #[cfg(unix)]
+                unix_pids: std::mem::take(
+                    self.unix_pids
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner),
+                ),
                 _permit: permit,
                 uncertain_child: self.uncertain_child.load(Ordering::Acquire),
             };
@@ -793,10 +846,26 @@ fn remove_owned_cache(
                 {
                     return Err(last_transient.unwrap_or(error));
                 }
-                let retry = matches!(
-                    raw_io(error.as_ref()).and_then(std::io::Error::raw_os_error),
-                    Some(32 | 33 | 145)
-                );
+                let retry = {
+                    #[cfg(windows)]
+                    {
+                        matches!(
+                            raw_io(error.as_ref()).and_then(std::io::Error::raw_os_error),
+                            Some(32 | 33 | 145)
+                        )
+                    }
+                    #[cfg(unix)]
+                    {
+                        matches!(
+                            raw_io(error.as_ref()).and_then(std::io::Error::raw_os_error),
+                            Some(libc::EBUSY | libc::ENOTEMPTY | libc::EAGAIN)
+                        )
+                    }
+                    #[cfg(not(any(windows, unix)))]
+                    {
+                        false
+                    }
+                };
                 if !retry || Instant::now() >= deadline {
                     return Err(error);
                 }
@@ -810,5 +879,7 @@ fn remove_owned_cache(
         }
     }
 }
+
+
 
 

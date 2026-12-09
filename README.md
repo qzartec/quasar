@@ -76,27 +76,27 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (libssh2), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
-| **Remote Desktop** | RDP (IronRDP: multi-monitor, clipboard control, drive redirection, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
-| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy |
+| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, per-connection **Passwords** quick-insert menu, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
+| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, safe `sudo` save fallback |
-| **Network Diagnostics** | Multi-host Ping monitor with RTT charts and CSV export, Traceroute with interactive map, TCP port scanner, SSH reachability check, Wake-on-LAN, full IPv6 support |
+| **Network Diagnostics** | Interactive 3D Network Topology (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
-| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation |
-| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, Fedora RPM), 75%–250% DPI scaling, 6 UI languages |
+| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
+| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), 75%–250% DPI scaling, 6 UI languages |
 
 ---
 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Browse remote directories, drag and drop files directly between your desktop and remote hosts, keep the file tree synchronized with `cd` commands, monitor live remote CPU usage, and automatically reconnect after server reboots.
+A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Automatic **20-second keepalive heartbeats** keep idle sessions alive, while **adaptive connection routing** automatically probes direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility, and OpenSSH routes — remembering the working method per server. Browse remote directories, drag and drop files directly between your desktop (Windows, GNOME/Wayland, X11) and remote hosts with clear inline error feedback, insert per-connection vault passwords from the terminal right-click **Passwords** submenu, and keep pinned workspaces tidy with Saved Connections collapse persistence.
 
 ### Dual-Pane Cross-Protocol File Manager
-Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on both Windows and Linux Wayland (`wl_data_device`).
+Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
 
-### Built-in Code Editor & Network Utilities
-Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation when editing protected system files. Diagnose connectivity without leaving the workspace using the multi-host Ping monitor, Traceroute map, port scanner, and Wake-on-LAN tools with full IPv6 support.
+### Built-in Code Editor, Network Topology & Error Logs
+Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation. Map local networks in interactive 3D with severity-colored open-port nodes (orange/red) labeled by hostname and IP, trace routes on a live OpenStreetMap canvas with bold red 5pt paths (WebView2 on Windows, native egui renderer on Linux), monitor multi-host Ping RTT charts, and inspect connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
 
 ### Privacy-Preserving Optional AI Assistant
 The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local model server (Ollama, vLLM, LM Studio) or an external OpenAI-compatible provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
@@ -143,12 +143,12 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/quasar-terminal-6.29.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/quasar-terminal-6.34.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.29.0-1.fc45/QUASAR-Terminal-6.29.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.29.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/QUASAR-Terminal-6.34.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.34.0-x86_64.AppImage
   ./QUASAR-Terminal-6.29.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).

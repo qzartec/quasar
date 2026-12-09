@@ -270,6 +270,7 @@ pub enum Event {
     Connected {
         home: String,
     },
+    ConnectMethodResolved(crate::ssh_options::ConnectMethod),
     TerminalOnly,
     Listed {
         id: u64,
@@ -602,13 +603,22 @@ impl Connection {
                 keys: HashMap::new(),
                 compatibility: profile.options.browser == crate::ssh_options::Browser::Scp,
                 prompt_password: password.is_empty(),
+                allow_openssh_fallback: profile.can_auto_fallback_to_openssh(),
             };
-            if let Err(error) = worker.serve_workspace(&receive, &mut port) {
-                if !thread_stop.load(Ordering::Relaxed) {
-                    port.error(format!("{error:#}"));
-                    let error = Arc::new(error);
-                    let _ = send.send(Event::ConnectionFailureDetail(error.clone()));
-                    let _ = send.send(Event::ConnectionFailed(format!("{error:#}")));
+            match worker.serve_workspace(&receive, &mut port) {
+                Ok(()) => {}
+                Err(error) if error.downcast_ref::<OpenSshFallbackNeeded>().is_some() => {
+                    if !thread_stop.load(Ordering::Relaxed) {
+                        port.request_openssh_fallback(format!("{error:#}"));
+                    }
+                }
+                Err(error) => {
+                    if !thread_stop.load(Ordering::Relaxed) {
+                        port.error(format!("{error:#}"));
+                        let error = Arc::new(error);
+                        let _ = send.send(Event::ConnectionFailureDetail(error.clone()));
+                        let _ = send.send(Event::ConnectionFailed(format!("{error:#}")));
+                    }
                 }
             }
             let _ = send.send(Event::Disconnected);
@@ -651,6 +661,7 @@ impl Connection {
                 keys: HashMap::new(),
                 compatibility,
                 prompt_password: password.is_empty(),
+                allow_openssh_fallback: false,
             };
             if let Err(error) = worker.serve(&receive) {
                 if !thread_stop.load(Ordering::Relaxed) {
@@ -879,7 +890,19 @@ struct Worker<'a> {
     keys: HostKeys,
     compatibility: bool,
     prompt_password: bool,
+    allow_openssh_fallback: bool,
 }
+
+#[derive(Debug)]
+pub(super) struct OpenSshFallbackNeeded(String);
+
+impl std::fmt::Display for OpenSshFallbackNeeded {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for OpenSshFallbackNeeded {}
 
 pub(crate) struct Forward {
     pub stream: TcpStream,
@@ -912,10 +935,16 @@ pub(crate) fn forward(
         keys: HashMap::new(),
         compatibility: true,
         prompt_password: true,
+        allow_openssh_fallback: false,
     };
     let transport = worker.connect(false, false)?;
     let mut route = transport._route;
-    let stream = route.forward(transport.session, &target, send)?;
+    let stream = route.forward(
+        transport.session,
+        &target,
+        profile.effective_keepalive_seconds(),
+        send,
+    )?;
     Ok(Forward {
         stream,
         _route: route,
@@ -928,11 +957,12 @@ struct Transport {
     sftp: Option<Sftp>,
     session: ssh2::Session,
     next_keepalive: Option<Instant>,
+    resolved_method: Option<crate::ssh_options::ConnectMethod>,
     _route: jump::Route,
     _command_proxy: Option<crate::command_proxy::Bridge>,
 }
 
-fn keepalive_retry_seconds(
+pub(super) fn keepalive_retry_seconds(
     outcome: std::result::Result<u32, ssh2::Error>,
 ) -> std::result::Result<u64, ssh2::Error> {
     match outcome {
@@ -940,6 +970,128 @@ fn keepalive_retry_seconds(
         Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => Ok(1),
         Err(error) => Err(error),
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) -> std::io::Result<()> {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        tcp_keepalive, WSAIoctl, SIO_KEEPALIVE_VALS, SOCKET,
+    };
+
+    let idle_ms = u32::from(interval_seconds.max(2))
+        .saturating_mul(1_000)
+        .clamp(2_000, 3_600_000);
+    let mut settings = tcp_keepalive {
+        onoff: 1,
+        keepalivetime: idle_ms,
+        keepaliveinterval: 10_000,
+    };
+    let mut returned: u32 = 0;
+    // SAFETY: `stream` holds a live WinSock socket for the duration of `WSAIoctl`,
+    // `settings` is a valid `tcp_keepalive` struct of exact byte size, and `returned` is writable.
+    let rc = unsafe {
+        WSAIoctl(
+            stream.as_raw_socket() as SOCKET,
+            SIO_KEEPALIVE_VALS,
+            (&mut settings as *mut tcp_keepalive).cast(),
+            std::mem::size_of::<tcp_keepalive>() as u32,
+            std::ptr::null_mut(),
+            0,
+            &mut returned,
+            std::ptr::null_mut(),
+            None,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) -> std::io::Result<()> {
+    use std::os::unix::io::AsRawFd;
+
+    let fd = stream.as_raw_fd();
+    let enable: libc::c_int = 1;
+    // SAFETY: `fd` is a valid open socket owned by `stream` and `enable` is a valid `c_int`.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_KEEPALIVE,
+            (&enable as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let idle: libc::c_int = i32::from(interval_seconds.max(2)).clamp(2, 3_600);
+    let probe_interval: libc::c_int = 10;
+    let probe_count: libc::c_int = 6;
+    #[cfg(any(target_os = "linux", target_os = "android", target_os = "freebsd"))]
+    {
+        // SAFETY: `fd` is a valid TCP socket and each option value is a valid `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPIDLE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&probe_interval as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&probe_count as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    {
+        // SAFETY: `fd` is a valid TCP socket and each option value is a valid `c_int`.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPALIVE,
+                (&idle as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPINTVL,
+                (&probe_interval as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+            let _ = libc::setsockopt(
+                fd,
+                libc::IPPROTO_TCP,
+                libc::TCP_KEEPCNT,
+                (&probe_count as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            );
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn enable_tcp_keepalive(_stream: &TcpStream, _interval_seconds: u16) -> std::io::Result<()> {
+    Ok(())
 }
 
 impl Transport {
@@ -978,16 +1130,28 @@ impl Worker<'_> {
             log,
             format!("Connecting to {}@{}:{}...", profile.user, profile.host, profile.port),
         );
-        let hops = jump::parse(&profile.jump)?;
+        let mut hops = jump::parse(&profile.jump)?;
+        for hop in &mut hops {
+            hop.keepalive_seconds = profile.keepalive_seconds;
+        }
         let mut route = jump::Route::default();
         let first = hops.first().unwrap_or(profile);
         let mut command_proxy = None;
+        let mut resolved_method = None;
         let (session, authentication) = if profile.file_proxy.is_none()
             && hops.is_empty()
             && !crate::network_proxy::connection_enabled()
         {
-            let session =
-                direct_handshake_with_retry(profile, stop, socket, log)?;
+            let (session, method) = match adaptive_handshake(profile, stop, socket, log) {
+                Ok(pair) => pair,
+                Err((error, true)) if self.allow_openssh_fallback && !reconnect => {
+                    return Err(anyhow::Error::new(OpenSshFallbackNeeded(format!(
+                        "{error:#}"
+                    ))));
+                }
+                Err((error, _)) => return Err(error),
+            };
+            resolved_method = Some(method);
             authenticate_session(
                 profile,
                 session,
@@ -1080,7 +1244,8 @@ impl Worker<'_> {
         } else {
             let mut stream = if let Some(proxy) = &profile.file_proxy {
                 if proxy.kind.is_ssh() {
-                    let gateway = proxy.gateway()?;
+                    let mut gateway = proxy.gateway()?;
+                    gateway.keepalive_seconds = profile.keepalive_seconds;
                     log_connect(
                         log,
                         format!("Connecting via SSH gateway {}@{}:{}...", gateway.user, gateway.host, gateway.port),
@@ -1102,11 +1267,17 @@ impl Worker<'_> {
                     )
                     .context(crate::file_ops::LocalizedFileError("msg.99604c25bdb9b5eb"))?;
                     if proxy.kind == crate::ssh_proxy::Kind::SshForward {
-                        route.forward(gateway_session, first, send)?
+                        route.forward(
+                            gateway_session,
+                            first,
+                            gateway.effective_keepalive_seconds(),
+                            send,
+                        )?
                     } else {
                         route.command(
                             gateway_session,
                             &proxy.remote_command(&first.host, first.port)?,
+                            gateway.effective_keepalive_seconds(),
                             send,
                         )?
                     }
@@ -1159,7 +1330,12 @@ impl Worker<'_> {
                     log,
                 )
                 .with_context(|| crate::tr_format!("msg.500f3752bc3ba381", hop.host, hop.port))?;
-                stream = route.forward(session, next, send)?;
+                stream = route.forward(
+                    session,
+                    next,
+                    hop.effective_keepalive_seconds(),
+                    send,
+                )?;
             }
             authenticate(
                 profile,
@@ -1181,14 +1357,14 @@ impl Worker<'_> {
         } else {
             None
         };
-        let interval = profile.keepalive_seconds;
-        let next_keepalive = (interval > 0)
-            .then(|| Instant::now() + Duration::from_secs(u64::from(interval.max(2))));
+        let interval = profile.effective_keepalive_seconds().max(2);
+        let next_keepalive = Some(Instant::now() + Duration::from_secs(u64::from(interval)));
         Ok(Transport {
             authentication,
             sftp,
             session,
             next_keepalive,
+            resolved_method,
             _route: route,
             _command_proxy: command_proxy,
         })
@@ -1212,6 +1388,7 @@ fn direct_socket(host: &str, port: u16, stop: &AtomicBool) -> Result<TcpStream> 
 }
 
 const DEFAULT_SESSION_TIMEOUT_MS: u32 = 20_000;
+const PROBE_SESSION_TIMEOUT_MS: u32 = 8_000;
 const INTERACTIVE_AUTH_TIMEOUT_MS: u32 = 180_000;
 const MAX_AUTH_ROUNDS: usize = 4;
 const MAX_HANDSHAKE_ATTEMPTS: usize = 4;
@@ -1225,8 +1402,35 @@ fn log_connect(log: Option<&crate::terminal_io::Output>, line: impl Into<String>
 fn is_retryable_handshake_error(error: &ssh2::Error) -> bool {
     matches!(
         error.code(),
-        ssh2::ErrorCode::Session(-13 | -2 | -3 | -1 | -43 | -30 | -9 | -7)
+        ssh2::ErrorCode::Session(-13 | -2 | -3 | -1 | -43 | -30 | -9 | -7 | -14)
     )
+}
+
+fn apply_compat_kex_preferences(session: &ssh2::Session) {
+    let Ok(supported) = session.supported_algs(ssh2::MethodType::Kex) else {
+        return;
+    };
+    let preferred = [
+        "curve25519-sha256",
+        "curve25519-sha256@libssh2.org",
+        "ecdh-sha2-nistp256",
+        "diffie-hellman-group14-sha256",
+        "diffie-hellman-group16-sha512",
+    ];
+    let mut ordered: Vec<&str> = Vec::new();
+    for alg in preferred {
+        if supported.contains(&alg) && !ordered.contains(&alg) {
+            ordered.push(alg);
+        }
+    }
+    for &alg in &supported {
+        if !ordered.contains(&alg) {
+            ordered.push(alg);
+        }
+    }
+    if !ordered.is_empty() {
+        let _ = session.method_pref(ssh2::MethodType::Kex, &ordered.join(","));
+    }
 }
 
 fn handshake_retry_delay(attempt: usize) -> Duration {
@@ -1260,16 +1464,37 @@ fn handshake_stream(
     stop: &AtomicBool,
     log: Option<&crate::terminal_io::Output>,
 ) -> std::result::Result<ssh2::Session, (anyhow::Error, bool)> {
+    handshake_stream_configured(
+        profile,
+        stream,
+        socket,
+        stop,
+        log,
+        DEFAULT_SESSION_TIMEOUT_MS,
+        false,
+    )
+}
+
+fn handshake_stream_configured(
+    profile: &Session,
+    stream: TcpStream,
+    socket: &Mutex<Option<TcpStream>>,
+    stop: &AtomicBool,
+    log: Option<&crate::terminal_io::Output>,
+    timeout_ms: u32,
+    compat: bool,
+) -> std::result::Result<ssh2::Session, (anyhow::Error, bool)> {
     if stop.load(Ordering::Relaxed) {
         return Err((
             anyhow::Error::new(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")),
             false,
         ));
     }
-    let timeout = Duration::from_millis(u64::from(DEFAULT_SESSION_TIMEOUT_MS));
-    if let Err(error) = stream.set_nodelay(true) {
+    let timeout = Duration::from_millis(u64::from(timeout_ms));
+    if let Err(error) = stream.set_nodelay(!compat) {
         return Err((error.into(), false));
     }
+    let _ = enable_tcp_keepalive(&stream, profile.effective_keepalive_seconds());
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
     let cloned = match stream.try_clone() {
@@ -1292,8 +1517,11 @@ fn handshake_stream(
         Ok(session) => session,
         Err(error) => return Err((error.into(), false)),
     };
-    session.set_timeout(DEFAULT_SESSION_TIMEOUT_MS);
-    session.set_compress(profile.compression);
+    session.set_timeout(timeout_ms);
+    session.set_compress(if compat { false } else { profile.compression });
+    if compat {
+        apply_compat_kex_preferences(&session);
+    }
     prioritize_saved_host_keys(profile, &session);
     session.set_tcp_stream(stream);
     log_connect(log, "Exchanging SSH banner and keys...");
@@ -1301,6 +1529,7 @@ fn handshake_stream(
         let retryable = is_retryable_handshake_error(&error);
         return Err((error.into(), retryable));
     }
+    session.set_timeout(DEFAULT_SESSION_TIMEOUT_MS);
     if let Ok(guard) = socket.lock() {
         if let Some(cloned) = guard.as_ref() {
             let _ = cloned.set_read_timeout(None);
@@ -1313,85 +1542,423 @@ fn handshake_stream(
     Ok(session)
 }
 
-fn direct_handshake_with_retry(
+fn adaptive_handshake(
     profile: &Session,
     stop: &AtomicBool,
     socket: &Mutex<Option<TcpStream>>,
     log: Option<&crate::terminal_io::Output>,
-) -> Result<ssh2::Session> {
+) -> std::result::Result<(ssh2::Session, crate::ssh_options::ConnectMethod), (anyhow::Error, bool)> {
+    use crate::{
+        ssh_connect::{
+            dial_via_system_proxy, dial_via_uplink, discover_system_proxies, discover_uplink_state,
+            is_loopback_host, order_addresses_ipv4_first, plan_builtin_methods,
+            resolve_ipv4_for_uplink, ProbeEnvironment,
+        },
+        ssh_options::ConnectMethod,
+    };
+
     let host = profile
         .host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(&profile.host);
-    let addresses: Vec<_> = (host, profile.port)
+    let uplink_state = discover_uplink_state();
+    let system_proxies = discover_system_proxies();
+    let target_is_loopback = is_loopback_host(host);
+    let raw_addresses = (host, profile.port)
         .to_socket_addrs()
-        .with_context(|| crate::tr_format!("msg.fda28e8396cf3484", host = host, port = profile.port))?
-        .take(8)
-        .collect();
-    if addresses.is_empty() {
-        bail!(crate::tr_format!("msg.fda28e8396cf3484", host = host, port = profile.port));
-    }
+        .map(|iter| order_addresses_ipv4_first(iter.take(8).collect()));
+    let (addresses, dns_error) = match raw_addresses {
+        Ok(list) => (list, None),
+        Err(error) => (Vec::new(), Some(error)),
+    };
+    let has_v4 = addresses.iter().any(std::net::SocketAddr::is_ipv4);
+    let has_v6 = addresses.iter().any(std::net::SocketAddr::is_ipv6);
+    let env = ProbeEnvironment {
+        vpn_active: uplink_state.vpn_active,
+        has_physical_uplink: !uplink_state.uplinks.is_empty(),
+        has_system_proxy: !system_proxies.is_empty(),
+        target_is_loopback,
+        has_dual_stack: has_v4 && has_v6,
+        explicit_proxy_or_jump: false,
+    };
+    let methods = plan_builtin_methods(profile.options.connect_method, &env);
+    let total = methods.len();
+    let multi_method = total > 1;
     let mut last_error: Option<anyhow::Error> = None;
-    for attempt in 0..MAX_HANDSHAKE_ATTEMPTS {
+    let mut saw_retryable = false;
+
+    for (index, &method) in methods.iter().enumerate() {
         if stop.load(Ordering::Relaxed) {
-            bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+            return Err((
+                anyhow::Error::new(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")),
+                false,
+            ));
         }
-        let mut saw_retryable = false;
-        for addr in &addresses {
-            if stop.load(Ordering::Relaxed) {
-                bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
-            }
-            log_connect(log, format!("Dialing {addr}..."));
-            let stream = match TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
-                Ok(stream) => {
-                    log_connect(log, format!("TCP connected to {addr}."));
-                    stream
-                }
-                Err(error) => {
-                    log_connect(log, format!("TCP connect to {addr} failed: {error}"));
-                    last_error = Some(
-                        anyhow::Error::from(error).context(crate::tr_format!(
+        let has_more = index + 1 < total;
+        let connect_timeout = if multi_method && has_more && method != ConnectMethod::DirectCompat {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_secs(10)
+        };
+        let handshake_timeout_ms =
+            if multi_method && has_more && method != ConnectMethod::DirectCompat {
+                PROBE_SESSION_TIMEOUT_MS
+            } else {
+                DEFAULT_SESSION_TIMEOUT_MS
+            };
+        log_connect(
+            log,
+            format!("[{}/{total}] Method: {}", index + 1, method.log_name()),
+        );
+        match method {
+            ConnectMethod::Direct | ConnectMethod::DirectIpv4 | ConnectMethod::Auto => {
+                let candidates: Vec<_> = addresses
+                    .iter()
+                    .copied()
+                    .filter(|addr| method != ConnectMethod::DirectIpv4 || addr.is_ipv4())
+                    .collect();
+                if candidates.is_empty() {
+                    if let Some(error) = &dns_error {
+                        log_connect(log, format!("DNS resolution failed for {host}: {error}"));
+                        last_error = Some(anyhow::anyhow!("{error}").context(crate::tr_format!(
                             "msg.fda28e8396cf3484",
                             host = host,
                             port = profile.port
-                        )),
-                    );
-                    saw_retryable = true;
+                        )));
+                    }
                     continue;
                 }
-            };
-            match handshake_stream(profile, stream, socket, stop, log) {
-                Ok(session) => return Ok(session),
-                Err((error, true)) => {
-                    log_connect(log, format!("SSH handshake failed on {addr}: {error:#}"));
-                    last_error = Some(error);
-                    saw_retryable = true;
+                for addr in candidates {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err((
+                            anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                "msg.efdfb28539c04e04",
+                            )),
+                            false,
+                        ));
+                    }
+                    log_connect(log, format!("Dialing {addr}..."));
+                    let stream = match TcpStream::connect_timeout(&addr, connect_timeout) {
+                        Ok(stream) => {
+                            log_connect(log, format!("TCP connected to {addr}."));
+                            stream
+                        }
+                        Err(error) => {
+                            log_connect(log, format!("TCP connect to {addr} failed: {error}"));
+                            last_error = Some(anyhow::Error::from(error).context(
+                                crate::tr_format!(
+                                    "msg.fda28e8396cf3484",
+                                    host = host,
+                                    port = profile.port
+                                ),
+                            ));
+                            continue;
+                        }
+                    };
+                    match handshake_stream_configured(
+                        profile,
+                        stream,
+                        socket,
+                        stop,
+                        log,
+                        handshake_timeout_ms,
+                        false,
+                    ) {
+                        Ok(session) => return Ok((session, method)),
+                        Err((error, retryable)) => {
+                            log_connect(
+                                log,
+                                format!("SSH handshake failed on {addr}: {error:#}"),
+                            );
+                            last_error = Some(error);
+                            saw_retryable |= retryable;
+                        }
+                    }
                 }
-                Err((error, false)) => return Err(error),
+            }
+            ConnectMethod::BypassVpn => {
+                for uplink in &uplink_state.uplinks {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err((
+                            anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                "msg.efdfb28539c04e04",
+                            )),
+                            false,
+                        ));
+                    }
+                    let targets = resolve_ipv4_for_uplink(host, profile.port, uplink, stop);
+                    if targets.is_empty() {
+                        log_connect(
+                            log,
+                            format!("No IPv4 address resolved via {} ({}).", uplink.name, uplink.ipv4),
+                        );
+                        continue;
+                    }
+                    for dest in targets {
+                        if stop.load(Ordering::Relaxed) {
+                            return Err((
+                                anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                    "msg.efdfb28539c04e04",
+                                )),
+                                false,
+                            ));
+                        }
+                        log_connect(
+                            log,
+                            format!("Dialing {dest} via {} ({})...", uplink.name, uplink.ipv4),
+                        );
+                        let stream = match dial_via_uplink(dest, uplink, connect_timeout, stop) {
+                            Ok(stream) => {
+                                log_connect(
+                                    log,
+                                    format!("TCP connected to {dest} via {}.", uplink.name),
+                                );
+                                stream
+                            }
+                            Err(error) => {
+                                log_connect(
+                                    log,
+                                    format!(
+                                        "TCP connect to {dest} via {} failed: {error}",
+                                        uplink.name
+                                    ),
+                                );
+                                last_error = Some(anyhow::Error::from(error).context(
+                                    crate::tr_format!(
+                                        "msg.fda28e8396cf3484",
+                                        host = host,
+                                        port = profile.port
+                                    ),
+                                ));
+                                continue;
+                            }
+                        };
+                        match handshake_stream_configured(
+                            profile,
+                            stream,
+                            socket,
+                            stop,
+                            log,
+                            handshake_timeout_ms,
+                            false,
+                        ) {
+                            Ok(session) => return Ok((session, ConnectMethod::BypassVpn)),
+                            Err((error, retryable)) => {
+                                log_connect(
+                                    log,
+                                    format!(
+                                        "SSH handshake failed on {dest} via {}: {error:#}",
+                                        uplink.name
+                                    ),
+                                );
+                                last_error = Some(error);
+                                saw_retryable |= retryable;
+                            }
+                        }
+                    }
+                }
+            }
+            ConnectMethod::SystemProxy => {
+                for candidate in &system_proxies {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err((
+                            anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                "msg.efdfb28539c04e04",
+                            )),
+                            false,
+                        ));
+                    }
+                    log_connect(
+                        log,
+                        format!(
+                            "Dialing {host}:{} via system proxy {}...",
+                            profile.port, candidate.label
+                        ),
+                    );
+                    let stream = match dial_via_system_proxy(
+                        candidate,
+                        host,
+                        profile.port,
+                        connect_timeout,
+                        stop,
+                    ) {
+                        Ok(stream) => {
+                            log_connect(
+                                log,
+                                format!("Connected via system proxy {}.", candidate.label),
+                            );
+                            stream
+                        }
+                        Err(error) => {
+                            log_connect(
+                                log,
+                                format!("System proxy {} failed: {error:#}", candidate.label),
+                            );
+                            last_error = Some(error);
+                            continue;
+                        }
+                    };
+                    match handshake_stream_configured(
+                        profile,
+                        stream,
+                        socket,
+                        stop,
+                        log,
+                        handshake_timeout_ms,
+                        false,
+                    ) {
+                        Ok(session) => return Ok((session, ConnectMethod::SystemProxy)),
+                        Err((error, retryable)) => {
+                            log_connect(
+                                log,
+                                format!(
+                                    "SSH handshake failed via {}: {error:#}",
+                                    candidate.label
+                                ),
+                            );
+                            last_error = Some(error);
+                            saw_retryable |= retryable;
+                        }
+                    }
+                }
+            }
+            ConnectMethod::DirectCompat => {
+                for addr in &addresses {
+                    if stop.load(Ordering::Relaxed) {
+                        return Err((
+                            anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                "msg.efdfb28539c04e04",
+                            )),
+                            false,
+                        ));
+                    }
+                    log_connect(log, format!("Dialing {addr} (compatibility mode)..."));
+                    let stream = match TcpStream::connect_timeout(addr, connect_timeout) {
+                        Ok(stream) => {
+                            log_connect(log, format!("TCP connected to {addr}."));
+                            stream
+                        }
+                        Err(error) => {
+                            log_connect(log, format!("TCP connect to {addr} failed: {error}"));
+                            last_error = Some(anyhow::Error::from(error).context(
+                                crate::tr_format!(
+                                    "msg.fda28e8396cf3484",
+                                    host = host,
+                                    port = profile.port
+                                ),
+                            ));
+                            continue;
+                        }
+                    };
+                    match handshake_stream_configured(
+                        profile,
+                        stream,
+                        socket,
+                        stop,
+                        log,
+                        DEFAULT_SESSION_TIMEOUT_MS,
+                        true,
+                    ) {
+                        Ok(session) => return Ok((session, ConnectMethod::DirectCompat)),
+                        Err((error, retryable)) => {
+                            log_connect(
+                                log,
+                                format!("SSH compat handshake failed on {addr}: {error:#}"),
+                            );
+                            last_error = Some(error);
+                            saw_retryable |= retryable;
+                        }
+                    }
+                }
+                if uplink_state.vpn_active && !target_is_loopback {
+                    if let Some(uplink) = uplink_state.uplinks.first() {
+                        for dest in resolve_ipv4_for_uplink(host, profile.port, uplink, stop) {
+                            if stop.load(Ordering::Relaxed) {
+                                return Err((
+                                    anyhow::Error::new(crate::file_ops::LocalizedFileError(
+                                        "msg.efdfb28539c04e04",
+                                    )),
+                                    false,
+                                ));
+                            }
+                            log_connect(
+                                log,
+                                format!(
+                                    "Dialing {dest} via {} (compatibility mode)...",
+                                    uplink.name
+                                ),
+                            );
+                            if let Ok(stream) =
+                                dial_via_uplink(dest, uplink, connect_timeout, stop)
+                            {
+                                match handshake_stream_configured(
+                                    profile,
+                                    stream,
+                                    socket,
+                                    stop,
+                                    log,
+                                    DEFAULT_SESSION_TIMEOUT_MS,
+                                    true,
+                                ) {
+                                    Ok(session) => {
+                                        return Ok((session, ConnectMethod::DirectCompat));
+                                    }
+                                    Err((error, _)) => {
+                                        last_error = Some(error);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ConnectMethod::OpenSsh | ConnectMethod::OpenSshBypassVpn => {}
+        }
+    }
+
+    if saw_retryable && !uplink_state.vpn_active && !addresses.is_empty() {
+        for attempt in 0..2 {
+            if stop.load(Ordering::Relaxed) {
+                return Err((
+                    anyhow::Error::new(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")),
+                    false,
+                ));
+            }
+            if let Err(error) = sleep_cancellable(handshake_retry_delay(attempt), stop) {
+                return Err((error, false));
+            }
+            log_connect(log, format!("Retrying SSH handshake ({}/3)...", attempt + 2));
+            for addr in &addresses {
+                if let Ok(stream) = TcpStream::connect_timeout(addr, Duration::from_secs(10)) {
+                    match handshake_stream_configured(
+                        profile,
+                        stream,
+                        socket,
+                        stop,
+                        log,
+                        DEFAULT_SESSION_TIMEOUT_MS,
+                        false,
+                    ) {
+                        Ok(session) => return Ok((session, ConnectMethod::Direct)),
+                        Err((error, _)) => last_error = Some(error),
+                    }
+                }
             }
         }
-        if !saw_retryable || attempt + 1 >= MAX_HANDSHAKE_ATTEMPTS {
-            break;
-        }
-        let delay = handshake_retry_delay(attempt);
-        log_connect(
-            log,
-            format!(
-                "Retrying SSH handshake ({}/{})...",
-                attempt + 2,
-                MAX_HANDSHAKE_ATTEMPTS
-            ),
-        );
-        sleep_cancellable(delay, stop)?;
     }
-    Err(last_error.unwrap_or_else(|| {
-        anyhow::anyhow!(crate::tr_format!(
-            "msg.fda28e8396cf3484",
-            host = host,
-            port = profile.port
-        ))
-    }))
+
+    let transport_only = !stop.load(Ordering::Relaxed);
+    Err((
+        last_error.unwrap_or_else(|| {
+            anyhow::anyhow!(crate::tr_format!(
+                "msg.fda28e8396cf3484",
+                host = host,
+                port = profile.port
+            ))
+        }),
+        transport_only,
+    ))
 }
 
 struct SessionTimeoutGuard<'a> {
@@ -1689,9 +2256,8 @@ fn authenticate_session(
         bail!(crate::file_ops::LocalizedFileError("msg.114492657339a0cb"));
     }
     log_connect(log, "Authentication succeeded.");
-    if profile.keepalive_seconds > 0 {
-        session.set_keepalive(true, u32::from(profile.keepalive_seconds));
-    }
+    let keepalive = profile.effective_keepalive_seconds().max(2);
+    session.set_keepalive(false, u32::from(keepalive));
     Ok((session, authentication))
 }
 

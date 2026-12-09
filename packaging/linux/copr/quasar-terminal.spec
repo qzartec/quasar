@@ -1,5 +1,5 @@
 Name:           quasar-terminal
-Version:        6.29.0
+Version:        6.34.0
 Release:        1%{?dist}
 Summary:        QUASAR Terminal - native Rust remote access workspace
 
@@ -84,5 +84,8 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Wed Dec 09 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.34.0-1
+- Release QUASAR Terminal 6.34.0 for Fedora COPR (Apache-2.0).
+
 * Sun Dec 06 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.29.0-1
 - Release QUASAR Terminal 6.29.0 for Fedora COPR (Apache-2.0).

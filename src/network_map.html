@@ -71,9 +71,9 @@ el('resetBtn').onclick=()=>{zoom=1.7;rotation=.35;tilt=.25;panX=panY=0;mapZoom=3
 let graphFit=1;
 function project(x,y,z){const c=Math.cos(rotation),s=Math.sin(rotation),rx=x*c-z*s,rz=x*s+z*c,cy=Math.cos(tilt),sy=Math.sin(tilt),ry=y*cy-rz*sy,zz=y*sy+rz*cy;const scale=600/(700+zz);return {x:width/2+rx*scale*zoom*graphFit+panX,y:height/2+ry*scale*zoom*graphFit+panY,scale:scale*zoom*graphFit,z:zz}}
 function line(a,b,color,dash=false,lineWidth=1){ctx.strokeStyle=color;ctx.lineWidth=lineWidth;ctx.setLineDash(dash?[5,6]:[]);ctx.beginPath();ctx.moveTo(a.x,a.y);ctx.lineTo(b.x,b.y);ctx.stroke();ctx.setLineDash([])}
-function dot(p,r,color,label){ctx.shadowColor=color;ctx.shadowBlur=motion?16:0;ctx.fillStyle=color;ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;if(label){ctx.fillStyle='#a9d4c2';ctx.font='11px monospace';ctx.fillText(label,p.x+r+6,p.y+4)}}
+function dot(p,r,color,label,sublabel=''){ctx.shadowColor=color;ctx.shadowBlur=motion?16:0;ctx.fillStyle=color;ctx.beginPath();ctx.arc(p.x,p.y,r,0,Math.PI*2);ctx.fill();ctx.shadowBlur=0;if(label&&sublabel){ctx.fillStyle='#cfe9de';ctx.font='11px monospace';ctx.fillText(label,p.x+r+6,p.y-1);ctx.fillStyle='#8db8a5';ctx.font='10px monospace';ctx.fillText(sublabel,p.x+r+6,p.y+11)}else if(label){ctx.fillStyle='#a9d4c2';ctx.font='11px monospace';ctx.fillText(label,p.x+r+6,p.y+4)}}
 // Exposure is a visual heuristic, never a vulnerability verdict. Service names are port hints.
-function exposure(host){const ports=host.ports||[];if(!ports.length)return {color:'#52d991',label:tr('msg.5920b24e456741f9')};const sensitive=ports.filter(p=>[21,23,135,139,445,3389,5900,6379,2375,27017].includes(p.port)).length;const level=Math.min(1,(Math.log2(ports.length+1)+sensitive*.6)/4);return {color:`rgb(${Math.round(95+155*level)},${Math.round(205-135*level)},${Math.round(125-45*level)})`,label:tr('msg.d3de4ffa8c98187f',{count:ports.length})}}
+function exposure(host){const ports=host.ports||[];if(!ports.length)return {color:'#52d991',label:tr('msg.5920b24e456741f9')};const critical=ports.some(p=>[21,23,135,139,445,1433,1521,2375,3306,3389,5432,5900,6379,9200,11211,27017].includes(p.port))||ports.length>=6;return {color:critical?'#e53935':'#ff9800',label:tr('msg.d3de4ffa8c98187f',{count:ports.length})}}
 const particles=new Map();let savedPositions={};fetch(base+'positions').then(r=>r.json()).then(p=>{savedPositions=p;particles.clear()}).catch(()=>{});let lastFrame=0;
 function graph(time){hit=[];ctx.fillStyle='#090d13';ctx.fillRect(0,0,width,height);const dt=Math.min(2,Math.max(.1,(time-lastFrame)/16.67));lastFrame=time;
 const groups=[...new Set(snapshot.hosts.map(h=>h.subnet))],alive=new Set();const all=[];const extent=(groups.length>1?330:0)+130+Math.floor(snapshot.hosts.length/18)*28;graphFit=Math.min(1,width/(3.8*extent),height/(2.5*extent));
@@ -97,7 +97,7 @@ for(let group=0;group<groups.length;group++){
 }
 for(const key of particles.keys())if(!alive.has(key))particles.delete(key);
 all.sort((a,b)=>b.p.z-a.p.z);
-for(const {p,host,key} of all){const r=Math.max(3,6*p.scale);dot(p,r,exposure(host).color,(snapshot.hosts.length<100&&width>700)||selected?.ip===host.ip?host.name||host.ip:'');if(selected?.ip===host.ip){ctx.strokeStyle='#e4ffe9';ctx.beginPath();ctx.arc(p.x,p.y,r+6,0,Math.PI*2);ctx.stroke()}hit.push({x:p.x,y:p.y,r:Math.max(12,r),host,key,scale:p.scale})}
+for(const {p,host,key} of all){const r=Math.max(3,6*p.scale);const showLabel=(snapshot.hosts.length<100&&width>420)||selected?.ip===host.ip;const hostName=(host.name||'').trim();const primary=showLabel?(hostName||host.ip):'';const secondary=showLabel&&hostName&&hostName!==host.ip?host.ip:'';dot(p,r,exposure(host).color,primary,secondary);if(selected?.ip===host.ip){ctx.strokeStyle='#e4ffe9';ctx.beginPath();ctx.arc(p.x,p.y,r+6,0,Math.PI*2);ctx.stroke()}hit.push({x:p.x,y:p.y,r:Math.max(12,r),host,key,scale:p.scale})}
 }
 function mercator(lat,lon,z){const n=256*2**z,s=Math.sin(Math.max(-85.051,Math.min(85.051,lat))*Math.PI/180);return {x:(lon+180)/360*n,y:(.5-Math.log((1+s)/(1-s))/(4*Math.PI))*n}}
 function located(p){return typeof p.lat==='number'&&Number.isFinite(p.lat)&&typeof p.lon==='number'&&Number.isFinite(p.lon)}
@@ -141,8 +141,8 @@ function routeLabel(p,label,used){
  box??={x:Math.max(4,Math.min(width-w-4,p.x+13)),y:Math.max(4,p.y-30),w,h};used.push(box);ctx.fillStyle='#0c1820ed';ctx.fillRect(box.x,box.y,w,h);ctx.fillStyle='#c9e7d9';ctx.fillText(label,box.x+4,box.y+13);
 }
 function routeEdge(a,p){
- const uncertain=!located(a)||!located(p)||p.ttl-a.ttl>1;line(a,p,'#20bb87',uncertain,5);
- const angle=Math.atan2(p.y-a.y,p.x-a.x),x=p.x-12*Math.cos(angle),y=p.y-12*Math.sin(angle);ctx.fillStyle='#6ce0b6';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-10*Math.cos(angle-.45),y-10*Math.sin(angle-.45));ctx.lineTo(x-10*Math.cos(angle+.45),y-10*Math.sin(angle+.45));ctx.closePath();ctx.fill();
+ const uncertain=!located(a)||!located(p)||p.ttl-a.ttl>1;line(a,p,'#e53935',uncertain,5);
+ const angle=Math.atan2(p.y-a.y,p.x-a.x),x=p.x-12*Math.cos(angle),y=p.y-12*Math.sin(angle);ctx.fillStyle='#e53935';ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(x-10*Math.cos(angle-.45),y-10*Math.sin(angle-.45));ctx.lineTo(x-10*Math.cos(angle+.45),y-10*Math.sin(angle+.45));ctx.closePath();ctx.fill();
  const label=`${a.ttl} → ${p.ttl}`,tx=(a.x+p.x)/2,ty=(a.y+p.y)/2;ctx.fillStyle='#052d23';ctx.fillRect(tx-23,ty-11,50,19);ctx.fillStyle='#b6ffd2';ctx.font='11px monospace';ctx.fillText(label,tx-20,ty+3);
 
 }

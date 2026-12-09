@@ -272,6 +272,17 @@ impl Server {
             query.append_to(&mut command);
         }
         check_start(cancelled)?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+            unsafe {
+                command.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                });
+            }
+        }
         let child = command
             .stdin(Stdio::null())
             .stdout(Stdio::null())

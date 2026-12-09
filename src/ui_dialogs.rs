@@ -186,10 +186,45 @@ fn placement_loaded(key: &str) -> bool {
         .get(key)
         .is_some_and(|entry| entry.loaded)
 }
+#[allow(dead_code)]
+fn parse_x11_workarea(output: &str) -> Option<egui::Rect> {
+    let (_, rhs) = output.split_once('=')?;
+    let nums: Vec<f32> = rhs
+        .split(',')
+        .take(4)
+        .filter_map(|s| s.trim().parse::<f32>().ok())
+        .collect();
+    if nums.len() == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+        Some(egui::Rect::from_min_size(
+            egui::pos2(nums[0], nums[1]),
+            egui::vec2(nums[2], nums[3]),
+        ))
+    } else {
+        None
+    }
+}
+
 pub(crate) fn native_work_area(point: egui::Pos2) -> Option<egui::Rect> {
     #[cfg(windows)]
     return native_work_area_with_scale(point).map(|(area, _)| area);
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        let _ = point;
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        let output = std::process::Command::new("xprop")
+            .env("LC_ALL", "C")
+            .args(["-root", "_NET_WORKAREA"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        parse_x11_workarea(&String::from_utf8_lossy(&output.stdout))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = point;
         None

@@ -76,7 +76,99 @@ pub(super) fn unwrap(
 #[cfg(windows)]
 use process::crypt;
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn crypt(
+    provider: Provider,
+    key: &str,
+    input: &[u8],
+    decrypt: bool,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    check_cancelled()?;
+    let temp = tempfile::tempdir()?;
+    let in_path = temp.path().join("in.bin");
+    let out_path = temp.path().join("out.bin");
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&in_path)?;
+        f.write_all(input)?;
+    }
+
+    let mut cmd = match provider {
+        Provider::Tpm => {
+            let tool = if decrypt {
+                "tpm2_rsadecrypt"
+            } else {
+                "tpm2_rsaencrypt"
+            };
+            let mut c = Command::new(tool);
+            c.args(["-c", key, "-s", "oaep-sha256", "-o"])
+                .arg(&out_path)
+                .arg(&in_path);
+            c
+        }
+        Provider::SmartCard => {
+            let mut c = Command::new("pkcs11-tool");
+            c.arg(if decrypt { "--decrypt" } else { "--encrypt" })
+                .args([
+                    "--mechanism",
+                    "RSA-PKCS-OAEP",
+                    "--hash-algorithm",
+                    "sha256",
+                    "--mgf",
+                    "MGF1-SHA256",
+                    "--label",
+                    key,
+                    "--input-file",
+                ])
+                .arg(&in_path)
+                .arg("--output-file")
+                .arg(&out_path);
+            c
+        }
+    };
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?;
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Err(err) = check_cancelled() {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err);
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(crate::i18n::text(HARDWARE_ERROR));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    if !status.success() {
+        bail!(crate::i18n::text(HARDWARE_ERROR));
+    }
+    let output = Zeroizing::new(
+        std::fs::read(&out_path).map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?,
+    );
+    Ok(output)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn crypt(_: Provider, _: &str, _: &[u8], _: bool, _: &impl Fn() -> Result<()>) -> Result<Zeroizing<Vec<u8>>> {
     bail!(crate::i18n::text(HARDWARE_ERROR))
 }

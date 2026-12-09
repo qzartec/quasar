@@ -267,6 +267,14 @@ impl Commander {
             })
     }
 
+    pub(in crate::files) fn poll_native_exports(&mut self, ctx: &egui::Context) {
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                manager.poll_native_export(ctx);
+            }
+        }
+    }
+
     pub(in crate::files) fn has_active_transfer(&self) -> bool {
         self.current.is_some()
             || !self.queue.is_empty()
@@ -275,6 +283,12 @@ impl Commander {
                     .as_ref()
                     .is_some_and(|manager| manager.has_active_transfer())
             })
+    }
+
+    fn clear_error(&mut self) {
+        self.error.clear();
+        self.error_phrase = None;
+        self.error_detail = None;
     }
 
     fn set_error_phrase(&mut self, key: &'static str) {
@@ -825,7 +839,14 @@ impl Commander {
         {
             self.compare_panels(parent);
         }
-        let footer_height = if self.current.is_some() { 88.0 } else { 0.0 };
+        let has_error = !self.error.is_empty()
+            || !parent.error.is_empty()
+            || self
+                .panes
+                .iter()
+                .any(|pane| pane.manager.as_ref().is_some_and(|m| !m.error.is_empty()));
+        let footer_height =
+            if self.current.is_some() { 88.0 } else { 0.0 } + if has_error { 46.0 } else { 0.0 };
         let height = (ui.available_height() - footer_height).max(20.0);
         let pointer_pos = ctx
             .input(|i| {
@@ -1009,6 +1030,19 @@ impl Commander {
             });
             ctx.request_repaint_after(Duration::from_millis(30));
         }
+        let pane_error = (0..2).find_map(|index| {
+            let manager = self.panes[index].manager(parent);
+            if manager.error.is_empty() {
+                None
+            } else if manager.active_profile.is_some() {
+                Some(crate::connection_errors::describe(
+                    if manager.ftp_mode { "FTP" } else { "SSH / SFTP" },
+                    &manager.display_file_error(),
+                ))
+            } else {
+                Some(manager.display_file_error())
+            }
+        });
         let shown_error = self
             .profile_reload_error
             .as_ref()
@@ -1027,7 +1061,18 @@ impl Commander {
                     .map(|(key, _)| crate::i18n::text(key).to_owned())
             })
             .unwrap_or_else(|| self.error.clone());
-        crate::ui_widgets::error_notification(ui, shown_error);
+        crate::ui_widgets::error_notification(ui, &shown_error);
+        let banner_text = if !shown_error.is_empty() {
+            shown_error
+        } else {
+            pane_error.unwrap_or_default()
+        };
+        if super::error_banner(ui, &banner_text) {
+            self.clear_error();
+            for index in 0..2 {
+                self.panes[index].manager(parent).clear_file_error();
+            }
+        }
         if let Some((source, entries)) = self.confirm_move.take() {
             let mut decision = None;
             let mut dialog_open = true;
@@ -1187,31 +1232,37 @@ impl Commander {
     }
     fn drops(&mut self, parent: &mut Manager) {
         for source in 0..2 {
-            let (release, release_vp, restrict_vp) = {
+            let (release, release_vp, restrict_vp, is_external) = {
                 let manager = self.panes[source].manager(parent);
+                let is_external = manager.panels.drag.as_ref().is_some_and(|d| d.external);
                 (
                     manager.panels.release,
                     manager.panels.release_viewport,
-                    manager.panels.windows.is_empty(),
+                    is_external || manager.panels.windows.is_empty(),
+                    is_external,
                 )
             };
             let Some(point) = release else { continue };
-            let target = (0..2)
-                .filter_map(|index| {
-                    self.panes[index]
-                        .manager(parent)
-                        .panels
-                        .zones
-                        .iter()
-                        .filter(|zone| {
-                            (!restrict_vp || release_vp.is_none_or(|vp| zone.viewport == vp))
-                                && zone.rect.contains(point)
-                        })
-                        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-                        .map(|zone| (index, zone.path.clone(), zone.rect.area()))
-                })
-                .min_by(|a, b| a.2.total_cmp(&b.2));
-            let Some((target, directory, _)) = target else {
+            let mut pick_target = |enforce_vp: bool| {
+                (0..2)
+                    .filter_map(|index| {
+                        self.panes[index]
+                            .manager(parent)
+                            .panels
+                            .zones
+                            .iter()
+                            .filter(|zone| {
+                                (!enforce_vp || release_vp.is_none_or(|vp| zone.viewport == vp))
+                                    && zone.rect.contains(point)
+                            })
+                            .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                            .map(|zone| (index, zone.path.clone(), zone.rect.area(), zone.ready))
+                    })
+                    .min_by(|a, b| a.2.total_cmp(&b.2))
+            };
+            let target = pick_target(true)
+                .or_else(|| (!restrict_vp).then(|| pick_target(false)).flatten());
+            let Some((target, directory, _, ready)) = target else {
                 continue;
             };
             let manager = self.panes[source].manager(parent);
@@ -1220,11 +1271,24 @@ impl Commander {
             let Some(drag) = manager.panels.drag.take() else {
                 continue;
             };
-            let external = drag.external;
-            if drag.side == Side::Remote && drag.endpoint != manager.endpoint() {
+            let external = drag.external || is_external;
+            if external {
+                let other = self.panes[1 - source].manager(parent);
+                if other.panels.drag.as_ref().is_some_and(|d| d.external) {
+                    other.panels.drag = None;
+                    other.panels.release = None;
+                    other.panels.release_viewport = None;
+                }
+            }
+            if !ready {
+                self.set_error_phrase("msg.eb004ffc691a631f");
+                continue;
+            }
+            if drag.side == Side::Remote && drag.endpoint != self.panes[source].manager(parent).endpoint() {
                 self.set_error_phrase("msg.bca925b7dbe3fe92");
                 continue;
             }
+            self.clear_error();
             self.enqueue(
                 parent,
                 source,
@@ -1234,14 +1298,6 @@ impl Commander {
                 false,
                 Some(directory),
             );
-            if external {
-                let other = self.panes[1 - source].manager(parent);
-                if other.panels.drag.as_ref().is_some_and(|d| d.external) {
-                    other.panels.drag = None;
-                    other.panels.release = None;
-                    other.panels.release_viewport = None;
-                }
-            }
         }
     }
     fn queue_remote(

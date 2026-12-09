@@ -142,6 +142,9 @@ impl Port {
     pub(super) fn error(&self, message: String) {
         let _ = self.output.try_send(TerminalEvent::Error(message));
     }
+    pub(super) fn request_openssh_fallback(&self, last_error: String) {
+        let _ = self.output.send(TerminalEvent::OpenSshFallback(last_error));
+    }
     fn drain_controls(&mut self) {
         for control in self.controls.try_iter() {
             if let Control::Resize(rows, cols) = control {
@@ -411,6 +414,12 @@ impl Worker<'_> {
         let compression = [ssh2::MethodType::CompCs, ssh2::MethodType::CompSc]
             .map(|method| transport.session.methods(method).unwrap_or("none"))
             .join(" / ");
+        if let Some(method) = transport.resolved_method {
+            let _ = terminal
+                .output
+                .send(TerminalEvent::ConnectMethodResolved(method));
+            let _ = self.send.send(Event::ConnectMethodResolved(method));
+        }
         terminal.output.send(TerminalEvent::SshInfo(Box::new(
             crate::ssh_session_info::Info::new(
                 self.profile,

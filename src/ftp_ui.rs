@@ -515,7 +515,7 @@ impl Manager {
                         .range(0..=65535)
                         .suffix(crate::i18n::text("msg.ddae8eb8bf21eb5d")),
                 )
-                .on_hover_text(crate::i18n::text("msg.7195081e803c7939"));
+                .on_hover_text(crate::i18n::text("msg.d608dfed13b70687"));
             });
             ui.checkbox(
                 &mut self.compression,

@@ -706,7 +706,7 @@ impl Manager {
         } else {
             "msg.b7010606660a9028"
         });
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         let hw_caption_width = {
             let mut hw_labels = vec![crate::i18n::text("msg.c3d7d0899d1f6803")];
             if self.hardware_provider.is_some() {
@@ -714,7 +714,7 @@ impl Manager {
             }
             crate::ui_widgets::measure_caption_width(ui, &hw_labels)
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             let plain = crate::i18n::text("msg.83de4b34c8a21798");
             crate::ui_widgets::connection_field_with_width(

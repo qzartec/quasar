@@ -62,6 +62,15 @@ impl Drop for RelativeCaptureRequest {
     fn drop(&mut self) {
         #[cfg(windows)]
         egui_winit::release_rdp_cursor_capture(&self.ctx, self.viewport, self.hwnd, self.generation);
+        #[cfg(target_os = "linux")]
+        {
+            self.ctx.send_viewport_cmd_to(
+                self.viewport,
+                egui::ViewportCommand::CursorGrab(egui::CursorGrab::None),
+            );
+            self.ctx
+                .send_viewport_cmd_to(self.viewport, egui::ViewportCommand::CursorVisible(true));
+        }
     }
 }
 
@@ -303,7 +312,6 @@ impl DesktopResize {
 #[derive(Clone, Copy)]
 enum OneShotLogin {
     RdCleanPath,
-    #[cfg_attr(not(windows), allow(dead_code))]
     Entra,
     #[cfg(windows)]
     RestrictedAdmin,
@@ -366,9 +374,7 @@ struct Client {
     webauthn_grant: bool,
     #[cfg(windows)]
     webauthn_parent_hwnd: Option<isize>,
-    #[cfg(windows)]
     usb_grant: bool,
-    #[cfg(windows)]
     usb_tab: crate::rdp_usb::UsbTab,
     location: crate::rdp_location::LocationTab,
     #[cfg(windows)]
@@ -383,10 +389,14 @@ struct Client {
     pointer: Option<(u16, u16, u8)>,
     pending_pointer_release: bool,
     server_input_flags: InputFlags,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     rdpei_state: ironrdp_rdpei::RdpeiInputState,
     #[cfg(windows)]
     digitizer: Option<SessionDigitizer>,
+    #[cfg(target_os = "linux")]
+    linux_touch: Option<crate::rdp_touch_input::TouchInput>,
+    #[cfg(target_os = "linux")]
+    linux_touch_epoch: Option<Instant>,
     #[cfg(windows)]
     pending_digitizer: VecDeque<ironrdp_rdpei::pdu::RdpeiPdu>,
     #[cfg(windows)]
@@ -558,9 +568,7 @@ impl Client {
             webauthn_grant: false,
             #[cfg(windows)]
             webauthn_parent_hwnd: None,
-            #[cfg(windows)]
             usb_grant: false,
-            #[cfg(windows)]
             usb_tab: Default::default(),
             location: Default::default(),
             #[cfg(windows)]
@@ -575,10 +583,14 @@ impl Client {
             pointer: None,
             pending_pointer_release: false,
             server_input_flags: InputFlags::empty(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             rdpei_state: Default::default(),
             #[cfg(windows)]
             digitizer: None,
+            #[cfg(target_os = "linux")]
+            linux_touch: None,
+            #[cfg(target_os = "linux")]
+            linux_touch_epoch: None,
             #[cfg(windows)]
             pending_digitizer: VecDeque::new(),
             #[cfg(windows)]
@@ -617,7 +629,6 @@ impl Client {
         let camera_authorized = camera.is_some();
         #[cfg(windows)]
         let webauthn = self.webauthn_grant;
-        #[cfg(windows)]
         let usb = self.usb_grant;
         let connection = crate::rdp_transport::guard_engine(|| {
             let password = Zeroizing::new(self.credentials.password.clone());
@@ -637,7 +648,6 @@ impl Client {
                 camera,
                 #[cfg(windows)]
                 webauthn,
-                #[cfg(windows)]
                 usb,
                 self.location.enabled(),
                 self.trace,
@@ -650,8 +660,8 @@ impl Client {
             self.camera_authorized = camera_authorized;
             self.camera_grant = None;
             self.webauthn_grant = false;
-            self.usb_grant = false;
         }
+        self.usb_grant = false;
         self.attach_connection(connection);
         Ok(())
     }
@@ -660,8 +670,8 @@ impl Client {
         #[cfg(windows)]
         {
             self.webauthn_available = None;
-            self.usb_tab = Default::default();
         }
+        self.usb_tab = Default::default();
         self.session_parameters = Some(connection.parameters.clone());
         self.connection = Some(connection);
         self.worker_reported_end = false;
@@ -748,7 +758,6 @@ impl Client {
             if let Some(cursor) = connection.poll_cursor() {
                 events.push(cursor);
             }
-            #[cfg(windows)]
             self.usb_tab.bind(connection.runtime_usb());
             for fault in connection.faults.try_iter() {
                 failed = true;
@@ -811,7 +820,6 @@ impl Client {
                 }
                 RdpOutputEvent::LoginComplete if !self.close_requested => {
                     self.status = RdpStatus::Phrase("msg.bb7c04530661142f");
-                    #[cfg(windows)]
                     self.usb_tab.authenticated();
                     self.location.authenticated();
                 }
@@ -833,13 +841,20 @@ impl Client {
                 RdpOutputEvent::UdpSideband(active) => self.udp_sideband = active,
                 RdpOutputEvent::ConnectionStage(stage) => self.connection_stage = Some(stage),
                 RdpOutputEvent::InputTransport(transport) => self.input_transport = Some(transport),
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 RdpOutputEvent::RdpeiInputState(state) => {
                     if (state.touch, state.pen, state.multipen)
                         != (self.rdpei_state.touch, self.rdpei_state.pen, self.rdpei_state.multipen)
                     {
-                        self.digitizer = None;
-                        self.pending_digitizer.clear();
+                        #[cfg(windows)]
+                        {
+                            self.digitizer = None;
+                            self.pending_digitizer.clear();
+                        }
+                        #[cfg(target_os = "linux")]
+                        {
+                            self.linux_touch = None;
+                        }
                     }
                     self.rdpei_state = state;
                 }
@@ -974,8 +989,7 @@ impl Client {
                 }
                 RdpOutputEvent::ServerRedirected { target } => {
                     self.location.revoke();
-                    #[cfg(windows)]
-                    { self.usb_tab = Default::default(); }
+                    self.usb_tab = Default::default();
                     self.clear_input_state();
                     self.status = RdpStatus::Redirected(target.to_string());
                     self.resize = DesktopResize::default();
@@ -1068,8 +1082,7 @@ impl Client {
                 }
             }
             self.transport_ending = false;
-            #[cfg(windows)]
-            { self.usb_tab = Default::default(); }
+            self.usb_tab = Default::default();
             self.location.revoke();
             self.connection = None;
             self.remote_windows = Default::default();
@@ -1137,8 +1150,7 @@ impl Client {
                 connection.graceful_close();
             }
         }
-        #[cfg(windows)]
-        { self.usb_tab = Default::default(); }
+        self.usb_tab = Default::default();
         self.location.revoke();
         self.close_requested = true;
         self.connected = false;
@@ -1155,9 +1167,17 @@ impl Client {
         {
             self.digitizer = None;
             self.pending_digitizer.clear();
-            self.rdpei_state = Default::default();
             self.digitizer_paused = false;
             self.digitizer_escape = false;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.linux_touch = None;
+            self.linux_touch_epoch = None;
+        }
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.rdpei_state = Default::default();
         }
         self.server_input_flags = InputFlags::empty();
         self.release_relative_capture();
@@ -1742,7 +1762,177 @@ impl Client {
         } else {
             self.release_relative_capture();
         }
+        #[cfg(target_os = "linux")]
+        {
+            let viewport = ctx.viewport_id();
+            if let Some(request) = &self.relative_request {
+                if request.viewport != viewport {
+                    self.release_relative_capture();
+                } else {
+                    if !self.relative_motion.is_captured() {
+                        if self.pending_pointer_release
+                            || self.pointer.is_some_and(|(_, _, buttons)| buttons != 0)
+                        {
+                            self.release_relative_capture();
+                            return false;
+                        }
+                        self.relative_motion.set_captured(true);
+                        self.pointer = None;
+                        return true;
+                    }
+                    let events = ctx.input(|input| input.events.clone());
+                    self.relative_mouse_events(&events);
+                    return true;
+                }
+            }
+            if response.clicked_by(egui::PointerButton::Primary)
+                && self.relative_buttons.is_empty()
+                && !self.pending_pointer_release
+                && !ctx.input(|input| input.pointer.any_down())
+            {
+                ctx.send_viewport_cmd_to(
+                    viewport,
+                    egui::ViewportCommand::CursorGrab(egui::CursorGrab::Locked),
+                );
+                ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::CursorVisible(false));
+                self.relative_motion.set_captured(true);
+                self.pointer = None;
+                self.relative_request = Some(RelativeCaptureRequest {
+                    ctx: ctx.clone(),
+                    viewport,
+                    hwnd: 0,
+                    generation: 1,
+                    started: Instant::now(),
+                });
+                return true;
+            }
+        }
         false
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_digitizer_input(
+        &mut self,
+        ctx: &egui::Context,
+        response: &egui::Response,
+        focused: bool,
+        origin: (i32, i32),
+        dimensions: (u16, u16),
+    ) {
+        use crate::rdp_touch_input::{DesktopRect, NativeId, NativeSample, ToolSample, TouchInput};
+        use ironrdp_rdpei::contact::TouchPhase;
+        use ironrdp_rdpei::pdu::RdpeiPdu;
+
+        let eligible = focused
+            && self.connected
+            && !self.rdpei_state.suspended
+            && self.profile.digitizer_enabled()
+            && self.rdpei_state.touch
+            && !self.recording
+            && self.relative_request.is_none()
+            && !crate::ui_dialogs::modal_blocks_viewport(ctx, ctx.viewport_id());
+        if !eligible {
+            if let Some(touch) = self.linux_touch.as_mut() {
+                if touch.has_active_contact() {
+                    let ts = self
+                        .linux_touch_epoch
+                        .map(|e| e.elapsed().as_micros() as u64)
+                        .unwrap_or(0);
+                    touch.cancel_all(ts);
+                    while let Some(packet) = touch.next().cloned() {
+                        if let RdpeiPdu::Touch(ev) = packet {
+                            let _ = self
+                                .connection
+                                .as_ref()
+                                .is_some_and(|c| c.send(RdpInputEvent::Touch(ev)));
+                        }
+                        touch.sent();
+                    }
+                }
+            }
+            return;
+        }
+        let touch_events: Vec<(egui::TouchDeviceId, egui::TouchId, egui::TouchPhase, egui::Pos2, Option<f32>)> =
+            ctx.input(|i| {
+                i.events
+                    .iter()
+                    .filter_map(|ev| match ev {
+                        egui::Event::Touch {
+                            device_id,
+                            id,
+                            phase,
+                            pos,
+                            force,
+                        } => Some((*device_id, *id, *phase, *pos, *force)),
+                        _ => None,
+                    })
+                    .collect()
+            });
+        if touch_events.is_empty() {
+            return;
+        }
+        let epoch = *self.linux_touch_epoch.get_or_insert_with(Instant::now);
+        let touch = self.linux_touch.get_or_insert_with(|| {
+            TouchInput::new(
+                if self.rdpei_state.touch {
+                    ironrdp_client::rdp::RDPEI_MAX_TOUCH_CONTACTS
+                } else {
+                    0
+                },
+                self.rdpei_state.pen,
+                self.rdpei_state.multipen,
+            )
+        });
+        let scale = f64::from(ctx.pixels_per_point());
+        let rect = DesktopRect {
+            min: (
+                f64::from(response.rect.min.x) * scale,
+                f64::from(response.rect.min.y) * scale,
+            ),
+            max: (
+                f64::from(response.rect.max.x) * scale,
+                f64::from(response.rect.max.y) * scale,
+            ),
+            remote_origin: origin,
+            remote_size: dimensions,
+        };
+        let ts = epoch.elapsed().as_micros() as u64;
+        for (device_id, id, phase, pos, force) in touch_events {
+            let mapped_phase = match phase {
+                egui::TouchPhase::Start => TouchPhase::Started,
+                egui::TouchPhase::Move => TouchPhase::Moved,
+                egui::TouchPhase::End => TouchPhase::Ended,
+                egui::TouchPhase::Cancel => TouchPhase::Canceled,
+            };
+            let sample = NativeSample {
+                id: NativeId {
+                    device: device_id.0,
+                    pointer: id.0 as u32,
+                },
+                tool: ToolSample::Finger(mapped_phase),
+                position: (f64::from(pos.x) * scale, f64::from(pos.y) * scale),
+                pressure: force.map(f64::from),
+                timestamp_us: ts,
+            };
+            let _ = touch.push(sample, rect);
+        }
+        while let Some(packet) = touch.next().cloned() {
+            let sent = match packet {
+                RdpeiPdu::Touch(ev) => self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.send(RdpInputEvent::Touch(ev))),
+                RdpeiPdu::Pen(ev) => self
+                    .connection
+                    .as_ref()
+                    .is_some_and(|c| c.send(RdpInputEvent::Pen(ev))),
+                _ => true,
+            };
+            if !sent {
+                break;
+            }
+            touch.sent();
+        }
     }
 
 
@@ -1924,6 +2114,8 @@ impl Client {
         let relative = self.relative_pointer(ctx, response, focused, &mut native_keyboard);
         #[cfg(windows)]
         self.digitizer_input(ctx, response, focused, origin, dimensions, &mut native_keyboard);
+        #[cfg(target_os = "linux")]
+        self.linux_digitizer_input(ctx, response, focused, origin, dimensions);
         if relative {
             ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
@@ -2440,10 +2632,7 @@ impl Client {
             }));
         }
         if self.connected {
-            #[cfg(windows)]
-            {
-                self.usb_tab.show(ui, view_only);
-            }
+            self.usb_tab.show(ui, view_only);
             if let Some(connection) = &self.connection {
                 self.location.show(ui, self.id, &self.endpoint, connection, view_only);
             }
@@ -3051,12 +3240,9 @@ struct FolderPreview {
 #[cfg(any(windows, target_os = "linux"))]
 impl FolderPreview {
     fn update(&mut self, ctx: &egui::Context, profile: &Profile) {
-        #[cfg(windows)]
-        let inputs = profile.folders().map(|(path, read_only)| (path.to_owned(), read_only)).collect();
-        #[cfg(target_os = "linux")]
-        let inputs = (!profile.shared_folder.trim().is_empty())
-            .then(|| (profile.shared_folder.clone(), profile.shared_folder_read_only))
-            .into_iter()
+        let inputs = profile
+            .folders()
+            .map(|(path, read_only)| (path.to_owned(), read_only))
             .collect();
         let now = Instant::now();
         if self.inputs != inputs {
@@ -3162,7 +3348,6 @@ pub struct Manager {
     camera_picker: crate::rdp_camera::CameraPicker,
     cloud_launch: crate::rdp_cloud::CloudLaunchDialog,
     clean_path_dialog: crate::rdp_clean_path::RdCleanPathDialog,
-    #[cfg(windows)]
     entra_dialog: crate::rdp_entra_dialog::EntraDialog,
     #[cfg(windows)]
     restricted_admin_dialog: crate::rdp_restricted_admin::RestrictedAdminDialog,
@@ -3197,7 +3382,7 @@ pub struct Manager {
     )>,
     rdp_file_job: Option<std::sync::mpsc::Receiver<Result<RdpFileResult>>>,
     rdp_import_skipped: BTreeSet<String>,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     local_monitors: Option<Vec<crate::rdp_transport::LocalMonitor>>,
     selected: usize,
     next_id: u64,
@@ -3321,7 +3506,6 @@ impl Manager {
             camera_picker: Default::default(),
             cloud_launch: Default::default(),
             clean_path_dialog: Default::default(),
-            #[cfg(windows)]
             entra_dialog: Default::default(),
             #[cfg(windows)]
             restricted_admin_dialog: Default::default(),
@@ -3344,7 +3528,7 @@ impl Manager {
             rdp_file_picker: None,
             rdp_file_job: None,
             rdp_import_skipped: BTreeSet::new(),
-            #[cfg(windows)]
+            #[cfg(any(windows, target_os = "linux"))]
             local_monitors: None,
             selected: 0,
             next_id: 1,
@@ -4144,7 +4328,7 @@ impl Manager {
                             self.draft.desktop_height()
                         ));
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     ui.collapsing(crate::i18n::text("msg.37748c7ce56bafbe"), |ui| {
                         if ui.checkbox(
                             &mut self.draft.all_local_monitors,
@@ -4308,8 +4492,9 @@ impl Manager {
                             }
                         }
                     }
-                    #[cfg(windows)]
+                    #[cfg(any(windows, target_os = "linux"))]
                     if self.draft.remote_app.is_none() {
+                        #[cfg(windows)]
                         ui.checkbox(
                             &mut self.draft.fullscreen_shortcuts,
                             crate::i18n::text("msg.74de35c649dd6156"),
@@ -4524,7 +4709,7 @@ impl Manager {
                                 );
                             }
                         });
-                        #[cfg(windows)]
+                        #[cfg(any(windows, target_os = "linux"))]
                         {
                             ui.separator();
                             ui.label(crate::i18n::text("msg.32d5ed71e8606c97"));
@@ -4581,10 +4766,12 @@ impl Manager {
                                     .extra_folders
                                     .push(crate::rdp_transport::Folder::default());
                             }
-                            ui.separator();
-                            rdp_device_fields(ui, &mut self.draft);
                             #[cfg(windows)]
-                            ui.add_enabled_ui(self.draft.vmconnect.is_none(), |ui| self.camera_picker.show(ui));
+                            {
+                                ui.separator();
+                                rdp_device_fields(ui, &mut self.draft);
+                                ui.add_enabled_ui(self.draft.vmconnect.is_none(), |ui| self.camera_picker.show(ui));
+                            }
                         }
                         self.folder_preview.update(ui.ctx(), &self.draft);
                         self.folder_preview.show(ui);
@@ -4806,7 +4993,6 @@ impl Manager {
             Camera,
             #[cfg(windows)]
             SecurityKey,
-            #[cfg(windows)]
             Usb,
             Location,
         }
@@ -4843,9 +5029,9 @@ impl Manager {
                 ui.memory_mut(|memory| memory.toggle_popup(popup));
             }
             let options = |ui: &mut egui::Ui| {
+                let device_ready = connect_ready && password_enabled;
                 #[cfg(windows)]
                 {
-                    let device_ready = connect_ready && password_enabled;
                     if menu_action(
                         ui, text("msg.37b24754390ce571"),
                         device_ready && self.camera_picker.selected().is_some(),
@@ -4857,12 +5043,12 @@ impl Manager {
                     {
                         connect = Some(Mode::SecurityKey);
                     }
-                    if menu_action(ui, text("msg.9fd02b154da7883d"),
-                        device_ready && self.draft.remote_app.is_none())
-                        .on_hover_text(text("msg.bfc7f945e8830b56")).clicked()
-                    {
-                        connect = Some(Mode::Usb);
-                    }
+                }
+                if menu_action(ui, text("msg.9fd02b154da7883d"),
+                    device_ready && self.draft.remote_app.is_none())
+                    .on_hover_text(text("msg.bfc7f945e8830b56")).clicked()
+                {
+                    connect = Some(Mode::Usb);
                 }
                 if menu_action(ui, text("msg.2f01548d8310cf88"),
                     connect_ready && self.draft.manual_location_available()
@@ -4878,14 +5064,12 @@ impl Manager {
                 if menu_action(ui, text("msg.1fa1e3aa0f94bb5a"), true).clicked() {
                     self.clean_path_dialog.open(ui.ctx());
                 }
+                if menu_action(ui, text("msg.eda567f3ec45bd45"), true).clicked() {
+                    self.entra_dialog.open(ui.ctx());
+                }
                 #[cfg(windows)]
-                {
-                    if menu_action(ui, text("msg.eda567f3ec45bd45"), true).clicked() {
-                        self.entra_dialog.open(ui.ctx());
-                    }
-                    if menu_action(ui, text("msg.6a7977d7177d9d8e"), true).clicked() {
-                        self.restricted_admin_dialog.open(ui.ctx());
-                    }
+                if menu_action(ui, text("msg.6a7977d7177d9d8e"), true).clicked() {
+                    self.restricted_admin_dialog.open(ui.ctx());
                 }
 
                 ui.separator();
@@ -4966,14 +5150,12 @@ impl Manager {
         if let Some(approved) = self.clean_path_dialog.show(ui.ctx()) {
             self.start_clean_path(approved);
         }
+        if let Some(authorized) = self.entra_dialog.show(ui.ctx()) {
+            self.start_entra(authorized);
+        }
         #[cfg(windows)]
-        {
-            if let Some(request) = self.restricted_admin_dialog.show(ui.ctx()) {
-                self.start_restricted_admin(request);
-            }
-            if let Some(authorized) = self.entra_dialog.show(ui.ctx()) {
-                self.start_entra(authorized);
-            }
+        if let Some(request) = self.restricted_admin_dialog.show(ui.ctx()) {
+            self.start_restricted_admin(request);
         }
 
         if let Some(mode) = connect {
@@ -4994,7 +5176,7 @@ impl Manager {
                     );
                 }
                 #[cfg(not(windows))]
-                self.start_draft_with_devices(mode == Mode::Location);
+                self.start_draft_with_devices(mode == Mode::Usb, mode == Mode::Location);
             }
         }
     }
@@ -5005,7 +5187,6 @@ impl Manager {
             None,
             #[cfg(windows)]
             false,
-            #[cfg(windows)]
             false,
             #[cfg(windows)]
             None,
@@ -5013,7 +5194,6 @@ impl Manager {
         );
     }
 
-    #[cfg(windows)]
     fn start_entra(&mut self, authorized: crate::rdp_entra_dialog::AuthorizedRdp) {
         if self.clients.len() >= TAB_LIMIT {
             let kind = ManagerError::TabLimit;
@@ -5105,7 +5285,7 @@ impl Manager {
         &mut self,
         #[cfg(windows)] camera: Option<crate::rdp_camera::CameraGrant>,
         #[cfg(windows)] webauthn: bool,
-        #[cfg(windows)] usb: bool,
+        usb: bool,
         #[cfg(windows)] webauthn_parent_hwnd: Option<isize>,
         location_requested: bool,
     ) {
@@ -5126,8 +5306,8 @@ impl Manager {
                 client.camera_grant = camera;
                 client.webauthn_grant = webauthn;
                 client.webauthn_parent_hwnd = webauthn_parent_hwnd;
-                client.usb_grant = usb;
             }
+            client.usb_grant = usb;
             if location_requested && self.draft.manual_location_available() {
                 client.location.authorize();
             }
@@ -5406,12 +5586,15 @@ impl Manager {
         self.auto_requested_key = None;
         self.cloud_launch.dismiss();
         self.clean_path_dialog.close();
+        self.entra_dialog.close();
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            self.local_monitors = None;
+        }
         #[cfg(windows)]
         {
-            self.entra_dialog.close();
             self.restricted_admin_dialog.close();
             self.camera_picker = Default::default();
-            self.local_monitors = None;
         }
         self.nla_disable_confirmation = None;
         self.rdp_file_request = None;
@@ -5667,11 +5850,9 @@ impl Manager {
             for client in &mut self.clients { client.location.dismiss(); }
             self.cloud_launch.dismiss();
             self.clean_path_dialog.close();
+            self.entra_dialog.close();
             #[cfg(windows)]
-            {
-                self.entra_dialog.close();
-                self.restricted_admin_dialog.close();
-            }
+            self.restricted_admin_dialog.close();
             #[cfg(windows)]
             { self.camera_picker = Default::default(); }
             self.nla_disable_confirmation = None;
@@ -6021,11 +6202,9 @@ impl Manager {
         } else {
             self.cloud_launch.dismiss();
             self.clean_path_dialog.close();
+            self.entra_dialog.close();
             #[cfg(windows)]
-            {
-                self.entra_dialog.close();
-                self.restricted_admin_dialog.close();
-            }
+            self.restricted_admin_dialog.close();
             self.nla_disable_confirmation = None;
             self.rdp_file_request = None;
             self.rdp_file_picker = None;
@@ -6208,7 +6387,54 @@ fn keyboard_toggle_state() -> Option<SynchronizeFlags> {
     Some(flags)
 }
 
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
+fn keyboard_toggle_state() -> Option<SynchronizeFlags> {
+    use std::ffi::{c_char, c_int, c_uint, c_void};
+    type Display = c_void;
+    type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
+    type XCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
+    type XkbGetIndicatorState = unsafe extern "C" fn(*mut Display, c_uint, *mut c_uint) -> c_int;
+
+    unsafe {
+        let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+        if x11.is_null() {
+            return None;
+        }
+        let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
+        let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
+        let xkb_sym = libc::dlsym(x11, b"XkbGetIndicatorState\0".as_ptr().cast());
+        if open_sym.is_null() || close_sym.is_null() || xkb_sym.is_null() {
+            return None;
+        }
+        let open_display: XOpenDisplay = std::mem::transmute(open_sym);
+        let close_display: XCloseDisplay = std::mem::transmute(close_sym);
+        let get_state: XkbGetIndicatorState = std::mem::transmute(xkb_sym);
+        let display = open_display(std::ptr::null());
+        if display.is_null() {
+            return None;
+        }
+        let mut state: c_uint = 0;
+        // 0x0100 = XkbUseCoreKbd
+        let ok = get_state(display, 0x0100, &mut state);
+        close_display(display);
+        if ok == 0 {
+            return None;
+        }
+        let mut flags = SynchronizeFlags::empty();
+        if (state & 1) != 0 {
+            flags |= SynchronizeFlags::CAPS_LOCK;
+        }
+        if (state & 2) != 0 {
+            flags |= SynchronizeFlags::NUM_LOCK;
+        }
+        if (state & 4) != 0 {
+            flags |= SynchronizeFlags::SCROLL_LOCK;
+        }
+        Some(flags)
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 fn keyboard_toggle_state() -> Option<SynchronizeFlags> {
     None
 }

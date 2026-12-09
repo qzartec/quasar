@@ -70,6 +70,8 @@ mod command_palette;
 mod network_diagnostics;
 mod network_embedded;
 mod network_map;
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod network_native_view;
 mod network_probe;
 mod network_proxy;
 mod network_scan;
@@ -88,18 +90,14 @@ mod root_window;
 mod rdp_camera;
 mod rdp_clean_path;
 mod rdp_cloud;
-#[cfg(windows)]
 mod rdp_entra;
-#[cfg(windows)]
 mod rdp_entra_dialog;
-#[cfg(windows)]
 mod rdp_entra_worker;
 mod rdp_graphics_preset;
 mod rdp_location;
 mod rdp_relative_input;
 #[cfg(windows)]
 mod rdp_restricted_admin;
-#[cfg(windows)]
 mod rdp_touch_input;
 #[cfg(windows)]
 mod rdp_touch_win32;
@@ -111,7 +109,6 @@ mod rdp_file;
 mod rdp_rail;
 mod rdp_transport;
 mod rdp_trace;
-#[cfg(windows)]
 mod rdp_usb;
 mod rdp_session_failure;
 mod rdp_vmconnect;
@@ -132,6 +129,7 @@ mod shared_sessions;
 mod socket_view;
 mod ssh_agent;
 mod ssh_config;
+mod ssh_connect;
 mod ssh_dialog;
 mod ssh_options;
 mod ssh_proxy;
@@ -184,7 +182,6 @@ mod vault;
 mod vnc;
 mod vnc_server;
 mod wake_on_lan;
-#[cfg(windows)]
 mod winrm;
 mod workspace_tabs;
 mod x11;
@@ -629,6 +626,26 @@ fn main() -> eframe::Result<()> {
         }
         return Ok(());
     }
+    #[cfg(target_os = "linux")]
+    if first.as_deref() == Some(std::ffi::OsStr::new(network_embedded::LINUX_HELPER_ARG)) {
+        i18n::initialize_child(std::env::var("QZARTEC_UI_LANGUAGE").ok().as_deref());
+        if let Err(error) = network_embedded::run_linux_helper() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "QUASAR: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "linux")]
+    if first.as_deref() == Some(std::ffi::OsStr::new(tray::LINUX_HELPER_ARG)) {
+        i18n::initialize_child(std::env::var("QZARTEC_UI_LANGUAGE").ok().as_deref());
+        if let Err(error) = tray::run_linux_helper() {
+            use std::io::Write;
+            let _ = writeln!(std::io::stderr().lock(), "QUASAR: {error:#}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     #[cfg(all(windows, not(test)))]
     if first.as_deref() == Some(std::ffi::OsStr::new("--vault-clipboard-qa")) {
         let report = args
@@ -692,6 +709,11 @@ fn main() -> eframe::Result<()> {
         window_builder: Some(Box::new(move |builder| root_state.restore_windows(builder))),
         ..options
     };
+    #[cfg(target_os = "linux")]
+    let options = eframe::NativeOptions {
+        window_builder: Some(Box::new(move |builder| root_state.restore_linux_x11(builder))),
+        ..options
+    };
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let update_on_exit = app_update::InstallOnExit::default();
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
@@ -744,6 +766,19 @@ fn main() -> eframe::Result<()> {
             );
         }
     }
+    #[cfg(target_os = "linux")]
+    if let Err(error) = &result {
+        let message = error.to_string();
+        let shown = std::process::Command::new("zenity")
+            .args(["--error", "--title=QUASAR", "--no-markup", "--text", &message])
+            .status()
+            .is_ok_and(|s| s.success());
+        if !shown {
+            let _ = std::process::Command::new("kdialog")
+                .args(["--title", "QUASAR", "--error", &message])
+                .status();
+        }
+    }
     result?;
     cleanup.map_err(|error| eframe::Error::AppCreation(error.into()))?;
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
@@ -794,6 +829,28 @@ struct ProfileMoveOffer {
     waiting: Option<std::sync::mpsc::Receiver<anyhow::Result<bool>>>,
 }
 
+struct SshPasswordCreateDialog {
+    tab_id: u64,
+    profile: Session,
+    hint: String,
+    password: zeroize::Zeroizing<String>,
+    focus_hint: bool,
+    focus_password: bool,
+    editing_key: Option<String>,
+    cursor_pos: Option<egui::Pos2>,
+}
+
+struct SshPasswordDeleteDialog {
+    key: String,
+    hint: String,
+}
+
+struct PendingSshPasswordInsert {
+    tab_id: u64,
+    key: String,
+    cursor_pos: Option<egui::Pos2>,
+}
+
 struct App {
     file_picker_broker: Option<file_picker_broker::Broker>,
     ai: ai_assistant::Manager,
@@ -831,7 +888,6 @@ struct App {
     remember_application_close: bool,
     close_preference: Option<ClosePreference>,
     close_preference_snapshot: storage::JsonSnapshot,
-    #[cfg(windows)]
     winrm: winrm::Dialog,
     approved_exit_generation: Option<u64>,
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
@@ -860,6 +916,9 @@ struct App {
         std::sync::mpsc::Receiver<anyhow::Result<Session>>,
     )>,
     pending_ssh_focus: Option<u64>,
+    ssh_password_create: Option<SshPasswordCreateDialog>,
+    ssh_password_delete: Option<SshPasswordDeleteDialog>,
+    pending_ssh_password_insert: Option<PendingSshPasswordInsert>,
     ssh_reachability: ssh_reachability::Monitor,
     file_manager_opened: std::collections::HashSet<u64>,
     pending_saved_remove: Option<Session>,
@@ -985,6 +1044,7 @@ impl App {
         .clicked()
         {
             self.sessions_visible = !self.sessions_visible;
+            self.save_pinned_tabs();
         }
         let explorer_available = self.ssh_explorer_available();
         let explorer_hidden = explorer_available && !self.ssh_explorer_open();
@@ -1118,7 +1178,6 @@ impl App {
                     ui, crate::i18n::text("msg.7b7b66bbe4d80741"), &mut self.wake.visible,
                     ui_dialogs::Window::new("msg.08527d733696b982"),
                 );
-                #[cfg(windows)]
                 menu_window(
                     ui,
                     crate::i18n::text("msg.a84920d37bc8ffb1"),
@@ -1354,6 +1413,7 @@ impl App {
         ui.add_space(12.0);
         if sidebar_panel_header(ui, "msg.1c2864a6fbe0c097", false) {
             self.sessions_visible = false;
+            self.save_pinned_tabs();
         }
         let mut focus_search = false;
         let mut sort_requested = false;
@@ -1751,10 +1811,8 @@ impl App {
                 ),
                 Setting::Log => menu_item(ui, key, &mut self.connection_error_log.visible),
                 Setting::Notices => {
-                    let notices = std::env::current_exe().ok().and_then(|path| {
-                        path.parent().map(|parent| parent.join("THIRD-PARTY-NOTICES.txt"))
-                    });
-                    if let Some(path) = notices.filter(|path| path.is_file()) {
+                    let notices = find_third_party_notices();
+                    if let Some(path) = notices {
                         if ui_widgets::tree_menu_item(ui, label, true).clicked() {
                             if let Err(error) = open::that(path) {
                                 self.error = crate::tr_format!("msg.8f85e72ad2abf9a6", error = error);
@@ -2131,7 +2189,6 @@ impl App {
             remember_application_close: false,
             close_preference: close_preference.unwrap_or_default(),
             close_preference_snapshot,
-            #[cfg(windows)]
             winrm: winrm::Dialog::default(),
             approved_exit_generation: None,
             #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
@@ -2151,6 +2208,9 @@ impl App {
             profile_picker: None,
             ssh_preflights: Vec::new(),
             pending_ssh_focus: None,
+            ssh_password_create: None,
+            ssh_password_delete: None,
+            pending_ssh_password_insert: None,
             ssh_reachability: Default::default(),
             file_manager_opened: Default::default(),
             pending_saved_remove: None,
@@ -2276,25 +2336,11 @@ impl App {
         result
     }
 
-    fn connect_ssh_terminal(&mut self, profile: Session) -> anyhow::Result<Terminal> {
-        let certificate = if let Some(id) = profile.vault_certificate.as_deref() {
-            if !self.vault.is_unlocked() {
-                self.vault.visible = true;
-                anyhow::bail!(crate::i18n::text("msg.ea549be251e88886"));
-            }
-            Some(
-                self.vault
-                    .ssh_certificate(id)
-                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.6282324c263a0082")))?,
-            )
-        } else {
-            None
-        };
-        self.ssh_reachability.start(&profile.host);
-        profile.options.validate()?;
-        if !profile.uses_openssh() {
-            return self.files.ssh_terminal(profile, self.ssh_agent.socket());
-        }
+    fn spawn_openssh_terminal(
+        &mut self,
+        profile: Session,
+        certificate: Option<&str>,
+    ) -> anyhow::Result<Terminal> {
         let diagnostic = ssh_session_info::OpenSsh::new(&profile)?;
         let mut command_profile = profile.clone();
         if let Some(certificate) = certificate {
@@ -2316,6 +2362,84 @@ impl App {
         terminal.set_encoding(profile.encoding)?;
         terminal.track_ssh_directory(profile);
         Ok(terminal)
+    }
+
+    fn connect_ssh_terminal(&mut self, profile: Session) -> anyhow::Result<Terminal> {
+        let certificate = if let Some(id) = profile.vault_certificate.as_deref() {
+            if !self.vault.is_unlocked() {
+                self.vault.visible = true;
+                anyhow::bail!(crate::i18n::text("msg.ea549be251e88886"));
+            }
+            Some(
+                self.vault
+                    .ssh_certificate(id)
+                    .map(|value| zeroize::Zeroizing::new(value.to_owned()))
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.6282324c263a0082")))?,
+            )
+        } else {
+            None
+        };
+        self.ssh_reachability.start(&profile.host);
+        profile.options.validate()?;
+        let origin = profile.clone();
+        if !profile.uses_openssh() {
+            let mut terminal = self.files.ssh_terminal(profile, self.ssh_agent.socket())?;
+            terminal.ssh_fallback_tried_builtin = true;
+            terminal.ssh_fallback_origin_profile = Some(origin);
+            return Ok(terminal);
+        }
+        let active_method = if profile.options.connect_method.is_openssh() {
+            profile.options.connect_method
+        } else {
+            ssh_options::ConnectMethod::OpenSsh
+        };
+        let mut terminal = self.spawn_openssh_terminal(
+            profile,
+            certificate.as_ref().map(|value| value.as_str()),
+        )?;
+        terminal.ssh_active_method = active_method;
+        terminal.ssh_fallback_tried_openssh.push(active_method);
+        terminal.ssh_fallback_origin_profile = Some(origin);
+        terminal.push_ssh_connect_log(format!("[OpenSSH] Method: {}", active_method.log_name()));
+        Ok(terminal)
+    }
+
+    fn persist_ssh_connect_method(
+        &mut self,
+        origin: &Session,
+        method: ssh_options::ConnectMethod,
+    ) {
+        if method == ssh_options::ConnectMethod::Auto {
+            return;
+        }
+        let origin_key = vault::profile_key(origin);
+        let index = self
+            .sessions
+            .iter()
+            .position(|saved| {
+                saved.name == origin.name
+                    && saved.group == origin.group
+                    && vault::profile_key(saved) == origin_key
+            })
+            .or_else(|| {
+                self.sessions.iter().position(|saved| {
+                    saved.name == origin.name && vault::profile_key(saved) == origin_key
+                })
+            });
+        let Some(index) = index else {
+            return;
+        };
+        if self.sessions[index].options.connect_method == method {
+            return;
+        }
+        let mut updated = self.sessions.clone();
+        updated[index].options.connect_method = method;
+        if session::save(&self.sessions, &updated).is_ok() {
+            self.sessions = updated;
+            if self.editing_session == Some(index) {
+                self.draft.options.connect_method = method;
+            }
+        }
     }
 
     fn save_ssh_profile(&mut self) -> anyhow::Result<()> {
@@ -2659,6 +2783,12 @@ impl App {
     }
 
     fn reopen_tabs(&mut self, snapshot: workspace_tabs::Snapshot) {
+        if snapshot.sessions_collapsed
+            && !snapshot.tabs.is_empty()
+            && snapshot.tab_meta.iter().any(|meta| meta.pinned)
+        {
+            self.sessions_visible = false;
+        }
         self.restoring_tabs = Some(workspace_tabs::Restoration::new(snapshot));
     }
 
@@ -2779,11 +2909,15 @@ impl App {
         }
         if !snapshot.tabs.is_empty() {
             snapshot.selected = Some(0);
+            snapshot.sessions_collapsed = !self.sessions_visible;
         }
         snapshot
     }
 
     fn save_pinned_tabs(&mut self) {
+        if self.workspace_tabs.is_secondary_instance() {
+            return;
+        }
         let snapshot = self.collect_pinned_snapshot();
         self.workspace_tabs.save_pinned_tabs(snapshot);
     }
@@ -2826,6 +2960,8 @@ impl App {
                 layout: self.split_layout,
             });
         }
+        snapshot.sessions_collapsed =
+            !self.sessions_visible && snapshot.tab_meta.iter().any(|meta| meta.pinned);
         if closing && !ui_dialogs::can_finalize_application_close(ctx) {
             ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             if self.restoring_tabs.is_none() {
@@ -3537,13 +3673,18 @@ impl App {
                     return;
                 };
                 let active_id = active.id;
-                if !ui_dialogs::modal_is_open(ctx)
-                    && self.pending_ssh_focus.take() == Some(active_id)
-                {
-                    focus_terminal = true;
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                if !ui_dialogs::modal_is_open(ctx) && self.pending_ssh_focus == Some(active_id) {
+                    if active.ended {
+                        self.pending_ssh_focus = None;
+                    } else if active.ssh_host().is_none()
+                        || (active.ssh_authenticated() && !active.show_ssh_connect_screen())
+                    {
+                        self.pending_ssh_focus = None;
+                        focus_terminal = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
                 }
                 if self.split_tabs.is_some_and(|pair| {
                     pair.iter()
@@ -4333,35 +4474,81 @@ impl App {
             }
         }
         if tab.ssh_options().is_some() {
-        response.context_menu(|ui| {
+            let ssh_profile = tab.ssh_profile_for_navigation().cloned();
+            let can_write_ssh = !tab.ended && !tab.compatibility.line_mode;
+            let vault_unlocked = self.vault.is_unlocked();
+            let vault_may_exist = self.vault.may_have_vault();
+            let saved_passwords = ssh_profile
+                .as_ref()
+                .filter(|_| vault_unlocked)
+                .map(|profile| self.vault.ssh_terminal_passwords(profile))
+                .unwrap_or_default();
             let selection = tab.selected_text(bidi_enabled);
-            ui.add_enabled(
-                false,
-                egui::Button::new(i18n::text("msg.1ea87aea0a4f1c25")).shortcut_text("Ctrl+X"),
-            );
-            if ui
-                .add_enabled(
-                    selection.is_some(),
-                    egui::Button::new(i18n::text("msg.1ecddf40bfeb28ab")).shortcut_text("Ctrl+C"),
-                )
-                .clicked()
-            {
-                if let Some(text) = selection {
-                    ui_widgets::copy_text_with_toast(&ctx, text);
+            if let Some(action) = show_ssh_terminal_context_menu(
+                &ctx,
+                terminal_id,
+                &response,
+                selection.as_deref(),
+                can_write_ssh,
+                ssh_profile.is_some(),
+                vault_unlocked,
+                vault_may_exist,
+                &saved_passwords,
+            ) {
+                match action {
+                    SshContextAction::Copy => {
+                        if let Some(text) = selection {
+                            ui_widgets::copy_text_with_toast(&ctx, text);
+                        }
+                    }
+                    SshContextAction::Paste => {
+                        request_paste(&ctx);
+                    }
+                    SshContextAction::UnlockVault => {
+                        self.vault.open_unlock();
+                    }
+                    SshContextAction::CreatePassword(cursor_pos) => {
+                        if let Some(profile) = ssh_profile {
+                            self.ssh_password_create = Some(SshPasswordCreateDialog {
+                                tab_id: terminal_id,
+                                profile,
+                                hint: String::new(),
+                                password: zeroize::Zeroizing::new(String::new()),
+                                focus_hint: true,
+                                focus_password: false,
+                                editing_key: None,
+                                cursor_pos,
+                            });
+                        }
+                    }
+                    SshContextAction::EditPassword(key, hint, cursor_pos) => {
+                        if let Some(profile) = ssh_profile {
+                            self.ssh_password_create = Some(SshPasswordCreateDialog {
+                                tab_id: terminal_id,
+                                profile,
+                                hint,
+                                password: zeroize::Zeroizing::new(String::new()),
+                                focus_hint: false,
+                                focus_password: true,
+                                editing_key: Some(key),
+                                cursor_pos,
+                            });
+                        }
+                    }
+                    SshContextAction::InsertPassword(key, cursor_pos) => {
+                        self.pending_ssh_password_insert = Some(PendingSshPasswordInsert {
+                            tab_id: terminal_id,
+                            key: key.clone(),
+                            cursor_pos,
+                        });
+                        self.vault.request_key(key);
+                        response.request_focus();
+                    }
+                    SshContextAction::DeletePassword(key, hint) => {
+                        self.ssh_password_delete = Some(SshPasswordDeleteDialog { key, hint });
+                    }
                 }
-                ui.close_menu();
             }
-            if ui
-                .add_enabled(
-                    !tab.ended && !tab.compatibility.line_mode,
-                    egui::Button::new(i18n::text("msg.ec79f4d0c884351f")).shortcut_text("Ctrl+V"),
-                )
-                .clicked()
-            {
-                request_paste(&ctx);
-                ui.close_menu();
-            }
-        });
         } else if response.secondary_clicked() {
             match terminal_input::right_click(tab.selected_text(bidi_enabled).as_deref()) {
                 terminal_input::Clipboard::Copy(text) => {
@@ -4557,6 +4744,9 @@ impl eframe::App for App {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         input_inject::release_all();
+        if !std::thread::panicking() {
+            self.save_pinned_tabs_on_exit();
+        }
         for id in self.tabs.iter().map(|tab| tab.id).collect::<Vec<_>>() {
             self.close_terminal_tab_inner(id, true);
         }
@@ -4848,7 +5038,6 @@ impl App {
                 }
             }
         }
-        #[cfg(windows)]
         if let Some(result) = self.winrm.show(ctx) {
             match result {
                 Ok(terminal) => self.push_terminal(terminal),
@@ -4907,6 +5096,16 @@ impl App {
         self.handle_peer_events(ctx);
         let mut quiet_close = Vec::new();
         let mut reboot_retries: Vec<(u64, Session)> = Vec::new();
+        let mut resolved_connect_methods: Vec<(Session, ssh_options::ConnectMethod)> = Vec::new();
+        let mut ssh_fallbacks: Vec<(
+            u64,
+            Session,
+            ssh_options::ConnectMethod,
+            bool,
+            Vec<ssh_options::ConnectMethod>,
+            Vec<String>,
+            Option<String>,
+        )> = Vec::new();
         let now = std::time::Instant::now();
         self.ssh_explorer_visible.retain(|id, _| self.tabs.iter().any(|tab| tab.id == *id));
         for (idx, tab) in self.tabs.iter_mut().enumerate() {
@@ -4914,9 +5113,36 @@ impl App {
             tab.set_answerback(self.appearance.terminal_answerback());
             tab.set_command_history_depth(50);
             tab.poll();
+            if let Some(method) = tab.take_resolved_connect_method() {
+                if let Some(origin) = tab
+                    .ssh_fallback_origin_profile
+                    .clone()
+                    .or_else(|| tab.ssh_profile_for_navigation().cloned())
+                {
+                    resolved_connect_methods.push((origin, method));
+                }
+            }
             if !was_authenticated && tab.ssh_authenticated() {
+                if tab.ssh_active_method.is_openssh() {
+                    if let Some(origin) = tab
+                        .ssh_fallback_origin_profile
+                        .clone()
+                        .or_else(|| tab.ssh_profile_for_navigation().cloned())
+                    {
+                        if origin.can_auto_fallback_to_openssh()
+                            || origin.options.connect_method.is_openssh()
+                        {
+                            let method = tab.ssh_active_method;
+                            tab.update_ssh_profile_connect_method(method);
+                            resolved_connect_methods.push((origin, method));
+                        }
+                    }
+                }
                 if tab.has_ssh_explorer() {
                     self.ssh_explorer_visible.entry(tab.id).or_insert(true);
+                }
+                if idx == self.selected && self.active_rdp_tab.is_none() {
+                    self.pending_ssh_focus = Some(tab.id);
                 }
                 if tab.awaiting_reboot_restore {
                     tab.awaiting_reboot_restore = false;
@@ -4924,6 +5150,86 @@ impl App {
                     tab.reboot_next_attempt = None;
                     if idx != self.selected || self.active_rdp_tab.is_some() {
                         tab.reconnected_attention = true;
+                    }
+                }
+            }
+            if let Some(last_err) = tab.take_openssh_fallback() {
+                let next = tab
+                    .ssh_fallback_origin_profile
+                    .clone()
+                    .or_else(|| tab.ssh_profile_for_navigation().cloned())
+                    .filter(Session::can_auto_fallback_to_openssh)
+                    .and_then(|origin| {
+                        let uplinks = ssh_connect::discover_uplink_state();
+                        let loopback = ssh_connect::is_loopback_host(&origin.host);
+                        let method = ssh_connect::plan_openssh_methods(
+                            origin.options.connect_method,
+                            !uplinks.uplinks.is_empty(),
+                            loopback,
+                        )
+                        .into_iter()
+                        .find(|candidate| !tab.ssh_fallback_tried_openssh.contains(candidate))?;
+                        Some((origin, method))
+                    });
+                tab.ssh_fallback_exhausted = true;
+                if let Some((origin, method)) = next {
+                    ssh_fallbacks.push((
+                        tab.id,
+                        origin,
+                        method,
+                        true,
+                        tab.ssh_fallback_tried_openssh.clone(),
+                        tab.ssh_connect_log().to_vec(),
+                        Some(last_err),
+                    ));
+                } else {
+                    tab.mark_ssh_connect_failed(last_err);
+                }
+            }
+            if tab.ended
+                && !tab.ssh_authenticated()
+                && !tab.exit_pending()
+                && tab.ssh_active_method.is_openssh()
+                && !tab.ssh_fallback_exhausted
+            {
+                tab.ssh_fallback_exhausted = true;
+                let is_transport = tab.ssh_last_raw_error.as_deref().map_or(
+                    !tab.has_visible_output() && tab.ssh_exit_code() == Some(255),
+                    ssh_connect::is_openssh_transport_failure,
+                );
+                if is_transport {
+                    if let Some(origin) = tab
+                        .ssh_fallback_origin_profile
+                        .clone()
+                        .or_else(|| tab.ssh_profile_for_navigation().cloned())
+                        .filter(Session::can_auto_fallback_to_openssh)
+                    {
+                        let uplinks = ssh_connect::discover_uplink_state();
+                        let loopback = ssh_connect::is_loopback_host(&origin.host);
+                        let next_method = ssh_connect::plan_openssh_methods(
+                            origin.options.connect_method,
+                            !uplinks.uplinks.is_empty(),
+                            loopback,
+                        )
+                        .into_iter()
+                        .find(|candidate| !tab.ssh_fallback_tried_openssh.contains(candidate))
+                        .or_else(|| {
+                            (!tab.ssh_fallback_tried_builtin)
+                                .then_some(ssh_options::ConnectMethod::Auto)
+                        });
+                        if let Some(next_method) = next_method {
+                            let fallback_err = tab.ssh_last_raw_error.clone();
+                            tab.error.clear();
+                            ssh_fallbacks.push((
+                                tab.id,
+                                origin,
+                                next_method,
+                                tab.ssh_fallback_tried_builtin,
+                                tab.ssh_fallback_tried_openssh.clone(),
+                                tab.ssh_connect_log().to_vec(),
+                                fallback_err,
+                            ));
+                        }
                     }
                 }
             }
@@ -4952,7 +5258,11 @@ impl App {
             if quiet {
                 quiet_close.push(tab.id);
             }
-            if !tab.error.is_empty() {
+            let defer_openssh_error = !tab.ended
+                && !tab.ssh_authenticated()
+                && tab.ssh_active_method.is_openssh()
+                && !tab.ssh_fallback_exhausted;
+            if !tab.error.is_empty() && !defer_openssh_error {
                 let error = std::mem::take(&mut tab.error);
                 if !(quiet || tab.exit_pending()) {
                     if let Some(workspace_tabs::Tab::Ssh(profile)) = tab.workspace_tab() {
@@ -4964,6 +5274,55 @@ impl App {
                         );
                     }
                     self.error = format!("{}: {}", tab.title, error);
+                }
+            }
+        }
+        for (origin, method) in resolved_connect_methods {
+            self.persist_ssh_connect_method(&origin, method);
+        }
+        for (target_id, origin, next_method, tried_builtin, mut tried_openssh, prev_log, last_err) in
+            ssh_fallbacks
+        {
+            let mut attempt_profile = origin.clone();
+            attempt_profile.options.connect_method = next_method;
+            let spawned = if next_method.is_openssh() {
+                tried_openssh.push(next_method);
+                self.spawn_openssh_terminal(attempt_profile, None)
+                    .map(|mut terminal| {
+                        terminal.ssh_active_method = next_method;
+                        terminal.ssh_fallback_tried_builtin = tried_builtin;
+                        terminal.ssh_fallback_tried_openssh = tried_openssh;
+                        terminal.ssh_fallback_origin_profile = Some(origin.clone());
+                        terminal.carry_ssh_connect_log(&prev_log);
+                        terminal.push_ssh_connect_log(format!(
+                            "[OpenSSH] Method: {}",
+                            next_method.log_name()
+                        ));
+                        terminal
+                    })
+            } else {
+                self.files
+                    .ssh_terminal(attempt_profile, self.ssh_agent.socket())
+                    .map(|mut terminal| {
+                        terminal.ssh_fallback_tried_builtin = true;
+                        terminal.ssh_fallback_tried_openssh = tried_openssh;
+                        terminal.ssh_fallback_origin_profile = Some(origin.clone());
+                        terminal.carry_ssh_connect_log(&prev_log);
+                        terminal.push_ssh_connect_log(
+                            "OpenSSH failed; probing built-in SSH routes...",
+                        );
+                        terminal
+                    })
+            };
+            match spawned {
+                Ok(replacement) => {
+                    let _ = self.replace_terminal_background(target_id, replacement, true);
+                }
+                Err(spawn_error) => {
+                    let message = last_err.unwrap_or_else(|| format!("{spawn_error:#}"));
+                    if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == target_id) {
+                        tab.mark_ssh_connect_failed(message);
+                    }
                 }
             }
         }
@@ -4994,6 +5353,9 @@ impl App {
         self.advance_restoration();
         self.browser_processes.poll();
         self.files.poll();
+        if let Some((origin, method)) = self.files.take_resolved_connect_method() {
+            self.persist_ssh_connect_method(&origin, method);
+        }
         for (index, tab) in self.tabs.iter().enumerate() {
             if index != self.selected || tab.ended || self.file_manager_opened.contains(&tab.id) {
                 continue;
@@ -5041,6 +5403,23 @@ impl App {
         self.vnc.poll(ctx);
         self.rdp.poll(ctx);
         for mut retrieved in self.vault.poll() {
+            if self
+                .pending_ssh_password_insert
+                .as_ref()
+                .is_some_and(|pending| pending.key == retrieved.key)
+            {
+                if let Some(pending) = self.pending_ssh_password_insert.take() {
+                    if !retrieved.credentials.password.is_empty() {
+                        self.send_ssh_terminal_password(
+                            ctx,
+                            pending.tab_id,
+                            &retrieved.credentials.password,
+                            pending.cursor_pos,
+                        );
+                    }
+                }
+                continue;
+            }
             self.s3.fill_saved(&retrieved.key, &retrieved.credentials);
             self.ftp.fill_saved(&retrieved.key, &retrieved.credentials);
             self.network_shares
@@ -5477,6 +5856,7 @@ impl App {
                 }
             }
         }
+        self.show_ssh_password_dialogs(ctx);
         self.macros.show(
             ctx,
             self.tabs
@@ -6282,7 +6662,635 @@ fn paint_ssh_connect_screen(
     );
 }
 
+#[derive(Clone, Debug)]
+struct SshContextMenuState {
+    pos: egui::Pos2,
+    submenu_open: bool,
+    submenu_height: Option<f32>,
+    last_main_rect: Option<egui::Rect>,
+    last_sub_rect: Option<egui::Rect>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum SshContextAction {
+    Copy,
+    Paste,
+    UnlockVault,
+    CreatePassword(Option<egui::Pos2>),
+    EditPassword(String, String, Option<egui::Pos2>),
+    InsertPassword(String, Option<egui::Pos2>),
+    DeletePassword(String, String),
+}
+
+fn set_ssh_context_menu_style(style: &mut egui::Style) {
+    style.spacing.button_padding = egui::vec2(6.0, 2.0);
+    style.visuals.widgets.active.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.hovered.bg_stroke = egui::Stroke::NONE;
+    style.visuals.widgets.inactive.weak_bg_fill = egui::Color32::TRANSPARENT;
+    style.visuals.widgets.inactive.bg_stroke = egui::Stroke::NONE;
+}
+
+fn pointer_moving_towards_rect(ctx: &egui::Context, rect: Option<egui::Rect>) -> bool {
+    let Some(rect) = rect else {
+        return false;
+    };
+    ctx.input(|i| {
+        if i.pointer.is_still() {
+            return false;
+        }
+        let Some(pos) = i.pointer.hover_pos() else {
+            return false;
+        };
+        rect.expand(6.0)
+            .intersects_ray(pos, i.pointer.direction().normalized())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn show_ssh_terminal_context_menu(
+    ctx: &egui::Context,
+    terminal_id: u64,
+    response: &egui::Response,
+    selection: Option<&str>,
+    can_write_ssh: bool,
+    has_profile: bool,
+    vault_unlocked: bool,
+    vault_may_exist: bool,
+    saved_passwords: &[vault::SshTerminalPasswordEntry],
+) -> Option<SshContextAction> {
+    const MAIN_MENU_WIDTH: f32 = 176.0;
+    const SUBMENU_WIDTH: f32 = 248.0;
+
+    let state_id = egui::Id::new(("ssh-terminal-context-menu", terminal_id));
+    let mut state = ctx.data(|d| d.get_temp::<SshContextMenuState>(state_id));
+    let mut opened_this_frame = false;
+
+    if response.secondary_clicked() {
+        let pos = response
+            .interact_pointer_pos()
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos()))
+            .unwrap_or_else(|| response.rect.center());
+        let prev_height = state.as_ref().and_then(|s| s.submenu_height);
+        state = Some(SshContextMenuState {
+            pos,
+            submenu_open: false,
+            submenu_height: prev_height,
+            last_main_rect: None,
+            last_sub_rect: None,
+        });
+        opened_this_frame = true;
+    }
+
+    let Some(mut menu) = state else {
+        return None;
+    };
+
+    let screen = ctx.screen_rect();
+    let mut action: Option<SshContextAction> = None;
+    let mut close_all = false;
+    let mut any_item_active = false;
+    let mut pwd_btn_rect: Option<egui::Rect> = None;
+    let mut row_h = 28.0_f32;
+    let mut hovered_other_main_item = false;
+    let menu_frame_margin = egui::Frame::menu(&ctx.style()).total_margin().sum();
+
+    let main_area_id = egui::Id::new(("ssh-terminal-context-main", terminal_id));
+    let main_area = egui::Area::new(main_area_id)
+        .kind(egui::UiKind::Menu)
+        .order(egui::Order::Foreground)
+        .fixed_pos(menu.pos)
+        .default_width(MAIN_MENU_WIDTH)
+        .constrain_to(screen.shrink(8.0))
+        .sense(egui::Sense::hover())
+        .show(ctx, |ui| {
+            set_ssh_context_menu_style(ui.style_mut());
+            egui::Frame::menu(ui.style()).show(ui, |ui| {
+                ui.set_width(MAIN_MENU_WIDTH);
+                row_h = ui.spacing().interact_size.y.max(24.0) + ui.spacing().item_spacing.y;
+                ui.with_layout(egui::Layout::top_down_justified(egui::Align::Min), |ui| {
+                    let cut_resp = ui.add_enabled(
+                        false,
+                        egui::Button::new(i18n::text("msg.1ea87aea0a4f1c25"))
+                            .shortcut_text("Ctrl+X"),
+                    );
+                    let copy_resp = ui.add_enabled(
+                        selection.is_some(),
+                        egui::Button::new(i18n::text("msg.1ecddf40bfeb28ab"))
+                            .shortcut_text("Ctrl+C"),
+                    );
+                    if copy_resp.clicked() {
+                        action = Some(SshContextAction::Copy);
+                        close_all = true;
+                    }
+                    let paste_resp = ui.add_enabled(
+                        can_write_ssh,
+                        egui::Button::new(i18n::text("msg.ec79f4d0c884351f"))
+                            .shortcut_text("Ctrl+V"),
+                    );
+                    if paste_resp.clicked() {
+                        action = Some(SshContextAction::Paste);
+                        close_all = true;
+                    }
+                    if cut_resp.hovered() || copy_resp.hovered() || paste_resp.hovered() {
+                        hovered_other_main_item = true;
+                    }
+                    if copy_resp.is_pointer_button_down_on()
+                        || paste_resp.is_pointer_button_down_on()
+                    {
+                        any_item_active = true;
+                    }
+                    if has_profile {
+                        ui.separator();
+                        let pwd_btn = ui.add(
+                            egui::Button::new(i18n::text("msg.be9411acdddb7b9c"))
+                                .shortcut_text("▸"),
+                        );
+                        pwd_btn_rect = Some(pwd_btn.rect);
+                        
+                        if pwd_btn.hovered() || pwd_btn.clicked() {
+                            menu.submenu_open = true;
+                        }
+                        if pwd_btn.is_pointer_button_down_on() {
+                            any_item_active = true;
+                        }
+                    }
+                });
+            });
+        });
+    let main_rect = main_area.response.rect;
+    let pointer_in_prev_sub = ctx.input(|i| {
+        i.pointer
+            .hover_pos()
+            .is_some_and(|p| menu.last_sub_rect.is_some_and(|r| r.expand(4.0).contains(p)))
+    });
+    if hovered_other_main_item
+        && !pointer_in_prev_sub
+        && !pointer_moving_towards_rect(ctx, menu.last_sub_rect)
+    {
+        menu.submenu_open = false;
+    }
+
+    let mut submenu_rect: Option<egui::Rect> = None;
+
+    if menu.submenu_open && has_profile {
+        if let Some(btn_rect) = pwd_btn_rect {
+            let est_rows = 1usize
+                + if !vault_unlocked && vault_may_exist {
+                    1
+                } else {
+                    saved_passwords.len().min(15)
+                };
+            let est_height = menu.submenu_height.unwrap_or_else(|| {
+                est_rows as f32 * row_h + menu_frame_margin.y + 14.0
+            });
+            let full_sub_width = SUBMENU_WIDTH + menu_frame_margin.x;
+            let (sub_top_left, max_scroll_h) = compute_ssh_passwords_submenu_top_left(
+                main_rect,
+                btn_rect,
+                egui::vec2(full_sub_width, est_height),
+                screen,
+                row_h,
+                menu_frame_margin,
+            );
+            let sub_area_id = egui::Id::new(("ssh-passwords-submenu-area", terminal_id));
+            let sub_area = egui::Area::new(sub_area_id)
+                .kind(egui::UiKind::Menu)
+                .order(egui::Order::Foreground)
+                .fixed_pos(sub_top_left)
+                .default_width(SUBMENU_WIDTH)
+                .constrain_to(screen.shrink(8.0))
+                .sense(egui::Sense::hover())
+                .show(ctx, |ui| {
+                    set_ssh_context_menu_style(ui.style_mut());
+                    egui::Frame::menu(ui.style()).show(ui, |ui| {
+                        ui.set_width(SUBMENU_WIDTH);
+                        let create_resp = ui
+                            .with_layout(
+                                egui::Layout::top_down_justified(egui::Align::Min),
+                                |ui| {
+                                    ui.add_enabled(
+                                        can_write_ssh,
+                                        egui::Button::new(i18n::text("msg.e2be34974ae4f610")),
+                                    )
+                                },
+                            )
+                            .inner;
+                        
+                        if create_resp.is_pointer_button_down_on() || create_resp.hovered() {
+                            any_item_active = true;
+                        }
+                        if create_resp.clicked() {
+                            let cursor = ctx.input(|i| {
+                                i.pointer.latest_pos().or(i.pointer.interact_pos())
+                            });
+                            action = Some(SshContextAction::CreatePassword(cursor));
+                            close_all = true;
+                        }
+                        if !vault_unlocked && vault_may_exist {
+                            ui.separator();
+                            let unlock_resp = ui
+                                .with_layout(
+                                    egui::Layout::top_down_justified(egui::Align::Min),
+                                    |ui| ui.button(i18n::text("msg.8e5148011dbe1960")),
+                                )
+                                .inner;
+                            if unlock_resp.is_pointer_button_down_on() || unlock_resp.hovered() {
+                                any_item_active = true;
+                            }
+                            if unlock_resp.clicked() {
+                                action = Some(SshContextAction::UnlockVault);
+                                close_all = true;
+                            }
+                        } else if !saved_passwords.is_empty() {
+                            ui.separator();
+                            let show_scroll = saved_passwords.len() > 15
+                                || (saved_passwords.len() as f32 * row_h) > max_scroll_h;
+                            let scroll_reserve = if show_scroll {
+                                ui.spacing().scroll.bar_width
+                                    + ui.spacing().scroll.bar_inner_margin
+                                    + ui.spacing().scroll.bar_outer_margin
+                                    + 4.0
+                            } else {
+                                0.0
+                            };
+                            let mut render_entries = |ui: &mut egui::Ui| {
+                                for entry in saved_passwords {
+                                    ui.push_id(&entry.key, |ui| {
+                                        ui.horizontal(|ui| {
+                                            let icon_size = 24.0;
+                                            let gap = ui.spacing().item_spacing.x;
+                                            let name_width = (SUBMENU_WIDTH
+                                                - scroll_reserve
+                                                - icon_size * 2.0
+                                                - gap * 2.0)
+                                                .max(100.0);
+                                            let name_resp = ui
+                                                .allocate_ui_with_layout(
+                                                    egui::vec2(name_width, icon_size),
+                                                    egui::Layout::top_down_justified(
+                                                        egui::Align::Min,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add_enabled(
+                                                            can_write_ssh,
+                                                            egui::Button::new(&entry.hint)
+                                                                .truncate(),
+                                                        )
+                                                    },
+                                                )
+                                                .inner;
+                                            
+                                            if name_resp.is_pointer_button_down_on()
+                                                || name_resp.hovered()
+                                            {
+                                                any_item_active = true;
+                                            }
+                                            if name_resp.clicked() {
+                                                let cursor = ctx.input(|i| {
+                                                    i.pointer
+                                                        .latest_pos()
+                                                        .or(i.pointer.interact_pos())
+                                                });
+                                                action = Some(SshContextAction::InsertPassword(
+                                                    entry.key.clone(),
+                                                    cursor,
+                                                ));
+                                                close_all = true;
+                                            }
+                                            let edit_resp = ui_widgets::sized_icon_button(
+                                                ui,
+                                                ui_widgets::Icon::Edit,
+                                                i18n::text("msg.ce56529561074048"),
+                                                false,
+                                                true,
+                                                icon_size,
+                                                0.0,
+                                            );
+                                            
+                                            if edit_resp.is_pointer_button_down_on()
+                                                || edit_resp.hovered()
+                                            {
+                                                any_item_active = true;
+                                            }
+                                            if edit_resp.clicked() {
+                                                let cursor = ctx.input(|i| {
+                                                    i.pointer
+                                                        .latest_pos()
+                                                        .or(i.pointer.interact_pos())
+                                                });
+                                                action = Some(SshContextAction::EditPassword(
+                                                    entry.key.clone(),
+                                                    entry.hint.clone(),
+                                                    cursor,
+                                                ));
+                                                close_all = true;
+                                            }
+                                            let del_resp = ui_widgets::sized_icon_button(
+                                                ui,
+                                                ui_widgets::Icon::Delete,
+                                                i18n::text("msg.c6f400e19032609b"),
+                                                false,
+                                                true,
+                                                icon_size,
+                                                0.0,
+                                            );
+                                            
+                                            if del_resp.is_pointer_button_down_on()
+                                                || del_resp.hovered()
+                                            {
+                                                any_item_active = true;
+                                            }
+                                            if del_resp.clicked() {
+                                                action = Some(SshContextAction::DeletePassword(
+                                                    entry.key.clone(),
+                                                    entry.hint.clone(),
+                                                ));
+                                                close_all = true;
+                                            }
+                                        });
+                                    });
+                                }
+                            };
+                            if show_scroll {
+                                ui.spacing_mut().scroll.floating = false;
+                                egui::ScrollArea::vertical()
+                                    .id_salt(("ssh-terminal-passwords-scroll", terminal_id))
+                                    .max_height(max_scroll_h.min(row_h * 15.0))
+                                    .auto_shrink([false, true])
+                                    .show(ui, render_entries);
+                            } else {
+                                render_entries(ui);
+                            }
+                        }
+                    });
+                });
+            ctx.move_to_top(sub_area.response.layer_id);
+            submenu_rect = Some(sub_area.response.rect);
+            menu.submenu_height = Some(sub_area.response.rect.height());
+            
+        }
+    }
+
+    let escape = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+    let clicked_outside = !opened_this_frame
+        && !any_item_active
+        && ctx.input(|i| i.pointer.any_pressed())
+        && {
+            let pos = ctx.input(|i| i.pointer.interact_pos().or(i.pointer.latest_pos()));
+            let in_any = |r: egui::Rect| pos.is_some_and(|p| r.expand(4.0).contains(p));
+            !in_any(main_rect)
+                && !menu.last_main_rect.is_some_and(in_any)
+                && !submenu_rect.is_some_and(in_any)
+                && !menu.last_sub_rect.is_some_and(in_any)
+        };
+
+    menu.last_main_rect = Some(main_rect);
+    menu.last_sub_rect = submenu_rect;
+
+    if close_all || escape || clicked_outside {
+        ctx.data_mut(|d| d.remove::<SshContextMenuState>(state_id));
+    } else {
+        ctx.data_mut(|d| d.insert_temp(state_id, menu));
+    }
+
+    if action.is_some() {
+        ctx.request_repaint();
+    }
+
+    action
+}
+
+fn compute_ssh_passwords_submenu_top_left(
+    main_rect: egui::Rect,
+    row_rect: egui::Rect,
+    est_size: egui::Vec2,
+    screen: egui::Rect,
+    row_h: f32,
+    frame_margin: egui::Vec2,
+) -> (egui::Pos2, f32) {
+    let margin = 8.0;
+    let gap = 2.0;
+    let x = if main_rect.right() + gap + est_size.x <= screen.right() - margin {
+        main_rect.right() + gap
+    } else {
+        (main_rect.left() - gap - est_size.x).max(screen.left() + margin)
+    };
+    let space_below = (screen.bottom() - margin - row_rect.top()).max(0.0);
+    let space_above = (row_rect.bottom() - (screen.top() + margin)).max(0.0);
+    let open_upward = space_below < est_size.y && space_above > space_below;
+    let (y, avail_v) = if open_upward {
+        let bottom = row_rect.bottom() + frame_margin.y * 0.5;
+        let top = (bottom - est_size.y).max(screen.top() + margin);
+        (top, space_above)
+    } else {
+        let top = (row_rect.top() - frame_margin.y * 0.5)
+            .min((screen.bottom() - margin - est_size.y).max(screen.top() + margin));
+        (top, space_below)
+    };
+    let max_scroll_h = (avail_v - row_h - 28.0).max(row_h * 3.0);
+    (egui::pos2(x, y), max_scroll_h)
+}
+
+
+
 impl App {
+    fn send_ssh_terminal_password(
+        &mut self,
+        ctx: &egui::Context,
+        tab_id: u64,
+        password: &str,
+        cursor_pos: Option<egui::Pos2>,
+    ) {
+        if password.is_empty() {
+            return;
+        }
+        let Some(tab) = self
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.id == tab_id && !tab.ended && !tab.compatibility.line_mode)
+        else {
+            return;
+        };
+        match tab.paste(password) {
+            Ok(_) => {
+                let input_id = Self::terminal_input_id(tab);
+                ctx.memory_mut(|memory| memory.request_focus(input_id));
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                ui_widgets::cursor_toast_with_fade(ctx, "msg.0a4d6c0099e2fb11", cursor_pos, 2.5);
+            }
+            Err(error) => {
+                self.error = error.to_string();
+            }
+        }
+    }
+
+    fn show_ssh_password_dialogs(&mut self, ctx: &egui::Context) {
+        if let Some(pending) = &self.pending_ssh_password_insert {
+            if !self.tabs.iter().any(|tab| tab.id == pending.tab_id && !tab.ended) {
+                self.pending_ssh_password_insert = None;
+            }
+        }
+        if let Some(mut dialog) = self.ssh_password_create.take() {
+            let mut open = true;
+            let mut decision = None;
+            let can_save = !dialog.hint.trim().is_empty() && !dialog.password.is_empty();
+            ui_dialogs::Window::new("msg.530a6da18bdace0b")
+                .open(&mut open)
+                .id(egui::Id::new("ssh-password-create-dialog"))
+                .default_width(380.0)
+                .modal_min_width(360.0)
+                .collapsible(false)
+                .modal(true)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    let mut enter_pressed = false;
+                    egui::Grid::new("ssh-password-create-grid")
+                        .num_columns(2)
+                        .spacing([8.0, 8.0])
+                        .show(ui, |ui| {
+                            ui_widgets::field_label(ui, i18n::text("msg.576077460ea8b800"));
+                            let hint_resp = ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut dialog.hint)
+                                    .char_limit(120)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if dialog.focus_hint {
+                                hint_resp.request_focus();
+                                dialog.focus_hint = false;
+                            }
+                            if hint_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_pressed = true;
+                            }
+                            ui.end_row();
+
+                            ui_widgets::field_label(ui, i18n::text("msg.cb1a2074b3a027ff"));
+                            let pass_resp = ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut *dialog.password)
+                                    .password(true)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            if dialog.focus_password {
+                                pass_resp.request_focus();
+                                dialog.focus_password = false;
+                            }
+                            if pass_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                enter_pressed = true;
+                            }
+                            ui.end_row();
+                        });
+                    ui.add_space(4.0);
+                    ui_widgets::dialog_actions(ui, |ui| {
+                        if ui.button(i18n::text("msg.8fbe9b75cbdfbfa6")).clicked() {
+                            decision = Some(false);
+                        }
+                        let ok_resp = ui.add_enabled_ui(can_save, |ui| {
+                            ui_widgets::primary_action(ui, i18n::text("msg.dc0de6b1dc5cf3af"))
+                        });
+                        if ok_resp.inner.clicked() {
+                            decision = Some(true);
+                        }
+                    });
+                    if decision.is_none()
+                        && can_save
+                        && (enter_pressed
+                            || ui.input_mut(|i| {
+                                i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                            }))
+                    {
+                        decision = Some(true);
+                    }
+                    if decision.is_none()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    {
+                        decision = Some(false);
+                    }
+                });
+            if !open {
+                decision = Some(false);
+            }
+            match decision {
+                Some(true) if can_save => {
+                    let hint = dialog.hint.trim().to_owned();
+                    let secret = dialog.password;
+                    if let Some(old_key) = dialog.editing_key {
+                        let new_key = vault::ssh_terminal_password_key(&dialog.profile, &hint);
+                        if old_key != new_key {
+                            self.vault.remove_key(old_key);
+                        }
+                    }
+                    self.vault
+                        .store_ssh_terminal_password(&dialog.profile, &hint, secret.clone());
+                    let pointer = ctx
+                        .input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                        .or(dialog.cursor_pos);
+                    self.send_ssh_terminal_password(ctx, dialog.tab_id, &secret, pointer);
+                }
+                Some(_) => {}
+                None => {
+                    self.ssh_password_create = Some(dialog);
+                }
+            }
+        }
+
+        if let Some(dialog) = self.ssh_password_delete.take() {
+            let mut open = true;
+            let mut decision = None;
+            ui_dialogs::Window::new("msg.c6f400e19032609b")
+                .open(&mut open)
+                .id(egui::Id::new("ssh-password-delete-dialog"))
+                .default_width(360.0)
+                .modal_min_width(340.0)
+                .collapsible(false)
+                .modal(true)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(crate::tr_format!(
+                        "msg.aadb6a587fee885c",
+                        name = &dialog.hint
+                    ));
+                    ui.add_space(4.0);
+                    ui_widgets::dialog_actions(ui, |ui| {
+                        if ui.button(i18n::text("msg.8fbe9b75cbdfbfa6")).clicked() {
+                            decision = Some(false);
+                        }
+                        if ui_widgets::primary_action(ui, i18n::text("msg.be99b13612015a48"))
+                            .clicked()
+                        {
+                            decision = Some(true);
+                        }
+                    });
+                    if decision.is_none()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    {
+                        decision = Some(true);
+                    }
+                    if decision.is_none()
+                        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                    {
+                        decision = Some(false);
+                    }
+                });
+            if !open {
+                decision = Some(false);
+            }
+            match decision {
+                Some(true) => {
+                    self.vault.remove_key(dialog.key);
+                }
+                Some(false) => {}
+                None => {
+                    self.ssh_password_delete = Some(dialog);
+                }
+            }
+        }
+    }
+
     fn other_saved_entries(&self) -> Vec<saved_connections::Entry> {
         let mut entries =
             saved_connections::collect(&self.ftp, &self.s3, &self.rdp, &self.vnc, &self.ports);
@@ -6512,7 +7520,8 @@ fn render_main_window_header(
                 egui::pos2(caption_right, row.bottom()),
             );
             let native = ui_dialogs::set_main_window_caption(ui.ctx(), (enabled && !fullscreen).then_some(caption));
-            if enabled && !native && !fullscreen {
+            let resize_edge = handle_frameless_resize(ui.ctx(), enabled && !native && !maximized && !fullscreen);
+            if enabled && !native && !fullscreen && !resize_edge {
                 if title.double_clicked() || gap.double_clicked() {
                     ui.ctx()
                         .send_viewport_cmd(ViewportCommand::Maximized(!maximized));
@@ -6522,6 +7531,101 @@ fn render_main_window_header(
             }
         });
     });
+}
+
+fn find_third_party_notices() -> Option<std::path::PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            candidates.push(parent.join("THIRD-PARTY-NOTICES.txt"));
+            #[cfg(unix)]
+            if let Some(prefix) = parent.parent() {
+                candidates.push(prefix.join("share/licenses/quasar-terminal/THIRD-PARTY-NOTICES.txt"));
+                candidates.push(prefix.join("share/doc/quasar-terminal/THIRD-PARTY-NOTICES.txt"));
+                candidates.push(prefix.join("share/quasar-terminal/THIRD-PARTY-NOTICES.txt"));
+            }
+        }
+    }
+    #[cfg(unix)]
+    {
+        candidates.push(std::path::PathBuf::from(
+            "/usr/share/licenses/quasar-terminal/THIRD-PARTY-NOTICES.txt",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/share/doc/quasar-terminal/THIRD-PARTY-NOTICES.txt",
+        ));
+        candidates.push(std::path::PathBuf::from(
+            "/usr/share/quasar-terminal/THIRD-PARTY-NOTICES.txt",
+        ));
+    }
+    candidates.into_iter().find(|path| path.is_file())
+}
+
+fn frameless_resize_direction(
+    screen: egui::Rect,
+    pos: egui::Pos2,
+) -> Option<egui::ResizeDirection> {
+    const EDGE: f32 = 6.0;
+    const CORNER: f32 = 12.0;
+    let left = pos.x - screen.left() <= EDGE;
+    let right = screen.right() - pos.x <= EDGE;
+    let top = pos.y - screen.top() <= EDGE;
+    let bottom = screen.bottom() - pos.y <= EDGE;
+    let near_left = pos.x - screen.left() <= CORNER;
+    let near_right = screen.right() - pos.x <= CORNER;
+    let near_top = pos.y - screen.top() <= CORNER;
+    let near_bottom = screen.bottom() - pos.y <= CORNER;
+    if (top && near_left) || (left && near_top) {
+        Some(egui::ResizeDirection::NorthWest)
+    } else if (top && near_right) || (right && near_top) {
+        Some(egui::ResizeDirection::NorthEast)
+    } else if (bottom && near_left) || (left && near_bottom) {
+        Some(egui::ResizeDirection::SouthWest)
+    } else if (bottom && near_right) || (right && near_bottom) {
+        Some(egui::ResizeDirection::SouthEast)
+    } else if left {
+        Some(egui::ResizeDirection::West)
+    } else if right {
+        Some(egui::ResizeDirection::East)
+    } else if top {
+        Some(egui::ResizeDirection::North)
+    } else if bottom {
+        Some(egui::ResizeDirection::South)
+    } else {
+        None
+    }
+}
+
+fn handle_frameless_resize(ctx: &egui::Context, active: bool) -> bool {
+    if !active {
+        return false;
+    }
+    let screen = ctx.screen_rect();
+    let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
+        return false;
+    };
+    let Some(dir) = frameless_resize_direction(screen, pos) else {
+        return false;
+    };
+    let cursor = match dir {
+        egui::ResizeDirection::North | egui::ResizeDirection::South => {
+            egui::CursorIcon::ResizeVertical
+        }
+        egui::ResizeDirection::East | egui::ResizeDirection::West => {
+            egui::CursorIcon::ResizeHorizontal
+        }
+        egui::ResizeDirection::NorthWest | egui::ResizeDirection::SouthEast => {
+            egui::CursorIcon::ResizeNwSe
+        }
+        egui::ResizeDirection::NorthEast | egui::ResizeDirection::SouthWest => {
+            egui::CursorIcon::ResizeNeSw
+        }
+    };
+    ctx.set_cursor_icon(cursor);
+    if ctx.input(|i| i.pointer.primary_pressed()) {
+        ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+    }
+    true
 }
 
 fn ssh_algorithm_picker(
@@ -6857,7 +7961,7 @@ fn render_ssh_profile_fields(
     });
     field!("msg.8fca5c6816b2de44", |ui| {
         ui.add(egui::DragValue::new(&mut draft.keepalive_seconds).range(0..=65535))
-            .on_hover_text(crate::i18n::text("msg.a7c1e96e8176f1da"));
+            .on_hover_text(crate::i18n::text("msg.d608dfed13b70687"));
     });
     field!("msg.e524088a49ca4df6", |ui| {
         egui::ComboBox::from_id_salt("ssh-encoding")

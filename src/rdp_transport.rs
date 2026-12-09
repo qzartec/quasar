@@ -572,7 +572,7 @@ impl Profile {
     }
 
     pub(crate) fn digitizer_enabled(&self) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "linux"))
             && self.digitizer_input
             && !self.compatibility
             && self.remote_app.is_none()
@@ -580,7 +580,7 @@ impl Profile {
     }
 
     pub(crate) fn relative_mouse_enabled(&self) -> bool {
-        cfg!(windows)
+        cfg!(any(windows, target_os = "linux"))
             && self.relative_mouse
             && !self.compatibility
             && self.remote_app.is_none()
@@ -775,7 +775,7 @@ impl Profile {
                         .as_ref()
                         .is_some_and(|names| !names.trim().is_empty())));
         #[cfg(target_os = "linux")]
-        return !self.shared_folder.trim().is_empty();
+        return self.folders().next().is_some();
         #[cfg(not(any(windows, target_os = "linux")))]
         false
     }
@@ -831,7 +831,7 @@ impl Profile {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub struct LocalMonitor {
     pub name: String,
     pub width: u16,
@@ -841,6 +841,110 @@ pub struct LocalMonitor {
     top: i32,
     primary: bool,
     attributes: ironrdp_pdu::gcc::ExtendedMonitorInfo,
+}
+
+#[allow(dead_code)]
+fn parse_xrandr_monitors(output: &str) -> Vec<LocalMonitor> {
+    use ironrdp_pdu::gcc::{ExtendedMonitorInfo, MonitorOrientation};
+
+    let mut entries = Vec::new();
+    for line in output.lines() {
+        let mut tokens = line.split_whitespace();
+        let Some(name) = tokens.next() else {
+            continue;
+        };
+        if tokens.next() != Some("connected") {
+            continue;
+        }
+        let rest: Vec<&str> = tokens.collect();
+        let primary = rest.first().copied() == Some("primary");
+        let geom_token = rest.iter().copied().find(|tok| {
+            tok.contains('x')
+                && tok.contains('+')
+                && tok.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        });
+        let Some(geom) = geom_token else {
+            continue;
+        };
+        let Some((wh, coords)) = geom.split_once('+') else {
+            continue;
+        };
+        let Some((w_str, h_str)) = wh.split_once('x') else {
+            continue;
+        };
+        let Some((x_str, y_str)) = coords.split_once('+') else {
+            continue;
+        };
+        let (Ok(width), Ok(height), Ok(left), Ok(top)) = (
+            w_str.parse::<u16>(),
+            h_str.parse::<u16>(),
+            x_str.parse::<i32>(),
+            y_str.parse::<i32>(),
+        ) else {
+            continue;
+        };
+        if width == 0 || height == 0 {
+            continue;
+        }
+        // Optional physical mm at end of line: "527mm x 296mm"
+        let mut phys_w = 0u32;
+        let mut phys_h = 0u32;
+        for win in rest.windows(3) {
+            if win[1] == "x" {
+                if let (Some(mw), Some(mh)) = (
+                    win[0].strip_suffix("mm").and_then(|s| s.parse::<u32>().ok()),
+                    win[2].strip_suffix("mm").and_then(|s| s.parse::<u32>().ok()),
+                ) {
+                    phys_w = mw;
+                    phys_h = mh;
+                }
+            }
+        }
+        let physical_size = |measured: u32, pixels: u16| match measured {
+            10..=10_000 => measured,
+            _ => (u32::from(pixels) * 254 / 960).clamp(10, 10_000),
+        };
+        let orientation = if width < height {
+            MonitorOrientation::Portrait
+        } else {
+            MonitorOrientation::Landscape
+        };
+        let rdp_id = Some(entries.len() as u32);
+        entries.push(LocalMonitor {
+            name: name.to_owned(),
+            width,
+            height,
+            rdp_id,
+            left,
+            top,
+            primary,
+            attributes: ExtendedMonitorInfo {
+                physical_width: physical_size(phys_w, width),
+                physical_height: physical_size(phys_h, height),
+                orientation,
+                desktop_scale_factor: 100,
+                device_scale_factor: Profile::device_scale(100),
+            },
+        });
+    }
+    entries.sort_by_key(|monitor| (!monitor.primary, monitor.left, monitor.top));
+    entries
+}
+
+#[cfg(target_os = "linux")]
+pub fn local_monitors() -> Vec<LocalMonitor> {
+    let Ok(output) = std::process::Command::new("xrandr")
+        .env("LC_ALL", "C")
+        .arg("--query")
+        .stdin(std::process::Stdio::null())
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    parse_xrandr_monitors(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[cfg(windows)]
@@ -981,7 +1085,7 @@ pub fn local_monitors() -> Vec<LocalMonitor> {
     entries
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn local_monitor_names(ids: &[u32], available: Vec<LocalMonitor>) -> Option<Vec<String>> {
     let names = ids.iter()
         .map(|id| available.iter().find(|monitor| monitor.rdp_id == Some(*id)).map(|monitor| monitor.name.clone()))
@@ -994,7 +1098,7 @@ pub(crate) fn local_monitor_names(ids: &[u32], available: Vec<LocalMonitor>) -> 
     Some(profile.local_monitors)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub(crate) fn profile_local_monitors(
     profile: &Profile,
     mut available: Vec<LocalMonitor>,
@@ -1019,7 +1123,7 @@ pub(crate) fn profile_local_monitors(
     Ok(available)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn local_monitors_contiguous(monitors: &[LocalMonitor]) -> bool {
     fn adjacent(a: &LocalMonitor, b: &LocalMonitor) -> bool {
         let (a_right, b_right) = (a.left + i32::from(a.width), b.left + i32::from(b.width));
@@ -1044,7 +1148,7 @@ fn local_monitors_contiguous(monitors: &[LocalMonitor]) -> bool {
     visited[..monitors.len()].iter().all(|entry| *entry)
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 fn physical_layout(
     profile: &Profile,
     available: Vec<LocalMonitor>,
@@ -1628,12 +1732,9 @@ pub(crate) fn inspect_shared_folder(
 #[cfg(target_os = "linux")]
 pub(crate) fn inspect_shared_folder(
     path: &str,
-    read_only: bool,
+    _read_only: bool,
 ) -> std::result::Result<std::path::PathBuf, RejectedFolder> {
     let selected = std::path::Path::new(path.trim());
-    if read_only {
-        return Err(RejectedFolder::new(RdpText("msg.1b51ad690d2616ff")));
-    }
     if !selected.is_absolute() || selected.parent().is_none() {
         return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
     }
@@ -1713,16 +1814,205 @@ fn windows_rdpdr_factory(
     Ok(factory)
 }
 
-#[cfg(any(target_os = "linux", test))]
-fn linux_rdpdr_shared_folder(profile: &Profile) -> Result<&str> {
-    let path = profile.shared_folder.trim();
-    if path.is_empty() {
-        bail!(RdpText("msg.bb6d833c4d74f8be"));
+#[cfg(target_os = "linux")]
+struct LinuxMultiFolderRdpdrBackend {
+    drives: std::collections::HashMap<u32, (ironrdp_rdpdr_native::backend::NixRdpdrBackend, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for LinuxMultiFolderRdpdrBackend {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxMultiFolderRdpdrBackend")
+            .field("drive_count", &self.drives.len())
+            .finish()
     }
-    if profile.shared_folder_read_only {
-        bail!(RdpText("msg.1b51ad690d2616ff"));
+}
+
+#[cfg(target_os = "linux")]
+ironrdp_client::core::impl_as_any!(LinuxMultiFolderRdpdrBackend);
+
+#[cfg(target_os = "linux")]
+impl LinuxMultiFolderRdpdrBackend {
+    fn device_id_of(req: &ironrdp_client::rdpdr::pdu::efs::ServerDriveIoRequest) -> u32 {
+        use ironrdp_client::rdpdr::pdu::efs::ServerDriveIoRequest as Req;
+        match req {
+            Req::ServerCreateDriveRequest(r) => r.device_io_request.device_id,
+            Req::DeviceReadRequest(r) => r.device_io_request.device_id,
+            Req::DeviceWriteRequest(r) => r.device_io_request.device_id,
+            Req::DeviceCloseRequest(r) => r.device_io_request.device_id,
+            Req::DeviceFlushBuffersRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveNotifyChangeDirectoryRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveQueryDirectoryRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveQueryInformationRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveQueryVolumeInformationRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveSetInformationRequest(r) => r.device_io_request.device_id,
+            Req::DeviceControlRequest(r) => r.header.device_id,
+            Req::ServerDriveLockControlRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveQuerySecurityRequest(r) => r.device_io_request.device_id,
+            Req::ServerDriveSetSecurityRequest(r) => r.device_io_request.device_id,
+        }
     }
-    Ok(path)
+
+    fn is_mutating_create(req: &ironrdp_client::rdpdr::pdu::efs::DeviceCreateRequest) -> bool {
+        use ironrdp_client::rdpdr::pdu::efs::{CreateDisposition, CreateOptions, DesiredAccess};
+        let mutating_disp = matches!(
+            req.create_disposition,
+            CreateDisposition::FILE_SUPERSEDE
+                | CreateDisposition::FILE_CREATE
+                | CreateDisposition::FILE_OPEN_IF
+                | CreateDisposition::FILE_OVERWRITE
+                | CreateDisposition::FILE_OVERWRITE_IF
+        );
+        let mutating_access = req.desired_access.intersects(
+            DesiredAccess::FILE_WRITE_DATA_OR_FILE_ADD_FILE
+                | DesiredAccess::FILE_APPEND_DATA_OR_FILE_ADD_SUBDIRECTORY
+                | DesiredAccess::FILE_WRITE_EA
+                | DesiredAccess::FILE_WRITE_ATTRIBUTES
+                | DesiredAccess::DELETE
+                | DesiredAccess::WRITE_DAC
+                | DesiredAccess::WRITE_OWNER
+                | DesiredAccess::GENERIC_WRITE
+                | DesiredAccess::GENERIC_ALL,
+        );
+        let delete_on_close = req
+            .create_options
+            .contains(CreateOptions::FILE_DELETE_ON_CLOSE);
+        mutating_disp || mutating_access || delete_on_close
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl ironrdp_client::rdpdr::RdpdrBackend for LinuxMultiFolderRdpdrBackend {
+    fn reset(&mut self) -> ironrdp_pdu::PduResult<()> {
+        for (backend, _) in self.drives.values_mut() {
+            backend.reset()?;
+        }
+        Ok(())
+    }
+
+    fn handle_server_device_announce_response(
+        &mut self,
+        pdu: ironrdp_client::rdpdr::pdu::efs::ServerDeviceAnnounceResponse,
+    ) -> ironrdp_pdu::PduResult<()> {
+        if let Some((backend, _)) = self.drives.get_mut(&pdu.device_id) {
+            backend.handle_server_device_announce_response(pdu)?;
+        }
+        Ok(())
+    }
+
+    fn handle_printer_io_request(
+        &mut self,
+        req: ironrdp_client::rdpdr::pdu::efs::PrinterIoRequest,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_client::svc::SvcMessage>> {
+        if let Some((backend, _)) = self.drives.values_mut().next() {
+            backend.handle_printer_io_request(req)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn reject_printer_write(
+        &mut self,
+        req: ironrdp_client::rdpdr::pdu::efs::DeviceIoRequest,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_client::svc::SvcMessage>> {
+        if let Some((backend, _)) = self.drives.values_mut().next() {
+            backend.reject_printer_write(req)
+        } else {
+            Ok(Vec::new())
+        }
+    }
+
+    fn handle_scard_call(
+        &mut self,
+        _req: ironrdp_client::rdpdr::pdu::efs::DeviceControlRequest<
+            ironrdp_client::rdpdr::pdu::esc::ScardIoCtlCode,
+        >,
+        _call: ironrdp_client::rdpdr::pdu::esc::ScardCall,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_client::svc::SvcMessage>> {
+        Ok(Vec::new())
+    }
+
+    fn handle_drive_io_request(
+        &mut self,
+        req: ironrdp_client::rdpdr::pdu::efs::ServerDriveIoRequest,
+    ) -> ironrdp_pdu::PduResult<Vec<ironrdp_client::svc::SvcMessage>> {
+        use ironrdp_client::rdpdr::pdu::efs::*;
+        use ironrdp_client::rdpdr::pdu::RdpdrPdu;
+        use ironrdp_client::svc::SvcMessage;
+
+        let device_id = Self::device_id_of(&req);
+        let Some((backend, read_only)) = self.drives.get_mut(&device_id) else {
+            return Ok(Vec::new());
+        };
+        let write_protected = NtStatus::from(0xC000_00A2);
+        if *read_only {
+            match req {
+                ServerDriveIoRequest::DeviceWriteRequest(r) => {
+                    return Ok(vec![SvcMessage::from(RdpdrPdu::DeviceWriteResponse(
+                        DeviceWriteResponse {
+                            device_io_reply: DeviceIoResponse::new(
+                                r.device_io_request,
+                                write_protected,
+                            ),
+                            length: 0,
+                        },
+                    ))]);
+                }
+                ServerDriveIoRequest::ServerDriveSetInformationRequest(r) => {
+                    let response = ClientDriveSetInformationResponse::new(&r, write_protected)
+                        .map_err(|e| ironrdp_pdu::encode_err!(e))?;
+                    return Ok(vec![SvcMessage::from(
+                        RdpdrPdu::ClientDriveSetInformationResponse(response),
+                    )]);
+                }
+                ServerDriveIoRequest::ServerCreateDriveRequest(r) if Self::is_mutating_create(&r) => {
+                    return Ok(vec![SvcMessage::from(RdpdrPdu::DeviceCreateResponse(
+                        DeviceCreateResponse {
+                            device_io_reply: DeviceIoResponse::new(
+                                r.device_io_request,
+                                write_protected,
+                            ),
+                            file_id: 0,
+                            information: Information::empty(),
+                        },
+                    ))]);
+                }
+                other => return backend.handle_drive_io_request(other),
+            }
+        }
+        backend.handle_drive_io_request(req)
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, Clone)]
+struct LinuxMultiFolderRdpdrFactory {
+    drives: Vec<(u32, String, String, bool)>,
+}
+
+#[cfg(target_os = "linux")]
+impl ironrdp_client::rdp::RdpdrBackendFactory for LinuxMultiFolderRdpdrFactory {
+    fn build_rdpdr_backend(
+        &self,
+    ) -> ironrdp_client::rdpdr::RdpdrBackendFactoryResult<ironrdp_client::rdpdr::RdpdrBackendProduct>
+    {
+        let mut map = std::collections::HashMap::with_capacity(self.drives.len());
+        let mut announced = Vec::with_capacity(self.drives.len());
+        for (id, name, root, read_only) in &self.drives {
+            map.insert(
+                *id,
+                (
+                    ironrdp_rdpdr_native::backend::NixRdpdrBackend::new(root.clone()),
+                    *read_only,
+                ),
+            );
+            announced.push(ironrdp_client::rdpdr::RdpdrDrive::new(*id, name.clone()));
+        }
+        Ok(ironrdp_client::rdpdr::RdpdrBackendProduct::new(
+            Box::new(LinuxMultiFolderRdpdrBackend { drives: map }),
+            announced,
+        ))
+    }
 }
 
 fn rdpdr_factory(
@@ -1732,16 +2022,21 @@ fn rdpdr_factory(
     return Ok(Box::new(windows_rdpdr_factory(profile)?));
     #[cfg(target_os = "linux")]
     {
-        let path = linux_rdpdr_shared_folder(profile)?;
-        let root = inspect_shared_folder(path, false).map_err(|failure| failure.error)?;
-        Ok(Box::new(
-            ironrdp_rdpdr_native::backend::NixRdpdrBackendFactory::new(
-                root.to_str()
-                    .context(RdpText("msg.6e905ce2d287f20f"))?
-                    .into(),
-            )
-            .with_drive(1, "QUASAR".into()),
-        ))
+        let mut drives = Vec::new();
+        for (index, (path, read_only)) in profile.folders().enumerate() {
+            let root = inspect_shared_folder(path, read_only).map_err(|failure| failure.error)?;
+            let root_str = root
+                .to_str()
+                .context(RdpText("msg.6e905ce2d287f20f"))?
+                .to_owned();
+            let name = Profile::folder_name(index);
+            let device_id = u32::try_from(index + 1).context(RdpText("msg.cc579bca9d2ec2c1"))?;
+            drives.push((device_id, name, root_str, read_only));
+        }
+        if drives.is_empty() {
+            bail!(RdpText("msg.bb6d833c4d74f8be"));
+        }
+        Ok(Box::new(LinuxMultiFolderRdpdrFactory { drives }))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -2047,6 +2342,23 @@ fn windows_timezone_info(
     }
 }
 
+#[cfg(not(windows))]
+fn unix_timezone() -> Option<ironrdp_pdu::rdp::client_info::TimezoneInfo> {
+    use ironrdp_pdu::rdp::client_info::TimezoneInfo;
+    let offset_secs = chrono::Local::now().offset().local_minus_utc();
+    // MS-RDPBCGR bias is in minutes west of UTC: UTC = local_time + bias.
+    let bias = -(offset_secs / 60);
+    let standard_name = std::env::var("TZ")
+        .ok()
+        .filter(|tz| !tz.trim().is_empty())
+        .unwrap_or_else(|| format!("UTC{:+03}:{:02}", offset_secs / 3600, (offset_secs.abs() % 3600) / 60));
+    Some(TimezoneInfo {
+        bias,
+        standard_name,
+        ..TimezoneInfo::default()
+    })
+}
+
 impl Connection {
     
 
@@ -2076,7 +2388,6 @@ impl Connection {
             None,
             #[cfg(windows)]
             false,
-            #[cfg(windows)]
             false,
         )
     }
@@ -2089,13 +2400,13 @@ impl Connection {
         gateway_card_pin: Zeroizing<String>,
         #[cfg(windows)] camera: Option<crate::rdp_camera::CameraGrant>,
         #[cfg(windows)] webauthn: bool,
-        #[cfg(windows)] usb: bool,
+        usb: bool,
     ) -> Result<Self> {
         Self::start_with_location(
             profile, password, gateway_password, card_pin, gateway_card_pin,
             #[cfg(windows)] camera,
             #[cfg(windows)] webauthn,
-            #[cfg(windows)] usb,
+            usb,
             false,
             false,
             #[cfg(windows)] None,
@@ -2110,7 +2421,7 @@ impl Connection {
         gateway_card_pin: Zeroizing<String>,
         #[cfg(windows)] camera: Option<crate::rdp_camera::CameraGrant>,
         #[cfg(windows)] webauthn: bool,
-        #[cfg(windows)] usb: bool,
+        usb: bool,
         location_requested: bool,
         trace: bool,
         #[cfg(windows)] webauthn_parent_hwnd: Option<isize>,
@@ -2119,8 +2430,6 @@ impl Connection {
         if location_requested && !profile.manual_location_available() {
             bail!(RdpText("msg.bd5994fb1644f4e4"));
         }
-        #[cfg(not(windows))]
-        let usb = false;
         if usb && (profile.vmconnect.is_some() || profile.remote_app.is_some()) {
             bail!(RdpText("msg.93c1057fab4153b4"));
         }
@@ -2292,9 +2601,10 @@ impl Connection {
         if !webauthn && profile.credential_guard == CredentialGuard::Disabled {
             builder = builder.with_certificate_validation_callback(callback);
         }
+        builder = builder.with_runtime_usb(usb);
         #[cfg(windows)]
         {
-            builder = builder.with_webauthn(webauthn).with_runtime_usb(usb);
+            builder = builder.with_webauthn(webauthn);
             if let Some(hwnd) = webauthn_parent_hwnd.filter(|_| webauthn) {
                 builder = builder.with_webauthn_parent_hwnd(hwnd);
             }
@@ -2337,9 +2647,14 @@ impl Connection {
         #[cfg(not(windows))]
         let system_timezone = {
             builder = builder.with_platform(MajorPlatformType::UNIX);
-            false
+            if let Some(zone) = unix_timezone() {
+                builder = builder.with_timezone_info(zone);
+                true
+            } else {
+                false
+            }
         };
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         if profile.uses_local_monitors() {
             let (layout, extended, width, height) =
                 physical_layout(profile, local_monitors())?;
@@ -2357,7 +2672,7 @@ impl Connection {
         if profile.uses_virtual_monitor_grid() {
             builder = builder.with_monitor_layout(profile.monitor_layout()?);
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         if profile.uses_local_monitors() {
             bail!(RdpText("msg.99379237b59c3804"));
         }
@@ -2456,7 +2771,6 @@ impl Connection {
         })
     }
 
-    #[cfg(windows)]
     pub(crate) fn start_entra(
         session: crate::rdp_entra_worker::ReadyEntraSession,
         generation: u64,
@@ -2620,7 +2934,6 @@ impl Connection {
             if present { mailbox.latest.take() } else { None },
         )
     }
-    #[cfg(windows)]
     pub(crate) fn runtime_usb(&self) -> Option<Arc<ironrdp_client::usb::RuntimeUsbControl>> {
         self.input.runtime_usb()
     }

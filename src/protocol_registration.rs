@@ -122,26 +122,32 @@ fn register(make_default: bool) -> Result<&'static str> {
     entry
         .persist(applications.join(DESKTOP_ID))
         .map_err(|error| error.error)?;
-    let update = Command::new("update-desktop-database")
+    let mut update_cmd = Command::new("update-desktop-database");
+    update_cmd
         .arg(&applications)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status();
+        .stderr(Stdio::null());
+    let update = run_linux_with_timeout(update_cmd, std::time::Duration::from_secs(30));
     if make_default {
-        let status = Command::new("xdg-mime")
+        let mut set_cmd = Command::new("xdg-mime");
+        set_cmd
             .args(["default", DESKTOP_ID, MIME])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
+            .stderr(Stdio::null());
+        let output = run_linux_with_timeout(set_cmd, std::time::Duration::from_secs(30))
             .context(crate::i18n::text("msg.7244e6e6f00b0b97"))?;
-        if !status.success() {
+        if !output.status.success() {
             bail!(crate::i18n::text("msg.1e32ef3c819b64a2"));
         }
-        let current = Command::new("xdg-mime")
+        let mut query_cmd = Command::new("xdg-mime");
+        query_cmd
             .args(["query", "default", MIME])
-            .output()
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let current = run_linux_with_timeout(query_cmd, std::time::Duration::from_secs(30))
             .context(crate::i18n::text("msg.546b171f748b5a74"))?;
         if !current.status.success()
             || String::from_utf8_lossy(&current.stdout).trim() != DESKTOP_ID
@@ -150,10 +156,30 @@ fn register(make_default: bool) -> Result<&'static str> {
         }
         return Ok(crate::i18n::text("msg.a5f92b58e6f25830"));
     }
-    if update.is_ok_and(|status| status.success()) {
+    if update.is_ok_and(|out| out.status.success()) {
         Ok(crate::i18n::text("msg.305c7771a9106a1c"))
     } else {
         Ok(crate::i18n::text("msg.7f9fc7941ba4115a"))
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_linux_with_timeout(
+    mut command: std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::Output> {
+    let mut child = command.spawn()?;
+    let started = std::time::Instant::now();
+    loop {
+        if child.try_wait()?.is_some() {
+            return Ok(child.wait_with_output()?);
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("protocol registration command timed out");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 

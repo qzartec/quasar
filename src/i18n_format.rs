@@ -3954,6 +3954,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("无法读取文件夹：{error}" $(, $($args)*)?),
         }
     };
+    ("Не удалось прочитать перетаскиваемый файл: {error}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.90dd388c83631f7c" $(, $($args)*)?)
+    };
+    ("msg.90dd388c83631f7c" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Could not read dropped file: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось прочитать перетаскиваемый файл: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Abgelegte Datei konnte nicht gelesen werden: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("No se pudo leer el archivo soltado: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Impossible de lire le fichier déposé : {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("无法读取拖放的文件：{error}" $(, $($args)*)?),
+        }
+    };
     ("Не удалось прочитать профили FTP: {error:#}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.cbe65a17ce41bb39" $(, $($args)*)?)
     };
@@ -5096,6 +5109,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Error al arrastrar y soltar en Windows: {status:#x}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Échec du glisser-déposer Windows : {status:#x}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("Windows 拖放失败：{status:#x}" $(, $($args)*)?),
+        }
+    };
+    ("Перетаскивание пропущено: объект не является обычным файлом или папкой ({name})" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.c604d8b6d4fb97af" $(, $($args)*)?)
+    };
+    ("msg.c604d8b6d4fb97af" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Drag and drop skipped: item is not a regular file or folder ({name})" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Перетаскивание пропущено: объект не является обычным файлом или папкой ({name})" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Drag-and-Drop übersprungen: Objekt ist keine reguläre Datei und kein Ordner ({name})" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Arrastrar y soltar omitido: el elemento no es un archivo normal ni una carpeta ({name})" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Glisser-déposer ignoré : l'élément n'est ni un fichier normal ni un dossier ({name})" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("已跳过拖放：该项目不是常规文件或文件夹（{name}）" $(, $($args)*)?),
         }
     };
     ("Переходов: {hops} · геоточек: {points}" $(, $($args:tt)*)?) => {
@@ -6435,6 +6461,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("¿Eliminar dir. {path}?" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Suppr. le dossier {path} ?" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("删除目录 {path}？" $(, $($args)*)?),
+        }
+    };
+    ("Удалить сохранённый пароль «{name}»?" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.aadb6a587fee885c" $(, $($args)*)?)
+    };
+    ("msg.aadb6a587fee885c" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Delete saved password “{name}”?" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Удалить сохранённый пароль «{name}»?" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Gespeichertes Passwort „{name}“ löschen?" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("¿Eliminar la contraseña guardada «{name}»?" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Supprimer le mot de passe enregistré « {name} » ?" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("确定要删除已保存的密码“{name}”吗？" $(, $($args)*)?),
         }
     };
     ("Удалить файл {path}?" $(, $($args:tt)*)?) => {

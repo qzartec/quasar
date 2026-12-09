@@ -148,26 +148,154 @@ mod imp {
     }
 }
 
+#[allow(dead_code)]
+const PORTABLE_MAGIC: &[u8; 4] = b"QDP1";
+
+#[allow(dead_code)]
+fn derive_purpose_key(master: &[u8; 32], purpose: &[u8]) -> zeroize::Zeroizing<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(master);
+    hasher.update([0u8]);
+    hasher.update(purpose);
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&hasher.finalize());
+    out
+}
+
+#[allow(dead_code)]
+fn seal_with_key(master: &[u8; 32], data: &[u8], purpose: &[u8]) -> anyhow::Result<Vec<u8>> {
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit, Payload},
+        ChaCha20Poly1305, Nonce,
+    };
+    use rand_core::RngCore;
+    let subkey = derive_purpose_key(master, purpose);
+    let cipher = ChaCha20Poly1305::new((&*subkey).into());
+    let mut nonce_bytes = [0u8; 12];
+    rand_core::OsRng.fill_bytes(&mut nonce_bytes);
+    let encrypted = cipher
+        .encrypt(
+            Nonce::from_slice(&nonce_bytes),
+            Payload {
+                msg: data,
+                aad: purpose,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+    let mut out = Vec::with_capacity(PORTABLE_MAGIC.len() + nonce_bytes.len() + encrypted.len());
+    out.extend_from_slice(PORTABLE_MAGIC);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&encrypted);
+    Ok(out)
+}
+
+#[allow(dead_code)]
+fn open_with_key(
+    master: &[u8; 32],
+    data: &[u8],
+    purpose: &[u8],
+) -> anyhow::Result<zeroize::Zeroizing<Vec<u8>>> {
+    use chacha20poly1305::{
+        aead::{Aead, KeyInit, Payload},
+        ChaCha20Poly1305, Nonce,
+    };
+    if data.len() < PORTABLE_MAGIC.len() + 12 + 16 || &data[..4] != PORTABLE_MAGIC {
+        anyhow::bail!(crate::i18n::text("msg.ea198ea8c24edb99"));
+    }
+    let subkey = derive_purpose_key(master, purpose);
+    let cipher = ChaCha20Poly1305::new((&*subkey).into());
+    let decrypted = cipher
+        .decrypt(
+            Nonce::from_slice(&data[4..16]),
+            Payload {
+                msg: &data[16..],
+                aad: purpose,
+            },
+        )
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+    Ok(zeroize::Zeroizing::new(decrypted))
+}
+
 #[cfg(not(windows))]
 mod imp {
+    use super::{open_with_key, seal_with_key};
     use anyhow::{bail, Result};
 
-    pub fn protect(_: &[u8]) -> Result<Vec<u8>> {
-        bail!(crate::i18n::text("msg.63d4f8105541b328"))
+    const ENTROPY: &[u8] = b"CodeBase/vault/auto-unlock/v1";
+    const KEYRING_SERVICE: &str = "CodeBase-dpapi-wrap";
+
+    fn profile_account() -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let marker = crate::storage::path("profile-scope")?;
+        let dir = marker.parent().unwrap_or(marker.as_path());
+        let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+        let mut hex = String::with_capacity(24);
+        for byte in &digest[..12] {
+            use std::fmt::Write;
+            let _ = write!(&mut hex, "{byte:02x}");
+        }
+        Ok(format!("profile-{hex}"))
     }
 
-    pub fn unprotect(_: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        bail!(crate::i18n::text("msg.63d4f8105541b328"))
+    
+
+    #[cfg(not(test))]
+    fn master_key(create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        use base64::Engine;
+        let account = profile_account()?;
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+        match entry.get_password() {
+            Ok(encoded) => {
+                let decoded = zeroize::Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(encoded.trim())
+                        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?,
+                );
+                if decoded.len() != 32 {
+                    bail!(crate::i18n::text("msg.ea198ea8c24edb99"));
+                }
+                let mut key = zeroize::Zeroizing::new([0u8; 32]);
+                key.copy_from_slice(&decoded);
+                Ok(key)
+            }
+            Err(keyring::Error::NoEntry) if create => {
+                use rand_core::RngCore;
+                let mut key = zeroize::Zeroizing::new([0u8; 32]);
+                rand_core::OsRng.fill_bytes(&mut *key);
+                let encoded =
+                    zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*key));
+                entry
+                    .set_password(&encoded)
+                    .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+                Ok(key)
+            }
+            Err(_) => bail!(crate::i18n::text("msg.ea198ea8c24edb99")),
+        }
     }
 
-    pub fn protect_for(_: &[u8], _: &[u8]) -> Result<Vec<u8>> {
-        bail!(crate::i18n::text("msg.ea198ea8c24edb99"))
+    pub fn protect(data: &[u8]) -> Result<Vec<u8>> {
+        protect_for(data, ENTROPY)
     }
-    pub fn unprotect_for(_: &[u8], _: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        bail!(crate::i18n::text("msg.ea198ea8c24edb99"))
+
+    pub fn unprotect(data: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        unprotect_for(data, ENTROPY)
+    }
+
+    pub fn protect_for(data: &[u8], purpose: &[u8]) -> Result<Vec<u8>> {
+        let key = master_key(true)?;
+        seal_with_key(&key, data, purpose)
+    }
+
+    pub fn unprotect_for(data: &[u8], purpose: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
+        let key = master_key(false)?;
+        open_with_key(&key, data, purpose)
     }
 }
 
 pub use imp::{protect, protect_for, unprotect, unprotect_for};
+
+
 
 

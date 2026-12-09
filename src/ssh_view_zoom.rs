@@ -39,6 +39,8 @@ pub(crate) fn record_file_panel_zoom(key: &str, size: f32) {
     }
 }
 
+
+
 pub(crate) fn apply_panel_zoom(ui: &mut eframe::egui::Ui, size: f32) {
     let size = size.clamp(8.0, 40.0);
     let base_body = ui

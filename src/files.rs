@@ -320,6 +320,7 @@ pub struct Manager {
     pending_failures: std::collections::HashMap<u64, Arc<anyhow::Error>>,
     pending_connection_failure: Option<Arc<anyhow::Error>>,
     pending_notice: Option<(sftp::NoticeKind, Arc<anyhow::Error>, String)>,
+    pending_resolved_connect_method: Option<(Session, crate::ssh_options::ConnectMethod)>,
     status: FileStatus,
 }
 
@@ -373,6 +374,11 @@ impl FileStatus {
 }
 
 impl Manager {
+    fn clear_file_error(&mut self) {
+        self.error.clear();
+        self.error_phrase = None;
+        self.error_detail = None;
+    }
     fn set_file_error_detail(&mut self, detail: FileError) {
         self.error_phrase = None;
         self.error = detail.display();
@@ -427,6 +433,7 @@ impl Manager {
             pending_failures: Default::default(),
             pending_connection_failure: None,
             pending_notice: None,
+            pending_resolved_connect_method: None,
             journal_warning_detail,
             visible: false,
             commander: None,
@@ -877,12 +884,15 @@ impl Manager {
                     ui.ctx().request_repaint();
                 }
             });
-            if !self.error.is_empty() {
-                crate::ui_widgets::error_notification(
-                    ui,
-                    &crate::connection_errors::describe("SSH / SFTP", &self.display_file_error()),
-                );
-            }
+        }
+        let described = if self.error.is_empty() {
+            String::new()
+        } else {
+            crate::connection_errors::describe("SSH / SFTP", &self.display_file_error())
+        };
+        crate::ui_widgets::error_notification(ui, &described);
+        if panel::error_banner(ui, &described) {
+            self.clear_file_error();
         }
         self.panel_body(ui, panel::Side::Remote, true);
     }
@@ -1697,6 +1707,13 @@ impl Manager {
                         }
                     }
                 }
+                Event::ConnectMethodResolved(method) => {
+                    if let Some(profile) = &mut self.active_profile {
+                        let origin = profile.clone();
+                        profile.options.connect_method = method;
+                        self.pending_resolved_connect_method = Some((origin, method));
+                    }
+                }
                 Event::Connected { home } => {
                     self.connected = true;
                     self.connecting = false;
@@ -1986,6 +2003,12 @@ impl Manager {
                 self.refresh_remote_in_place();
             }
         }
+    }
+
+    pub fn take_resolved_connect_method(
+        &mut self,
+    ) -> Option<(Session, crate::ssh_options::ConnectMethod)> {
+        self.pending_resolved_connect_method.take()
     }
 
     pub fn clear_saved_credentials(&mut self) {

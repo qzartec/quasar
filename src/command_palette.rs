@@ -49,7 +49,6 @@ enum Command {
     S3,
     Rdp,
     Vnc,
-    #[cfg(windows)]
     WinRm,
     Serial,
     Explorer,
@@ -83,7 +82,6 @@ impl Command {
             Self::S3 => "msg.84d31b11511895f8",
             Self::Rdp => "msg.381e4b6890ae5f48",
             Self::Vnc => "msg.e41a2b6503b00fb4",
-            #[cfg(windows)]
             Self::WinRm => "msg.a84920d37bc8ffb1",
             Self::Serial => "msg.30354bcbc9c870bc",
             Self::Explorer => "msg.f5490274fdd0011d",
@@ -117,7 +115,6 @@ const COMMANDS: &[Command] = &[
     Command::S3,
     Command::Rdp,
     Command::Vnc,
-    #[cfg(windows)]
     Command::WinRm,
     Command::Serial,
     Command::Explorer,
@@ -344,7 +341,6 @@ impl App {
                 self.vnc.show_connection_form();
                 return crate::vnc::Manager::focus_window(ctx);
             }
-            #[cfg(windows)]
             WinRm => (
                 &mut self.winrm.open,
                 ui_dialogs::Window::new("msg.a84920d37bc8ffb1").id(Id::new("winrm-connect")),

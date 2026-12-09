@@ -420,6 +420,34 @@ pub(crate) fn profile_label(profile: &Session) -> String {
     format!("{} · {}@{}:{}", profile.name, profile.user, profile.host, profile.port)
 }
 
+const SSH_TERMINAL_PASSWORD_PREFIX: &str = "ssh-term-pwd:";
+const SSH_TERMINAL_PASSWORD_LABEL_SEP: &str = "  ·  ";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SshTerminalPasswordEntry {
+    pub key: String,
+    pub hint: String,
+}
+
+pub(crate) fn ssh_terminal_password_prefix(profile: &Session) -> String {
+    format!("{SSH_TERMINAL_PASSWORD_PREFIX}{}:", profile_key(profile))
+}
+
+pub(crate) fn ssh_terminal_password_key(profile: &Session, hint: &str) -> String {
+    let digest = format!("{:x}", Sha256::digest(hint.trim().as_bytes()));
+    format!("{}{digest}", ssh_terminal_password_prefix(profile))
+}
+
+fn ssh_terminal_password_label(profile: &Session, hint: &str) -> String {
+    format!("{}{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", hint.trim(), profile_label(profile))
+}
+
+fn ssh_terminal_password_hint(label: &str) -> &str {
+    label
+        .rsplit_once(SSH_TERMINAL_PASSWORD_LABEL_SEP)
+        .map_or(label, |(hint, _)| hint)
+}
+
 fn open_lock_file() -> Result<File> {
     let path = storage::path("credentials.vault.lock")?;
     (|| -> Result<File> {
@@ -1728,6 +1756,13 @@ impl Manager {
         self.visible = true;
     }
 
+    pub(crate) fn open_unlock(&mut self) {
+        if !self.state.unlocked {
+            self.keep_open_on_unlock = false;
+            self.visible = true;
+        }
+    }
+
     pub fn is_window_shown(&self) -> bool {
         self.visible && !self.auto_unlock_pending
     }
@@ -1858,12 +1893,51 @@ impl Manager {
         self.state.entries.iter().any(|record| record.key == key)
     }
 
+    pub(crate) fn ssh_terminal_passwords(&self, profile: &Session) -> Vec<SshTerminalPasswordEntry> {
+        let prefix = ssh_terminal_password_prefix(profile);
+        let mut entries: Vec<SshTerminalPasswordEntry> = self
+            .state
+            .entries
+            .iter()
+            .filter(|record| record.key.starts_with(&prefix))
+            .map(|record| SshTerminalPasswordEntry {
+                key: record.key.clone(),
+                hint: ssh_terminal_password_hint(&record.label).to_owned(),
+            })
+            .collect();
+        entries.sort_by(|a, b| {
+            a.hint
+                .to_lowercase()
+                .cmp(&b.hint.to_lowercase())
+                .then_with(|| a.hint.cmp(&b.hint))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        entries
+    }
+
+    pub(crate) fn store_ssh_terminal_password(
+        &mut self,
+        profile: &Session,
+        hint: &str,
+        password: Zeroizing<String>,
+    ) -> bool {
+        let hint = hint.trim();
+        if hint.is_empty() || password.is_empty() {
+            return false;
+        }
+        let key = ssh_terminal_password_key(profile, hint);
+        let label = ssh_terminal_password_label(profile, hint);
+        self.store_other_password(key, label, password)
+    }
+
     pub(crate) fn remove_key(&mut self, key: String) -> bool {
         if !self.available() {
             return false;
         }
         self.submit(Command::Remove(key))
     }
+
+    
 
     pub(crate) fn store_other_password(
         &mut self,

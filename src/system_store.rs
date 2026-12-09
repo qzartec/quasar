@@ -172,7 +172,20 @@ mod secret_service {
             })
         }
 
-        fn command(&self, action: &str) -> Command {
+        fn profile_scope() -> Option<String> {
+            use sha2::{Digest, Sha256};
+            let marker = crate::storage::path("profile-scope").ok()?;
+            let dir = marker.parent().unwrap_or(marker.as_path());
+            let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
+            let mut hex = String::with_capacity(16);
+            for byte in &digest[..8] {
+                use std::fmt::Write;
+                let _ = write!(&mut hex, "{byte:02x}");
+            }
+            Some(hex)
+        }
+
+        fn command_with_scope(&self, action: &str, scoped: bool) -> Command {
             let mut command = Command::new(self.program.expect("available secret-tool program"));
             command.arg(action);
             if action == "store" {
@@ -182,7 +195,16 @@ mod secret_service {
                 ]);
             }
             command.args(ATTRIBUTES);
+            if scoped {
+                if let Some(scope) = Self::profile_scope() {
+                    command.args(["profile", &scope]);
+                }
+            }
             command
+        }
+
+        fn command(&self, action: &str) -> Command {
+            self.command_with_scope(action, true)
         }
 
         pub(super) fn available(&self) -> bool {
@@ -267,13 +289,16 @@ mod secret_service {
             if !self.available() {
                 return;
             }
-            if let Ok(child) = self.command("clear")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
-            {
-                let _ = finish(child, self.timeout);
+            for scoped in [true, false] {
+                if let Ok(child) = self
+                    .command_with_scope("clear", scoped)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                {
+                    let _ = finish(child, self.timeout);
+                }
             }
         }
     }

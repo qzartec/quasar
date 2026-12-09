@@ -29,6 +29,8 @@ pub enum Control {
 pub enum Event {
     Data(Vec<u8>),
     ConnectLog(String),
+    ConnectMethodResolved(crate::ssh_options::ConnectMethod),
+    OpenSshFallback(String),
     SshInfo(Box<crate::ssh_session_info::Info>),
     ShellNonce(String),
     Status(String),
@@ -309,6 +311,15 @@ impl Drop for Connection {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if !matches!(child.try_wait(), Ok(Some(_))) {
+                #[cfg(unix)]
+                if let Some(pid) = child.process_id().and_then(|id| i32::try_from(id).ok()) {
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(-pid, libc::SIGHUP);
+                            libc::kill(-pid, libc::SIGKILL);
+                        }
+                    }
+                }
                 let _ = child.kill();
             }
         }

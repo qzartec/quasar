@@ -637,14 +637,25 @@ impl Manager {
                         }
                     });
                 ui.horizontal_wrapped(|ui| {
-                    for kind in [
-                        Kind::Shell,
-                        Kind::Wsl,
-                        Kind::Mosh,
-                        Kind::Rsh,
-                        Kind::Associated,
-                        Kind::Browser,
-                    ] {
+                    let kinds: &[Kind] = if cfg!(windows) {
+                        &[
+                            Kind::Shell,
+                            Kind::Wsl,
+                            Kind::Mosh,
+                            Kind::Rsh,
+                            Kind::Associated,
+                            Kind::Browser,
+                        ]
+                    } else {
+                        &[
+                            Kind::Shell,
+                            Kind::Mosh,
+                            Kind::Rsh,
+                            Kind::Associated,
+                            Kind::Browser,
+                        ]
+                    };
+                    for &kind in kinds {
                         ui.selectable_value(&mut self.draft.kind, kind, kind.label());
                     }
                 });
@@ -652,15 +663,26 @@ impl Manager {
                 match self.draft.kind {
                     Kind::Shell => {
                         ui.horizontal_wrapped(|ui| {
-                            for shell in [
-                                Shell::System,
-                                Shell::Powershell,
-                                Shell::Pwsh,
-                                Shell::Cmd,
-                                Shell::Bash,
-                                Shell::Zsh,
-                                Shell::Custom,
-                            ] {
+                            let shells: &[Shell] = if cfg!(windows) {
+                                &[
+                                    Shell::System,
+                                    Shell::Powershell,
+                                    Shell::Pwsh,
+                                    Shell::Cmd,
+                                    Shell::Bash,
+                                    Shell::Zsh,
+                                    Shell::Custom,
+                                ]
+                            } else {
+                                &[
+                                    Shell::System,
+                                    Shell::Pwsh,
+                                    Shell::Bash,
+                                    Shell::Zsh,
+                                    Shell::Custom,
+                                ]
+                            };
+                            for &shell in shells {
                                 ui.selectable_value(&mut self.draft.shell, shell, shell.label());
                             }
                         });

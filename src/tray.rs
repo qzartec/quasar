@@ -236,7 +236,314 @@ mod platform {
     }
     
 }
-#[cfg(not(windows))]
+#[allow(dead_code)]
+fn parse_helper_action(line: &str) -> Option<Action> {
+    match line.trim() {
+        "show" => Some(Action::Show),
+        "hide" => Some(Action::Hide),
+        "exit" => Some(Action::Exit),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub const LINUX_HELPER_ARG: &str = "--tray-helper";
+
+#[cfg(target_os = "linux")]
+mod platform {
+    use super::{parse_helper_action, Action, LINUX_HELPER_ARG};
+    use eframe::egui;
+    use std::{
+        io::{BufRead, BufReader, Write},
+        os::unix::process::CommandExt,
+        process::{Child, ChildStdin, Command, Stdio},
+        sync::mpsc,
+        time::Duration,
+    };
+
+    pub struct Tray {
+        child: Child,
+        stdin: Option<ChildStdin>,
+        events: mpsc::Receiver<Action>,
+        modal: bool,
+    }
+
+    impl Tray {
+        pub fn new(ctx: &egui::Context) -> anyhow::Result<Self> {
+            let has_display = std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some();
+            if !has_display {
+                anyhow::bail!("no graphical display available for system tray");
+            }
+            let exe = std::env::current_exe()?;
+            let mut cmd = Command::new(exe);
+            cmd.arg(LINUX_HELPER_ARG)
+                .env("QZARTEC_UI_LANGUAGE", crate::i18n::language().code())
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
+                    Ok(())
+                });
+            }
+            let mut child = cmd.spawn()?;
+            let stdin = child.stdin.take();
+            let stdout = child
+                .stdout
+                .take()
+                .ok_or_else(|| anyhow::anyhow!("tray helper stdout unavailable"))?;
+            let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+            let (tx, rx) = mpsc::channel::<Action>();
+            let repaint_ctx = ctx.clone();
+            std::thread::Builder::new()
+                .name("quasar-linux-tray".into())
+                .spawn(move || {
+                    let mut reader = BufReader::new(stdout);
+                    let mut line = String::new();
+                    let ready = reader
+                        .read_line(&mut line)
+                        .ok()
+                        .is_some_and(|n| n > 0 && line.trim() == "ready");
+                    let _ = ready_tx.send(ready);
+                    if !ready {
+                        return;
+                    }
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line) {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => {
+                                if let Some(action) = parse_helper_action(&line) {
+                                    if tx.send(action).is_err() {
+                                        break;
+                                    }
+                                    repaint_ctx.request_repaint();
+                                }
+                            }
+                        }
+                    }
+                })?;
+            match ready_rx.recv_timeout(Duration::from_secs(2)) {
+                Ok(true) => Ok(Self {
+                    child,
+                    stdin,
+                    events: rx,
+                    modal: false,
+                }),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    anyhow::bail!("linux tray helper failed to initialize");
+                }
+            }
+        }
+
+        pub fn poll(&mut self, modal: bool) -> Vec<Action> {
+            if self.modal != modal {
+                self.modal = modal;
+                if let Some(stdin) = self.stdin.as_mut() {
+                    let _ = writeln!(stdin, "modal {}", if modal { 1 } else { 0 });
+                    let _ = stdin.flush();
+                }
+            }
+            let mut out = Vec::new();
+            while let Ok(action) = self.events.try_recv() {
+                out.push(action);
+            }
+            out
+        }
+    }
+
+    impl Drop for Tray {
+        fn drop(&mut self) {
+            if let Some(mut stdin) = self.stdin.take() {
+                let _ = writeln!(stdin, "quit");
+                let _ = stdin.flush();
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    /// Runs the isolated GTK/AppIndicator tray helper subprocess on Linux.
+    pub fn run_linux_helper() -> anyhow::Result<()> {
+        use gtk::prelude::*;
+        use std::ffi::{c_char, c_int, c_void, CString};
+
+        gtk::init().map_err(|_| anyhow::anyhow!("gtk::init failed"))?;
+
+        let icon_dir = tempfile::tempdir()?;
+        let icon_path = icon_dir.path().join("quasar-tray.png");
+        std::fs::write(&icon_path, include_bytes!("../assets/codebase-256.png"))?;
+
+        let menu = gtk::Menu::new();
+        let show_item = gtk::MenuItem::with_label(crate::i18n::text("msg.c8fcbbc5490cf780"));
+        let hide_item = gtk::MenuItem::with_label(crate::i18n::text("msg.9463fe32c14db81b"));
+        let sep_item = gtk::SeparatorMenuItem::new();
+        let exit_item = gtk::MenuItem::with_label(crate::i18n::text("msg.5690c2e63b9da5a0"));
+
+        let emit = |cmd: &'static str| {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "{cmd}");
+            let _ = out.flush();
+        };
+
+        show_item.connect_activate(move |_| emit("show"));
+        hide_item.connect_activate(move |_| emit("hide"));
+        exit_item.connect_activate(move |_| emit("exit"));
+
+        menu.append(&show_item);
+        menu.append(&hide_item);
+        menu.append(&sep_item);
+        menu.append(&exit_item);
+        menu.show_all();
+
+        // Try Ayatana AppIndicator / AppIndicator3 dynamically (works on Wayland GNOME/KDE/Sway).
+        type AppIndicatorNewWithPath = unsafe extern "C" fn(
+            id: *const c_char,
+            icon_name: *const c_char,
+            category: c_int,
+            icon_theme_path: *const c_char,
+        ) -> *mut c_void;
+        type AppIndicatorSetStatus = unsafe extern "C" fn(indicator: *mut c_void, status: c_int);
+        type AppIndicatorSetMenu = unsafe extern "C" fn(indicator: *mut c_void, menu: *mut c_void);
+        type AppIndicatorSetTitle = unsafe extern "C" fn(indicator: *mut c_void, title: *const c_char);
+
+        let mut indicator_handle: Option<*mut c_void> = None;
+        for lib_name in [
+            b"libayatana-appindicator3.so.1\0".as_slice(),
+            b"libappindicator3.so.1\0".as_slice(),
+        ] {
+            let lib = unsafe { libc::dlopen(lib_name.as_ptr().cast(), libc::RTLD_LAZY) };
+            if lib.is_null() {
+                continue;
+            }
+            unsafe {
+                let new_fn = libc::dlsym(lib, b"app_indicator_new_with_path\0".as_ptr().cast());
+                let set_status = libc::dlsym(lib, b"app_indicator_set_status\0".as_ptr().cast());
+                let set_menu = libc::dlsym(lib, b"app_indicator_set_menu\0".as_ptr().cast());
+                let set_title = libc::dlsym(lib, b"app_indicator_set_title\0".as_ptr().cast());
+                if !new_fn.is_null() && !set_status.is_null() && !set_menu.is_null() {
+                    let new_fn: AppIndicatorNewWithPath = std::mem::transmute(new_fn);
+                    let set_status: AppIndicatorSetStatus = std::mem::transmute(set_status);
+                    let set_menu: AppIndicatorSetMenu = std::mem::transmute(set_menu);
+                    let id = CString::new("quasar-terminal")?;
+                    let icon = CString::new("quasar-tray")?;
+                    let theme_path = CString::new(icon_dir.path().to_string_lossy().as_ref())?;
+                    // Category 0 = APPLICATION_STATUS, Status 1 = ACTIVE
+                    let ind = new_fn(id.as_ptr(), icon.as_ptr(), 0, theme_path.as_ptr());
+                    if !ind.is_null() {
+                        let menu_ptr: *mut gtk::ffi::GtkMenu =
+                            gtk::glib::translate::ToGlibPtr::to_glib_none(&menu).0;
+                        set_menu(ind, menu_ptr.cast());
+                        set_status(ind, 1);
+                        if !set_title.is_null() {
+                            let set_title: AppIndicatorSetTitle = std::mem::transmute(set_title);
+                            if let Ok(title) = CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd")) {
+                                set_title(ind, title.as_ptr());
+                            }
+                        }
+                        indicator_handle = Some(ind);
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Fallback to GTK3 GtkStatusIcon via dlopen when AppIndicator library is absent (X11 / XFCE / MATE).
+        let _status_icon: Option<*mut c_void> = if indicator_handle.is_none() {
+            type GtkStatusIconNewFromFile = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+            type GtkStatusIconSetTooltip = unsafe extern "C" fn(*mut c_void, *const c_char);
+            type GtkStatusIconSetVisible = unsafe extern "C" fn(*mut c_void, c_int);
+            let lib = unsafe { libc::dlopen(b"libgtk-3.so.0\0".as_ptr().cast(), libc::RTLD_LAZY) };
+            if !lib.is_null() {
+                unsafe {
+                    let new_fn = libc::dlsym(lib, b"gtk_status_icon_new_from_file\0".as_ptr().cast());
+                    let tip_fn = libc::dlsym(lib, b"gtk_status_icon_set_tooltip_text\0".as_ptr().cast());
+                    let vis_fn = libc::dlsym(lib, b"gtk_status_icon_set_visible\0".as_ptr().cast());
+                    if !new_fn.is_null() && !vis_fn.is_null() {
+                        let new_fn: GtkStatusIconNewFromFile = std::mem::transmute(new_fn);
+                        let vis_fn: GtkStatusIconSetVisible = std::mem::transmute(vis_fn);
+                        let path_c = CString::new(icon_path.to_string_lossy().as_ref())?;
+                        let icon = new_fn(path_c.as_ptr());
+                        if !icon.is_null() {
+                            if !tip_fn.is_null() {
+                                let tip_fn: GtkStatusIconSetTooltip = std::mem::transmute(tip_fn);
+                                if let Ok(tip) = CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd")) {
+                                    tip_fn(icon, tip.as_ptr());
+                                }
+                            }
+                            vis_fn(icon, 1);
+                            Some(icon)
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if indicator_handle.is_none() && _status_icon.is_none() {
+            anyhow::bail!("no Linux tray backend available");
+        }
+
+        // Listen for modal/quit commands from parent process on stdin.
+        let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let stdin = std::io::stdin();
+            for line in stdin.lock().lines().map_while(Result::ok) {
+                let is_quit = line.trim() == "quit";
+                let _ = cmd_tx.send(line);
+                if is_quit {
+                    break;
+                }
+            }
+            let _ = cmd_tx.send("quit".to_string());
+        });
+
+        let hide_for_timer = hide_item.clone();
+        let exit_for_timer = exit_item.clone();
+        gtk::glib::timeout_add_local(Duration::from_millis(100), move || {
+            while let Ok(line) = cmd_rx.try_recv() {
+                match line.trim() {
+                    "modal 1" => {
+                        hide_for_timer.set_sensitive(false);
+                        exit_for_timer.set_sensitive(false);
+                    }
+                    "modal 0" => {
+                        hide_for_timer.set_sensitive(true);
+                        exit_for_timer.set_sensitive(true);
+                    }
+                    "quit" => {
+                        gtk::main_quit();
+                        return gtk::glib::ControlFlow::Break;
+                    }
+                    _ => {}
+                }
+            }
+            gtk::glib::ControlFlow::Continue
+        });
+
+        {
+            let mut out = std::io::stdout().lock();
+            writeln!(out, "ready")?;
+            out.flush()?;
+        }
+
+        gtk::main();
+        let _ = icon_dir;
+        Ok(())
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
     use super::Action;
     pub struct Tray;
@@ -248,6 +555,10 @@ mod platform {
             Vec::new()
         }
     }
-    
 }
+
+#[cfg(target_os = "linux")]
+pub use platform::run_linux_helper;
 pub use platform::Tray;
+
+

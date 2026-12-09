@@ -6,6 +6,7 @@ use std::sync::mpsc;
 
 const FILE: &str = "connection-error-log.json";
 const LIMIT: usize = 512;
+const DETAILS_ZOOM_KEY: &str = "connection-error-log-details";
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub(crate) enum Protocol {
@@ -74,17 +75,24 @@ impl Entry {
     }
 
     fn matches(&self, protocol: Option<Protocol>, from: i64, search: &str) -> bool {
-        self.at >= from
-            && protocol.is_none_or(|protocol| protocol == self.protocol)
-            && (search.is_empty()
-                || [
-                    self.profile.as_str(),
-                    &self.endpoint,
-                    &self.details,
-                    self.protocol.label(),
-                ]
-                .iter()
-                .any(|text| text.to_lowercase().contains(search)))
+        if self.at < from || protocol.is_some_and(|protocol| protocol != self.protocol) {
+            return false;
+        }
+        if search.is_empty() {
+            return true;
+        }
+        let date = format_date_eu(self.at);
+        let time = format_time(self.at);
+        [
+            self.profile.as_str(),
+            &self.endpoint,
+            &self.details,
+            self.protocol.label(),
+            &date,
+            &time,
+        ]
+        .iter()
+        .any(|text| text.to_lowercase().contains(search))
     }
 }
 
@@ -312,6 +320,36 @@ fn stored(changes: &[Change]) -> anyhow::Result<History> {
     anyhow::bail!("connection error log is busy")
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortColumn {
+    Protocol,
+    Name,
+    Ip,
+    #[default]
+    Date,
+    Time,
+}
+
+impl SortColumn {
+    const ALL: [Self; 5] = [
+        Self::Protocol,
+        Self::Name,
+        Self::Ip,
+        Self::Date,
+        Self::Time,
+    ];
+
+    fn label(self) -> &'static str {
+        crate::i18n::text(match self {
+            Self::Protocol => "msg.b3680d4b20719aa3",
+            Self::Name => "msg.1da7e9372e2f45a2",
+            Self::Ip => "msg.bf5505174a73b283",
+            Self::Date => "msg.232a0ead182bb391",
+            Self::Time => "msg.6711f073ab8b7dfc",
+        })
+    }
+}
+
 pub(crate) struct Journal {
     pub visible: bool,
     observed: HashMap<(Protocol, u64), (u64, u64)>,
@@ -327,6 +365,9 @@ pub(crate) struct Journal {
     clear: Period,
     confirm: bool,
     selected: Option<u64>,
+    sort_column: SortColumn,
+    sort_descending: bool,
+    last_details_selection: Option<(u64, usize, usize)>,
     was_visible: bool,
     last_rdp: Vec<RdpCheckpoint>,
 }
@@ -404,6 +445,9 @@ impl Journal {
             clear: Period::All,
             confirm: false,
             selected: None,
+            sort_column: SortColumn::Date,
+            sort_descending: true,
+            last_details_selection: None,
             was_visible: false,
             last_rdp: Vec::new(),
         };
@@ -518,120 +562,11 @@ impl Journal {
         let mut owner = egui::ViewportId::ROOT;
         crate::ui_dialogs::Window::new("msg.7a388eee87a7e5ed")
             .open(&mut open)
-            .default_size([950., 620.])
+            .default_size([1080., 640.])
             .body_scroll(false)
             .show(ctx, |ui| {
                 owner = ui.ctx().viewport_id();
-                ui.horizontal_wrapped(|ui| {
-                    egui::ComboBox::from_id_salt("error-log-protocol")
-                        .selected_text(
-                            self.protocol
-                                .map_or(crate::i18n::text("msg.c6d3c5f672bea33e"), Protocol::label),
-                        )
-                        .show_ui(ui, |ui| {
-                            ui.selectable_value(
-                                &mut self.protocol,
-                                None,
-                                crate::i18n::text("msg.c6d3c5f672bea33e"),
-                            );
-                            for protocol in Protocol::ALL {
-                                ui.selectable_value(
-                                    &mut self.protocol,
-                                    Some(protocol),
-                                    protocol.label(),
-                                );
-                            }
-                        });
-                    period_picker(ui, "error-log-period", &mut self.filter);
-                    let clear_text = crate::i18n::text("msg.2362f548ebe00eaa");
-                    let clear_w =
-                        crate::ui_widgets::measure_caption_width(ui, &[clear_text]) + 28.0;
-                    let search_w = (ui.available_width() - clear_w - ui.spacing().item_spacing.x)
-                        .max(120.0);
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.search)
-                            .hint_text(crate::i18n::text("msg.f859a812a1fdd863"))
-                            .desired_width(if ui.available_width() >= clear_w + 130.0 {
-                                search_w
-                            } else {
-                                f32::INFINITY
-                            }),
-                    );
-                    if ui
-                        .add_enabled(
-                            !self.history.entries.is_empty(),
-                            egui::Button::new(clear_text),
-                        )
-                        .clicked()
-                    {
-                        self.clear = self.filter;
-                        self.confirm = true;
-                    }
-                });
-                if self.disk_error {
-                    ui.colored_label(
-                        egui::Color32::LIGHT_RED,
-                        crate::i18n::text("msg.fd517834c491a5f2"),
-                    );
-                }
-                ui.separator();
-                let rows: Vec<_> = self
-                    .history
-                    .entries
-                    .iter()
-                    .rev()
-                    .filter(|entry| entry.matches(self.protocol, from, &search))
-                    .collect();
-                if self
-                    .selected
-                    .is_none_or(|id| !rows.iter().any(|entry| entry.id == id))
-                {
-                    self.selected = rows.first().map(|entry| entry.id);
-                }
-                crate::ui_widgets::resizable_columns(ui, "connection-error-log", 2, |panels| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("error-log-entries")
-                        .show(&mut panels[0], |ui| {
-                            for entry in &rows {
-                                let name = if entry.profile.is_empty() {
-                                    &entry.endpoint
-                                } else {
-                                    &entry.profile
-                                };
-                                let label = format!("{} \u{00b7} {}", entry.protocol.label(), name);
-                                let date = timestamp(entry.at);
-                                if ui
-                                    .selectable_label(
-                                        self.selected == Some(entry.id),
-                                        format!("{label}\n{date}"),
-                                    )
-                                    .on_hover_text(&entry.endpoint)
-                                    .clicked()
-                                {
-                                    self.selected = Some(entry.id);
-                                }
-                            }
-                            if rows.is_empty() {
-                                ui.label(crate::i18n::text("msg.3d86c1f204b26395"));
-                            }
-                        });
-                    egui::ScrollArea::vertical()
-                        .id_salt("error-log-details")
-                        .show(&mut panels[1], |ui| {
-                            if let Some(entry) =
-                                rows.iter().find(|entry| self.selected == Some(entry.id))
-                            {
-                                ui.strong(format!(
-                                    "{} \u{00b7} {}",
-                                    entry.protocol.label(),
-                                    entry.endpoint
-                                ));
-                                ui.small(timestamp(entry.at));
-                                ui.separator();
-                                ui.add(egui::Label::new(&entry.details).selectable(true).wrap());
-                            }
-                        });
-                });
+                self.render_contents(ui, from, &search);
             });
         self.visible = open;
         if open && self.confirm {
@@ -666,6 +601,563 @@ impl Journal {
             self.confirm = confirm_open && !cancel && !delete;
         }
     }
+
+    fn toggle_sort(&mut self, column: SortColumn) {
+        if self.sort_column == column {
+            self.sort_descending = !self.sort_descending;
+        } else {
+            self.sort_column = column;
+            self.sort_descending = matches!(column, SortColumn::Date | SortColumn::Time);
+        }
+    }
+
+    fn sorted_rows(&self, from: i64, search: &str) -> Vec<Entry> {
+        let mut rows: Vec<Entry> = self
+            .history
+            .entries
+            .iter()
+            .filter(|entry| entry.matches(self.protocol, from, search))
+            .cloned()
+            .collect();
+        rows.sort_by(|a, b| compare_entries(a, b, self.sort_column, self.sort_descending));
+        rows
+    }
+
+    fn render_contents(&mut self, ui: &mut egui::Ui, from: i64, search: &str) {
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt("error-log-protocol")
+                .selected_text(
+                    self.protocol
+                        .map_or(crate::i18n::text("msg.c6d3c5f672bea33e"), Protocol::label),
+                )
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        &mut self.protocol,
+                        None,
+                        crate::i18n::text("msg.c6d3c5f672bea33e"),
+                    );
+                    for protocol in Protocol::ALL {
+                        ui.selectable_value(&mut self.protocol, Some(protocol), protocol.label());
+                    }
+                });
+            period_picker(ui, "error-log-period", &mut self.filter);
+            if ui
+                .add_enabled(
+                    !self.history.entries.is_empty(),
+                    egui::Button::new(crate::i18n::text("msg.2362f548ebe00eaa")),
+                )
+                .clicked()
+            {
+                self.clear = self.filter;
+                self.confirm = true;
+            }
+        });
+        if self.disk_error {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                crate::i18n::text("msg.fd517834c491a5f2"),
+            );
+        }
+        ui.separator();
+        let mut rows = self.sorted_rows(from, search);
+        if self
+            .selected
+            .is_none_or(|id| !rows.iter().any(|entry| entry.id == id))
+        {
+            self.selected = rows.first().map(|entry| entry.id);
+        }
+        crate::ui_widgets::resizable_columns(ui, "connection-error-log", 2, |panels| {
+            self.render_left_table(&mut panels[0], from, search, &mut rows);
+            let active_entry = rows
+                .iter()
+                .find(|entry| self.selected == Some(entry.id));
+            self.render_right_details(&mut panels[1], active_entry);
+        });
+    }
+
+    fn render_left_table(
+        &mut self,
+        ui: &mut egui::Ui,
+        from: i64,
+        search: &str,
+        rows: &mut Vec<Entry>,
+    ) {
+        let search_resp = ui.add(
+            egui::TextEdit::singleline(&mut self.search)
+                .id(ui.id().with("error-log-search"))
+                .hint_text(crate::i18n::text("msg.f859a812a1fdd863"))
+                .desired_width(f32::INFINITY),
+        );
+        crate::ui_widgets::text_edit_context_menu(&search_resp, true);
+        ui.add_space(4.0);
+
+        let min_widths = [76.0_f32, 110.0, 124.0, 86.0, 72.0];
+        let min_total: f32 = min_widths.iter().sum();
+        let avail_w = ui.available_width().max(80.0);
+        let extra = (avail_w - min_total).max(0.0);
+        let col_widths = [
+            min_widths[0],
+            min_widths[1] + extra * 0.45,
+            min_widths[2] + extra * 0.55,
+            min_widths[3],
+            min_widths[4],
+        ];
+        let table_w: f32 = col_widths.iter().sum();
+        let header_h = (ui.text_style_height(&egui::TextStyle::Small) + 8.0).max(22.0);
+        let row_h = (ui.text_style_height(&egui::TextStyle::Body) + 6.0).max(22.0);
+        let body_h = (ui.available_height() - header_h - 6.0).max(60.0);
+
+        egui::ScrollArea::horizontal()
+            .id_salt("error-log-table-hscroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                ui.set_min_width(table_w);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                    let divider_color = ui.visuals().widgets.noninteractive.bg_stroke.color;
+                    for (idx, col) in SortColumn::ALL.iter().copied().enumerate() {
+                        let width = col_widths[idx];
+                        let (rect, resp) =
+                            ui.allocate_exact_size(egui::vec2(width, header_h), egui::Sense::click());
+                        let active = self.sort_column == col;
+                        let bg = if resp.hovered() {
+                            ui.visuals().widgets.hovered.weak_bg_fill
+                        } else {
+                            ui.visuals().faint_bg_color
+                        };
+                        ui.painter().rect_filled(rect, 0.0, bg);
+                        if idx > 0 {
+                            ui.painter().line_segment(
+                                [rect.left_top(), rect.left_bottom()],
+                                egui::Stroke::new(1.0_f32, divider_color),
+                            );
+                        }
+                        let arrow = if active {
+                            if self.sort_descending { " ▼" } else { " ▲" }
+                        } else {
+                            ""
+                        };
+                        let label = format!("{}{}", col.label(), arrow);
+                        let color = if active || resp.hovered() {
+                            ui.visuals().strong_text_color()
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let font = egui::TextStyle::Small.resolve(ui.style());
+                        let clip = ui.painter().with_clip_rect(rect.shrink2(egui::vec2(5.0, 0.0)));
+                        clip.text(
+                            egui::pos2(rect.left() + 6.0, rect.center().y),
+                            egui::Align2::LEFT_CENTER,
+                            label,
+                            font,
+                            color,
+                        );
+                        
+                        if resp.clicked() {
+                            self.toggle_sort(col);
+                            *rows = self.sorted_rows(from, search);
+                        }
+                    }
+                });
+                let sep_rect = ui.available_rect_before_wrap();
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(sep_rect.left(), sep_rect.top()),
+                        egui::pos2(sep_rect.left() + table_w, sep_rect.top()),
+                    ],
+                    ui.visuals().widgets.noninteractive.bg_stroke,
+                );
+                ui.add_space(2.0);
+                if rows.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(crate::i18n::text("msg.3d86c1f204b26395"));
+                    return;
+                }
+                let divider_color = ui
+                    .visuals()
+                    .widgets
+                    .noninteractive
+                    .bg_stroke
+                    .color
+                    .gamma_multiply(0.5);
+                egui::ScrollArea::vertical()
+                    .id_salt("error-log-entries")
+                    .auto_shrink([false, false])
+                    .max_height(body_h)
+                    .min_scrolled_height(body_h)
+                    .show_rows(ui, row_h, rows.len(), |ui, range| {
+                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                        let font = egui::TextStyle::Body.resolve(ui.style());
+                        for row_index in range {
+                            let entry = &rows[row_index];
+                            let selected = self.selected == Some(entry.id);
+                            let (row_rect, row_resp) = ui.allocate_exact_size(
+                                egui::vec2(table_w, row_h),
+                                egui::Sense::click(),
+                            );
+                            let fill = if selected {
+                                ui.visuals().selection.bg_fill
+                            } else if row_resp.hovered() {
+                                ui.visuals().widgets.hovered.weak_bg_fill
+                            } else if row_index % 2 == 1 {
+                                ui.visuals().faint_bg_color.gamma_multiply(0.55)
+                            } else {
+                                egui::Color32::TRANSPARENT
+                            };
+                            if fill != egui::Color32::TRANSPARENT {
+                                ui.painter().rect_filled(row_rect, 2.0, fill);
+                            }
+                            if selected {
+                                ui.painter().rect_stroke(
+                                    row_rect.shrink(0.5),
+                                    2.0,
+                                    ui.visuals().selection.stroke,
+                                );
+                            }
+                            let date_str = format_date_eu(entry.at);
+                            let time_str = format_time(entry.at);
+                            let cells = [
+                                entry.protocol.label(),
+                                entry_name(entry),
+                                entry_ip(entry),
+                                date_str.as_str(),
+                                time_str.as_str(),
+                            ];
+                            let text_color = if selected {
+                                ui.visuals().strong_text_color()
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let mut x = row_rect.left();
+                            for (col_idx, cell_text) in cells.iter().enumerate() {
+                                let w = col_widths[col_idx];
+                                let cell_rect = egui::Rect::from_min_size(
+                                    egui::pos2(x, row_rect.top()),
+                                    egui::vec2(w, row_h),
+                                );
+                                if col_idx > 0 {
+                                    ui.painter().line_segment(
+                                        [cell_rect.left_top(), cell_rect.left_bottom()],
+                                        egui::Stroke::new(1.0_f32, divider_color),
+                                    );
+                                }
+                                let text_max_w = (w - 10.0).max(8.0);
+                                let mut job = egui::text::LayoutJob::simple_singleline(
+                                    (*cell_text).to_owned(),
+                                    font.clone(),
+                                    text_color,
+                                );
+                                job.wrap = egui::text::TextWrapping {
+                                    max_width: text_max_w,
+                                    max_rows: 1,
+                                    break_anywhere: true,
+                                    overflow_character: Some('…'),
+                                };
+                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let clip = ui
+                                    .painter()
+                                    .with_clip_rect(cell_rect.shrink2(egui::vec2(4.0, 0.0)));
+                                clip.galley(
+                                    egui::pos2(
+                                        cell_rect.left() + 6.0,
+                                        cell_rect.center().y - galley.size().y * 0.5,
+                                    ),
+                                    galley,
+                                    text_color,
+                                );
+                                x += w;
+                            }
+                            let hover_summary = format!(
+                                "{} · {} · {} · {} {}",
+                                entry.protocol.label(),
+                                entry_name(entry),
+                                entry_ip(entry),
+                                date_str,
+                                time_str
+                            );
+                            
+                            if row_resp.on_hover_text(hover_summary).clicked() {
+                                self.selected = Some(entry.id);
+                                self.last_details_selection = None;
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn render_right_details(&mut self, ui: &mut egui::Ui, active: Option<&Entry>) {
+        let outer = ui.available_rect_before_wrap();
+        let outer = egui::Rect::from_min_size(
+            outer.min,
+            egui::vec2(outer.width().max(80.0), outer.height().max(80.0)),
+        );
+        let legend_text = if let Some(entry) = active {
+            format!(
+                "{}  ·  {}  ·  {}  ·  {}  {}",
+                entry.protocol.label(),
+                entry_name(entry),
+                entry_ip(entry),
+                format_date_eu(entry.at),
+                format_time(entry.at),
+            )
+        } else {
+            crate::i18n::text("msg.edd758d3fe28bdd4").to_owned()
+        };
+
+        let legend_font = egui::TextStyle::Small.resolve(ui.style());
+        let legend_max_w = (outer.width() - 32.0).max(40.0);
+        let legend_galley = ui.fonts(|fonts| {
+            fonts.layout(
+                legend_text.clone(),
+                legend_font,
+                ui.visuals().strong_text_color(),
+                legend_max_w,
+            )
+        });
+        let first_line_h = legend_galley
+            .rows
+            .first()
+            .map(|row| row.rect.height())
+            .unwrap_or(14.0);
+        let border_top = outer.top() + first_line_h * 0.5;
+        let frame_rect = egui::Rect::from_min_max(egui::pos2(outer.left(), border_top), outer.max);
+
+        ui.painter().rect(
+            frame_rect,
+            4.0,
+            ui.visuals().extreme_bg_color,
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
+
+        let legend_pos = egui::pos2(outer.left() + 12.0, outer.top());
+        let legend_bg = egui::Rect::from_min_size(
+            egui::pos2(legend_pos.x - 6.0, legend_pos.y - 1.0),
+            egui::vec2(legend_galley.size().x + 12.0, legend_galley.size().y + 2.0),
+        );
+        ui.painter()
+            .rect_filled(legend_bg, 2.0, ui.visuals().panel_fill);
+        ui.painter()
+            .galley(legend_pos, legend_galley, ui.visuals().strong_text_color());
+        
+
+        let details_id = ui.id().with("error-log-details-text");
+        let pointer_in_frame = ui.input(|i| {
+            i.pointer
+                .latest_pos()
+                .or(i.pointer.interact_pos())
+                .is_some_and(|p| frame_rect.contains(p))
+        });
+        let details_focused = ui.memory(|m| m.has_focus(details_id));
+        let (zoom_steps, zoom_reset) = ui.ctx().input_mut(|input| {
+            crate::terminal_input::take_font_zoom_with_reset_for(
+                &mut input.events,
+                details_focused || pointer_in_frame,
+                pointer_in_frame,
+            )
+        });
+        let default_size = egui::TextStyle::Body.resolve(ui.style()).size;
+        if zoom_reset || zoom_steps != 0.0 {
+            let next = if zoom_reset {
+                default_size
+            } else {
+                crate::ssh_view_zoom::file_panel_zoom(DETAILS_ZOOM_KEY).unwrap_or(default_size)
+                    + zoom_steps
+            };
+            crate::ssh_view_zoom::record_file_panel_zoom(DETAILS_ZOOM_KEY, next);
+        }
+        let details_zoom = crate::ssh_view_zoom::file_panel_zoom(DETAILS_ZOOM_KEY);
+
+        let content_top = (legend_bg.bottom() + 6.0).min(frame_rect.bottom());
+        let inner_rect = egui::Rect::from_min_max(
+            egui::pos2(frame_rect.left() + 8.0, content_top),
+            egui::pos2(
+                (frame_rect.right() - 8.0).max(frame_rect.left() + 16.0),
+                (frame_rect.bottom() - 8.0).max(content_top + 16.0),
+            ),
+        );
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner_rect)
+                .layout(egui::Layout::top_down(egui::Align::LEFT)),
+        );
+        child.set_clip_rect(inner_rect);
+        if let Some(entry) = active {
+            let entry_id = entry.id;
+            let details_text = entry.details.as_str();
+            child.scope(|ui| {
+                if let Some(size) = details_zoom {
+                    crate::ssh_view_zoom::apply_panel_zoom(ui, size);
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt("error-log-details")
+                    .auto_shrink([false, false])
+                    .max_height(inner_rect.height())
+                    .min_scrolled_height(inner_rect.height())
+                    .show(ui, |ui| {
+                        let mut text_slice = details_text;
+                        let output = egui::TextEdit::multiline(&mut text_slice)
+                            .id(details_id)
+                            .frame(false)
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(1)
+                            .margin(egui::Margin::ZERO)
+                            .show(ui);
+                        
+                        if let Some(range) = output.cursor_range {
+                            let [min, max] = range.sorted_cursors();
+                            let min_idx = min.ccursor.index;
+                            let max_idx = max.ccursor.index;
+                            let selection_key = (entry_id, min_idx, max_idx);
+                            if min_idx < max_idx {
+                                let pointer_released = ui.input(|i| i.pointer.primary_released())
+                                    || output.response.drag_stopped();
+                                if pointer_released
+                                    && self.last_details_selection != Some(selection_key)
+                                {
+                                    let selected =
+                                        selected_substring(details_text, min_idx, max_idx);
+                                    if !selected.is_empty() {
+                                        ui.ctx().copy_text(selected);
+                                        let cursor = ui.input(|i| {
+                                            i.pointer.latest_pos().or(i.pointer.interact_pos())
+                                        });
+                                        crate::ui_widgets::cursor_toast_with_fade(
+                                            ui.ctx(),
+                                            "msg.cfe5de1fa143a9e5",
+                                            cursor,
+                                            2.5,
+                                        );
+                                        self.last_details_selection = Some(selection_key);
+                                    }
+                                }
+                            } else if self
+                                .last_details_selection
+                                .is_some_and(|(id, _, _)| id == entry_id)
+                            {
+                                self.last_details_selection = None;
+                            }
+                        }
+                    });
+            });
+        }
+        ui.advance_cursor_after_rect(outer);
+    }
+}
+
+fn entry_name(entry: &Entry) -> &str {
+    let trimmed = entry.profile.trim();
+    if trimmed.is_empty() {
+        "—"
+    } else {
+        trimmed
+    }
+}
+
+fn entry_ip(entry: &Entry) -> &str {
+    let trimmed = entry.endpoint.trim();
+    if trimmed.is_empty() {
+        "—"
+    } else {
+        trimmed
+    }
+}
+
+fn selected_substring(text: &str, start_char: usize, end_char: usize) -> String {
+    text.chars()
+        .skip(start_char)
+        .take(end_char.saturating_sub(start_char))
+        .collect()
+}
+
+fn local_datetime(at: i64) -> Option<chrono::DateTime<chrono::Local>> {
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)
+        .map(|time| time.with_timezone(&chrono::Local))
+}
+
+fn format_date_eu(at: i64) -> String {
+    local_datetime(at)
+        .map(|time| time.format("%d.%m.%Y").to_string())
+        .unwrap_or_default()
+}
+
+fn format_time(at: i64) -> String {
+    local_datetime(at)
+        .map(|time| time.format("%H:%M:%S").to_string())
+        .unwrap_or_default()
+}
+
+fn local_date_key(at: i64) -> (i32, u32, u32) {
+    use chrono::Datelike as _;
+    local_datetime(at)
+        .map(|dt| (dt.year(), dt.month(), dt.day()))
+        .unwrap_or((0, 0, 0))
+}
+
+fn local_time_key(at: i64) -> (u32, u32, u32, u32) {
+    use chrono::Timelike as _;
+    local_datetime(at)
+        .map(|dt| (dt.hour(), dt.minute(), dt.second(), dt.nanosecond() / 1_000_000))
+        .unwrap_or((0, 0, 0, 0))
+}
+
+fn parse_ipv4_endpoint(endpoint: &str) -> Option<([u8; 4], u16)> {
+    let trimmed = endpoint.trim();
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
+        return Some((ip.octets(), 0));
+    }
+    let (host, port) = trimmed.rsplit_once(':')?;
+    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
+    let port = port.parse::<u16>().ok()?;
+    Some((ip.octets(), port))
+}
+
+fn compare_endpoint(a: &str, b: &str) -> std::cmp::Ordering {
+    match (parse_ipv4_endpoint(a), parse_ipv4_endpoint(b)) {
+        (Some(av), Some(bv)) => av.cmp(&bv),
+        _ => a
+            .to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b)),
+    }
+}
+
+fn compare_entries(
+    a: &Entry,
+    b: &Entry,
+    column: SortColumn,
+    descending: bool,
+) -> std::cmp::Ordering {
+    let ord = match column {
+        SortColumn::Protocol => a
+            .protocol
+            .label()
+            .cmp(b.protocol.label())
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.id.cmp(&b.id)),
+        SortColumn::Name => a
+            .profile
+            .to_lowercase()
+            .cmp(&b.profile.to_lowercase())
+            .then_with(|| a.profile.cmp(&b.profile))
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.id.cmp(&b.id)),
+        SortColumn::Ip => compare_endpoint(&a.endpoint, &b.endpoint)
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.id.cmp(&b.id)),
+        SortColumn::Date => local_date_key(a.at)
+            .cmp(&local_date_key(b.at))
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.id.cmp(&b.id)),
+        SortColumn::Time => local_time_key(a.at)
+            .cmp(&local_time_key(b.at))
+            .then_with(|| a.at.cmp(&b.at))
+            .then_with(|| a.id.cmp(&b.id)),
+    };
+    if descending {
+        ord.reverse()
+    } else {
+        ord
+    }
 }
 
 fn period_picker(ui: &mut egui::Ui, id: &str, period: &mut Period) {
@@ -676,16 +1168,6 @@ fn period_picker(ui: &mut egui::Ui, id: &str, period: &mut Period) {
                 ui.selectable_value(period, option, option.label());
             }
         });
-}
-
-fn timestamp(at: i64) -> String {
-    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(at)
-        .map(|time| {
-            time.with_timezone(&chrono::Local)
-                .format("%Y-%m-%d %H:%M:%S")
-                .to_string()
-        })
-        .unwrap_or_default()
 }
 
 

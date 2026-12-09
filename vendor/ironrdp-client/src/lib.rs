@@ -107,6 +107,10 @@ fn http_client_builder() -> std::io::Result<reqwest::ClientBuilder> {
 /// USB device redirection backend (MS-RDPEUSB), re-exported for device selection.
 #[cfg(feature = "usb")]
 pub use ironrdp_rdpeusb_native as usb;
+#[cfg(feature = "rdpdr")]
+pub use ironrdp_rdpdr as rdpdr;
+pub use ironrdp_core as core;
+pub use ironrdp_svc as svc;
 
 #[cfg(all(any(windows, target_os = "linux"), feature = "clipboard"))]
 mod clipboard;

@@ -22,9 +22,7 @@ pub use filter::{
     UsbRedirectionConfig,
 };
 pub use manager::{Announcement, RuntimeUsbControl};
-#[cfg(windows)]
 mod runtime_nusb;
-#[cfg(windows)]
 pub use runtime_nusb::RuntimeUsbDevice;
 
 /// Work the RDP session loop must perform on behalf of the USB backend.

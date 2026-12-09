@@ -374,6 +374,13 @@ pub fn run(url: &str) -> Result<()> {
         let planned = crate::ui_dialogs::place_window(desired + decoration, saved, work, saved_work);
         #[cfg(windows)]
         window.set_outer_position(tao::dpi::PhysicalPosition::new(planned.left() as i32, planned.top() as i32));
+        #[cfg(target_os = "linux")]
+        if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+            window.set_outer_position(tao::dpi::PhysicalPosition::new(
+                planned.left() as i32,
+                planned.top() as i32,
+            ));
+        }
         planned.size() - decoration
     } else {
         desired
@@ -520,7 +527,15 @@ pub fn run(url: &str) -> Result<()> {
                     let position = window.outer_position().ok().map(|position| {
                         eframe::egui::pos2(position.x as f32, position.y as f32)
                     });
-                    #[cfg(not(windows))]
+                    #[cfg(target_os = "linux")]
+                    let position = if std::env::var_os("WAYLAND_DISPLAY").is_none() {
+                        window.outer_position().ok().map(|position| {
+                            eframe::egui::pos2(position.x as f32, position.y as f32)
+                        })
+                    } else {
+                        None
+                    };
+                    #[cfg(not(any(windows, target_os = "linux")))]
                     let position = None;
                     let size: tao::dpi::LogicalSize<f32> = window.inner_size().to_logical(window.scale_factor());
                     let placement = crate::ui_dialogs::SavedPlacement::geometry(

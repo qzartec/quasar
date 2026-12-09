@@ -393,7 +393,7 @@ pub fn compress_local(paths: &[String], destination: &Path) -> Result<()> {
             .context(LocalizedFileError("msg.55e23cf602f3b2c5"))?
             .to_path_buf();
     }
-    let mut command = Command::new("tar");
+    let mut command = Command::new(tar_program());
     command
         .arg("-czf")
         .arg(temporary.path())

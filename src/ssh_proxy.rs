@@ -236,6 +236,8 @@ impl Proxy {
             "ServerAliveInterval=15",
             "-o",
             "ServerAliveCountMax=3",
+            "-o",
+            "TCPKeepAlive=yes",
         ]);
         if !self.ssh_key.is_empty() {
             command.arg("-i").arg(&self.ssh_key);
@@ -374,7 +376,17 @@ impl Route {
             ])
             .arg("-o")
             .arg(self.command_option()?)
-            .args(["-o", "ProxyUseFdpass=no", "-o"])
+            .args([
+                "-o",
+                "ProxyUseFdpass=no",
+                "-o",
+                "ServerAliveInterval=15",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "TCPKeepAlive=yes",
+                "-o",
+            ])
             .arg(format!("HostName={}", validate_host(&self.host)?))
             .arg("--")
             .arg(&self.host)
@@ -444,6 +456,7 @@ pub fn run_stdio(token: &str) -> Result<()> {
     let mut stream =
         crate::network_proxy::connect_gateway(proxy_host, proxy.port, Duration::from_secs(8))?;
     proxy.negotiate(&mut stream, &host, port)?;
+    let _ = crate::sftp::enable_tcp_keepalive(&stream, crate::session::DEFAULT_KEEPALIVE_SECONDS);
     crate::network_proxy::relay_stdio(stream)
 }
 

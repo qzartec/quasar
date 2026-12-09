@@ -278,11 +278,17 @@ impl Profile {
                 }
             }
             Protocol::NamedPipe => {
-                if !cfg!(windows) {
-                    bail!(crate::i18n::text("msg.cd6025ddd0296188"));
-                }
+                #[cfg(windows)]
                 if validated_named_pipe_name(&self.device).is_none() {
                     bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
+                }
+                #[cfg(unix)]
+                if validated_unix_socket_path(&self.device).is_none() {
+                    bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
+                }
+                #[cfg(not(any(windows, unix)))]
+                {
+                    bail!(crate::i18n::text("msg.cd6025ddd0296188"));
                 }
             }
         }
@@ -772,7 +778,114 @@ fn serial(
     operation
 }
 
-#[cfg(not(windows))]
+#[allow(dead_code)]
+fn validated_unix_socket_path(device: &str) -> Option<String> {
+    let trimmed = device.trim();
+    if trimmed.is_empty()
+        || !trimmed.starts_with('/')
+        || trimmed.len() > 107
+        || trimmed.chars().any(|c| c.is_control() || c == '\0')
+    {
+        return None;
+    }
+    let path = std::path::Path::new(trimmed);
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+#[cfg(unix)]
+fn named_pipe(
+    profile: Profile,
+    input: Input,
+    controls: Controls,
+    output: Output,
+    stop: Arc<AtomicBool>,
+) -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let socket_path = validated_unix_socket_path(&profile.device)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.6b3d5ad182d324cd")))?;
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(async move {
+        let started = Instant::now();
+        let stream = loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            match tokio::net::UnixStream::connect(&socket_path).await {
+                Ok(stream) => break stream,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                    ) && started.elapsed() < Duration::from_secs(15) =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await
+                }
+                Err(error) => return Err(error.into()),
+            }
+        };
+        output.send(Event::StatusNamedPipe(profile.device.clone()))?;
+        let (mut reader, mut writer) = tokio::io::split(stream);
+        let mut interval = tokio::time::interval(Duration::from_millis(20));
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut buffer = [0; 16384];
+        let mut pending: Option<Chunk> = None;
+        let mut newlines = Newlines::new(profile.ending);
+        while !stop.load(Ordering::Relaxed) {
+            let (bytes, offset) = pending
+                .as_ref()
+                .map(|p| (p.data.as_slice(), p.offset))
+                .unwrap_or((&[], 0));
+            tokio::select! {
+                result = reader.read(&mut buffer) => match result {
+                    Ok(0) => break,
+                    Ok(count) => output.send(Event::Data(buffer[..count].to_vec()))?,
+                    Err(error) => return Err(error.into()),
+                },
+                result = writer.write(&bytes[offset..]), if pending.is_some() => {
+                    let count = result?;
+                    if count == 0 {
+                        bail!(crate::i18n::text("msg.aa153bb8f1ee2798"));
+                    }
+                    if let Some(chunk) = &mut pending {
+                        chunk.offset += count;
+                        if chunk.offset == chunk.data.len() {
+                            pending = None;
+                        }
+                    }
+                }
+                _ = interval.tick() => {
+                    for command in controls.try_iter().take(32) {
+                        if !matches!(command, Control::Resize(_, _)) {
+                            output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?;
+                        }
+                    }
+                    if pending.is_none() {
+                        if let Ok(bytes) = input.try_recv() {
+                            if profile.echo == Echo::On {
+                                echo(&bytes, &output)?;
+                            }
+                            let data = newlines.convert(&bytes);
+                            if !data.is_empty() {
+                                pending = Some(Chunk { data, offset: 0 });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+#[cfg(not(any(windows, unix)))]
 fn named_pipe(_: Profile, _: Input, _: Controls, _: Output, _: Arc<AtomicBool>) -> Result<()> {
     bail!(crate::i18n::text("msg.677d71d56bf49301"));
 }

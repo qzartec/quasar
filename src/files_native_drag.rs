@@ -182,13 +182,16 @@ pub(super) fn parse_uri_list(raw: &[u8]) -> Vec<PathBuf> {
         {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("file://") else {
-            continue;
-        };
-        let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
-            format!("/{after_local}")
-        } else if rest.starts_with('/') {
-            rest.to_owned()
+        let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
+            if let Some(after_local) = rest.strip_prefix("localhost/") {
+                format!("/{after_local}")
+            } else if rest.starts_with('/') {
+                rest.to_owned()
+            } else {
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("file:/") {
+            format!("/{rest}")
         } else {
             continue;
         };
@@ -230,7 +233,11 @@ pub(super) fn cursor_position() -> Option<egui::Pos2> {
     (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0)
         .then(|| egui::pos2(point.x as f32, point.y as f32))
 }
-#[cfg(all(not(windows), not(test)))]
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn cursor_position() -> Option<egui::Pos2> {
+    linux_x11::query_pointer().map(|(x, y, _)| egui::pos2(x as f32, y as f32))
+}
+#[cfg(all(not(any(windows, target_os = "linux")), not(test)))]
 pub(super) fn cursor_position() -> Option<egui::Pos2> {
     None
 }
@@ -243,7 +250,11 @@ pub(super) fn cursor_position() -> Option<egui::Pos2> {
 pub(super) fn left_pressed() -> bool {
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) < 0 }
 }
-#[cfg(not(windows))]
+#[cfg(all(target_os = "linux", not(test)))]
+pub(super) fn left_pressed() -> bool {
+    linux_x11::query_pointer().is_some_and(|(_, _, mask)| (mask & (1 << 8)) != 0)
+}
+#[cfg(any(not(any(windows, target_os = "linux")), all(target_os = "linux", test)))]
 pub(super) fn left_pressed() -> bool {
     false
 }
@@ -264,7 +275,11 @@ pub(super) fn foreign_window_at(point: egui::Pos2) -> bool {
         GetWindowThreadProcessId(window, &mut process);
         return process != 0 && process != std::process::id();
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        return linux_x11::foreign_window_at(point);
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = point;
         false
@@ -279,7 +294,9 @@ pub(super) fn start(
     thread::spawn(move || {
         #[cfg(windows)]
         let outcome = unsafe { windows::run(ready) };
-        #[cfg(not(windows))]
+        #[cfg(target_os = "linux")]
+        let outcome = linux_x11::run(ready);
+        #[cfg(not(any(windows, target_os = "linux")))]
         let outcome = {
             let _ = ready;
             Err(anyhow::anyhow!(crate::i18n::text("msg.0cdf5355a1cdcac5")))
@@ -651,3 +668,528 @@ mod windows {
 }
 
 
+
+#[cfg(target_os = "linux")]
+mod linux_x11 {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+    use std::ptr;
+    use std::time::{Duration, Instant};
+
+    type Display = c_void;
+    type Window = c_ulong;
+    type Atom = c_ulong;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XClientMessageEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: Window,
+        message_type: Atom,
+        format: c_int,
+        data: [c_long; 5],
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XSelectionRequestEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        owner: Window,
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: c_ulong,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct XSelectionEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        requestor: Window,
+        selection: Atom,
+        target: Atom,
+        property: Atom,
+        time: c_ulong,
+    }
+
+    #[repr(C)]
+    union XEvent {
+        kind: c_int,
+        client: XClientMessageEvent,
+        selection_request: XSelectionRequestEvent,
+        selection_notify: XSelectionEvent,
+        pad: [c_long; 24],
+    }
+
+    const CLIENT_MESSAGE: c_int = 33;
+    const SELECTION_REQUEST: c_int = 30;
+    const SELECTION_NOTIFY: c_int = 31;
+    const PROP_MODE_REPLACE: c_int = 0;
+
+    struct X11Api {
+        open_display: unsafe extern "C" fn(*const c_char) -> *mut Display,
+        close_display: unsafe extern "C" fn(*mut Display) -> c_int,
+        default_root: unsafe extern "C" fn(*mut Display) -> Window,
+        intern_atom: unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom,
+        query_pointer: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            *mut Window,
+            *mut Window,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_int,
+            *mut c_uint,
+        ) -> c_int,
+        create_simple_window: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            c_int,
+            c_int,
+            c_uint,
+            c_uint,
+            c_uint,
+            c_ulong,
+            c_ulong,
+        ) -> Window,
+        destroy_window: unsafe extern "C" fn(*mut Display, Window) -> c_int,
+        set_selection_owner: unsafe extern "C" fn(*mut Display, Atom, Window, c_ulong) -> c_int,
+        send_event: unsafe extern "C" fn(*mut Display, Window, c_int, c_long, *mut XEvent) -> c_int,
+        change_property: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            Atom,
+            Atom,
+            c_int,
+            c_int,
+            *const c_uchar,
+            c_int,
+        ) -> c_int,
+        get_window_property: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            Atom,
+            c_long,
+            c_long,
+            c_int,
+            Atom,
+            *mut Atom,
+            *mut c_int,
+            *mut c_ulong,
+            *mut c_ulong,
+            *mut *mut c_uchar,
+        ) -> c_int,
+        free: unsafe extern "C" fn(*mut c_void) -> c_int,
+        pending: unsafe extern "C" fn(*mut Display) -> c_int,
+        next_event: unsafe extern "C" fn(*mut Display, *mut XEvent) -> c_int,
+        flush: unsafe extern "C" fn(*mut Display) -> c_int,
+    }
+
+    impl X11Api {
+        fn load() -> Option<&'static Self> {
+            static API: std::sync::OnceLock<Option<X11Api>> = std::sync::OnceLock::new();
+            API.get_or_init(|| unsafe {
+                if wayland_active() || std::env::var_os("DISPLAY").is_none() {
+                    return None;
+                }
+                let lib = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+                if lib.is_null() {
+                    return None;
+                }
+                macro_rules! sym {
+                    ($name:literal) => {{
+                        let ptr = libc::dlsym(lib, concat!($name, "\0").as_ptr().cast());
+                        if ptr.is_null() {
+                            return None;
+                        }
+                        std::mem::transmute(ptr)
+                    }};
+                }
+                Some(X11Api {
+                    open_display: sym!("XOpenDisplay"),
+                    close_display: sym!("XCloseDisplay"),
+                    default_root: sym!("XDefaultRootWindow"),
+                    intern_atom: sym!("XInternAtom"),
+                    query_pointer: sym!("XQueryPointer"),
+                    create_simple_window: sym!("XCreateSimpleWindow"),
+                    destroy_window: sym!("XDestroyWindow"),
+                    set_selection_owner: sym!("XSetSelectionOwner"),
+                    send_event: sym!("XSendEvent"),
+                    change_property: sym!("XChangeProperty"),
+                    get_window_property: sym!("XGetWindowProperty"),
+                    free: sym!("XFree"),
+                    pending: sym!("XPending"),
+                    next_event: sym!("XNextEvent"),
+                    flush: sym!("XFlush"),
+                })
+            })
+            .as_ref()
+        }
+    }
+
+    pub(super) fn query_pointer() -> Option<(i32, i32, u32)> {
+        let api = X11Api::load()?;
+        unsafe {
+            let display = (api.open_display)(ptr::null());
+            if display.is_null() {
+                return None;
+            }
+            let root = (api.default_root)(display);
+            let (mut r_ret, mut c_ret) = (0, 0);
+            let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+            let mut mask = 0;
+            let ok = (api.query_pointer)(
+                display,
+                root,
+                &mut r_ret,
+                &mut c_ret,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            );
+            (api.close_display)(display);
+            (ok != 0).then_some((rx, ry, mask))
+        }
+    }
+
+    fn window_pid(api: &X11Api, display: *mut Display, window: Window, net_wm_pid: Atom) -> Option<u32> {
+        unsafe {
+            let mut actual_type: Atom = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut prop: *mut c_uchar = ptr::null_mut();
+            let status = (api.get_window_property)(
+                display,
+                window,
+                net_wm_pid,
+                0,
+                1,
+                0,
+                6, // XA_CARDINAL
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut prop,
+            );
+            if status == 0 && !prop.is_null() && nitems >= 1 && actual_format == 32 {
+                let pid = *(prop as *const c_ulong) as u32;
+                (api.free)(prop.cast());
+                return Some(pid);
+            }
+            if !prop.is_null() {
+                (api.free)(prop.cast());
+            }
+            None
+        }
+    }
+
+    pub(super) fn foreign_window_at(_point: egui::Pos2) -> bool {
+        let Some(api) = X11Api::load() else {
+            return false;
+        };
+        unsafe {
+            let display = (api.open_display)(ptr::null());
+            if display.is_null() {
+                return false;
+            }
+            let root = (api.default_root)(display);
+            let net_wm_pid = (api.intern_atom)(display, b"_NET_WM_PID\0".as_ptr().cast(), 0);
+            let (mut r_ret, mut child) = (0, 0);
+            let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+            let mut mask = 0;
+            let ok = (api.query_pointer)(
+                display,
+                root,
+                &mut r_ret,
+                &mut child,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            );
+            let foreign = ok != 0
+                && child != 0
+                && window_pid(api, display, child, net_wm_pid)
+                    .is_some_and(|pid| pid != 0 && pid != std::process::id());
+            (api.close_display)(display);
+            foreign
+        }
+    }
+
+    fn find_xdnd_aware(
+        api: &X11Api,
+        display: *mut Display,
+        mut window: Window,
+        xdnd_aware: Atom,
+    ) -> Option<Window> {
+        for _ in 0..8 {
+            if window == 0 {
+                return None;
+            }
+            unsafe {
+                let mut actual_type: Atom = 0;
+                let mut actual_format: c_int = 0;
+                let mut nitems: c_ulong = 0;
+                let mut bytes_after: c_ulong = 0;
+                let mut prop: *mut c_uchar = ptr::null_mut();
+                let status = (api.get_window_property)(
+                    display,
+                    window,
+                    xdnd_aware,
+                    0,
+                    1,
+                    0,
+                    0, // AnyPropertyType
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut prop,
+                );
+                if !prop.is_null() {
+                    (api.free)(prop.cast());
+                }
+                if status == 0 && nitems >= 1 {
+                    return Some(window);
+                }
+                let (mut r_ret, mut child) = (0, 0);
+                let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+                let mut mask = 0;
+                if (api.query_pointer)(
+                    display,
+                    window,
+                    &mut r_ret,
+                    &mut child,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut mask,
+                ) == 0
+                    || child == 0
+                {
+                    return None;
+                }
+                window = child;
+            }
+        }
+        None
+    }
+
+    pub(super) fn run(ready: mpsc::Receiver<PreparedFiles>) -> Result<()> {
+        let api = X11Api::load()
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.0cdf5355a1cdcac5")))?;
+        let prepared = ready
+            .recv()
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.0cdf5355a1cdcac5")))?;
+        let mut temp_dir = prepared.temporary;
+        let uri_list = format_uri_list(&prepared.paths).into_bytes();
+        let gnome_list = format_gnome_copied_files(&prepared.paths).into_bytes();
+
+        unsafe {
+            let display = (api.open_display)(ptr::null());
+            if display.is_null() {
+                bail!(crate::i18n::text("msg.0cdf5355a1cdcac5"));
+            }
+            let root = (api.default_root)(display);
+            let source = (api.create_simple_window)(display, root, -100, -100, 1, 1, 0, 0, 0);
+
+            let atom = |name: &[u8]| (api.intern_atom)(display, name.as_ptr().cast(), 0);
+            let xdnd_selection = atom(b"XdndSelection\0");
+            let xdnd_aware = atom(b"XdndAware\0");
+            let xdnd_enter = atom(b"XdndEnter\0");
+            let xdnd_position = atom(b"XdndPosition\0");
+            let xdnd_drop = atom(b"XdndDrop\0");
+            let xdnd_leave = atom(b"XdndLeave\0");
+            let xdnd_finished = atom(b"XdndFinished\0");
+            let xdnd_action_copy = atom(b"XdndActionCopy\0");
+            let mime_uri_list = atom(b"text/uri-list\0");
+            let mime_gnome = atom(b"x-special/gnome-copied-files\0");
+
+            (api.set_selection_owner)(display, xdnd_selection, source, 0);
+            (api.flush)(display);
+
+            let send_client = |target: Window, msg_type: Atom, data: [c_long; 5]| {
+                let mut ev = XEvent {
+                    client: XClientMessageEvent {
+                        kind: CLIENT_MESSAGE,
+                        serial: 0,
+                        send_event: 1,
+                        display,
+                        window: target,
+                        message_type: msg_type,
+                        format: 32,
+                        data,
+                    },
+                };
+                (api.send_event)(display, target, 0, 0, &mut ev);
+                (api.flush)(display);
+            };
+
+            let mut current_target: Option<Window> = None;
+            let mut last_pos = (0i32, 0i32);
+            loop {
+                let (mut r_ret, mut child) = (0, 0);
+                let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
+                let mut mask = 0;
+                if (api.query_pointer)(
+                    display,
+                    root,
+                    &mut r_ret,
+                    &mut child,
+                    &mut rx,
+                    &mut ry,
+                    &mut wx,
+                    &mut wy,
+                    &mut mask,
+                ) == 0
+                {
+                    break;
+                }
+                last_pos = (rx, ry);
+                let target = (child != 0)
+                    .then(|| find_xdnd_aware(api, display, child, xdnd_aware))
+                    .flatten();
+                if target != current_target {
+                    if let Some(prev) = current_target {
+                        send_client(prev, xdnd_leave, [source as c_long, 0, 0, 0, 0]);
+                    }
+                    if let Some(next) = target {
+                        send_client(
+                            next,
+                            xdnd_enter,
+                            [
+                                source as c_long,
+                                (5i64 << 24) as c_long,
+                                mime_uri_list as c_long,
+                                mime_gnome as c_long,
+                                0,
+                            ],
+                        );
+                    }
+                    current_target = target;
+                }
+                if let Some(t) = current_target {
+                    let coords = (((rx as u32) << 16) | ((ry as u32) & 0xffff)) as c_long;
+                    send_client(
+                        t,
+                        xdnd_position,
+                        [source as c_long, 0, coords, 0, xdnd_action_copy as c_long],
+                    );
+                }
+                if (mask & (1 << 8)) == 0 {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(16));
+            }
+
+            if let Some(target) = current_target {
+                let coords = (((last_pos.0 as u32) << 16) | ((last_pos.1 as u32) & 0xffff)) as c_long;
+                send_client(
+                    target,
+                    xdnd_position,
+                    [source as c_long, 0, coords, 0, xdnd_action_copy as c_long],
+                );
+                send_client(target, xdnd_drop, [source as c_long, 0, 0, 0, 0]);
+
+                let deadline = Instant::now() + Duration::from_secs(10);
+                let mut served = false;
+                while Instant::now() < deadline {
+                    while (api.pending)(display) > 0 {
+                        let mut ev: XEvent = std::mem::zeroed();
+                        (api.next_event)(display, &mut ev);
+                        if ev.kind == SELECTION_REQUEST {
+                            let req = ev.selection_request;
+                            let prop = if req.property != 0 {
+                                req.property
+                            } else {
+                                req.target
+                            };
+                            let payload = if req.target == mime_gnome {
+                                Some(gnome_list.as_slice())
+                            } else if req.target == mime_uri_list {
+                                Some(uri_list.as_slice())
+                            } else {
+                                None
+                            };
+                            let reply_prop = if let Some(bytes) = payload {
+                                (api.change_property)(
+                                    display,
+                                    req.requestor,
+                                    prop,
+                                    req.target,
+                                    8,
+                                    PROP_MODE_REPLACE,
+                                    bytes.as_ptr(),
+                                    bytes.len() as c_int,
+                                );
+                                served = true;
+                                prop
+                            } else {
+                                0
+                            };
+                            let mut reply = XEvent {
+                                selection_notify: XSelectionEvent {
+                                    kind: SELECTION_NOTIFY,
+                                    serial: 0,
+                                    send_event: 1,
+                                    display,
+                                    requestor: req.requestor,
+                                    selection: req.selection,
+                                    target: req.target,
+                                    property: reply_prop,
+                                    time: req.time,
+                                },
+                            };
+                            (api.send_event)(display, req.requestor, 0, 0, &mut reply);
+                            (api.flush)(display);
+                        } else if ev.kind == CLIENT_MESSAGE
+                            && ev.client.message_type == xdnd_finished
+                        {
+                            break;
+                        }
+                    }
+                    if served && Instant::now() + Duration::from_secs(8) > deadline {
+                        thread::sleep(Duration::from_millis(50));
+                    } else {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                if served {
+                    if let Some(temp) = temp_dir.take() {
+                        static RETAINED_X11_DRAG_DIRS: std::sync::Mutex<
+                            Option<std::collections::VecDeque<tempfile::TempDir>>,
+                        > = std::sync::Mutex::new(None);
+                        if let Ok(mut guard) = RETAINED_X11_DRAG_DIRS.lock() {
+                            let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
+                            queue.push_back(temp);
+                            while queue.len() > 32 {
+                                queue.pop_front();
+                            }
+                        }
+                    }
+                }
+            }
+
+            (api.destroy_window)(display, source);
+            (api.close_display)(display);
+        }
+        Ok(())
+    }
+}

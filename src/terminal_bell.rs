@@ -57,6 +57,7 @@ fn spawn_worker() -> std::io::Result<std::sync::mpsc::SyncSender<Instant>> {
                 if requested.elapsed() > Duration::from_millis(500) {
                     continue;
                 }
+                let mut played = false;
                 for event in ["bell-terminal", "bell"] {
                     match Command::new("canberra-gtk-play")
                         .arg("--id")
@@ -66,8 +67,39 @@ fn spawn_worker() -> std::io::Result<std::sync::mpsc::SyncSender<Instant>> {
                         .stderr(Stdio::null())
                         .status()
                     {
-                        Ok(status) if !status.success() => continue,
-                        _ => break,
+                        Ok(status) if status.success() => {
+                            played = true;
+                            break;
+                        }
+                        Ok(_) => continue,
+                        Err(_) => break,
+                    }
+                }
+                if !played {
+                    const SOUND_FILES: &[&str] = &[
+                        "/usr/share/sounds/freedesktop/stereo/bell.oga",
+                        "/usr/share/sounds/freedesktop/stereo/message.oga",
+                        "/usr/share/sounds/gnome/default/alerts/glass.ogg",
+                    ];
+                    if let Some(sound) = SOUND_FILES
+                        .iter()
+                        .find(|path| std::path::Path::new(path).is_file())
+                    {
+                        let ok = Command::new("pw-play")
+                            .arg(sound)
+                            .stdin(Stdio::null())
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status()
+                            .is_ok_and(|s| s.success());
+                        if !ok {
+                            let _ = Command::new("paplay")
+                                .arg(sound)
+                                .stdin(Stdio::null())
+                                .stdout(Stdio::null())
+                                .stderr(Stdio::null())
+                                .status();
+                        }
                     }
                 }
             }

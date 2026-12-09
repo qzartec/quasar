@@ -1,8 +1,13 @@
 use anyhow::{bail, Result};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::BTreeMap,
     io::Read,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
+    },
     time::{Duration, Instant},
 };
 
@@ -111,6 +116,431 @@ pub(crate) fn probe(ip: IpAddr, port: u16, timeout: Duration, information: bool)
     })
 }
 
+const CANARY_POOL: [u16; 8] = [54327, 59183, 63419, 49871, 61297, 57829, 52433, 64151];
+
+pub(crate) fn pick_canary_ports(exclude_from: u16, exclude_to: u16) -> [u16; 3] {
+    let mut chosen = [0u16; 3];
+    let mut count = 0usize;
+    for &port in &CANARY_POOL {
+        if !(exclude_from..=exclude_to).contains(&port) {
+            chosen[count] = port;
+            count += 1;
+            if count == 3 {
+                return chosen;
+            }
+        }
+    }
+    for &port in &CANARY_POOL {
+        if !chosen[..count].contains(&port) {
+            chosen[count] = port;
+            count += 1;
+            if count == 3 {
+                return chosen;
+            }
+        }
+    }
+    chosen
+}
+
+pub(crate) fn is_tcp_catch_all<F>(
+    canaries: &[u16; 3],
+    timeout: Duration,
+    mut probe_port: F,
+) -> bool
+where
+    F: FnMut(u16, Duration) -> bool,
+{
+    canaries.iter().all(|&port| probe_port(port, timeout))
+}
+
+pub(crate) const DISCOVERY_TCP_PORTS: [u16; 8] = [22, 80, 443, 445, 3389, 21, 8080, 8443];
+
+#[derive(Clone, Debug)]
+pub(crate) enum DiscoveryTcpResult {
+    Open(Port),
+    Refused(u32),
+    Silent,
+}
+
+fn port_from_connect(ip: IpAddr, port: u16, elapsed: Duration) -> Port {
+    let (svc, description) = service(port);
+    Port {
+        ip: ip.to_string(),
+        port,
+        protocol: "TCP".into(),
+        service: svc.into(),
+        description: description.into(),
+        latency_ms: elapsed.as_secs_f64() * 1000.,
+        banner: String::new(),
+        observed: chrono::Utc::now().to_rfc3339(),
+        own_description: true,
+    }
+}
+
+pub(crate) fn probe_popular_tcp(
+    ip: IpAddr,
+    ports: &[u16],
+    timeout: Duration,
+) -> DiscoveryTcpResult {
+    if ports.is_empty() {
+        return DiscoveryTcpResult::Silent;
+    }
+    if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_io()
+        .enable_time()
+        .build()
+    {
+        return runtime.block_on(async {
+            let mut set = tokio::task::JoinSet::new();
+            for &port in ports {
+                let target = SocketAddr::from((ip, port));
+                set.spawn(async move {
+                    let started = Instant::now();
+                    match tokio::time::timeout(timeout, tokio::net::TcpStream::connect(target))
+                        .await
+                    {
+                        Ok(Ok(_stream)) => Some((port, started.elapsed(), true)),
+                        Ok(Err(err)) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                            Some((port, started.elapsed(), false))
+                        }
+                        _ => None,
+                    }
+                });
+            }
+            let mut first_refused: Option<u32> = None;
+            while let Some(joined) = set.join_next().await {
+                if let Ok(Some((port, elapsed, open))) = joined {
+                    if open {
+                        set.abort_all();
+                        return DiscoveryTcpResult::Open(port_from_connect(ip, port, elapsed));
+                    }
+                    let ms = elapsed.as_millis().min(u32::MAX as u128) as u32;
+                    first_refused = Some(first_refused.map_or(ms, |prev| prev.min(ms)));
+                }
+            }
+            match first_refused {
+                Some(ms) => DiscoveryTcpResult::Refused(ms),
+                None => DiscoveryTcpResult::Silent,
+            }
+        });
+    }
+    let mut first_refused: Option<u32> = None;
+    for &port in ports {
+        let started = Instant::now();
+        match TcpStream::connect_timeout(&SocketAddr::from((ip, port)), timeout) {
+            Ok(_) => return DiscoveryTcpResult::Open(port_from_connect(ip, port, started.elapsed())),
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionRefused => {
+                let ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                first_refused = Some(first_refused.map_or(ms, |prev| prev.min(ms)));
+            }
+            Err(_) => {}
+        }
+    }
+    match first_refused {
+        Some(ms) => DiscoveryTcpResult::Refused(ms),
+        None => DiscoveryTcpResult::Silent,
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MulticastHost {
+    pub name: String,
+    pub hint: String,
+    pub discovery_key: &'static str,
+}
+
+fn sanitize_multicast_text(raw: &str, max_len: usize) -> String {
+    raw.chars()
+        .map(|c| if matches!(c, '\r' | '\n' | '\t') { ' ' } else { c })
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max_len)
+        .collect()
+}
+
+pub(crate) fn parse_ssdp_response(text: &str) -> (String, String) {
+    let mut server = String::new();
+    let mut st = String::new();
+    for line in text.lines() {
+        let Some((key, value)) = line.split_once(':') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = sanitize_multicast_text(value, 128);
+        if value.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case("server") && server.is_empty() {
+            server = value;
+        } else if key.eq_ignore_ascii_case("st") && st.is_empty() {
+            st = value;
+        }
+    }
+    let name = if !server.is_empty() {
+        server
+            .split_whitespace()
+            .find(|tok| !tok.to_ascii_lowercase().starts_with("upnp/"))
+            .unwrap_or(&server)
+            .to_owned()
+    } else if let Some(rest) = st.strip_prefix("urn:schemas-upnp-org:device:") {
+        rest.split(':').next().unwrap_or_default().to_owned()
+    } else {
+        String::new()
+    };
+    (sanitize_multicast_text(&name, 64), server)
+}
+
+fn build_mdns_ptr_query(name: &str) -> Vec<u8> {
+    let mut packet = vec![0, 0, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+    for label in name.split('.').filter(|s| !s.is_empty()) {
+        let bytes = label.as_bytes();
+        if bytes.len() <= 63 {
+            packet.push(bytes.len() as u8);
+            packet.extend_from_slice(bytes);
+        }
+    }
+    packet.push(0);
+    packet.extend_from_slice(&[0x00, 0x0c, 0x80, 0x01]);
+    packet
+}
+
+fn read_dns_name(packet: &[u8], start: usize) -> Option<(String, usize)> {
+    let mut offset = start;
+    let mut end_offset = None;
+    let mut labels = Vec::new();
+    let mut jumps = 0usize;
+    loop {
+        let len = *packet.get(offset)?;
+        if len == 0 {
+            let final_next = end_offset.unwrap_or(offset + 1);
+            return Some((labels.join("."), final_next));
+        }
+        if len & 0xc0 == 0xc0 {
+            let b2 = *packet.get(offset + 1)?;
+            let ptr = (((len & 0x3f) as usize) << 8) | (b2 as usize);
+            if ptr >= packet.len() || jumps >= 16 {
+                return None;
+            }
+            if end_offset.is_none() {
+                end_offset = Some(offset + 2);
+            }
+            offset = ptr;
+            jumps += 1;
+            continue;
+        }
+        if len > 63 {
+            return None;
+        }
+        let next = offset.checked_add(1)?.checked_add(len as usize)?;
+        let slice = packet.get(offset + 1..next)?;
+        labels.push(String::from_utf8_lossy(slice).into_owned());
+        offset = next;
+        if labels.len() > 32 {
+            return None;
+        }
+    }
+}
+
+fn clean_mdns_name(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_end_matches('.')
+        .strip_suffix(".local")
+        .or_else(|| raw.trim().trim_end_matches('.').strip_suffix(".LOCAL"))
+        .unwrap_or_else(|| raw.trim().trim_end_matches('.'));
+    let cleaned = sanitize_multicast_text(trimmed, 96);
+    if cleaned.is_empty()
+        || cleaned.starts_with('_')
+        || cleaned.contains("._tcp")
+        || cleaned.contains("._udp")
+        || cleaned.parse::<IpAddr>().is_ok()
+    {
+        return None;
+    }
+    Some(cleaned)
+}
+
+pub(crate) fn parse_mdns_hostname(packet: &[u8]) -> Option<String> {
+    if packet.len() < 12 || packet[2] & 0x80 == 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]).min(32);
+    let rrcount = u16::from_be_bytes([packet[6], packet[7]])
+        .saturating_add(u16::from_be_bytes([packet[8], packet[9]]))
+        .saturating_add(u16::from_be_bytes([packet[10], packet[11]]))
+        .min(64);
+    let mut offset = 12usize;
+    for _ in 0..qdcount {
+        let (_, next) = read_dns_name(packet, offset)?;
+        offset = next.checked_add(4)?;
+    }
+    let mut srv_name = None;
+    let mut a_name = None;
+    let mut ptr_name = None;
+    for _ in 0..rrcount {
+        let (owner, next) = read_dns_name(packet, offset)?;
+        let header = packet.get(next..next.checked_add(10)?)?;
+        let rtype = u16::from_be_bytes([header[0], header[1]]);
+        let rdlength = u16::from_be_bytes([header[8], header[9]]) as usize;
+        let rdata_start = next + 10;
+        let rdata_end = rdata_start.checked_add(rdlength)?;
+        if rdata_end > packet.len() {
+            break;
+        }
+        match rtype {
+            33 if rdlength > 6 && srv_name.is_none() => {
+                if let Some((target, _)) = read_dns_name(packet, rdata_start + 6) {
+                    srv_name = clean_mdns_name(&target);
+                }
+            }
+            1 if rdlength == 4 && a_name.is_none() => {
+                a_name = clean_mdns_name(&owner);
+            }
+            12 if ptr_name.is_none() => {
+                if let Some((target, _)) = read_dns_name(packet, rdata_start) {
+                    if let Some(instance) = target.split("._").next() {
+                        ptr_name = clean_mdns_name(instance);
+                    }
+                }
+            }
+            _ => {}
+        }
+        offset = rdata_end;
+    }
+    srv_name.or(a_name).or(ptr_name)
+}
+
+pub(crate) fn discover_multicast_hosts(
+    local_ips: &[Ipv4Addr],
+    stop: &AtomicBool,
+) -> BTreeMap<Ipv4Addr, MulticastHost> {
+    let mut bind_ips: Vec<Ipv4Addr> = local_ips
+        .iter()
+        .copied()
+        .filter(|ip| !ip.is_unspecified() && !ip.is_loopback())
+        .collect();
+    bind_ips.sort();
+    bind_ips.dedup();
+    if bind_ips.is_empty() {
+        bind_ips.push(Ipv4Addr::UNSPECIFIED);
+    }
+    let ssdp_ips = bind_ips.clone();
+    let mdns_ips = bind_ips;
+    std::thread::scope(|scope| {
+        let ssdp_task = scope.spawn(move || {
+            let mut found = BTreeMap::<Ipv4Addr, MulticastHost>::new();
+            let request = b"M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: \"ssdp:discover\"\r\nMX: 1\r\nST: ssdp:all\r\n\r\n";
+            let mut sockets = Vec::new();
+            for bind_ip in ssdp_ips {
+                if let Ok(sock) = std::net::UdpSocket::bind((bind_ip, 0)) {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = sock.set_multicast_ttl_v4(2);
+                    let _ = sock.send_to(request, (Ipv4Addr::new(239, 255, 255, 250), 1900));
+                    sockets.push(sock);
+                }
+            }
+            if sockets.is_empty() {
+                return found;
+            }
+            let deadline = Instant::now() + Duration::from_millis(380);
+            let mut buf = [0u8; 2048];
+            while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                let mut any = false;
+                for sock in &sockets {
+                    while let Ok((len, SocketAddr::V4(src))) = sock.recv_from(&mut buf) {
+                        any = true;
+                        let text = String::from_utf8_lossy(&buf[..len]);
+                        let (name, hint) = parse_ssdp_response(&text);
+                        let entry = found.entry(*src.ip()).or_insert_with(|| MulticastHost {
+                            name: String::new(),
+                            hint: String::new(),
+                            discovery_key: "msg.69950a67bd327485",
+                        });
+                        if entry.name.is_empty() && !name.is_empty() {
+                            entry.name = name;
+                        }
+                        if entry.hint.is_empty() && !hint.is_empty() {
+                            entry.hint = hint;
+                        }
+                        if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
+                if !any && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            found
+        });
+        let mdns_task = scope.spawn(move || {
+            let mut found = BTreeMap::<Ipv4Addr, MulticastHost>::new();
+            let queries = [
+                build_mdns_ptr_query("_services._dns-sd._udp.local"),
+                build_mdns_ptr_query("_workstation._tcp.local"),
+                build_mdns_ptr_query("_http._tcp.local"),
+                build_mdns_ptr_query("_ssh._tcp.local"),
+                build_mdns_ptr_query("_smb._tcp.local"),
+            ];
+            let mut sockets = Vec::new();
+            for bind_ip in mdns_ips {
+                if let Ok(sock) = std::net::UdpSocket::bind((bind_ip, 0)) {
+                    let _ = sock.set_read_timeout(Some(Duration::from_millis(50)));
+                    let _ = sock.set_multicast_ttl_v4(255);
+                    for query in &queries {
+                        let _ = sock.send_to(query, (Ipv4Addr::new(224, 0, 0, 251), 5353));
+                    }
+                    sockets.push(sock);
+                }
+            }
+            if sockets.is_empty() {
+                return found;
+            }
+            let deadline = Instant::now() + Duration::from_millis(380);
+            let mut buf = [0u8; 2048];
+            while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+                let mut any = false;
+                for sock in &sockets {
+                    while let Ok((len, SocketAddr::V4(src))) = sock.recv_from(&mut buf) {
+                        any = true;
+                        let name = parse_mdns_hostname(&buf[..len]).unwrap_or_default();
+                        let entry = found.entry(*src.ip()).or_insert_with(|| MulticastHost {
+                            name: String::new(),
+                            hint: String::new(),
+                            discovery_key: "msg.dcad4cc4fb749b28",
+                        });
+                        if entry.name.is_empty() && !name.is_empty() {
+                            entry.name = name;
+                        }
+                        if Instant::now() >= deadline || stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
+                if !any && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+            }
+            found
+        });
+        let mut combined = ssdp_task.join().unwrap_or_default();
+        for (ip, mdns) in mdns_task.join().unwrap_or_default() {
+            combined
+                .entry(ip)
+                .and_modify(|existing| {
+                    if !mdns.name.is_empty() {
+                        existing.name = mdns.name.clone();
+                        existing.discovery_key = mdns.discovery_key;
+                    }
+                })
+                .or_insert(mdns);
+        }
+        combined
+    })
+}
+
 pub(crate) fn netbios_name(ip: Ipv4Addr) -> Option<String> {
     let socket = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)).ok()?;
     socket
@@ -194,11 +624,34 @@ fn sanitize_dns_name(raw: &str, ip: IpAddr) -> Option<String> {
     }
 }
 
-pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
-    let fallback = |ip: IpAddr| match ip {
-        IpAddr::V4(v4) => netbios_name(v4).filter(|name| name != &v4.to_string()),
-        IpAddr::V6(_) => None,
-    };
+pub(crate) fn reverse_dns_timeout(ip: IpAddr, timeout: Duration) -> Option<String> {
+    if let IpAddr::V4(v4) = ip {
+        if let Some(name) = netbios_name(v4).filter(|name| name != &v4.to_string()) {
+            return Some(name);
+        }
+    }
+    static ACTIVE_PTR: AtomicUsize = AtomicUsize::new(0);
+    if ACTIVE_PTR.fetch_add(1, Ordering::AcqRel) >= 16 {
+        ACTIVE_PTR.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let (tx, rx) = mpsc::channel();
+    if std::thread::Builder::new()
+        .name("network-ptr".into())
+        .spawn(move || {
+            let result = reverse_dns_ptr(ip);
+            ACTIVE_PTR.fetch_sub(1, Ordering::AcqRel);
+            let _ = tx.send(result);
+        })
+        .is_err()
+    {
+        ACTIVE_PTR.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    rx.recv_timeout(timeout).ok().flatten()
+}
+
+fn reverse_dns_ptr(ip: IpAddr) -> Option<String> {
     #[cfg(windows)]
     {
         use std::ffi::CStr;
@@ -271,7 +724,7 @@ pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
                 }
             }
         }
-        return fallback(ip);
+        return None;
     }
     #[cfg(unix)]
     {
@@ -324,11 +777,22 @@ pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
                 return Some(name);
             }
         }
-        fallback(ip)
+        None
     }
     #[cfg(not(any(windows, unix)))]
     {
-        fallback(ip)
+        let _ = ip;
+        None
+    }
+}
+
+pub(crate) fn reverse_dns(ip: IpAddr) -> Option<String> {
+    if let Some(name) = reverse_dns_ptr(ip) {
+        return Some(name);
+    }
+    match ip {
+        IpAddr::V4(v4) => netbios_name(v4).filter(|name| name != &v4.to_string()),
+        IpAddr::V6(_) => None,
     }
 }
 
@@ -654,9 +1118,7 @@ fn linux_ping_timeout_echo(ttl: u8) -> Echo {
 }
 
 #[allow(dead_code)]
-fn parse_linux_ping_output(ip: IpAddr, stdout: &str) -> Option<Echo> {
-    let mut rtt_ms = None;
-    let mut ttl = 64u8;
+fn parse_linux_ping_output(_ip: IpAddr, stdout: &str) -> Option<Echo> {
     for line in stdout.lines() {
         let lower = line.to_ascii_lowercase();
         if lower.contains("time exceeded")
@@ -672,16 +1134,55 @@ fn parse_linux_ping_output(ip: IpAddr, stdout: &str) -> Option<Echo> {
                 });
             }
         }
-        if !lower.contains("ttl=") && !lower.contains("hlim=") && !lower.contains("time=") {
+        if lower.contains("destination host unreachable") || lower.contains("host unreachable") {
+            let hop = line
+                .split_whitespace()
+                .find_map(parse_hop_ip_token)
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            return Some(Echo {
+                ip: hop,
+                status: 11003,
+                rtt_ms: None,
+                ttl: 0,
+            });
+        }
+        if lower.contains("destination net unreachable") || lower.contains("network is unreachable")
+        {
+            let hop = line
+                .split_whitespace()
+                .find_map(parse_hop_ip_token)
+                .map(|a| a.to_string())
+                .unwrap_or_default();
+            return Some(Echo {
+                ip: hop,
+                status: 11002,
+                rtt_ms: None,
+                ttl: 0,
+            });
+        }
+        let Some(from_pos) = lower.find("bytes from ") else {
+            continue;
+        };
+        if (!lower.contains("ttl=") && !lower.contains("hlim=")) || !lower.contains("time=") {
             continue;
         }
+        let Some(responder) = lower[from_pos + "bytes from ".len()..]
+            .split_whitespace()
+            .take(3)
+            .find_map(parse_hop_ip_token)
+        else {
+            continue;
+        };
+        let mut ttl = None;
         for key in ["ttl=", "hlim="] {
             if let Some(rest) = lower.split(key).nth(1) {
                 if let Some(value) = rest.split_whitespace().next().and_then(|s| s.parse::<u8>().ok()) {
-                    ttl = value;
+                    ttl = Some(value);
                 }
             }
         }
+        let mut rtt_ms = None;
         if let Some(rest) = lower.split("time=").nth(1) {
             if let Some(value) = rest
                 .split_whitespace()
@@ -691,11 +1192,11 @@ fn parse_linux_ping_output(ip: IpAddr, stdout: &str) -> Option<Echo> {
                 rtt_ms = Some(value.round().max(0.0) as u32);
             }
         }
-        if rtt_ms.is_some() {
+        if let (Some(ttl), Some(rtt_ms)) = (ttl, rtt_ms) {
             return Some(Echo {
-                ip: ip.to_string(),
+                ip: responder.to_string(),
                 status: 0,
-                rtt_ms,
+                rtt_ms: Some(rtt_ms),
                 ttl,
             });
         }
@@ -706,26 +1207,50 @@ fn parse_linux_ping_output(ip: IpAddr, stdout: &str) -> Option<Echo> {
 #[cfg(target_os = "linux")]
 pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
     let family = if ip.is_ipv6() { "-6" } else { "-4" };
-    let wait_secs = ((timeout.max(1000) + 999) / 1000).clamp(1, 30).to_string();
+    let wait_num = ((timeout.max(1000) + 999) / 1000).clamp(1, 30);
+    let wait_secs = wait_num.to_string();
+    let deadline_secs = (wait_num + 1).min(31).to_string();
     let ttl_arg = ttl.max(1).to_string();
+    let started = std::time::Instant::now();
     let output = std::process::Command::new("ping")
         .env("LC_ALL", "C")
-        .args([family, "-n", "-c", "1", "-t", &ttl_arg, "-W", &wait_secs, "--"])
+        .args([
+            family,
+            "-n",
+            "-c",
+            "1",
+            "-t",
+            &ttl_arg,
+            "-W",
+            &wait_secs,
+            "-w",
+            &deadline_secs,
+            "--",
+        ])
         .arg(ip.to_string())
         .stdin(std::process::Stdio::null())
         .output()?;
+    let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let stdout = String::from_utf8_lossy(&output.stdout);
-    if let Some(mut echo) = parse_linux_ping_output(ip, &stdout) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if let Some(mut echo) =
+        parse_linux_ping_output(ip, &stdout).or_else(|| parse_linux_ping_output(ip, &stderr))
+    {
         if echo.status == 11013 {
             echo.ttl = ttl;
+            if echo.rtt_ms.is_none() {
+                echo.rtt_ms = Some(elapsed_ms);
+            }
         }
         return Ok(echo);
     }
-    if output.status.success() {
+    if output.status.success()
+        && (stdout.contains("1 received") || stdout.contains("1 packets received"))
+    {
         return Ok(Echo {
             ip: ip.to_string(),
             status: 0,
-            rtt_ms: Some(0),
+            rtt_ms: Some(elapsed_ms),
             ttl,
         });
     }
@@ -806,6 +1331,105 @@ struct NeighborRow {
     padding: [u8; 3],
     last_reachable: u32,
 }
+#[allow(dead_code)]
+fn normalize_unicast_mac(raw: &str) -> Option<String> {
+    let parts: Vec<&str> = raw.trim().split([':', '-']).collect();
+    if parts.len() != 6 {
+        return None;
+    }
+    let mut bytes = [0u8; 6];
+    for (idx, part) in parts.iter().enumerate() {
+        if part.len() != 2 {
+            return None;
+        }
+        bytes[idx] = u8::from_str_radix(part, 16).ok()?;
+    }
+    if bytes.iter().all(|b| *b == 0) || bytes[0] & 1 != 0 {
+        return None;
+    }
+    Some(
+        bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join("-"),
+    )
+}
+
+#[allow(dead_code)]
+fn parse_linux_arp_entry(ip: Ipv4Addr, proc_net_arp: &str) -> Option<String> {
+    let target = ip.to_string();
+    for line in proc_net_arp.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 4 && cols[0] == target {
+            if cols[2] == "0x0" {
+                continue;
+            }
+            if let Some(mac) = normalize_unicast_mac(cols[3]) {
+                return Some(mac);
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn parse_linux_neigh_entry(ip: Ipv4Addr, output: &str) -> Option<(String, bool)> {
+    let target = ip.to_string();
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() != Some(target.as_str()) {
+            continue;
+        }
+        if tokens
+            .iter()
+            .any(|t| matches!(*t, "FAILED" | "INCOMPLETE" | "NOARP" | "NONE"))
+        {
+            continue;
+        }
+        if let Some(pos) = tokens.iter().position(|t| *t == "lladdr") {
+            if let Some(raw_mac) = tokens.get(pos + 1) {
+                if let Some(mac) = normalize_unicast_mac(raw_mac) {
+                    let fresh = tokens
+                        .iter()
+                        .any(|t| matches!(*t, "REACHABLE" | "PERMANENT"));
+                    return Some((mac, fresh));
+                }
+            }
+        }
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn parse_linux_neigh_mac(ip: Ipv4Addr, output: &str) -> Option<String> {
+    parse_linux_neigh_entry(ip, output).map(|(mac, _)| mac)
+}
+
+#[cfg(target_os = "linux")]
+fn query_linux_neigh(ip: Ipv4Addr) -> Option<Option<(String, bool)>> {
+    let output = std::process::Command::new("ip")
+        .env("LC_ALL", "C")
+        .args(["-4", "neigh", "show", &ip.to_string()])
+        .stdin(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    Some(parse_linux_neigh_entry(
+        ip,
+        &String::from_utf8_lossy(&output.stdout),
+    ))
+}
+
+#[cfg(target_os = "linux")]
+fn lookup_linux_proc_arp(ip: Ipv4Addr) -> Option<String> {
+    std::fs::read_to_string("/proc/net/arp")
+        .ok()
+        .and_then(|text| parse_linux_arp_entry(ip, &text))
+}
+
 pub(crate) fn link_address(ip: Ipv4Addr) -> Option<String> {
     #[cfg(windows)]
     {
@@ -822,6 +1446,7 @@ pub(crate) fn link_address(ip: Ipv4Addr) -> Option<String> {
         }
         if unsafe { ResolveIpNetEntry2(&mut row, std::ptr::null()) } != 0
             || row.length != 6
+            || row.state < 2
             || row.flags & 2 != 0
         {
             return None;
@@ -838,7 +1463,63 @@ pub(crate) fn link_address(ip: Ipv4Addr) -> Option<String> {
                 .join("-"),
         );
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        match query_linux_neigh(ip) {
+            Some(Some((mac, true))) => return Some(mac),
+            Some(Some((mac, false))) => {
+                if echo(IpAddr::V4(ip), 64, 250)
+                    .is_ok_and(|e| e.status == 0 && e.ip == ip.to_string())
+                {
+                    return Some(mac);
+                }
+                let canaries = pick_canary_ports(1, 1000);
+                if matches!(
+                    probe_popular_tcp(
+                        IpAddr::V4(ip),
+                        &DISCOVERY_TCP_PORTS,
+                        Duration::from_millis(120)
+                    ),
+                    DiscoveryTcpResult::Open(_)
+                ) && !is_tcp_catch_all(&canaries, Duration::from_millis(150), |port, timeout| {
+                    probe(IpAddr::V4(ip), port, timeout, false).is_some()
+                }) {
+                    return Some(mac);
+                }
+                if let Some(Some((fresh_mac, true))) = query_linux_neigh(ip) {
+                    return Some(fresh_mac);
+                }
+                return None;
+            }
+            Some(None) => {
+                if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+                    let _ = sock.set_nonblocking(true);
+                    let _ = sock.send_to(&[0u8; 1], (ip, 9));
+                }
+                for delay_ms in [25u64, 60, 120] {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    if let Some(Some((mac, true))) = query_linux_neigh(ip) {
+                        return Some(mac);
+                    }
+                }
+                return None;
+            }
+            None => {
+                if let Ok(sock) = std::net::UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) {
+                    let _ = sock.set_nonblocking(true);
+                    let _ = sock.send_to(&[0u8; 1], (ip, 9));
+                }
+                for delay_ms in [25u64, 60, 120] {
+                    std::thread::sleep(Duration::from_millis(delay_ms));
+                    if let Some(mac) = lookup_linux_proc_arp(ip) {
+                        return Some(mac);
+                    }
+                }
+                return None;
+            }
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = ip;
         None

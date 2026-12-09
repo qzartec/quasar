@@ -3,6 +3,20 @@ pub struct ManagedChild {
     child: tokio::process::Child,
     #[cfg(windows)]
     _job: super::CliProcessTree,
+    #[cfg(unix)]
+    pgid: Option<i32>,
+}
+#[cfg(unix)]
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        if let Some(pgid) = self.pgid {
+            if pgid > 1 {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
+        }
+    }
 }
 impl std::ops::Deref for ManagedChild {
     type Target = tokio::process::Child;
@@ -22,7 +36,18 @@ pub fn spawn(command: &mut tokio::process::Command) -> Result<ManagedChild> {
         resume_initial_thread(&child)?;
         Ok(child)
     }
-    #[cfg(not(windows))]
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.kill_on_drop(true);
+        command.as_std_mut().process_group(0);
+        let child = command
+            .spawn()
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.880e94ca02aa0975")))?;
+        let pgid = child.id().and_then(|id| i32::try_from(id).ok());
+        Ok(ManagedChild { child, pgid })
+    }
+    #[cfg(not(any(windows, unix)))]
     {
         command.kill_on_drop(true);
         let child = command

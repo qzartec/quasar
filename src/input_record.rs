@@ -289,7 +289,261 @@ mod imp {
     
 }
 
-#[cfg(not(windows))]
+#[allow(dead_code)]
+fn x11_keysym_to_vk(sym: u64) -> Option<u16> {
+    match sym {
+        0xff08 => Some(0x08), // BackSpace
+        0xff09 => Some(0x09), // Tab
+        0xff0d => Some(0x0D), // Return
+        0xffe1 => Some(0xA0), // Shift_L
+        0xffe2 => Some(0xA1), // Shift_R
+        0xffe3 => Some(0xA2), // Control_L
+        0xffe4 => Some(0xA3), // Control_R
+        0xffe9 => Some(0xA4), // Alt_L
+        0xffea => Some(0xA5), // Alt_R
+        0xff13 => Some(0x13), // Pause
+        0xffe5 => Some(0x14), // Caps_Lock
+        0xff1b => Some(0x1B), // Escape
+        0x0020 => Some(0x20), // space
+        0xff55 => Some(0x21), // Page_Up
+        0xff56 => Some(0x22), // Page_Down
+        0xff57 => Some(0x23), // End
+        0xff50 => Some(0x24), // Home
+        0xff51 => Some(0x25), // Left
+        0xff52 => Some(0x26), // Up
+        0xff53 => Some(0x27), // Right
+        0xff54 => Some(0x28), // Down
+        0xff61 => Some(0x2C), // Print
+        0xff63 => Some(0x2D), // Insert
+        0xffff => Some(0x2E), // Delete
+        0x0030..=0x0039 => Some(sym as u16),
+        0x0061..=0x007a => Some((sym - 32) as u16),
+        0x0041..=0x005a => Some(sym as u16),
+        0xffeb => Some(0x5B), // Super_L
+        0xffec => Some(0x5C), // Super_R
+        0xff67 => Some(0x5D), // Menu
+        0xffb0..=0xffb9 => Some(0x60 + (sym - 0xffb0) as u16),
+        0xffaa => Some(0x6A),
+        0xffab => Some(0x6B),
+        0xffad => Some(0x6D),
+        0xffae => Some(0x6E),
+        0xffaf => Some(0x6F),
+        0xffbe..=0xffd5 => Some(0x70 + (sym - 0xffbe) as u16),
+        0xff7f => Some(0x90),
+        0xff14 => Some(0x91),
+        0x003b => Some(0xBA),
+        0x003d => Some(0xBB),
+        0x002c => Some(0xBC),
+        0x002d => Some(0xBD),
+        0x002e => Some(0xBE),
+        0x002f => Some(0xBF),
+        0x0060 => Some(0xC0),
+        0x005b => Some(0xDB),
+        0x005c => Some(0xDC),
+        0x005d => Some(0xDD),
+        0x0027 => Some(0xDE),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::{x11_keysym_to_vk, Event};
+    use anyhow::{bail, Result};
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver},
+        Arc,
+    };
+    use std::thread::{self, JoinHandle};
+    use std::time::{Duration, Instant};
+
+    type Display = c_void;
+    type Window = c_ulong;
+    type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
+    type XCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
+    type XDefaultRootWindow = unsafe extern "C" fn(*mut Display) -> Window;
+    type XQueryKeymap = unsafe extern "C" fn(*mut Display, *mut u8) -> c_int;
+    type XKeycodeToKeysym = unsafe extern "C" fn(*mut Display, u8, c_int) -> c_ulong;
+    type XQueryPointer = unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        *mut Window,
+        *mut Window,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_int,
+        *mut c_uint,
+    ) -> c_int;
+
+    pub struct Recorder {
+        stop: Arc<AtomicBool>,
+        rx: Receiver<Event>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Recorder {
+        pub fn start(desktop: bool) -> Result<Self> {
+            let x11 = unsafe { libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY) };
+            if x11.is_null() {
+                bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
+            }
+            let open_display: XOpenDisplay =
+                unsafe { std::mem::transmute(libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast())) };
+            let close_display: XCloseDisplay = unsafe {
+                std::mem::transmute(libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast()))
+            };
+            let default_root: XDefaultRootWindow = unsafe {
+                std::mem::transmute(libc::dlsym(x11, b"XDefaultRootWindow\0".as_ptr().cast()))
+            };
+            let query_keymap: XQueryKeymap =
+                unsafe { std::mem::transmute(libc::dlsym(x11, b"XQueryKeymap\0".as_ptr().cast())) };
+            let keycode_to_keysym: XKeycodeToKeysym = unsafe {
+                std::mem::transmute(libc::dlsym(x11, b"XKeycodeToKeysym\0".as_ptr().cast()))
+            };
+            let query_pointer: XQueryPointer = unsafe {
+                std::mem::transmute(libc::dlsym(x11, b"XQueryPointer\0".as_ptr().cast()))
+            };
+
+            let display = unsafe { open_display(std::ptr::null()) };
+            if display.is_null() {
+                bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
+            }
+            let display_addr = display as usize;
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
+            let (tx, rx) = mpsc::sync_channel::<Event>(4096);
+
+            let handle = thread::Builder::new()
+                .name("quasar-linux-input-record".into())
+                .spawn(move || {
+                    let display = display_addr as *mut Display;
+                    let root = unsafe { default_root(display) };
+                    let mut prev_keys = [0u8; 32];
+                    unsafe {
+                        query_keymap(display, prev_keys.as_mut_ptr());
+                    }
+                    let mut prev_x = 0i32;
+                    let mut prev_y = 0i32;
+                    let mut prev_buttons = 0u8;
+                    let mut last_move = Instant::now();
+                    let mut first_pointer = true;
+
+                    while !stop_flag.load(Ordering::Relaxed) {
+                        let mut keys = [0u8; 32];
+                        unsafe {
+                            query_keymap(display, keys.as_mut_ptr());
+                        }
+                        for byte_idx in 0..32 {
+                            let diff = keys[byte_idx] ^ prev_keys[byte_idx];
+                            if diff == 0 {
+                                continue;
+                            }
+                            for bit in 0..8 {
+                                if (diff & (1 << bit)) != 0 {
+                                    let keycode = (byte_idx * 8 + bit) as u8;
+                                    let pressed = (keys[byte_idx] & (1 << bit)) != 0;
+                                    let sym =
+                                        unsafe { keycode_to_keysym(display, keycode, 0) } as u64;
+                                    if let Some(vk) = x11_keysym_to_vk(sym) {
+                                        if tx.try_send(Event::Key(vk, pressed)).is_err() {
+                                            let _ = tx.try_send(Event::Overflow);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prev_keys = keys;
+
+                        let mut r_ret: Window = 0;
+                        let mut c_ret: Window = 0;
+                        let mut root_x: c_int = 0;
+                        let mut root_y: c_int = 0;
+                        let mut win_x: c_int = 0;
+                        let mut win_y: c_int = 0;
+                        let mut mask: c_uint = 0;
+                        let ok = unsafe {
+                            query_pointer(
+                                display,
+                                root,
+                                &mut r_ret,
+                                &mut c_ret,
+                                &mut root_x,
+                                &mut root_y,
+                                &mut win_x,
+                                &mut win_y,
+                                &mut mask,
+                            )
+                        };
+                        if ok != 0 {
+                            let mut buttons = 0u8;
+                            if (mask & (1 << 8)) != 0 {
+                                buttons |= 1; // Button1Mask
+                            }
+                            if (mask & (1 << 9)) != 0 {
+                                buttons |= 2; // Button2Mask
+                            }
+                            if (mask & (1 << 10)) != 0 {
+                                buttons |= 4; // Button3Mask
+                            }
+                            let moved = !first_pointer && (root_x != prev_x || root_y != prev_y);
+                            let btn_changed = !first_pointer && buttons != prev_buttons;
+                            if btn_changed
+                                || (moved && last_move.elapsed() >= Duration::from_millis(20))
+                            {
+                                let ev = if desktop {
+                                    Event::ScreenPointer(root_x, root_y, buttons)
+                                } else {
+                                    Event::Pointer(
+                                        root_x.clamp(0, u16::MAX as i32) as u16,
+                                        root_y.clamp(0, u16::MAX as i32) as u16,
+                                        buttons,
+                                    )
+                                };
+                                let _ = tx.try_send(ev);
+                                last_move = Instant::now();
+                            }
+                            prev_x = root_x;
+                            prev_y = root_y;
+                            prev_buttons = buttons;
+                            first_pointer = false;
+                        }
+                        thread::sleep(Duration::from_millis(16));
+                    }
+                    unsafe {
+                        close_display(display);
+                    }
+                })?;
+
+            Ok(Self {
+                stop,
+                rx,
+                handle: Some(handle),
+            })
+        }
+
+        pub fn drain(&self) -> Vec<Event> {
+            let mut out = Vec::new();
+            while let Ok(ev) = self.rx.try_recv() {
+                out.push(ev);
+            }
+            out
+        }
+    }
+
+    impl Drop for Recorder {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     use super::Event;
     use anyhow::{bail, Result};
@@ -306,13 +560,15 @@ mod imp {
     }
 }
 
-pub const SUPPORTED: bool = cfg!(windows);
+pub const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));
 
 pub use imp::Recorder;
 
 pub fn start(desktop: bool) -> Result<Recorder> {
     Recorder::start(desktop)
 }
+
+
 
 
 

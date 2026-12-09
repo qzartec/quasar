@@ -15,11 +15,11 @@
       administration in a single native executable.
     </p>
     <ul>
-      <li>Unified SSH terminal emulator with integrated SFTP Explorer, directory sync, jump hosts, and SOCKS5/HTTP proxies</li>
-      <li>Native RDP (IronRDP) and VNC (RFB) remote desktop clients</li>
-      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3</li>
-      <li>Syntax-highlighted code editor with floating Find and Replace and JSON/XML formatting</li>
-      <li>Multi-host Ping monitor, Traceroute map, port scanner, Wake-on-LAN, and full IPv6 support</li>
+      <li>Unified SSH terminal emulator with integrated SFTP Explorer, automatic 20s keepalive, adaptive VPN-bypass routing, per-connection Passwords menu, jump hosts, and SOCKS5/HTTP proxies</li>
+      <li>Native RDP (IronRDP with USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
+      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with native Wayland/GNOME and X11 Drag and Drop</li>
+      <li>Syntax-highlighted code editor with floating Find and Replace, JSON/XML formatting, and sortable zoomable Connection Error Logs</li>
+      <li>Native 3D Network Topology with open-port severity coloring, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
       <li>Optional opt-in AI terminal assistant (disabled by default) with secret redaction and manual command confirmation</li>
     </ul>
   </description>
@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.34.0" date="2026-12-09">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.34.0-1.fc45</url>
+      <description>
+        <p>Adaptive SSH Connection Routing &amp; VPN Fallback**: Added automatic multi-method SSH connection probing when direct routing fails under an active VPN/TUN adapter — trying direct routing, physical-NIC VPN bypass (`IP_UNICAST_IF` + physical IPv4 source + direct uplink DNS for FakeIP), OS system proxy (HTTP CONNECT / SOCKS5), IPv4-only routing, VPN/MTU compatibility handshake, and system OpenSSH. Once authenticated, QUASAR remembers the working method in the server card (**Connection method**) and tries it first on future launches.</p>
+      </description>
+    </release>
     <release version="6.29.0" date="2026-12-06">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.29.0-1.fc45</url>
       <description>

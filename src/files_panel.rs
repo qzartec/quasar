@@ -250,6 +250,7 @@ struct Zone {
     rect: egui::Rect,
     endpoint: String,
     viewport: egui::ViewportId,
+    ready: bool,
 }
 struct NativeExport {
     jobs: Vec<u64>,
@@ -533,6 +534,7 @@ enum Event {
     Action(Action),
     Backup(Entry),
     OpenPanels,
+    DropError(String),
 }
 enum Dialog {
     Create {
@@ -655,6 +657,55 @@ struct PanelPickerRequest {
     import: bool,
 }
 
+pub(in crate::files) fn error_banner(ui: &mut egui::Ui, message: &str) -> bool {
+    let trimmed = message.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let mut dismissed = false;
+    egui::Frame::none()
+        .fill(egui::Color32::from_rgba_unmultiplied(120, 26, 26, 95))
+        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(210, 82, 82)))
+        .rounding(4.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let (close_rect, close_resp) =
+                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                let stroke = if close_resp.hovered() {
+                    egui::Stroke::new(1.5_f32, egui::Color32::WHITE)
+                } else {
+                    egui::Stroke::new(1.2_f32, egui::Color32::LIGHT_RED)
+                };
+                crate::ui_widgets::paint_icon(
+                    ui,
+                    close_rect.shrink(3.5),
+                    Icon::Close,
+                    stroke,
+                );
+                if close_resp
+                    .on_hover_text(crate::i18n::text("msg.a7a4033657e89fc9"))
+                    .clicked()
+                {
+                    dismissed = true;
+                }
+                ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(trimmed)
+                                .small()
+                                .color(egui::Color32::from_rgb(255, 196, 196)),
+                        )
+                        .wrap()
+                        .selectable(true),
+                    );
+                });
+            });
+        });
+    dismissed
+}
+
 fn archive_file(name: &str) -> bool {
     [
         ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".zip",
@@ -718,8 +769,9 @@ fn event_point(ui: &egui::Ui) -> Option<egui::Pos2> {
     Some(physical_rect(ui, egui::Rect::from_min_size(position, egui::Vec2::ZERO)).min)
 }
 fn drop_point(ui: &egui::Ui) -> Option<egui::Pos2> {
+    let has_global_rect = cfg!(test) || ui.input(|input| input.viewport().inner_rect).is_some();
     event_point(ui)
-        .or_else(native_drag::cursor_position)
+        .or_else(|| has_global_rect.then(native_drag::cursor_position).flatten())
         .or_else(|| {
             ui.input(|input| input.pointer.latest_pos()).map(|point| {
                 physical_rect(ui, egui::Rect::from_min_size(point, egui::Vec2::ZERO)).min
@@ -738,41 +790,69 @@ fn external_drop(
     release_viewport: &mut Option<egui::ViewportId>,
     seen: &mut HashSet<egui::ViewportId>,
     fallback_rect: Option<egui::Rect>,
-) {
+) -> Option<String> {
     if !seen.insert(ui.ctx().viewport_id()) {
-        return;
+        return None;
     }
-    let dropped = ui.input(|input| {
-        input
-            .raw
-            .dropped_files
-            .iter()
-            .filter_map(|file| file.path.clone())
-            .collect::<Vec<_>>()
-    });
-    if dropped.is_empty() {
-        return;
+    let dropped_files = ui.input(|input| input.raw.dropped_files.clone());
+    if dropped_files.is_empty() {
+        return None;
     }
-    let entries: Vec<Entry> = dropped
-        .iter()
-        .filter_map(|path| {
-            let metadata = std::fs::symlink_metadata(path).ok()?;
-            Some(Entry {
-                path: path.to_string_lossy().into_owned(),
-                name: path.file_name()?.to_string_lossy().into_owned(),
-                directory: metadata.is_dir(),
-                regular: metadata.is_file(),
-                size: Some(metadata.len()),
-                mode: None,
-                modified: None,
-            })
-        })
-        .collect();
+    let mut entries = Vec::new();
+    let mut first_error: Option<String> = None;
+    let mut saw_non_local = false;
+    for file in dropped_files {
+        let Some(path) = file.path else {
+            saw_non_local = true;
+            continue;
+        };
+        let metadata = match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path))
+        {
+            Ok(meta) => meta,
+            Err(error) => {
+                if first_error.is_none() {
+                    first_error = Some(crate::tr_format!(
+                        "msg.90dd388c83631f7c",
+                        error = format!("{}: {error}", path.display())
+                    ));
+                }
+                continue;
+            }
+        };
+        let Some(name) = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+        else {
+            if first_error.is_none() {
+                first_error = Some(crate::tr_format!(
+                    "msg.c604d8b6d4fb97af",
+                    name = path.display()
+                ));
+            }
+            continue;
+        };
+        if !metadata.is_dir() && !metadata.is_file() {
+            if first_error.is_none() {
+                first_error = Some(crate::tr_format!("msg.c604d8b6d4fb97af", name = name));
+            }
+            continue;
+        }
+        entries.push(Entry {
+            path: path.to_string_lossy().into_owned(),
+            name,
+            directory: metadata.is_dir(),
+            regular: metadata.is_file(),
+            size: Some(metadata.len()),
+            mode: None,
+            modified: None,
+        });
+    }
     if entries.is_empty() {
-        return;
+        return first_error.or_else(|| {
+            saw_non_local.then(|| crate::i18n::text("msg.dcc2b22e320ed297").to_owned())
+        });
     }
-    let point = native_drag::cursor_position()
-        .or_else(|| drop_point(ui))
+    let point = drop_point(ui)
         .or_else(|| fallback_rect.map(|rect| physical_rect(ui, rect).center()));
     *drag = Some(Drag {
         side: Side::Local,
@@ -783,6 +863,7 @@ fn external_drop(
     });
     *release = point;
     *release_viewport = Some(ui.ctx().viewport_id());
+    first_error
 }
 fn items(view: &View, cache: &HashMap<String, Vec<Entry>>, side: Side) -> Vec<Entry> {
     let selected: Vec<_> = view.selection.paths.iter().cloned().collect();
@@ -1230,7 +1311,7 @@ fn render(
             }
         }
         ui.separator();
-        let total_col_width = ui.available_width().max(80.0);
+        let total_col_width = ui.available_width().max(1.0);
         let show_size_col = total_col_width >= 210.0;
         let show_mod_col = total_col_width >= 290.0;
         let div_w = 6.0_f32;
@@ -1254,7 +1335,7 @@ fn render(
         };
         let dividers_total =
             if show_mod_col { div_w * 2.0 } else if show_size_col { div_w } else { 0.0 };
-        let name_col_w = (total_col_width - size_col_w - mod_col_w - dividers_total).max(60.0);
+        let name_col_w = (total_col_width - size_col_w - mod_col_w - dividers_total).max(1.0);
         let header_h = (ui.text_style_height(&egui::TextStyle::Small) + 6.0).max(20.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -1379,15 +1460,14 @@ fn render(
         let focus_id = ui.id().with("file-list-keyboard");
         view.keyboard_ids.insert(ui.ctx().viewport_id(), focus_id);
         let list_focus = ui.interact(frame_rect, focus_id, egui::Sense::click());
-        if connected {
-            zones.push(Zone {
-                side,
-                path: root.into(),
-                rect: physical_rect(ui, frame_rect),
-                endpoint: endpoint.into(),
-                viewport: ui.ctx().viewport_id(),
-            });
-        }
+        zones.push(Zone {
+            side,
+            path: root.into(),
+            rect: physical_rect(ui, frame_rect),
+            endpoint: endpoint.into(),
+            viewport: ui.ctx().viewport_id(),
+            ready: connected,
+        });
         if let Some(point) = event_point(ui) {
             if let Some(drag) = drag {
                 drag.point = Some(point);
@@ -1397,14 +1477,34 @@ fn render(
             *release = event_point(ui).or_else(|| drag.as_ref().and_then(|drag| drag.point));
             *release_viewport = Some(ui.ctx().viewport_id());
         }
-        external_drop(
+        if let Some(error) = external_drop(
             ui,
             drag,
             release,
             release_viewport,
             external_seen,
             Some(frame_rect),
-        );
+        ) {
+            events.push(Event::DropError(error));
+        }
+        let drag_hint_id = egui::Id::new(("files-active-drag-point", ui.ctx().viewport_id()));
+        let frame_nr = ui.ctx().cumulative_pass_nr();
+        if let Some(point) = drag.as_ref().and_then(|drag| drag.point) {
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(drag_hint_id, (frame_nr, point)));
+        }
+        let external_hover = ui.input(|input| !input.raw.hovered_files.is_empty());
+        let hover_drop_point = drag
+            .as_ref()
+            .and_then(|drag| drag.point)
+            .or_else(|| external_hover.then(|| drop_point(ui)).flatten())
+            .or_else(|| {
+                ui.ctx()
+                    .data(|data| data.get_temp::<(u64, egui::Pos2)>(drag_hint_id))
+                    .filter(|(nr, _)| frame_nr.saturating_sub(*nr) <= 1)
+                    .map(|(_, point)| point)
+            });
+        let mut highlighted_row = false;
         if let Some(path) = reveal {
             let mut directory = path.to_owned();
             for _ in 0..64 {
@@ -1677,13 +1777,21 @@ fn render(
                         }
                     }
                     
+                    let row_drop_rect = egui::Rect::from_min_max(
+                        egui::pos2(row.response.rect.left(), row.response.rect.top()),
+                        egui::pos2(
+                            ui.max_rect().right().max(response.rect.right()),
+                            row.response.rect.bottom(),
+                        ),
+                    );
                     if connected && entry.directory {
                         zones.push(Zone {
                             side,
                             path: entry.path.clone(),
-                            rect: physical_rect(ui, response.rect.intersect(ui.clip_rect())),
+                            rect: physical_rect(ui, row_drop_rect.intersect(ui.clip_rect())),
                             endpoint: endpoint.into(),
                             viewport: ui.ctx().viewport_id(),
+                            ready: true,
                         });
                     }
                     if response.clicked() && index > 0 {
@@ -1719,14 +1827,15 @@ fn render(
                             external: false,
                         });
                     }
-                    if let Some(drag) = drag {
-                        if entry.directory
-                            && drag.point.is_some_and(|point| {
-                                physical_rect(ui, response.rect).contains(point)
-                            })
+                    if let Some(point) = hover_drop_point {
+                        if connected
+                            && entry.directory
+                            && physical_rect(ui, row_drop_rect.intersect(ui.clip_rect()))
+                                .contains(point)
                         {
+                            highlighted_row = true;
                             ui.painter().rect_stroke(
-                                response.rect.shrink(0.5),
+                                row_drop_rect.shrink(0.5),
                                 3.0,
                                 ui.visuals().selection.stroke,
                             );
@@ -1885,6 +1994,18 @@ fn render(
             }
         }
         ui.spacing_mut().item_spacing.y = spacing;
+        if !highlighted_row {
+            if let Some(point) = hover_drop_point {
+                if physical_rect(ui, frame_rect).contains(point) {
+                    let stroke = if connected {
+                        ui.visuals().selection.stroke
+                    } else {
+                        egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_RED)
+                    };
+                    ui.painter().rect_stroke(frame_rect.shrink(1.0), 3.0, stroke);
+                }
+            }
+        }
         if ui.input(|input| input.pointer.any_released()) && drag.is_some() {
             *release = event_point(ui).or_else(|| drag.as_ref().and_then(|drag| drag.point));
             *release_viewport = Some(ui.ctx().viewport_id());
@@ -2446,6 +2567,9 @@ impl Manager {
         }
         self.poll_local_work();
         self.poll_native_export(ctx);
+        if let Some(commander) = &mut self.commander {
+            commander.poll_native_exports(ctx);
+        }
         let mut waiting_creates = Vec::new();
         for create in std::mem::take(&mut self.panels.created_local) {
             match create.receive.try_recv() {
@@ -2516,15 +2640,19 @@ impl Manager {
             rect: physical_rect(ui, rect),
             endpoint: self.endpoint(),
             viewport: ui.ctx().viewport_id(),
+            ready: true,
         });
-        external_drop(
+        if let Some(error) = external_drop(
             ui,
             &mut self.panels.drag,
             &mut self.panels.release,
             &mut self.panels.release_viewport,
             &mut self.panels.seen_external,
             Some(rect),
-        );
+        ) {
+            self.clear_file_error();
+            self.error = error;
+        }
         if let Some(point) = event_point(ui) {
             if let Some(drag) = &mut self.panels.drag {
                 drag.point = Some(point);
@@ -2550,6 +2678,8 @@ impl Manager {
             || self.jobs.iter().any(|job| !job.finished)
             || !self.panels.queue.is_empty()
             || !self.panels.local_copies.is_empty()
+            || self.panels.drag.is_some()
+            || self.panels.native_export.is_some()
             || self
                 .commander
                 .as_ref()
@@ -2923,6 +3053,10 @@ impl Manager {
                 }
                 Event::Backup(entry) => self.backup_entry(side, entry),
                 Event::OpenPanels => self.visible = true,
+                Event::DropError(error) => {
+                    self.clear_file_error();
+                    self.error = error;
+                }
             }
         }
     }
@@ -3292,11 +3426,15 @@ impl Manager {
         directory: &str,
         endpoint: &str,
     ) {
-        if source == Side::Remote && endpoint != self.endpoint()
-            || target == Side::Remote && !self.connected
-        {
+        if source == Side::Remote && endpoint != self.endpoint() {
+            self.set_file_error_phrase("msg.bca925b7dbe3fe92");
             return;
         }
+        if target == Side::Remote && !self.connected {
+            self.set_file_error_phrase("msg.eb004ffc691a631f");
+            return;
+        }
+        self.clear_file_error();
         if source == Side::Remote && target == Side::Remote {
             self.queue(
                 Operation::CopyRemote {
@@ -3434,23 +3572,31 @@ impl Manager {
         let release_vp = self.panels.release_viewport.take();
         if let Some(point) = self.panels.release.take() {
             if let Some(drag) = self.panels.drag.take() {
-                let restrict_vp = self.panels.windows.is_empty();
-                let zone = self
-                    .panels
-                    .zones
-                    .iter()
-                    .filter(|zone| {
-                        (!restrict_vp || release_vp.is_none_or(|vp| zone.viewport == vp))
-                            && zone.rect.contains(point)
-                    })
-                    .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-                    .map(|zone| (zone.side, zone.path.clone(), zone.endpoint.clone()));
-                if let Some((target, directory, endpoint)) = zone {
+                let restrict_vp = drag.external || self.panels.windows.is_empty();
+                let pick_zone = |enforce_vp: bool| {
+                    self.panels
+                        .zones
+                        .iter()
+                        .filter(|zone| {
+                            (!enforce_vp || release_vp.is_none_or(|vp| zone.viewport == vp))
+                                && zone.rect.contains(point)
+                        })
+                        .min_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
+                        .map(|zone| (zone.side, zone.path.clone(), zone.endpoint.clone(), zone.ready))
+                };
+                let zone = pick_zone(true).or_else(|| (!restrict_vp).then(|| pick_zone(false)).flatten());
+                if let Some((target, directory, endpoint, ready)) = zone {
+                    if !ready {
+                        self.set_file_error_phrase("msg.eb004ffc691a631f");
+                        return;
+                    }
                     if drag.side == Side::Remote && drag.endpoint != endpoint {
-                        self.error = crate::i18n::text("msg.bca925b7dbe3fe92").into();
+                        self.set_file_error_phrase("msg.bca925b7dbe3fe92");
                         return;
                     }
                     self.copy_items(drag.side, drag.items, target, &directory, &drag.endpoint);
+                } else if drag.external && !self.connected {
+                    self.set_file_error_phrase("msg.eb004ffc691a631f");
                 }
             }
         }
@@ -3495,6 +3641,7 @@ impl Manager {
         if drag.items.is_empty() {
             return;
         }
+        self.clear_file_error();
         let endpoint = drag.endpoint.clone();
         match self.prepare_export_staging(&drag) {
             Ok((pending, paths, temporary)) => {
@@ -3526,6 +3673,7 @@ impl Manager {
         if drag.items.is_empty() {
             return;
         }
+        self.clear_file_error();
         let endpoint = drag.endpoint.clone();
         match self.prepare_export_staging(&drag) {
             Ok((pending, paths, temporary)) => {

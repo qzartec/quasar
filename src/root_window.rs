@@ -119,10 +119,31 @@ impl State {
         let system_scale = unsafe { GetDpiForSystem() }.max(96) as f32 / 96.;
         builder.with_position(position / system_scale)
     }
+    #[cfg(target_os = "linux")]
+    pub(crate) fn restore_linux_x11(
+        self,
+        builder: egui::ViewportBuilder,
+    ) -> egui::ViewportBuilder {
+        if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
+            return builder;
+        }
+        let position = self
+            .position_pixels
+            .map(egui::Pos2::from)
+            .filter(|position| position.is_finite());
+        let size = self.size();
+        let probe = position.map_or(egui::Pos2::ZERO, |position| position + size * 0.5);
+        let Some(work) = crate::ui_dialogs::native_work_area(probe) else {
+            return builder;
+        };
+        let desired_origin = position.unwrap_or(work.center() - size * 0.5);
+        let (position, size) = fit(desired_origin, size, work, 1.0);
+        builder.with_inner_size(size).with_position(position)
+    }
 }
 
-#[cfg(any(windows, test))]
-fn fit(position: Pos2, size: Vec2, work: egui::Rect, scale: f32) -> (Pos2, Vec2) {
+#[cfg(any(windows, target_os = "linux", test))]
+fn fit(position: egui::Pos2, size: Vec2, work: egui::Rect, scale: f32) -> (egui::Pos2, Vec2) {
     let saved = crate::ui_dialogs::SavedPlacement::new(position);
     let planned = crate::ui_dialogs::place_window(size * scale, Some(saved), work, Some(work));
     (planned.min, planned.size() / scale)

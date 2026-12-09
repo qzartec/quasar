@@ -393,46 +393,38 @@ impl Store {
             self.generations.insert(id.into(), generation);
             return Ok(generation);
         }
-        #[cfg(not(windows))]
-        {
-            let _ = (hash, generation, kind, secret);
-            bail!(crate::ai_runtime::RuntimePhrase("msg.8e7602183b967b16"));
-        }
-        #[cfg(windows)]
-        {
-            let payload = Payload {
-                purpose: String::from_utf8_lossy(PURPOSE).into_owned(),
-                id: id.into(),
-                binding: hash.clone(),
-                kind: serde_json::to_string(&kind)?,
-                secret: secret.to_string(),
+        let payload = Payload {
+            purpose: String::from_utf8_lossy(PURPOSE).into_owned(),
+            id: id.into(),
+            binding: hash.clone(),
+            kind: serde_json::to_string(&kind)?,
+            secret: secret.to_string(),
+            generation,
+        };
+        let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
+        let cipher = crate::dpapi::protect_for(&plain, PURPOSE).map_err(|_| {
+            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.8c88937b1fa582ad"))
+        })?;
+        let verified = crate::dpapi::unprotect_for(&cipher, PURPOSE).map_err(|_| {
+            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.383cf01bba0de347"))
+        })?;
+        ensure!(
+            plain.as_slice() == verified.as_slice(),
+            crate::ai_runtime::RuntimePhrase("msg.6c10fa04684f37e8")
+        );
+        let mut next = self.disk.clone();
+        next.slots.insert(
+            id.into(),
+            Slot {
+                binding: hash,
                 generation,
-            };
-            let plain = Zeroizing::new(serde_json::to_vec(&payload)?);
-            let cipher = crate::dpapi::protect_for(&plain, PURPOSE).map_err(|_| {
-                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.8c88937b1fa582ad"))
-            })?;
-            let verified = crate::dpapi::unprotect_for(&cipher, PURPOSE).map_err(|_| {
-                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.383cf01bba0de347"))
-            })?;
-            ensure!(
-                plain.as_slice() == verified.as_slice(),
-                crate::ai_runtime::RuntimePhrase("msg.6c10fa04684f37e8")
-            );
-            let mut next = self.disk.clone();
-            next.slots.insert(
-                id.into(),
-                Slot {
-                    binding: hash,
-                    generation,
-                    ciphertext: cipher,
-                },
-            );
-            self.persist(next)?;
-            self.memory.remove(id);
-            self.generations.insert(id.into(), generation);
-            Ok(generation)
-        }
+                ciphertext: cipher,
+            },
+        );
+        self.persist(next)?;
+        self.memory.remove(id);
+        self.generations.insert(id.into(), generation);
+        Ok(generation)
     }
     pub fn get(&self, id: &str, binding: &CredentialBinding) -> Result<Option<CredentialValue>> {
         validate_id(id)?;
@@ -458,33 +450,26 @@ impl Store {
         if slot.ciphertext.is_empty() {
             return Ok(None);
         };
-        #[cfg(not(windows))]
-        {
-            bail!(crate::ai_runtime::RuntimePhrase("msg.57adddff749fdb14"));
-        }
-        #[cfg(windows)]
-        {
-            let plain = crate::dpapi::unprotect_for(&slot.ciphertext, PURPOSE).map_err(|_| {
-                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.c25297112da2ab8a"),)
-            })?;
-            let mut payload: Payload = serde_json::from_slice(&plain).map_err(|_| {
-                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.0ed52066836fba2a"))
-            })?;
-            ensure!(
-                payload.purpose.as_bytes() == PURPOSE
-                    && payload.id == id
-                    && payload.binding == hash
-                    && payload.generation == slot.generation,
-                crate::ai_runtime::RuntimePhrase("msg.c7a9110245b585f3")
-            );
-            let kind: CredentialKind = serde_json::from_str(&payload.kind)?;
-            validate_secret(&kind, &payload.secret)?;
-            Ok(Some(CredentialValue {
-                kind,
-                secret: Zeroizing::new(std::mem::take(&mut payload.secret)),
-                generation: slot.generation,
-            }))
-        }
+        let plain = crate::dpapi::unprotect_for(&slot.ciphertext, PURPOSE).map_err(|_| {
+            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.c25297112da2ab8a"),)
+        })?;
+        let mut payload: Payload = serde_json::from_slice(&plain).map_err(|_| {
+            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.0ed52066836fba2a"))
+        })?;
+        ensure!(
+            payload.purpose.as_bytes() == PURPOSE
+                && payload.id == id
+                && payload.binding == hash
+                && payload.generation == slot.generation,
+            crate::ai_runtime::RuntimePhrase("msg.c7a9110245b585f3")
+        );
+        let kind: CredentialKind = serde_json::from_str(&payload.kind)?;
+        validate_secret(&kind, &payload.secret)?;
+        Ok(Some(CredentialValue {
+            kind,
+            secret: Zeroizing::new(std::mem::take(&mut payload.secret)),
+            generation: slot.generation,
+        }))
     }
     pub fn remove(&mut self, id: &str) -> Result<()> {
         validate_id(id)?;

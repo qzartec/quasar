@@ -137,7 +137,17 @@ fn reconnect_default() -> bool {
     true
 }
 
+pub const DEFAULT_KEEPALIVE_SECONDS: u16 = 20;
+
 impl Session {
+    pub fn effective_keepalive_seconds(&self) -> u16 {
+        if self.keepalive_seconds == 0 {
+            DEFAULT_KEEPALIVE_SECONDS
+        } else {
+            self.keepalive_seconds
+        }
+    }
+
     pub fn apply_connection_defaults(&mut self) {
         if self.port == 0 {
             self.port = 22;
@@ -159,7 +169,23 @@ impl Session {
             || self.terminal_proxy
             || self.algorithms != Algorithms::default()
             || self.options.client != crate::ssh_options::Client::Automatic
+            || self.options.connect_method.is_openssh()
             || (cfg!(windows) && !self.options.windows_path)
+    }
+
+    pub fn can_auto_fallback_to_openssh(&self) -> bool {
+        !self.user.is_empty()
+            && !self.x11
+            && !self.gssapi
+            && self.vault_certificate.is_none()
+            && self.certificate.is_empty()
+            && self.file_proxy.is_none()
+            && !self.terminal_proxy
+            && self.jump.trim().is_empty()
+            && self.algorithms == Algorithms::default()
+            && self.options.client == crate::ssh_options::Client::Automatic
+            && !crate::network_proxy::connection_enabled()
+            && (!cfg!(windows) || self.options.windows_path)
     }
 
     pub fn separate_explorer(&self) -> bool {
@@ -331,6 +357,25 @@ impl Session {
         } else {
             command.arg("-x");
         }
+        let has_flag = |flag: &str| options.iter().any(|arg| arg == flag);
+        match self.options.connect_method {
+            crate::ssh_options::ConnectMethod::OpenSshBypassVpn => {
+                if !has_flag("-4") {
+                    command.arg("-4");
+                }
+                if !has_flag("-b") {
+                    if let Some(local_ip) = crate::ssh_connect::primary_physical_ipv4() {
+                        command.args(["-b", &local_ip.to_string()]);
+                    }
+                }
+            }
+            crate::ssh_options::ConnectMethod::DirectIpv4 => {
+                if !has_flag("-4") {
+                    command.arg("-4");
+                }
+            }
+            _ => {}
+        }
         command.args(options);
         if !self.certificate.is_empty() {
             let path = self.certificate.replace('\\', "\\\\").replace('"', "\\\"");
@@ -355,9 +400,24 @@ impl Session {
         } else if self.gssapi {
             command.args(["-o", "BatchMode=no", "-o", "PreferredAuthentications=gssapi-with-mic,publickey,keyboard-interactive,password"]);
         }
-        if self.keepalive_seconds > 0 {
+        let has_option = |prefix: &str| {
+            options.iter().any(|arg| {
+                arg.len() >= prefix.len() && arg[..prefix.len()].eq_ignore_ascii_case(prefix)
+            })
+        };
+        let keepalive = self.effective_keepalive_seconds();
+        if !has_option("ServerAliveInterval=") {
             command.arg("-o");
-            command.arg(format!("ServerAliveInterval={}", self.keepalive_seconds));
+            command.arg(format!("ServerAliveInterval={keepalive}"));
+        }
+        if !has_option("ServerAliveCountMax=") {
+            command.args(["-o", "ServerAliveCountMax=3"]);
+        }
+        if !has_option("TCPKeepAlive=") {
+            command.args(["-o", "TCPKeepAlive=yes"]);
+        }
+        if !has_option("ConnectTimeout=") {
+            command.args(["-o", "ConnectTimeout=10"]);
         }
         self.algorithms.append_to(&mut command)?;
         command.arg("--");

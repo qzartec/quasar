@@ -6,7 +6,6 @@ use std::{
     collections::{HashMap, VecDeque},
     io::{Read as _, Write as _},
     os::fd::{AsFd as _, AsRawFd as _},
-    os::unix::net::UnixStream,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
@@ -14,6 +13,8 @@ use std::{
     },
     time::{Duration, Instant},
 };
+#[cfg(test)]
+use std::os::unix::net::UnixStream;
 
 use wayland_backend::client::{Backend, ObjectId};
 use wayland_client::{
@@ -91,6 +92,7 @@ pub(super) enum UiEvent {
         surface_id: u32,
         x: f64,
         y: f64,
+        external: bool,
     },
     HoverLeave {
         surface_id: u32,
@@ -100,6 +102,7 @@ pub(super) enum UiEvent {
         x: f64,
         y: f64,
         paths: Vec<PathBuf>,
+        rejected_hint: Option<String>,
     },
     SelfDrop {
         surface_id: u32,
@@ -125,6 +128,7 @@ pub(super) fn surface_protocol_id(window: &Window) -> Option<u32> {
 
 struct ActiveOffer {
     offer: WlDataOffer,
+    enter_serial: u32,
     surface_id: u32,
     x: f64,
     y: f64,
@@ -157,6 +161,7 @@ struct CompletedDrop {
     x: f64,
     y: f64,
     paths: Vec<PathBuf>,
+    rejected_hint: Option<String>,
 }
 
 const MAX_UNDETERMINED_OFFERS: usize = 32;
@@ -201,7 +206,7 @@ impl<K: PartialEq> UndeterminedOffers<K> {
 }
 
 #[allow(unsafe_code)]
-fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
+fn poll_fd_readable(fd: std::os::fd::RawFd, timeout_ms: i32) -> i32 {
     #[repr(C)]
     struct PollFd {
         fd: i32,
@@ -209,6 +214,8 @@ fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
         revents: i16,
     }
     const POLLIN: i16 = 0x0001;
+    const POLLHUP: i16 = 0x0010;
+    const POLLERR: i16 = 0x0008;
     extern "C" {
         fn poll(fds: *mut PollFd, nfds: u64, timeout: i32) -> i32;
     }
@@ -217,10 +224,80 @@ fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
         events: POLLIN,
         revents: 0,
     };
-    let rc = unsafe { poll(&mut pfd, 1, 0) };
-    rc > 0 && (pfd.revents & POLLIN) != 0
+    let rc = unsafe { poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0 {
+        1
+    } else {
+        rc
+    }
 }
 
+#[allow(unsafe_code)]
+fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
+    poll_fd_readable(fd, 0) > 0
+}
+
+#[allow(unsafe_code)]
+fn make_cloexec_pipe() -> Option<(std::fs::File, std::fs::File)> {
+    use std::os::fd::FromRawFd as _;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    extern "C" {
+        fn pipe(fds: *mut i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    let mut fds = [-1i32; 2];
+    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    unsafe {
+        let _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC);
+        let _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+        Some((
+            std::fs::File::from_raw_fd(fds[0]),
+            std::fs::File::from_raw_fd(fds[1]),
+        ))
+    }
+}
+
+fn read_fd_with_deadline(
+    file: &mut std::fs::File,
+    max_bytes: usize,
+    total_timeout: Duration,
+) -> Vec<u8> {
+    let deadline = Instant::now() + total_timeout;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 8192];
+    let fd = file.as_raw_fd();
+    while raw.len() < max_bytes {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let wait_ms = remaining.as_millis().min(i32::MAX as u128).max(1) as i32;
+        let ready = poll_fd_readable(fd, wait_ms);
+        if ready <= 0 {
+            if ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            break;
+        }
+        let limit = buf.len().min(max_bytes - raw.len());
+        match file.read(&mut buf[..limit]) {
+            Ok(0) => break,
+            Ok(n) => raw.extend_from_slice(&buf[..n]),
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    raw
+}
+
+#[cfg(test)]
 fn read_stream_with_deadline(
     stream: &mut UnixStream,
     max_bytes: usize,
@@ -396,6 +473,21 @@ impl Dnd {
     }
 
     pub(super) fn poll(&mut self) -> Vec<UiEvent> {
+        let _ = self.connection.flush();
+        for _ in 0..8 {
+            let _ = self.queue.dispatch_pending(&mut self.state);
+            let Some(guard) = self.queue.prepare_read() else {
+                continue;
+            };
+            if fd_is_readable(guard.connection_fd().as_raw_fd()) {
+                let _ = guard.read();
+            } else {
+                drop(guard);
+                break;
+            }
+        }
+        let _ = self.queue.dispatch_pending(&mut self.state);
+
         if let Ok(mut slot) = PENDING_DRAG.lock() {
             if let Some(drag) = slot.take() {
                 self.state.start_outgoing(&self.connection, drag);
@@ -414,12 +506,13 @@ impl Dnd {
                 offer.destroy();
                 let _ = self.connection.flush();
             }
-            if !done.paths.is_empty() {
+            if !done.paths.is_empty() || done.rejected_hint.is_some() {
                 self.state.ui_events.push(UiEvent::ExternalDrop {
                     surface_id: done.surface_id,
                     x: done.x,
                     y: done.y,
                     paths: done.paths,
+                    rejected_hint: done.rejected_hint,
                 });
             }
         }
@@ -440,12 +533,12 @@ impl Dnd {
         }
         let (offer, mimes) = self.state.selection_offer.as_ref()?;
         let mime = choose_text_mime(mimes)?.to_owned();
-        let (mut read_stream, write_stream) = UnixStream::pair().ok()?;
-        offer.receive(mime, write_stream.as_fd());
-        drop(write_stream);
+        let (mut read_pipe, write_pipe) = make_cloexec_pipe()?;
+        offer.receive(mime, write_pipe.as_fd());
+        drop(write_pipe);
         let _ = self.connection.flush();
         let raw =
-            read_stream_with_deadline(&mut read_stream, 16 * 1024 * 1024, Duration::from_millis(500));
+            read_fd_with_deadline(&mut read_pipe, 16 * 1024 * 1024, Duration::from_millis(500));
         Some(String::from_utf8_lossy(&raw).into_owned())
     }
 
@@ -669,12 +762,8 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                 let is_self = state.outgoing.is_some();
                 let chosen_mime = if is_self {
                     Some("text/uri-list".to_owned())
-                } else if mimes.iter().any(|m| m == "text/uri-list") {
-                    Some("text/uri-list".to_owned())
-                } else if mimes.iter().any(|m| m == "x-special/gnome-copied-files") {
-                    Some("x-special/gnome-copied-files".to_owned())
                 } else {
-                    None
+                    choose_file_mime(&mimes)
                 };
 
                 if let Some(mime) = chosen_mime {
@@ -685,6 +774,7 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                     let surface_id = surface.id().protocol_id();
                     state.active_offer = Some(ActiveOffer {
                         offer,
+                        enter_serial: serial,
                         surface_id,
                         x,
                         y,
@@ -696,6 +786,7 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                         surface_id,
                         x,
                         y,
+                        external: !is_self,
                     });
                 } else {
                     offer.accept(serial, None);
@@ -710,10 +801,13 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                 if let Some(active) = &mut state.active_offer {
                     active.x = x;
                     active.y = y;
+                    active.offer.accept(active.enter_serial, Some(active.mime.clone()));
+                    let _ = conn.flush();
                     state.ui_events.push(UiEvent::HoverMove {
                         surface_id: active.surface_id,
                         x,
                         y,
+                        external: !active.is_self,
                     });
                 }
             }
@@ -754,12 +848,12 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                     return;
                 }
 
-                let Ok((read_stream, write_stream)) = UnixStream::pair() else {
+                let Some((mut read_pipe, write_pipe)) = make_cloexec_pipe() else {
                     active.offer.destroy();
                     return;
                 };
-                active.offer.receive(active.mime.clone(), write_stream.as_fd());
-                drop(write_stream);
+                active.offer.receive(active.mime.clone(), write_pipe.as_fd());
+                drop(write_pipe);
                 let _ = conn.flush();
 
                 let drop_id = state.next_drop_id;
@@ -772,16 +866,37 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                 let tx = state.completed_drops_tx.clone();
                 let ctx = state.repaint_ctx.clone();
                 std::thread::spawn(move || {
-                    let _ = read_stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    let mut raw = Vec::new();
-                    let _ = read_stream.take(4 * 1024 * 1024).read_to_end(&mut raw);
+                    let raw = read_fd_with_deadline(
+                        &mut read_pipe,
+                        4 * 1024 * 1024,
+                        Duration::from_secs(5),
+                    );
                     let paths = parse_uri_list(&raw);
+                    let rejected_hint = if paths.is_empty() {
+                        let preview = String::from_utf8_lossy(&raw)
+                            .lines()
+                            .map(str::trim)
+                            .find(|line| {
+                                !line.is_empty()
+                                    && !line.starts_with('#')
+                                    && *line != "copy"
+                                    && *line != "cut"
+                            })
+                            .unwrap_or("unsupported-drop")
+                            .chars()
+                            .take(120)
+                            .collect::<String>();
+                        Some(preview)
+                    } else {
+                        None
+                    };
                     let _ = tx.send(CompletedDrop {
                         drop_id,
                         surface_id,
                         x,
                         y,
                         paths,
+                        rejected_hint,
                     });
                     ctx.request_repaint();
                 });
@@ -911,6 +1026,41 @@ impl Dispatch<WlDataSource, ()> for DndState {
     }
 }
 
+fn choose_file_mime(mimes: &[String]) -> Option<String> {
+    if let Some(found) = mimes.iter().find(|mime| {
+        mime.eq_ignore_ascii_case("text/uri-list")
+            || mime
+                .to_ascii_lowercase()
+                .starts_with("text/uri-list;")
+    }) {
+        return Some(found.clone());
+    }
+    for preferred in ["x-special/gnome-copied-files", "application/x-kde4-urilist"] {
+        if let Some(found) = mimes
+            .iter()
+            .find(|mime| mime.eq_ignore_ascii_case(preferred))
+        {
+            return Some(found.clone());
+        }
+    }
+    None
+}
+
+#[allow(unsafe_code)]
+fn local_hostname() -> Option<String> {
+    extern "C" {
+        fn gethostname(name: *mut i8, len: usize) -> i32;
+    }
+    let mut buf = [0u8; 256];
+    let rc = unsafe { gethostname(buf.as_mut_ptr().cast(), buf.len()) };
+    if rc != 0 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+    let name = std::str::from_utf8(&buf[..end]).ok()?.trim();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
 fn choose_text_mime(mimes: &[String]) -> Option<&str> {
     const PREFERRED: &[&str] = &[
         "text/plain;charset=utf-8",
@@ -982,6 +1132,7 @@ fn parse_uri_list(raw: &[u8]) -> Vec<PathBuf> {
     let Ok(text) = std::str::from_utf8(raw) else {
         return Vec::new();
     };
+    let host_name = local_hostname();
     let mut paths = Vec::new();
     for line in text.lines() {
         let trimmed = line.trim();
@@ -992,13 +1143,25 @@ fn parse_uri_list(raw: &[u8]) -> Vec<PathBuf> {
         {
             continue;
         }
-        let Some(rest) = trimmed.strip_prefix("file://") else {
-            continue;
-        };
-        let path_part = if let Some(after_local) = rest.strip_prefix("localhost/") {
-            format!("/{after_local}")
-        } else if rest.starts_with('/') {
-            rest.to_owned()
+        let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
+            if let Some(after_local) = rest.strip_prefix("localhost/") {
+                format!("/{after_local}")
+            } else if rest.starts_with('/') {
+                rest.to_owned()
+            } else if let Some((authority, tail)) = rest.split_once('/') {
+                if host_name
+                    .as_deref()
+                    .is_some_and(|local| authority.eq_ignore_ascii_case(local))
+                {
+                    format!("/{tail}")
+                } else {
+                    continue;
+                }
+            } else {
+                continue;
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("file:/") {
+            format!("/{rest}")
         } else {
             continue;
         };
@@ -1037,7 +1200,8 @@ fn percent_decode(input: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        choose_text_mime, is_text_mime, read_stream_with_deadline, UndeterminedOffers,
+        choose_file_mime, choose_text_mime, is_text_mime, make_cloexec_pipe, parse_uri_list,
+        read_fd_with_deadline, read_stream_with_deadline, UndeterminedOffers,
         MAX_UNDETERMINED_OFFERS,
     };
     use std::{
@@ -1090,6 +1254,37 @@ mod tests {
         assert!(
             elapsed < Duration::from_millis(500),
             "slow sender must not block past total deadline (took {elapsed:?})"
+        );
+    }
+
+    #[test]
+    fn file_mime_choice_pipe_read_and_uri_list_handle_gnome_and_cyrillic() {
+        let mimes = vec![
+            "application/vnd.portal.filetransfer".to_owned(),
+            "TEXT/URI-LIST;charset=utf-8".to_owned(),
+            "x-special/gnome-copied-files".to_owned(),
+        ];
+        assert_eq!(
+            choose_file_mime(&mimes).as_deref(),
+            Some("TEXT/URI-LIST;charset=utf-8")
+        );
+        assert_eq!(
+            choose_file_mime(&["x-special/gnome-copied-files".to_owned()]).as_deref(),
+            Some("x-special/gnome-copied-files")
+        );
+        let (mut r, mut w) = make_cloexec_pipe().unwrap();
+        let writer = std::thread::spawn(move || {
+            w.write_all(b"copy\nfile:///tmp/%D1%82%D0%B5%D1%81%D1%82%201.txt\nfile:/var/tmp/a\n")
+                .unwrap();
+        });
+        let raw = read_fd_with_deadline(&mut r, 4096, Duration::from_secs(2));
+        writer.join().unwrap();
+        assert_eq!(
+            parse_uri_list(&raw),
+            vec![
+                std::path::PathBuf::from("/tmp/тест 1.txt"),
+                std::path::PathBuf::from("/var/tmp/a"),
+            ]
         );
     }
 }

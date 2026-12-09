@@ -1,6 +1,6 @@
 [package]
 name = "quasar-terminal"
-version = "6.29.0"
+version = "6.34.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
@@ -70,7 +70,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "macros", "io-util", "process"] }
 aws-sdk-s3 = "=1.156.0"
 smallvec = "1"
-ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls", "clipboard", "sound", "gateway", "remote-guard", "rdpdr", "udp", "smartcard-logon", "experimental-classic-glyph", "location"] }
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls", "clipboard", "sound", "gateway", "remote-guard", "rdpdr", "udp", "smartcard-logon", "experimental-classic-glyph", "location", "usb", "entra-auth"] }
 ironrdp-pdu = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
 ironrdp-rdpei = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4" }
 ironrdp-tls = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls"] }
@@ -103,7 +103,7 @@ egui-winit = { path = "vendor/egui-winit-0.29.1" }
 eframe = { path = "vendor/eframe-0.29.1" }
 
 [target.'cfg(windows)'.dependencies]
-ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["vmconnect", "camera", "entra-auth", "webauthn", "usb", "private-dvc-pipe"] }
+ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["vmconnect", "camera", "webauthn", "private-dvc-pipe"] }
 # Use Direct3D for normal Windows startup independently of the vendor OpenGL ICD.
 # AccessKit publishes the egui widget tree to Windows UI Automation (and thus Narrator).
 eframe = { version = "0.29", default-features = false, features = ["wgpu", "accesskit"] }

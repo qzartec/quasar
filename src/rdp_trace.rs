@@ -74,7 +74,11 @@ impl Drop for Session {
                 let _ = std::process::Command::new(notepad).arg(&self.path).spawn();
             }
         }
-        #[cfg(any(not(windows), test))]
+        #[cfg(all(target_os = "linux", not(test)))]
+        {
+            let _ = open::that_detached(&self.path);
+        }
+        #[cfg(any(not(any(windows, target_os = "linux")), test))]
         let _ = &self.path;
     }
 }

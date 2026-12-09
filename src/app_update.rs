@@ -820,11 +820,17 @@ impl InstallOnExit {
                     }
                 }
                 #[cfg(target_os = "linux")]
-                let _ = Command::new(FEDORA_EXE)
-                    .env_remove("QUASAR_UPDATE_RECOVERY")
-                    .env_remove("QUASAR_UPDATE_CANCELLED")
-                    .env("QUASAR_UPDATE_FAILED", "1")
-                    .spawn();
+                {
+                    let mut restart = Command::new(FEDORA_EXE);
+                    if crate::storage::is_portable() {
+                        restart.arg("--portable");
+                    }
+                    let _ = restart
+                        .env_remove("QUASAR_UPDATE_RECOVERY")
+                        .env_remove("QUASAR_UPDATE_CANCELLED")
+                        .env("QUASAR_UPDATE_FAILED", "1")
+                        .spawn();
+                }
             }
         }
     }

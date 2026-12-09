@@ -208,7 +208,6 @@ impl RuntimeUsbControl {
     }
 
     /// Invalidate queued USB work immediately. The connection worker closes the devices.
-    #[cfg(windows)]
     pub fn revoke_access(&self) {
         if let Some(shared) = self.shared.upgrade()
             && let Some(runtime) = shared.state().runtime.as_mut()
@@ -224,7 +223,6 @@ impl RuntimeUsbControl {
         }
     }
 
-    #[cfg(windows)]
     pub(crate) fn inventory_epoch(&self) -> Option<u64> {
         let shared = self.shared.upgrade()?;
         let state = shared.state();
@@ -236,7 +234,6 @@ impl RuntimeUsbControl {
             .then_some(state.inventory_epoch)
     }
 
-    #[cfg(windows)]
     pub(crate) fn inventory_rows<T>(
         &self,
         epoch: u64,

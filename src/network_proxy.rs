@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 use zeroize::Zeroizing;
-#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Http,
@@ -315,6 +315,16 @@ fn connect_snapshot(
         connect_route(route, &snapshot.passwords[0], host, port, timeout),
     )
 }
+pub(crate) fn connect_explicit_route(
+    route: &Route,
+    password: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    connect_route(route, password, host, port, timeout)
+}
+
 fn connect_route(
     route: &Route,
     password: &str,
@@ -1270,6 +1280,8 @@ pub fn run_from_args() -> Result<()> {
                 "-o",
                 "ServerAliveCountMax=3",
                 "-o",
+                "TCPKeepAlive=yes",
+                "-o",
             ])
             .arg(format_network_proxy_command(executable, next_file_str)?)
             .arg("-o")
@@ -1296,6 +1308,7 @@ pub fn run_from_args() -> Result<()> {
     )?)
 }
 pub(crate) fn relay_stdio(mut socket: TcpStream) -> Result<()> {
+    let _ = crate::sftp::enable_tcp_keepalive(&socket, crate::session::DEFAULT_KEEPALIVE_SECONDS);
     use std::sync::{
         atomic::{AtomicBool, Ordering},
         Arc,

@@ -12,6 +12,9 @@ use zeroize::{Zeroize, Zeroizing};
 #[cfg(windows)]
 #[path = "network_shares_windows.rs"]
 mod native;
+#[cfg(target_os = "linux")]
+#[path = "network_shares_linux.rs"]
+mod native;
 
 const FILE: &str = "network-shares.json";
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -296,7 +299,19 @@ fn nfs_tools() -> Option<(PathBuf, PathBuf)> {
                 let umount = root.join("umount.exe");
                 (mount.is_file() && umount.is_file()).then_some((mount, umount))
             }
-            #[cfg(not(windows))]
+            #[cfg(target_os = "linux")]
+            {
+                let mount = ["/usr/bin/mount", "/bin/mount"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file());
+                let umount = ["/usr/bin/umount", "/bin/umount"]
+                    .into_iter()
+                    .map(PathBuf::from)
+                    .find(|p| p.is_file());
+                mount.zip(umount)
+            }
+            #[cfg(not(any(windows, target_os = "linux")))]
             {
                 None
             }
@@ -305,9 +320,9 @@ fn nfs_tools() -> Option<(PathBuf, PathBuf)> {
 }
 
 pub fn release_all_leases_with_timeout(timeout: std::time::Duration) {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     native::release_all_leases_with_timeout(timeout);
-    #[cfg(not(windows))]
+    #[cfg(not(any(windows, target_os = "linux")))]
     let _ = timeout;
 }
 fn nfs_button(ui: &mut egui::Ui, available: bool) -> egui::Response {
@@ -317,7 +332,7 @@ fn nfs_button(ui: &mut egui::Ui, available: bool) -> egui::Response {
 struct Connected {
     profile: Profile,
     path: PathBuf,
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     _lease: native::Lease,
 }
 enum Ready {
@@ -613,9 +628,9 @@ impl Manager {
         std::thread::Builder::new()
             .name("network-share-connect".into())
             .spawn(move || {
-                #[cfg(windows)]
+                #[cfg(any(windows, target_os = "linux"))]
                 let result = native::connect(profile, password, &cancel);
-                #[cfg(not(windows))]
+                #[cfg(not(any(windows, target_os = "linux")))]
                 let result = {
                     let _ = (profile, password, cancel);
                     Err(anyhow::anyhow!(ShareText("msg.32fb748422777f72")))

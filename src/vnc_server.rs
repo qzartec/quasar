@@ -1768,28 +1768,158 @@ mod platform {
             .context(crate::i18n::text("msg.083a1e109d257615"))
     }
 
+    #[derive(Clone, Copy)]
+    enum WaylandCaptureTool {
+        Grim,
+        Spectacle,
+        GnomeScreenshot,
+    }
+
+    impl WaylandCaptureTool {
+        fn detect() -> Option<Self> {
+            let exists = |bin: &str| {
+                std::env::var_os("PATH").is_some_and(|p| {
+                    std::env::split_paths(&p).any(|dir| dir.join(bin).is_file())
+                })
+            };
+            if exists("grim") {
+                Some(Self::Grim)
+            } else if exists("spectacle") {
+                Some(Self::Spectacle)
+            } else if exists("gnome-screenshot") {
+                Some(Self::GnomeScreenshot)
+            } else {
+                None
+            }
+        }
+
+        fn capture_rgba(&self, temp_dir: &std::path::Path) -> Result<(u16, u16, Vec<u8>)> {
+            use std::process::{Command, Stdio};
+            let bytes = match self {
+                Self::Grim => {
+                    let out = Command::new("grim")
+                        .args(["-t", "png", "-"])
+                        .stdin(Stdio::null())
+                        .output()?;
+                    if !out.status.success() {
+                        bail!("grim capture failed");
+                    }
+                    out.stdout
+                }
+                Self::Spectacle => {
+                    let path = temp_dir.join("frame.png");
+                    let status = Command::new("spectacle")
+                        .args(["-b", "-n", "-f", "-o"])
+                        .arg(&path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()?;
+                    if !status.success() {
+                        bail!("spectacle capture failed");
+                    }
+                    std::fs::read(&path)?
+                }
+                Self::GnomeScreenshot => {
+                    let path = temp_dir.join("frame.png");
+                    let status = Command::new("gnome-screenshot")
+                        .arg("-f")
+                        .arg(&path)
+                        .stdin(Stdio::null())
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .status()?;
+                    if !status.success() {
+                        bail!("gnome-screenshot capture failed");
+                    }
+                    std::fs::read(&path)?
+                }
+            };
+            let img = image::load_from_memory(&bytes)?.to_rgba8();
+            let (w, h) = img.dimensions();
+            if w == 0 || h == 0 || w > u32::from(u16::MAX) || h > u32::from(u16::MAX) {
+                bail!(crate::i18n::text("msg.3b837913689b2ca7"));
+            }
+            if (w as usize).saturating_mul(h as usize) > super::MAX_FRAMEBUFFER_PIXELS {
+                bail!(crate::i18n::text("msg.5017e72483b472a1"));
+            }
+            let raw = img.into_raw();
+            let mut bgra = Vec::with_capacity(raw.len());
+            for px in raw.chunks_exact(4) {
+                bgra.push(px[2]);
+                bgra.push(px[1]);
+                bgra.push(px[0]);
+                bgra.push(255);
+            }
+            Ok((w as u16, h as u16, bgra))
+        }
+    }
+
+    enum Backend {
+        X11 {
+            display: Display,
+            screen: c_int,
+            xlib: &'static Xlib,
+            pressed_keys: Vec<u8>,
+        },
+        Wayland {
+            tool: WaylandCaptureTool,
+            temp_dir: tempfile::TempDir,
+            has_ydotool: bool,
+        },
+    }
+
     pub struct Desktop {
-        display: Display,
-        screen: c_int,
-        xlib: &'static Xlib,
+        backend: Backend,
         width: u16,
         height: u16,
         pixels: Vec<u8>,
-        pressed_keys: Vec<u8>,
         buttons: u8,
     }
 
     impl Desktop {
+        fn open_wayland() -> Result<Self> {
+            let tool = WaylandCaptureTool::detect()
+                .context("Wayland screen capture requires grim, spectacle, or gnome-screenshot")?;
+            let temp_dir = tempfile::tempdir()?;
+            let (width, height, pixels) = tool.capture_rgba(temp_dir.path())?;
+            let has_ydotool = std::env::var_os("PATH").is_some_and(|p| {
+                std::env::split_paths(&p).any(|dir| dir.join("ydotool").is_file())
+            });
+            Ok(Self {
+                backend: Backend::Wayland {
+                    tool,
+                    temp_dir,
+                    has_ydotool,
+                },
+                width,
+                height,
+                pixels,
+                buttons: 0,
+            })
+        }
+
         pub fn open() -> Result<Self> {
+            let prefer_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some();
+            if prefer_wayland && std::env::var_os("DISPLAY").is_none() {
+                return Self::open_wayland();
+            }
             if std::env::var_os("DISPLAY").is_none() {
                 bail!(crate::i18n::text("msg.9567590bf9a6bfa0"));
             }
-            let xlib = library()?;
+            let xlib = match library() {
+                Ok(lib) => lib,
+                Err(_) if prefer_wayland => return Self::open_wayland(),
+                Err(err) => return Err(err),
+            };
             let name = std::env::var("DISPLAY").unwrap_or_default();
             let name = CString::new(name).context(crate::i18n::text("msg.8c9a85f3afb591a5"))?;
             unsafe {
                 let display = (xlib.open_display)(name.as_ptr());
                 if display.is_null() {
+                    if prefer_wayland {
+                        return Self::open_wayland();
+                    }
                     bail!(crate::i18n::text("msg.042d29e46d369baa"));
                 }
                 let screen = (xlib.default_screen)(display);
@@ -1810,13 +1940,15 @@ mod platform {
                     bail!(crate::i18n::text("msg.5017e72483b472a1"));
                 }
                 Ok(Self {
-                    display,
-                    screen,
-                    xlib,
+                    backend: Backend::X11 {
+                        display,
+                        screen,
+                        xlib,
+                        pressed_keys: Vec::new(),
+                    },
                     width: width as u16,
                     height: height as u16,
                     pixels: vec![0u8; width as usize * height as usize * 4],
-                    pressed_keys: Vec::new(),
                     buttons: 0,
                 })
             }
@@ -1830,145 +1962,226 @@ mod platform {
         }
 
         pub fn capture(&mut self) -> Result<()> {
-            let xlib = self.xlib;
-            unsafe {
-                let width = (xlib.display_width)(self.display, self.screen);
-                let height = (xlib.display_height)(self.display, self.screen);
-                if width <= 0
-                    || height <= 0
-                    || width > i32::from(u16::MAX)
-                    || height > i32::from(u16::MAX)
-                {
-                    bail!(crate::i18n::text("msg.3b837913689b2ca7"));
+            match &self.backend {
+                Backend::Wayland { tool, temp_dir, .. } => {
+                    let (w, h, bgra) = tool.capture_rgba(temp_dir.path())?;
+                    self.width = w;
+                    self.height = h;
+                    self.pixels = bgra;
+                    Ok(())
                 }
-                if (width as usize).saturating_mul(height as usize)
-                    > super::MAX_FRAMEBUFFER_PIXELS
-                {
-                    bail!(crate::i18n::text("msg.5017e72483b472a1"));
-                }
-                if (width as u16, height as u16) != (self.width, self.height) {
-                    self.width = width as u16;
-                    self.height = height as u16;
-                    self.pixels.resize(width as usize * height as usize * 4, 0);
-                }
-                let root = (xlib.root_window)(self.display, self.screen);
-                let image = (xlib.get_image)(
-                    self.display,
-                    root,
-                    0,
-                    0,
-                    width as c_uint,
-                    height as c_uint,
-                    ALL_PLANES,
-                    ZPIXMAP,
-                );
-                if image.is_null() {
-                    bail!(crate::i18n::text("msg.ffbd012f799090f0"));
-                }
-                let prefix = &*(image as *const XImagePrefix);
-                let (stride, total_bytes) = match super::validate_ximage_layout(
-                    prefix.width,
-                    prefix.height,
-                    prefix.bits_per_pixel,
-                    prefix.bytes_per_line,
-                    !prefix.data.is_null(),
-                    prefix.red_mask as u64,
-                    prefix.green_mask as u64,
-                    prefix.blue_mask as u64,
-                    width,
-                    height,
-                ) {
-                    Ok(layout) => layout,
-                    Err(error) => {
-                        xlib.release_image(image);
-                        return Err(error);
-                    }
-                };
-                let (red_mask, green_mask, blue_mask) =
-                    (prefix.red_mask, prefix.green_mask, prefix.blue_mask);
-                let data = std::slice::from_raw_parts(prefix.data, total_bytes);
-                for y in 0..height as usize {
-                    for x in 0..width as usize {
-                        let offset = y * stride + x * 4;
-                        let value = match prefix.byte_order {
-                            0 => u32::from_le_bytes([
-                                data[offset],
-                                data[offset + 1],
-                                data[offset + 2],
-                                data[offset + 3],
-                            ]),
-                            _ => u32::from_be_bytes([
-                                data[offset],
-                                data[offset + 1],
-                                data[offset + 2],
-                                data[offset + 3],
-                            ]),
+                Backend::X11 {
+                    display,
+                    screen,
+                    xlib,
+                    ..
+                } => {
+                    let display = *display;
+                    let screen = *screen;
+                    let xlib = *xlib;
+                    unsafe {
+                        let width = (xlib.display_width)(display, screen);
+                        let height = (xlib.display_height)(display, screen);
+                        if width <= 0
+                            || height <= 0
+                            || width > i32::from(u16::MAX)
+                            || height > i32::from(u16::MAX)
+                        {
+                            bail!(crate::i18n::text("msg.3b837913689b2ca7"));
+                        }
+                        if (width as usize).saturating_mul(height as usize)
+                            > super::MAX_FRAMEBUFFER_PIXELS
+                        {
+                            bail!(crate::i18n::text("msg.5017e72483b472a1"));
+                        }
+                        if (width as u16, height as u16) != (self.width, self.height) {
+                            self.width = width as u16;
+                            self.height = height as u16;
+                            self.pixels.resize(width as usize * height as usize * 4, 0);
+                        }
+                        let root = (xlib.root_window)(display, screen);
+                        let image = (xlib.get_image)(
+                            display,
+                            root,
+                            0,
+                            0,
+                            width as c_uint,
+                            height as c_uint,
+                            ALL_PLANES,
+                            ZPIXMAP,
+                        );
+                        if image.is_null() {
+                            bail!(crate::i18n::text("msg.ffbd012f799090f0"));
+                        }
+                        let prefix = &*(image as *const XImagePrefix);
+                        let (stride, total_bytes) = match super::validate_ximage_layout(
+                            prefix.width,
+                            prefix.height,
+                            prefix.bits_per_pixel,
+                            prefix.bytes_per_line,
+                            !prefix.data.is_null(),
+                            prefix.red_mask as u64,
+                            prefix.green_mask as u64,
+                            prefix.blue_mask as u64,
+                            width,
+                            height,
+                        ) {
+                            Ok(layout) => layout,
+                            Err(error) => {
+                                xlib.release_image(image);
+                                return Err(error);
+                            }
                         };
-                        let target = (y * width as usize + x) * 4;
-                        self.pixels[target] = channel(value, blue_mask);
-                        self.pixels[target + 1] = channel(value, green_mask);
-                        self.pixels[target + 2] = channel(value, red_mask);
-                        self.pixels[target + 3] = 255;
+                        let (red_mask, green_mask, blue_mask) =
+                            (prefix.red_mask, prefix.green_mask, prefix.blue_mask);
+                        let data = std::slice::from_raw_parts(prefix.data, total_bytes);
+                        for y in 0..height as usize {
+                            for x in 0..width as usize {
+                                let offset = y * stride + x * 4;
+                                let value = match prefix.byte_order {
+                                    0 => u32::from_le_bytes([
+                                        data[offset],
+                                        data[offset + 1],
+                                        data[offset + 2],
+                                        data[offset + 3],
+                                    ]),
+                                    _ => u32::from_be_bytes([
+                                        data[offset],
+                                        data[offset + 1],
+                                        data[offset + 2],
+                                        data[offset + 3],
+                                    ]),
+                                };
+                                let target = (y * width as usize + x) * 4;
+                                self.pixels[target] = channel(value, blue_mask);
+                                self.pixels[target + 1] = channel(value, green_mask);
+                                self.pixels[target + 2] = channel(value, red_mask);
+                                self.pixels[target + 3] = 255;
+                            }
+                        }
+                        xlib.release_image(image);
                     }
+                    Ok(())
                 }
-                xlib.release_image(image);
             }
-            Ok(())
         }
 
         pub fn key(&mut self, keysym: u32, down: bool) {
-            let keycode = unsafe { (self.xlib.keysym_to_keycode)(self.display, keysym as c_ulong) };
-            if keycode == 0 {
-                return;
-            }
-            if down {
-                if !self.pressed_keys.contains(&keycode) {
-                    self.pressed_keys.push(keycode);
+            match &mut self.backend {
+                Backend::X11 {
+                    display,
+                    xlib,
+                    pressed_keys,
+                    ..
+                } => {
+                    let keycode = unsafe { (xlib.keysym_to_keycode)(*display, keysym as c_ulong) };
+                    if keycode == 0 {
+                        return;
+                    }
+                    if down {
+                        if !pressed_keys.contains(&keycode) {
+                            pressed_keys.push(keycode);
+                        }
+                    } else {
+                        pressed_keys.retain(|&code| code != keycode);
+                    }
+                    unsafe {
+                        (xlib.fake_key)(*display, c_uint::from(keycode), c_int::from(down), 0);
+                        (xlib.flush)(*display);
+                    }
                 }
-            } else {
-                self.pressed_keys.retain(|&code| code != keycode);
-            }
-            unsafe {
-                (self.xlib.fake_key)(self.display, c_uint::from(keycode), c_int::from(down), 0);
-                (self.xlib.flush)(self.display);
+                Backend::Wayland { has_ydotool, .. } => {
+                    if *has_ydotool && down && (0x20..=0x7e).contains(&keysym) {
+                        if let Some(ch) = char::from_u32(keysym) {
+                            let _ = std::process::Command::new("ydotool")
+                                .args(["type", "--", &ch.to_string()])
+                                .stdin(std::process::Stdio::null())
+                                .stdout(std::process::Stdio::null())
+                                .stderr(std::process::Stdio::null())
+                                .status();
+                        }
+                    }
+                }
             }
         }
 
         pub fn pointer(&mut self, x: u16, y: u16, buttons: u8) {
-            unsafe {
-                (self.xlib.fake_motion)(self.display, self.screen, i32::from(x), i32::from(y), 0);
-                for (bit, number) in [(1u8, 1u32), (2, 2), (4, 3)] {
-                    if self.buttons & bit != buttons & bit {
-                        (self.xlib.fake_button)(
-                            self.display,
-                            number,
-                            c_int::from(buttons & bit != 0),
-                            0,
-                        );
+            match &self.backend {
+                Backend::X11 {
+                    display,
+                    screen,
+                    xlib,
+                    ..
+                } => {
+                    unsafe {
+                        (xlib.fake_motion)(*display, *screen, i32::from(x), i32::from(y), 0);
+                        for (bit, number) in [(1u8, 1u32), (2, 2), (4, 3)] {
+                            if self.buttons & bit != buttons & bit {
+                                (xlib.fake_button)(
+                                    *display,
+                                    number,
+                                    c_int::from(buttons & bit != 0),
+                                    0,
+                                );
+                            }
+                        }
+                        for (bit, number) in [(8u8, 4u32), (16, 5), (32, 6), (64, 7)] {
+                            if buttons & bit != 0 && self.buttons & bit == 0 {
+                                (xlib.fake_button)(*display, number, 1, 0);
+                                (xlib.fake_button)(*display, number, 0, 0);
+                            }
+                        }
+                        (xlib.flush)(*display);
                     }
                 }
-                for (bit, number) in [(8u8, 4u32), (16, 5), (32, 6), (64, 7)] {
-                    if buttons & bit != 0 && self.buttons & bit == 0 {
-                        (self.xlib.fake_button)(self.display, number, 1, 0);
-                        (self.xlib.fake_button)(self.display, number, 0, 0);
+                Backend::Wayland { has_ydotool, .. } => {
+                    if *has_ydotool {
+                        let _ = std::process::Command::new("ydotool")
+                            .args(["mousemove", "-a", "-x", &x.to_string(), "-y", &y.to_string()])
+                            .stdin(std::process::Stdio::null())
+                            .stdout(std::process::Stdio::null())
+                            .stderr(std::process::Stdio::null())
+                            .status();
+                        for (bit, down_code, up_code) in [
+                            (1u8, "0x40", "0x80"),
+                            (2u8, "0x42", "0x82"),
+                            (4u8, "0x41", "0x81"),
+                        ] {
+                            if self.buttons & bit != buttons & bit {
+                                let code = if buttons & bit != 0 { down_code } else { up_code };
+                                let _ = std::process::Command::new("ydotool")
+                                    .args(["click", code])
+                                    .stdin(std::process::Stdio::null())
+                                    .stdout(std::process::Stdio::null())
+                                    .stderr(std::process::Stdio::null())
+                                    .status();
+                            }
+                        }
                     }
                 }
-                (self.xlib.flush)(self.display);
             }
             self.buttons = buttons;
         }
 
         pub fn release_all(&mut self) {
-            unsafe {
-                for keycode in self.pressed_keys.drain(..) {
-                    (self.xlib.fake_key)(self.display, c_uint::from(keycode), 0, 0);
-                }
-                for (bit, number) in [(1u8, 1u32), (2, 2), (4, 3)] {
-                    if self.buttons & bit != 0 {
-                        (self.xlib.fake_button)(self.display, number, 0, 0);
+            if let Backend::X11 {
+                display,
+                xlib,
+                pressed_keys,
+                ..
+            } = &mut self.backend
+            {
+                unsafe {
+                    for keycode in pressed_keys.drain(..) {
+                        (xlib.fake_key)(*display, c_uint::from(keycode), 0, 0);
                     }
+                    for (bit, number) in [(1u8, 1u32), (2, 2), (4, 3)] {
+                        if self.buttons & bit != 0 {
+                            (xlib.fake_button)(*display, number, 0, 0);
+                        }
+                    }
+                    (xlib.flush)(*display);
                 }
-                (self.xlib.flush)(self.display);
             }
             self.buttons = 0;
         }
@@ -1977,8 +2190,10 @@ mod platform {
     impl Drop for Desktop {
         fn drop(&mut self) {
             self.release_all();
-            unsafe {
-                (self.xlib.close_display)(self.display);
+            if let Backend::X11 { display, xlib, .. } = &self.backend {
+                unsafe {
+                    (xlib.close_display)(*display);
+                }
             }
         }
     }

@@ -95,9 +95,11 @@ impl<T> WakeSyncSender<T> {
 struct NoticeItem {
     viewport: egui::ViewportId,
     message: String,
+    started_at: f64,
     until: f64,
     success: bool,
     cursor_pos: Option<egui::Pos2>,
+    fade: bool,
 }
 
 #[derive(Clone, Default)]
@@ -144,9 +146,11 @@ pub fn notify(ctx: &egui::Context, source: egui::Id, text: &str) {
             state.active.push(NoticeItem {
                 viewport,
                 message: text.into(),
+                started_at: now,
                 until: now + NOTICE_SECONDS,
                 success: false,
                 cursor_pos: None,
+                fade: false,
             });
         }
         while state.active.len() > 16 {
@@ -172,9 +176,33 @@ pub(crate) fn success_message(ctx: &egui::Context, message: String) {
     success_message_at(ctx, message, None);
 }
 
+pub fn cursor_toast_with_fade(
+    ctx: &egui::Context,
+    key: &'static str,
+    cursor_pos: Option<egui::Pos2>,
+    duration_secs: f64,
+) {
+    let pos = cursor_pos.or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
+    let pos = pos.unwrap_or_else(|| ctx.screen_rect().center());
+    success_message_at_with_options(ctx, key.to_owned(), Some(pos), duration_secs, true);
+}
+
+
+
 fn success_message_at(ctx: &egui::Context, message: String, cursor_pos: Option<egui::Pos2>) {
+    success_message_at_with_options(ctx, message, cursor_pos, NOTICE_SECONDS, false);
+}
+
+fn success_message_at_with_options(
+    ctx: &egui::Context,
+    message: String,
+    cursor_pos: Option<egui::Pos2>,
+    duration_secs: f64,
+    fade: bool,
+) {
     let now = ctx.input(|i| i.time);
     let viewport = ctx.viewport_id();
+    let duration = duration_secs.max(0.5);
     ctx.data_mut(|data| {
         let state =
             data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
@@ -183,7 +211,9 @@ fn success_message_at(ctx: &egui::Context, message: String, cursor_pos: Option<e
             .iter_mut()
             .find(|item| item.viewport == viewport && item.success && item.message == message)
         {
-            existing.until = now + NOTICE_SECONDS;
+            existing.started_at = now;
+            existing.until = now + duration;
+            existing.fade = fade;
             if cursor_pos.is_some() {
                 existing.cursor_pos = cursor_pos;
             }
@@ -191,9 +221,11 @@ fn success_message_at(ctx: &egui::Context, message: String, cursor_pos: Option<e
             state.active.push(NoticeItem {
                 viewport,
                 message,
-                until: now + NOTICE_SECONDS,
+                started_at: now,
+                until: now + duration,
                 success: true,
                 cursor_pos,
+                fade,
             });
         }
         while state.active.len() > 16 {
@@ -257,11 +289,11 @@ pub fn show_notifications(ctx: &egui::Context) {
             .flatten();
         let cursor = saved_cursor
             .or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
-        success_message_at(ctx, "msg.cfe5de1fa143a9e5".to_owned(), cursor);
+        cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
     } else if ctx.output(|o| !o.copied_text.is_empty()) {
         ctx.data_mut(|d| d.remove::<Option<egui::Pos2>>(pending_label_copy_id));
         let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
-        success_message_at(ctx, "msg.cfe5de1fa143a9e5".to_owned(), cursor);
+        cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
     }
 
     let now = ctx.input(|input| input.time);
@@ -324,11 +356,25 @@ pub fn show_notifications(ctx: &egui::Context) {
             } else {
                 item.message.as_str()
             };
+            let remaining = (item.until - now).max(0.0);
+            let alpha = if item.fade {
+                let total = (item.until - item.started_at).max(0.1);
+                let hold = (total * 0.25).min(0.7);
+                let fade_window = (total - hold).max(0.1);
+                if remaining >= fade_window {
+                    1.0_f32
+                } else {
+                    (remaining / fade_window).clamp(0.0, 1.0) as f32
+                }
+            } else {
+                1.0_f32
+            };
+            let text_color = egui::Color32::LIGHT_GREEN.gamma_multiply(alpha);
             let screen = ctx.screen_rect();
             let max_w = (screen.width() - 24.0).clamp(80.0, 360.0);
             let font = egui::TextStyle::Body.resolve(&ctx.style());
             let galley = ctx.fonts(|fonts| {
-                fonts.layout(visible.to_owned(), font, egui::Color32::LIGHT_GREEN, max_w - 20.0)
+                fonts.layout(visible.to_owned(), font, text_color, max_w - 20.0)
             });
             let box_size = galley.size() + egui::vec2(22.0, 22.0);
             let pos = cursor_toast_position(pointer, box_size, screen);
@@ -338,20 +384,28 @@ pub fn show_notifications(ctx: &egui::Context) {
                 .interactable(false)
                 .show(ctx, |ui| {
                     ui.set_max_width(max_w);
-                    egui::Frame::popup(ui.style())
-                        .inner_margin(10.)
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(
-                                    egui::RichText::new(visible).color(egui::Color32::LIGHT_GREEN),
-                                )
-                                .wrap(),
-                            );
-                        });
+                    let mut frame = egui::Frame::popup(ui.style()).inner_margin(10.);
+                    if item.fade && alpha < 1.0 {
+                        frame.fill = frame.fill.gamma_multiply(alpha);
+                        frame.stroke.color = frame.stroke.color.gamma_multiply(alpha);
+                        frame.shadow.color = frame.shadow.color.gamma_multiply(alpha);
+                    }
+                    frame.show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(visible).color(text_color),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                (item.until - now).max(0.001),
-            ));
+            let next_delay = if item.fade {
+                std::time::Duration::from_millis(33)
+                    .min(std::time::Duration::from_secs_f64(remaining.max(0.001)))
+            } else {
+                std::time::Duration::from_secs_f64(remaining.max(0.001))
+            };
+            ctx.request_repaint_after(next_delay);
         }
     }
 }

@@ -216,7 +216,267 @@ mod imp {
     
 }
 
-#[cfg(not(windows))]
+#[allow(dead_code)]
+fn vk_to_x11_keysym(vk: u16) -> Option<u64> {
+    match vk {
+        0x08 => Some(0xff08), // BackSpace
+        0x09 => Some(0xff09), // Tab
+        0x0D => Some(0xff0d), // Return
+        0x10 | 0xA0 => Some(0xffe1), // Shift_L
+        0xA1 => Some(0xffe2), // Shift_R
+        0x11 | 0xA2 => Some(0xffe3), // Control_L
+        0xA3 => Some(0xffe4), // Control_R
+        0x12 | 0xA4 => Some(0xffe9), // Alt_L
+        0xA5 => Some(0xffea), // Alt_R
+        0x13 => Some(0xff13), // Pause
+        0x14 => Some(0xffe5), // Caps_Lock
+        0x1B => Some(0xff1b), // Escape
+        0x20 => Some(0x0020), // space
+        0x21 => Some(0xff55), // Page_Up
+        0x22 => Some(0xff56), // Page_Down
+        0x23 => Some(0xff57), // End
+        0x24 => Some(0xff50), // Home
+        0x25 => Some(0xff51), // Left
+        0x26 => Some(0xff52), // Up
+        0x27 => Some(0xff53), // Right
+        0x28 => Some(0xff54), // Down
+        0x2C => Some(0xff61), // Print
+        0x2D => Some(0xff63), // Insert
+        0x2E => Some(0xffff), // Delete
+        0x30..=0x39 => Some(vk as u64), // '0'..'9'
+        0x41..=0x5A => Some((vk as u64) + 32), // 'a'..'z'
+        0x5B => Some(0xffeb), // Super_L
+        0x5C => Some(0xffec), // Super_R
+        0x5D => Some(0xff67), // Menu
+        0x60..=0x69 => Some(0xffb0 + (vk - 0x60) as u64), // KP_0..KP_9
+        0x6A => Some(0xffaa), // KP_Multiply
+        0x6B => Some(0xffab), // KP_Add
+        0x6D => Some(0xffad), // KP_Subtract
+        0x6E => Some(0xffae), // KP_Decimal
+        0x6F => Some(0xffaf), // KP_Divide
+        0x70..=0x87 => Some(0xffbe + (vk - 0x70) as u64), // F1..F24
+        0x90 => Some(0xff7f), // Num_Lock
+        0x91 => Some(0xff14), // Scroll_Lock
+        0xBA => Some(0x003b), // semicolon
+        0xBB => Some(0x003d), // equal
+        0xBC => Some(0x002c), // comma
+        0xBD => Some(0x002d), // minus
+        0xBE => Some(0x002e), // period
+        0xBF => Some(0x002f), // slash
+        0xC0 => Some(0x0060), // grave
+        0xDB => Some(0x005b), // bracketleft
+        0xDC => Some(0x005c), // backslash
+        0xDD => Some(0x005d), // bracketright
+        0xDE => Some(0x0027), // apostrophe
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use super::vk_to_x11_keysym;
+    use std::collections::HashSet;
+    use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
+    use std::sync::{Mutex, OnceLock};
+
+    type Display = c_void;
+    type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
+    type XFlush = unsafe extern "C" fn(*mut Display) -> c_int;
+    type XKeysymToKeycode = unsafe extern "C" fn(*mut Display, c_ulong) -> u8;
+    type XTestFakeKeyEvent = unsafe extern "C" fn(*mut Display, c_uint, c_int, c_ulong) -> c_int;
+    type XTestFakeButtonEvent =
+        unsafe extern "C" fn(*mut Display, c_uint, c_int, c_ulong) -> c_int;
+    type XTestFakeMotionEvent =
+        unsafe extern "C" fn(*mut Display, c_int, c_int, c_int, c_ulong) -> c_int;
+
+    struct X11Inject {
+        display: *mut Display,
+        flush: XFlush,
+        keysym_to_keycode: XKeysymToKeycode,
+        fake_key: XTestFakeKeyEvent,
+        fake_button: XTestFakeButtonEvent,
+        fake_motion: XTestFakeMotionEvent,
+        held_keys: HashSet<c_uint>,
+        buttons: u8,
+    }
+
+    unsafe impl Send for X11Inject {}
+
+    impl X11Inject {
+        fn open() -> Option<Self> {
+            unsafe {
+                let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+                let xtst = libc::dlopen(b"libXtst.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+                if x11.is_null() || xtst.is_null() {
+                    return None;
+                }
+                let open_display: XOpenDisplay =
+                    std::mem::transmute(libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast()));
+                let flush: XFlush =
+                    std::mem::transmute(libc::dlsym(x11, b"XFlush\0".as_ptr().cast()));
+                let keysym_to_keycode: XKeysymToKeycode =
+                    std::mem::transmute(libc::dlsym(x11, b"XKeysymToKeycode\0".as_ptr().cast()));
+                let fake_key: XTestFakeKeyEvent =
+                    std::mem::transmute(libc::dlsym(xtst, b"XTestFakeKeyEvent\0".as_ptr().cast()));
+                let fake_button: XTestFakeButtonEvent = std::mem::transmute(libc::dlsym(
+                    xtst,
+                    b"XTestFakeButtonEvent\0".as_ptr().cast(),
+                ));
+                let fake_motion: XTestFakeMotionEvent = std::mem::transmute(libc::dlsym(
+                    xtst,
+                    b"XTestFakeMotionEvent\0".as_ptr().cast(),
+                ));
+                let display = open_display(std::ptr::null());
+                if display.is_null() {
+                    return None;
+                }
+                Some(Self {
+                    display,
+                    flush,
+                    keysym_to_keycode,
+                    fake_key,
+                    fake_button,
+                    fake_motion,
+                    held_keys: HashSet::new(),
+                    buttons: 0,
+                })
+            }
+        }
+    }
+
+    fn state() -> Option<&'static Mutex<X11Inject>> {
+        static STATE: OnceLock<Option<Mutex<X11Inject>>> = OnceLock::new();
+        STATE.get_or_init(|| X11Inject::open().map(Mutex::new)).as_ref()
+    }
+
+    pub fn key(vk: u16, pressed: bool) -> bool {
+        let Some(sym) = vk_to_x11_keysym(vk) else {
+            return false;
+        };
+        let Some(mutex) = state() else {
+            return false;
+        };
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let code = unsafe { (guard.keysym_to_keycode)(guard.display, sym as c_ulong) } as c_uint;
+        if code == 0 {
+            return false;
+        }
+        unsafe {
+            (guard.fake_key)(guard.display, code, if pressed { 1 } else { 0 }, 0);
+            (guard.flush)(guard.display);
+        }
+        if pressed {
+            guard.held_keys.insert(code);
+        } else {
+            guard.held_keys.remove(&code);
+        }
+        true
+    }
+
+    pub fn text(value: &str) -> bool {
+        if value.is_empty() {
+            return true;
+        }
+        if let Some(mutex) = state() {
+            let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+            let shift_code =
+                unsafe { (guard.keysym_to_keycode)(guard.display, 0xffe1 as c_ulong) } as c_uint;
+            for ch in value.chars() {
+                let (sym, need_shift) = match ch {
+                    '\n' | '\r' => (0xff0du64, false),
+                    '\t' => (0xff09u64, false),
+                    'A'..='Z' => (ch as u64, true),
+                    ' '..='~' => {
+                        let shifted = "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
+                        (ch as u64, shifted)
+                    }
+                    c => (0x0100_0000u64 | (c as u64), false),
+                };
+                let code =
+                    unsafe { (guard.keysym_to_keycode)(guard.display, sym as c_ulong) } as c_uint;
+                if code == 0 {
+                    continue;
+                }
+                unsafe {
+                    if need_shift && shift_code != 0 {
+                        (guard.fake_key)(guard.display, shift_code, 1, 0);
+                    }
+                    (guard.fake_key)(guard.display, code, 1, 0);
+                    (guard.fake_key)(guard.display, code, 0, 0);
+                    if need_shift && shift_code != 0 {
+                        (guard.fake_key)(guard.display, shift_code, 0, 0);
+                    }
+                }
+            }
+            unsafe {
+                (guard.flush)(guard.display);
+            }
+            return true;
+        }
+        // Wayland fallback via wtype if installed.
+        std::process::Command::new("wtype")
+            .arg("--")
+            .arg(value)
+            .status()
+            .is_ok_and(|s| s.success())
+    }
+
+    pub fn pointer(x: u16, y: u16, buttons: u8) -> bool {
+        screen_pointer(x as i32, y as i32, buttons)
+    }
+
+    pub fn screen_pointer(x: i32, y: i32, buttons: u8) -> bool {
+        let Some(mutex) = state() else {
+            return false;
+        };
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = guard.buttons;
+        unsafe {
+            (guard.fake_motion)(guard.display, -1, x, y, 0);
+            for (bit, btn) in [(1u8, 1u32), (2u8, 2u32), (4u8, 3u32)] {
+                let was = (prev & bit) != 0;
+                let now = (buttons & bit) != 0;
+                if was != now {
+                    (guard.fake_button)(guard.display, btn, if now { 1 } else { 0 }, 0);
+                }
+            }
+            if (buttons & 8) != 0 {
+                (guard.fake_button)(guard.display, 4, 1, 0);
+                (guard.fake_button)(guard.display, 4, 0, 0);
+            }
+            if (buttons & 16) != 0 {
+                (guard.fake_button)(guard.display, 5, 1, 0);
+                (guard.fake_button)(guard.display, 5, 0, 0);
+            }
+            (guard.flush)(guard.display);
+        }
+        guard.buttons = buttons & 0x07;
+        true
+    }
+
+    pub fn release_all() {
+        let Some(mutex) = state() else {
+            return;
+        };
+        let mut guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+        let keys: Vec<c_uint> = guard.held_keys.drain().collect();
+        let prev = guard.buttons;
+        guard.buttons = 0;
+        unsafe {
+            for code in keys {
+                (guard.fake_key)(guard.display, code, 0, 0);
+            }
+            for (bit, btn) in [(1u8, 1u32), (2u8, 2u32), (4u8, 3u32)] {
+                if (prev & bit) != 0 {
+                    (guard.fake_button)(guard.display, btn, 0, 0);
+                }
+            }
+            (guard.flush)(guard.display);
+        }
+    }
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
 mod imp {
     pub fn key(_: u16, _: bool) -> bool {
         false

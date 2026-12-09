@@ -1,0 +1,1405 @@
+use crate::{
+    network_diagnostics::{is_l3_tunnel_interface, is_virtual_or_vpn_interface},
+    network_proxy::{self, Kind as ProxyKind, Route as ProxyRoute},
+    ssh_options::ConnectMethod,
+};
+use anyhow::{bail, Context, Result};
+use std::{
+    net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4, TcpStream, ToSocketAddrs, UdpSocket},
+    sync::atomic::{AtomicBool, Ordering},
+    time::{Duration, Instant},
+};
+use zeroize::Zeroizing;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PhysicalUplink {
+    pub index: u32,
+    pub name: String,
+    pub ipv4: Ipv4Addr,
+    pub gateway: Ipv4Addr,
+    pub metric: u32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct UplinkState {
+    pub vpn_active: bool,
+    pub uplinks: Vec<PhysicalUplink>,
+}
+
+#[derive(Clone)]
+pub(crate) struct SystemProxyCandidate {
+    pub route: ProxyRoute,
+    pub password: Zeroizing<String>,
+    pub label: String,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct ProbeEnvironment {
+    pub vpn_active: bool,
+    pub has_physical_uplink: bool,
+    pub has_system_proxy: bool,
+    pub target_is_loopback: bool,
+    pub has_dual_stack: bool,
+    pub explicit_proxy_or_jump: bool,
+}
+
+pub(crate) fn is_loopback_host(host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if bare.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    bare.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+pub(crate) fn is_fake_ip(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    a == 198 && (b == 18 || b == 19)
+}
+
+pub(crate) fn order_addresses_ipv4_first(addresses: Vec<SocketAddr>) -> Vec<SocketAddr> {
+    let mut v4 = Vec::with_capacity(addresses.len());
+    let mut v6 = Vec::new();
+    for addr in addresses {
+        match addr {
+            SocketAddr::V4(_) => {
+                if !v4.contains(&addr) {
+                    v4.push(addr);
+                }
+            }
+            SocketAddr::V6(_) => {
+                if !v6.contains(&addr) {
+                    v6.push(addr);
+                }
+            }
+        }
+    }
+    v4.extend(v6);
+    v4
+}
+
+pub(crate) fn plan_builtin_methods(
+    saved: ConnectMethod,
+    env: &ProbeEnvironment,
+) -> Vec<ConnectMethod> {
+    let mut list = Vec::new();
+    let mut push = |method: ConnectMethod| {
+        if !list.contains(&method) {
+            list.push(method);
+        }
+    };
+    if env.explicit_proxy_or_jump {
+        match saved {
+            ConnectMethod::DirectCompat => {
+                push(ConnectMethod::DirectCompat);
+                push(ConnectMethod::Direct);
+            }
+            _ => {
+                push(ConnectMethod::Direct);
+                push(ConnectMethod::DirectCompat);
+            }
+        }
+        return list;
+    }
+    let bypass_allowed = env.has_physical_uplink && !env.target_is_loopback;
+    let proxy_allowed = env.has_system_proxy && !env.target_is_loopback;
+    match saved {
+        ConnectMethod::Direct => push(ConnectMethod::Direct),
+        ConnectMethod::DirectIpv4 => push(ConnectMethod::DirectIpv4),
+        ConnectMethod::BypassVpn if bypass_allowed => push(ConnectMethod::BypassVpn),
+        ConnectMethod::SystemProxy if proxy_allowed => push(ConnectMethod::SystemProxy),
+        ConnectMethod::DirectCompat => push(ConnectMethod::DirectCompat),
+        ConnectMethod::Auto
+        | ConnectMethod::BypassVpn
+        | ConnectMethod::SystemProxy
+        | ConnectMethod::OpenSsh
+        | ConnectMethod::OpenSshBypassVpn => {}
+    }
+    if env.vpn_active {
+        push(ConnectMethod::Direct);
+        if bypass_allowed {
+            push(ConnectMethod::BypassVpn);
+        }
+        if proxy_allowed {
+            push(ConnectMethod::SystemProxy);
+        }
+        if env.has_dual_stack {
+            push(ConnectMethod::DirectIpv4);
+        }
+        push(ConnectMethod::DirectCompat);
+    } else {
+        push(ConnectMethod::Direct);
+        if env.has_dual_stack {
+            push(ConnectMethod::DirectIpv4);
+        }
+        if proxy_allowed {
+            push(ConnectMethod::SystemProxy);
+        }
+        if bypass_allowed {
+            push(ConnectMethod::BypassVpn);
+        }
+        push(ConnectMethod::DirectCompat);
+    }
+    list
+}
+
+pub(crate) fn plan_openssh_methods(
+    saved: ConnectMethod,
+    has_physical_uplink: bool,
+    target_is_loopback: bool,
+) -> Vec<ConnectMethod> {
+    let bypass_allowed = has_physical_uplink && !target_is_loopback;
+    let mut list = Vec::new();
+    let mut push = |method: ConnectMethod| {
+        if !list.contains(&method) {
+            list.push(method);
+        }
+    };
+    match saved {
+        ConnectMethod::OpenSshBypassVpn if bypass_allowed => {
+            push(ConnectMethod::OpenSshBypassVpn);
+            push(ConnectMethod::OpenSsh);
+        }
+        ConnectMethod::OpenSsh => {
+            push(ConnectMethod::OpenSsh);
+            if bypass_allowed {
+                push(ConnectMethod::OpenSshBypassVpn);
+            }
+        }
+        _ => {
+            push(ConnectMethod::OpenSsh);
+            if bypass_allowed {
+                push(ConnectMethod::OpenSshBypassVpn);
+            }
+        }
+    }
+    list
+}
+
+pub(crate) fn is_openssh_transport_failure(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    for auth_or_hostkey in [
+        "permission denied",
+        "authentication fail",
+        "too many authentication",
+        "passphrase",
+        "host key verification failed",
+        "remote host identification has changed",
+        "offending ",
+        "host key for ",
+        "cancelled",
+        "canceled",
+        "отмен",
+    ] {
+        if lower.contains(auth_or_hostkey) {
+            return false;
+        }
+    }
+    true
+}
+
+pub(crate) fn primary_physical_ipv4() -> Option<Ipv4Addr> {
+    discover_uplink_state().uplinks.first().map(|u| u.ipv4)
+}
+
+#[cfg(windows)]
+pub(crate) fn discover_uplink_state() -> UplinkState {
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpForwardRow {
+        dest: u32,
+        mask: u32,
+        policy: u32,
+        next_hop: u32,
+        if_index: u32,
+        forward_type: u32,
+        forward_proto: u32,
+        forward_age: u32,
+        next_hop_as: u32,
+        metric1: u32,
+        metric2: u32,
+        metric3: u32,
+        metric4: u32,
+        metric5: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct MibIpAddrRow {
+        addr: u32,
+        index: u32,
+        mask: u32,
+        bcast_addr: u32,
+        reasm_size: u32,
+        unused1: u16,
+        wtype: u16,
+    }
+
+    #[link(name = "iphlpapi")]
+    extern "system" {
+        fn GetIpForwardTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+        fn GetIpAddrTable(table: *mut u8, size: *mut u32, order: i32) -> u32;
+        fn ConvertInterfaceIndexToLuid(interface_index: u32, interface_luid: *mut u64) -> u32;
+        fn ConvertInterfaceLuidToAlias(
+            interface_luid: *const u64,
+            interface_alias: *mut u16,
+            length: usize,
+        ) -> u32;
+    }
+
+    fn alias_for_index(index: u32) -> String {
+        let mut luid: u64 = 0;
+        // SAFETY: `luid` is a valid writable 64-bit output pointer.
+        if unsafe { ConvertInterfaceIndexToLuid(index, &mut luid) } != 0 {
+            return format!("if-{index}");
+        }
+        let mut buf = [0u16; 257];
+        // SAFETY: `luid` is initialized and `buf` holds 257 UTF-16 code units.
+        if unsafe { ConvertInterfaceLuidToAlias(&luid, buf.as_mut_ptr(), buf.len()) } != 0 {
+            return format!("if-{index}");
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    }
+
+    fn read_ip_table(query: unsafe extern "system" fn(*mut u8, *mut u32, i32) -> u32) -> Vec<u32> {
+        let mut size: u32 = 0;
+        // SAFETY: Querying required buffer size with null pointer is documented by IP Helper API.
+        let rc = unsafe { query(std::ptr::null_mut(), &mut size, 0) };
+        if rc != 122 || size < 4 {
+            return Vec::new();
+        }
+        let words = ((size as usize) + 64).div_ceil(4);
+        let mut buf = vec![0u32; words];
+        let mut cap = (buf.len() * 4) as u32;
+        // SAFETY: `buf` is 4-byte aligned and `cap` matches its exact byte capacity.
+        let rc = unsafe { query(buf.as_mut_ptr().cast(), &mut cap, 0) };
+        if rc != 0 {
+            return Vec::new();
+        }
+        buf
+    }
+
+    let addr_buf = read_ip_table(GetIpAddrTable);
+    let mut iface_ips: std::collections::HashMap<u32, Ipv4Addr> = std::collections::HashMap::new();
+    let mut vpn_active = false;
+    if !addr_buf.is_empty() {
+        let count = addr_buf[0] as usize;
+        let row_bytes = std::mem::size_of::<MibIpAddrRow>();
+        let avail_bytes = addr_buf.len().saturating_mul(4).saturating_sub(4);
+        let safe_count = count.min(avail_bytes / row_bytes);
+        let base = addr_buf.as_ptr().cast::<u8>();
+        for i in 0..safe_count {
+            // SAFETY: `4 + (i + 1) * row_bytes <= addr_buf.len() * 4` and unaligned read avoids alignment UB.
+            let row = unsafe {
+                std::ptr::read_unaligned(base.add(4 + i * row_bytes).cast::<MibIpAddrRow>())
+            };
+            if row.wtype & (0x0008 | 0x0040 | 0x0080) != 0 {
+                continue;
+            }
+            let ip = Ipv4Addr::from(row.addr.to_ne_bytes());
+            if ip.is_unspecified() || ip.is_loopback() || ip.is_link_local() {
+                continue;
+            }
+            let alias = alias_for_index(row.index);
+            if is_l3_tunnel_interface(&alias) {
+                vpn_active = true;
+            }
+            iface_ips.entry(row.index).or_insert(ip);
+        }
+    }
+
+    let fwd_buf = read_ip_table(GetIpForwardTable);
+    let mut uplinks = Vec::new();
+    if !fwd_buf.is_empty() {
+        let count = fwd_buf[0] as usize;
+        let row_bytes = std::mem::size_of::<MibIpForwardRow>();
+        let avail_bytes = fwd_buf.len().saturating_mul(4).saturating_sub(4);
+        let safe_count = count.min(avail_bytes / row_bytes);
+        let base = fwd_buf.as_ptr().cast::<u8>();
+        for i in 0..safe_count {
+            // SAFETY: `4 + (i + 1) * row_bytes <= fwd_buf.len() * 4` and unaligned read avoids alignment UB.
+            let row = unsafe {
+                std::ptr::read_unaligned(base.add(4 + i * row_bytes).cast::<MibIpForwardRow>())
+            };
+            if row.dest != 0 || row.mask != 0 {
+                continue;
+            }
+            let gw = Ipv4Addr::from(row.next_hop.to_ne_bytes());
+            let alias = alias_for_index(row.if_index);
+            if gw.is_unspecified() || is_l3_tunnel_interface(&alias) {
+                vpn_active = true;
+                continue;
+            }
+            if gw.is_loopback() || is_virtual_or_vpn_interface(&alias) {
+                continue;
+            }
+            if let Some(&ipv4) = iface_ips.get(&row.if_index) {
+                if !uplinks.iter().any(|u: &PhysicalUplink| u.index == row.if_index) {
+                    uplinks.push(PhysicalUplink {
+                        index: row.if_index,
+                        name: alias,
+                        ipv4,
+                        gateway: gw,
+                        metric: row.metric1,
+                    });
+                }
+            }
+        }
+    }
+    uplinks.sort_by_key(|u| (u.metric, u.index));
+    UplinkState {
+        vpn_active,
+        uplinks,
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn discover_uplink_state() -> UplinkState {
+    let run = |args: &[&str]| -> String {
+        std::process::Command::new("ip")
+            .env("LC_ALL", "C")
+            .args(args)
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default()
+    };
+    parse_linux_uplink_state(
+        &run(&["-4", "-o", "addr", "show", "up"]),
+        &run(&["-4", "route", "show", "default"]),
+        &run(&["-o", "link", "show"]),
+    )
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn discover_uplink_state() -> UplinkState {
+    UplinkState::default()
+}
+
+#[allow(dead_code)]
+pub(crate) fn parse_linux_uplink_state(
+    addr_out: &str,
+    route_out: &str,
+    link_out: &str,
+) -> UplinkState {
+    let mut blocked = std::collections::HashSet::new();
+    let mut indices = std::collections::HashMap::new();
+    let mut vpn_active = false;
+    for line in link_out.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let idx = tokens[0].trim_end_matches(':').parse::<u32>().unwrap_or(0);
+        let iface = tokens[1]
+            .trim_end_matches(':')
+            .split('@')
+            .next()
+            .unwrap_or("");
+        if iface.is_empty() {
+            continue;
+        }
+        indices.insert(iface.to_owned(), idx);
+        let flags = tokens[2].trim_matches(['<', '>']);
+        let is_up = flags.split(',').any(|f| f == "UP");
+        if is_up && is_l3_tunnel_interface(iface) {
+            vpn_active = true;
+        }
+        if flags
+            .split(',')
+            .any(|f| matches!(f, "NO-CARRIER" | "POINTOPOINT" | "NOARP" | "LOOPBACK"))
+        {
+            blocked.insert(iface.to_owned());
+        }
+    }
+    let mut ips: std::collections::HashMap<String, Ipv4Addr> = std::collections::HashMap::new();
+    for line in addr_out.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(inet_pos) = tokens.iter().position(|&t| t == "inet") else {
+            continue;
+        };
+        if tokens.len() <= inet_pos + 1 || tokens.len() < 2 {
+            continue;
+        }
+        let iface = tokens[1].trim_end_matches(':').to_owned();
+        if is_l3_tunnel_interface(&iface) {
+            vpn_active = true;
+        }
+        let Some((ip_str, _)) = tokens[inet_pos + 1].split_once('/') else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        if !ip.is_loopback() && !ip.is_link_local() && !ip.is_unspecified() {
+            ips.entry(iface).or_insert(ip);
+        }
+    }
+    let mut uplinks = Vec::new();
+    for line in route_out.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() != Some("default") {
+            continue;
+        }
+        let dev = tokens
+            .iter()
+            .position(|&t| t == "dev")
+            .and_then(|p| tokens.get(p + 1))
+            .copied()
+            .unwrap_or("");
+        if dev.is_empty() {
+            continue;
+        }
+        let via = tokens
+            .iter()
+            .position(|&t| t == "via")
+            .and_then(|p| tokens.get(p + 1))
+            .and_then(|s| s.parse::<Ipv4Addr>().ok());
+        let metric = tokens
+            .iter()
+            .position(|&t| t == "metric")
+            .and_then(|p| tokens.get(p + 1))
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(100);
+        if via.is_none() || is_l3_tunnel_interface(dev) {
+            vpn_active = true;
+            continue;
+        }
+        let Some(gateway) = via else {
+            continue;
+        };
+        if gateway.is_unspecified()
+            || gateway.is_loopback()
+            || blocked.contains(dev)
+            || is_virtual_or_vpn_interface(dev)
+        {
+            continue;
+        }
+        if let Some(&ipv4) = ips.get(dev) {
+            if !uplinks.iter().any(|u: &PhysicalUplink| u.name == dev) {
+                uplinks.push(PhysicalUplink {
+                    index: *indices.get(dev).unwrap_or(&0),
+                    name: dev.to_owned(),
+                    ipv4,
+                    gateway,
+                    metric,
+                });
+            }
+        }
+    }
+    uplinks.sort_by_key(|u| (u.metric, u.index));
+    UplinkState {
+        vpn_active,
+        uplinks,
+    }
+}
+
+#[cfg(windows)]
+fn ensure_winsock() -> std::io::Result<()> {
+    use std::sync::OnceLock;
+    use windows_sys::Win32::Networking::WinSock::{WSAStartup, WSADATA};
+    static READY: OnceLock<bool> = OnceLock::new();
+    let ok = *READY.get_or_init(|| {
+        let mut data: WSADATA = unsafe { std::mem::zeroed() };
+        // SAFETY: `data` is a valid writable `WSADATA` output buffer for Winsock 2.2.
+        unsafe { WSAStartup(0x0202, &mut data) == 0 }
+    });
+    if ok {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            "WSAStartup failed",
+        ))
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn dial_via_uplink(
+    dest: SocketAddrV4,
+    uplink: &PhysicalUplink,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> std::io::Result<TcpStream> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, connect, getsockopt, ioctlsocket, select, setsockopt, socket,
+        WSAGetLastError, AF_INET, FD_SET, FIONBIO, INVALID_SOCKET, IN_ADDR, IN_ADDR_0,
+        IPPROTO_IP, IPPROTO_TCP, SOCKADDR, SOCKADDR_IN, SOCKET, SOCK_STREAM, SOL_SOCKET,
+        SO_ERROR, TIMEVAL, WSAEWOULDBLOCK,
+    };
+
+    const IP_UNICAST_IF: i32 = 31;
+
+    ensure_winsock()?;
+
+    struct Guard(SOCKET);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 != INVALID_SOCKET {
+                // SAFETY: `self.0` is an owned WinSock handle not yet transferred.
+                unsafe {
+                    closesocket(self.0);
+                }
+            }
+        }
+    }
+
+    // SAFETY: Creating a standard IPv4 TCP socket after WSAStartup.
+    let raw = unsafe { socket(AF_INET as i32, SOCK_STREAM as i32, IPPROTO_TCP as i32) };
+    if raw == INVALID_SOCKET {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut guard = Guard(raw);
+
+    let if_be: u32 = uplink.index.to_be();
+    // SAFETY: `raw` is valid and `if_be` is a 4-byte network-order interface index for IP_UNICAST_IF.
+    if unsafe {
+        setsockopt(
+            raw,
+            IPPROTO_IP as i32,
+            IP_UNICAST_IF,
+            (&if_be as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let local = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(uplink.ipv4.octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `local` is a valid `SOCKADDR_IN` of exact byte size.
+    if unsafe {
+        bind(
+            raw,
+            (&local as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut nonblocking: u32 = 1;
+    // SAFETY: `raw` is valid and `nonblocking` is a writable `u32` flag for `FIONBIO`.
+    if unsafe { ioctlsocket(raw, FIONBIO, &mut nonblocking) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let remote = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: dest.port().to_be(),
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(dest.ip().octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `remote` is a valid `SOCKADDR_IN` of exact byte size.
+    let rc = unsafe {
+        connect(
+            raw,
+            (&remote as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    };
+    if rc != 0 {
+        // SAFETY: Reading thread-local WinSock error code right after `connect`.
+        let err = unsafe { WSAGetLastError() };
+        if err != WSAEWOULDBLOCK {
+            return Err(std::io::Error::from_raw_os_error(err));
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let slice = remaining.min(Duration::from_millis(50));
+            let mut write_set = FD_SET {
+                fd_count: 1,
+                fd_array: [0; 64],
+            };
+            write_set.fd_array[0] = raw;
+            let mut except_set = write_set;
+            let tv = TIMEVAL {
+                tv_sec: slice.as_secs() as i32,
+                tv_usec: slice.subsec_micros() as i32,
+            };
+            // SAFETY: `write_set`, `except_set`, and `tv` are initialized WinSock structures.
+            let ready = unsafe {
+                select(
+                    0,
+                    std::ptr::null_mut(),
+                    &mut write_set,
+                    &mut except_set,
+                    &tv,
+                )
+            };
+            if ready < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if ready == 0 {
+                continue;
+            }
+            let mut so_err: i32 = 0;
+            let mut len = std::mem::size_of::<i32>() as i32;
+            // SAFETY: `so_err` and `len` are valid writable outputs for `SO_ERROR`.
+            if unsafe {
+                getsockopt(
+                    raw,
+                    SOL_SOCKET,
+                    SO_ERROR,
+                    (&mut so_err as *mut i32).cast(),
+                    &mut len,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(std::io::Error::from_raw_os_error(so_err));
+            }
+            if except_set.fd_count > 0 && write_set.fd_count == 0 {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionRefused));
+            }
+            break;
+        }
+    }
+
+    let mut blocking: u32 = 0;
+    // SAFETY: Restoring blocking mode on the connected WinSock handle.
+    if unsafe { ioctlsocket(raw, FIONBIO, &mut blocking) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let socket_handle = guard.0;
+    guard.0 = INVALID_SOCKET;
+    // SAFETY: Ownership of `socket_handle` is uniquely transferred to `TcpStream`.
+    Ok(unsafe { TcpStream::from_raw_socket(socket_handle as RawSocket) })
+}
+
+#[cfg(unix)]
+pub(crate) fn dial_via_uplink(
+    dest: SocketAddrV4,
+    uplink: &PhysicalUplink,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> std::io::Result<TcpStream> {
+    use std::os::unix::io::FromRawFd;
+
+    struct Guard(libc::c_int);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            if self.0 >= 0 {
+                // SAFETY: `self.0` is an owned open file descriptor.
+                unsafe {
+                    libc::close(self.0);
+                }
+            }
+        }
+    }
+
+    // SAFETY: Creating a standard IPv4 TCP socket.
+    let fd = unsafe { libc::socket(libc::AF_INET, libc::SOCK_STREAM, libc::IPPROTO_TCP) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let mut guard = Guard(fd);
+
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::ffi::CString::new(uplink.name.as_str()) {
+        // SAFETY: `fd` is valid and `name` is a NUL-terminated C string.
+        unsafe {
+            let _ = libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                name.as_bytes_with_nul().len() as libc::socklen_t,
+            );
+        }
+    }
+
+    let mut local: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    local.sin_family = libc::AF_INET as libc::sa_family_t;
+    local.sin_port = 0;
+    local.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(uplink.ipv4.octets()),
+    };
+    // SAFETY: `local` is a valid initialized `sockaddr_in`.
+    if unsafe {
+        libc::bind(
+            fd,
+            (&local as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    } != 0
+    {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    // SAFETY: Reading and setting `O_NONBLOCK` on owned `fd`.
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut remote: libc::sockaddr_in = unsafe { std::mem::zeroed() };
+    remote.sin_family = libc::AF_INET as libc::sa_family_t;
+    remote.sin_port = dest.port().to_be();
+    remote.sin_addr = libc::in_addr {
+        s_addr: u32::from_ne_bytes(dest.ip().octets()),
+    };
+    // SAFETY: `remote` is a valid initialized `sockaddr_in`.
+    let rc = unsafe {
+        libc::connect(
+            fd,
+            (&remote as *const libc::sockaddr_in).cast::<libc::sockaddr>(),
+            std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+        )
+    };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        if err.raw_os_error() != Some(libc::EINPROGRESS) {
+            return Err(err);
+        }
+        let deadline = Instant::now() + timeout;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Interrupted,
+                    "cancelled",
+                ));
+            }
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(std::io::Error::from(std::io::ErrorKind::TimedOut));
+            }
+            let slice_ms = remaining.min(Duration::from_millis(50)).as_millis() as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to a valid single `pollfd` struct.
+            let ready = unsafe { libc::poll(&mut pfd, 1, slice_ms.max(1)) };
+            if ready < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(err);
+            }
+            if ready == 0 {
+                continue;
+            }
+            let mut so_err: libc::c_int = 0;
+            let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            // SAFETY: `so_err` and `len` are valid writable outputs for `SO_ERROR`.
+            if unsafe {
+                libc::getsockopt(
+                    fd,
+                    libc::SOL_SOCKET,
+                    libc::SO_ERROR,
+                    (&mut so_err as *mut libc::c_int).cast(),
+                    &mut len,
+                )
+            } != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(std::io::Error::from_raw_os_error(so_err));
+            }
+            break;
+        }
+    }
+
+    // SAFETY: Restoring original blocking flags on owned `fd`.
+    if unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let raw_fd = guard.0;
+    guard.0 = -1;
+    // SAFETY: Ownership of `raw_fd` is uniquely transferred to `TcpStream`.
+    Ok(unsafe { TcpStream::from_raw_fd(raw_fd) })
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn dial_via_uplink(
+    dest: SocketAddrV4,
+    _uplink: &PhysicalUplink,
+    timeout: Duration,
+    _stop: &AtomicBool,
+) -> std::io::Result<TcpStream> {
+    TcpStream::connect_timeout(&SocketAddr::V4(dest), timeout)
+}
+
+#[cfg(windows)]
+fn bind_udp_via_uplink(uplink: &PhysicalUplink) -> std::io::Result<UdpSocket> {
+    use std::os::windows::io::{FromRawSocket, RawSocket};
+    use windows_sys::Win32::Networking::WinSock::{
+        bind, closesocket, setsockopt, socket, AF_INET, INVALID_SOCKET, IN_ADDR, IN_ADDR_0,
+        IPPROTO_IP, IPPROTO_UDP, SOCKADDR, SOCKADDR_IN, SOCK_DGRAM,
+    };
+
+    const IP_UNICAST_IF: i32 = 31;
+
+    ensure_winsock()?;
+    // SAFETY: Creating a standard IPv4 UDP socket.
+    let raw = unsafe { socket(AF_INET as i32, SOCK_DGRAM as i32, IPPROTO_UDP as i32) };
+    if raw == INVALID_SOCKET {
+        return Err(std::io::Error::last_os_error());
+    }
+    let if_be: u32 = uplink.index.to_be();
+    // SAFETY: `raw` is valid and `if_be` is a 4-byte network-order interface index.
+    if unsafe {
+        setsockopt(
+            raw,
+            IPPROTO_IP as i32,
+            IP_UNICAST_IF,
+            (&if_be as *const u32).cast(),
+            std::mem::size_of::<u32>() as i32,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Closing failed socket before returning.
+        unsafe {
+            closesocket(raw);
+        }
+        return Err(err);
+    }
+    let local = SOCKADDR_IN {
+        sin_family: AF_INET,
+        sin_port: 0,
+        sin_addr: IN_ADDR {
+            S_un: IN_ADDR_0 {
+                S_addr: u32::from_ne_bytes(uplink.ipv4.octets()),
+            },
+        },
+        sin_zero: [0; 8],
+    };
+    // SAFETY: `local` is a valid initialized `SOCKADDR_IN`.
+    if unsafe {
+        bind(
+            raw,
+            (&local as *const SOCKADDR_IN).cast::<SOCKADDR>(),
+            std::mem::size_of::<SOCKADDR_IN>() as i32,
+        )
+    } != 0
+    {
+        let err = std::io::Error::last_os_error();
+        // SAFETY: Closing failed socket before returning.
+        unsafe {
+            closesocket(raw);
+        }
+        return Err(err);
+    }
+    // SAFETY: Ownership of `raw` is uniquely transferred to `UdpSocket`.
+    Ok(unsafe { UdpSocket::from_raw_socket(raw as RawSocket) })
+}
+
+#[cfg(not(windows))]
+fn bind_udp_via_uplink(uplink: &PhysicalUplink) -> std::io::Result<UdpSocket> {
+    UdpSocket::bind((uplink.ipv4, 0))
+}
+
+pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
+    let trimmed = host.trim().trim_end_matches('.');
+    if trimmed.is_empty() || trimmed.len() > 253 {
+        return None;
+    }
+    let mut packet = Vec::with_capacity(64);
+    packet.extend_from_slice(&txid.to_be_bytes());
+    packet.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in trimmed.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return None;
+        }
+        packet.push(label.len() as u8);
+        packet.extend_from_slice(label.as_bytes());
+    }
+    packet.push(0);
+    packet.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    Some(packet)
+}
+
+pub(crate) fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Vec<Ipv4Addr> {
+    if packet.len() < 12 {
+        return Vec::new();
+    }
+    if u16::from_be_bytes([packet[0], packet[1]]) != expected_txid {
+        return Vec::new();
+    }
+    let flags = u16::from_be_bytes([packet[2], packet[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
+        return Vec::new();
+    }
+    let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
+    let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
+    let mut pos = 12usize;
+    let skip_name = |mut idx: usize| -> Option<usize> {
+        let mut steps = 0usize;
+        while idx < packet.len() && steps < 128 {
+            steps += 1;
+            let len = packet[idx];
+            if len == 0 {
+                return Some(idx + 1);
+            }
+            if (len & 0xc0) == 0xc0 {
+                if idx + 1 >= packet.len() {
+                    return None;
+                }
+                return Some(idx + 2);
+            }
+            if (len & 0xc0) != 0 {
+                return None;
+            }
+            idx = idx.checked_add(1 + usize::from(len))?;
+        }
+        None
+    };
+    for _ in 0..qdcount {
+        let Some(next) = skip_name(pos) else {
+            return Vec::new();
+        };
+        if next + 4 > packet.len() {
+            return Vec::new();
+        }
+        pos = next + 4;
+    }
+    let mut results = Vec::new();
+    for _ in 0..ancount.min(32) {
+        let Some(next) = skip_name(pos) else {
+            break;
+        };
+        if next + 10 > packet.len() {
+            break;
+        }
+        let rtype = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let rclass = u16::from_be_bytes([packet[next + 2], packet[next + 3]]);
+        let rdlength = u16::from_be_bytes([packet[next + 8], packet[next + 9]]) as usize;
+        let rdata_start = next + 10;
+        let Some(rdata_end) = rdata_start.checked_add(rdlength) else {
+            break;
+        };
+        if rdata_end > packet.len() {
+            break;
+        }
+        if rtype == 1 && rclass == 1 && rdlength == 4 {
+            let ip = Ipv4Addr::new(
+                packet[rdata_start],
+                packet[rdata_start + 1],
+                packet[rdata_start + 2],
+                packet[rdata_start + 3],
+            );
+            if !ip.is_unspecified() && !is_fake_ip(ip) && !results.contains(&ip) {
+                results.push(ip);
+            }
+        }
+        pos = rdata_end;
+    }
+    results
+}
+
+pub(crate) fn resolve_ipv4_for_uplink(
+    host: &str,
+    port: u16,
+    uplink: &PhysicalUplink,
+    stop: &AtomicBool,
+) -> Vec<SocketAddrV4> {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if let Ok(v4) = bare.parse::<Ipv4Addr>() {
+        return vec![SocketAddrV4::new(v4, port)];
+    }
+    if bare.parse::<IpAddr>().is_ok() {
+        return Vec::new();
+    }
+    let mut os_v4 = Vec::new();
+    let mut saw_fake = false;
+    if let Ok(addrs) = (bare, port).to_socket_addrs() {
+        for addr in addrs.take(8) {
+            if let SocketAddr::V4(v4) = addr {
+                if is_fake_ip(*v4.ip()) {
+                    saw_fake = true;
+                } else if !os_v4.contains(&v4) {
+                    os_v4.push(v4);
+                }
+            }
+        }
+    }
+    if !os_v4.is_empty() && !saw_fake {
+        return os_v4;
+    }
+    if let Ok(socket) = bind_udp_via_uplink(uplink) {
+        let _ = socket.set_read_timeout(Some(Duration::from_millis(800)));
+        let _ = socket.set_write_timeout(Some(Duration::from_millis(500)));
+        let txid: u16 = (std::process::id() as u16) ^ 0x51a7;
+        if let Some(query) = encode_dns_a_query(bare, txid) {
+            let servers = [
+                uplink.gateway,
+                Ipv4Addr::new(1, 1, 1, 1),
+                Ipv4Addr::new(8, 8, 8, 8),
+            ];
+            for dns_ip in servers {
+                if stop.load(Ordering::Relaxed) || dns_ip.is_unspecified() {
+                    break;
+                }
+                if socket.send_to(&query, SocketAddrV4::new(dns_ip, 53)).is_err() {
+                    continue;
+                }
+                let mut buf = [0u8; 512];
+                if let Ok((len, _)) = socket.recv_from(&mut buf) {
+                    let ips = decode_dns_a_response(&buf[..len], txid);
+                    if !ips.is_empty() {
+                        return ips
+                            .into_iter()
+                            .map(|ip| SocketAddrV4::new(ip, port))
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+    os_v4
+}
+
+pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandidate> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let (explicit_scheme, candidate_url) = if trimmed.contains("://") {
+        (true, trimmed.to_owned())
+    } else {
+        (false, format!("http://{trimmed}"))
+    };
+    let Ok(parsed) = url::Url::parse(&candidate_url) else {
+        return Vec::new();
+    };
+    let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) else {
+        return Vec::new();
+    };
+    let Some(port) = parsed.port_or_known_default().filter(|&p| p > 0) else {
+        return Vec::new();
+    };
+    let user = parsed.username().to_owned();
+    let password = Zeroizing::new(parsed.password().unwrap_or_default().to_owned());
+    let host_owned = host.trim_matches(['[', ']']).to_owned();
+    let mut out = Vec::new();
+    if explicit_scheme {
+        let (kind, remote_dns, label_kind) = match parsed.scheme().to_ascii_lowercase().as_str() {
+            "socks5" | "socks5h" | "socks" => (ProxyKind::Socks5, true, "SOCKS5"),
+            "socks4" | "socks4a" => (ProxyKind::Socks4, true, "SOCKS4a"),
+            "http" | "https" => (ProxyKind::Http, false, "HTTP CONNECT"),
+            _ => return Vec::new(),
+        };
+        out.push(SystemProxyCandidate {
+            route: ProxyRoute {
+                enabled: true,
+                kind,
+                host: host_owned.clone(),
+                port,
+                user,
+                remote_dns,
+                bypass: bypass.to_owned(),
+            },
+            password,
+            label: format!("{label_kind} {host_owned}:{port}"),
+        });
+    } else {
+        out.push(SystemProxyCandidate {
+            route: ProxyRoute {
+                enabled: true,
+                kind: ProxyKind::Http,
+                host: host_owned.clone(),
+                port,
+                user: user.clone(),
+                remote_dns: false,
+                bypass: bypass.to_owned(),
+            },
+            password: password.clone(),
+            label: format!("HTTP CONNECT {host_owned}:{port}"),
+        });
+        out.push(SystemProxyCandidate {
+            route: ProxyRoute {
+                enabled: true,
+                kind: ProxyKind::Socks5,
+                host: host_owned.clone(),
+                port,
+                user,
+                remote_dns: true,
+                bypass: bypass.to_owned(),
+            },
+            password,
+            label: format!("SOCKS5 {host_owned}:{port}"),
+        });
+    }
+    out
+}
+
+pub(crate) fn parse_windows_proxy_server(
+    proxy_server: &str,
+    proxy_override: &str,
+) -> Vec<SystemProxyCandidate> {
+    let trimmed = proxy_server.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let bypass = normalize_proxy_bypass(proxy_override);
+    let mut out = Vec::new();
+    if trimmed.contains('=') {
+        let mut entries: Vec<(&str, &str)> = Vec::new();
+        for part in trimmed.split(';') {
+            let part = part.trim();
+            if let Some((proto, addr)) = part.split_once('=') {
+                entries.push((proto.trim(), addr.trim()));
+            }
+        }
+        for wanted in ["socks", "https", "http"] {
+            for (proto, addr) in &entries {
+                if proto.eq_ignore_ascii_case(wanted) {
+                    let prefixed = if addr.contains("://") {
+                        (*addr).to_owned()
+                    } else if wanted == "socks" {
+                        format!("socks5://{addr}")
+                    } else {
+                        format!("http://{addr}")
+                    };
+                    out.extend(parse_proxy_url(&prefixed, &bypass));
+                }
+            }
+        }
+    } else {
+        out.extend(parse_proxy_url(trimmed, &bypass));
+    }
+    out
+}
+
+fn normalize_proxy_bypass(raw: &str) -> String {
+    raw.split([';', ',', '\n'])
+        .map(str::trim)
+        .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case("<local>"))
+        .map(|entry| entry.trim_start_matches('*'))
+        .filter(|entry| !entry.is_empty())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+#[cfg(windows)]
+fn discover_windows_registry_proxies() -> Vec<SystemProxyCandidate> {
+    use windows_sys::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_DWORD, REG_EXPAND_SZ, REG_SZ,
+    };
+
+    let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings\0"
+        .encode_utf16()
+        .collect();
+    let mut hkey: HKEY = std::ptr::null_mut();
+    // SAFETY: `subkey` is NUL-terminated UTF-16 and `hkey` is a valid output pointer.
+    if unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) } != 0 {
+        return Vec::new();
+    }
+    struct KeyGuard(HKEY);
+    impl Drop for KeyGuard {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is an open registry key handle.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+    let _guard = KeyGuard(hkey);
+
+    let read_dword = |name: &str| -> Option<u32> {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut kind: u32 = 0;
+        let mut val: u32 = 0;
+        let mut size: u32 = std::mem::size_of::<u32>() as u32;
+        // SAFETY: `wide` is NUL-terminated UTF-16 and `val` has exact `REG_DWORD` size.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                (&mut val as *mut u32).cast(),
+                &mut size,
+            )
+        };
+        (rc == 0 && kind == REG_DWORD).then_some(val)
+    };
+    let read_string = |name: &str| -> String {
+        let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut kind: u32 = 0;
+        let mut size: u32 = 0;
+        // SAFETY: Querying registry value byte length first.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        if rc != 0 || size == 0 || size > 16_384 || (kind != REG_SZ && kind != REG_EXPAND_SZ) {
+            return String::new();
+        }
+        let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+        let mut cap = (buf.len() * 2) as u32;
+        // SAFETY: `buf` is properly aligned for UTF-16 and `cap` matches its byte length.
+        let rc = unsafe {
+            RegQueryValueExW(
+                hkey,
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                &mut kind,
+                buf.as_mut_ptr().cast(),
+                &mut cap,
+            )
+        };
+        if rc != 0 {
+            return String::new();
+        }
+        let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+        String::from_utf16_lossy(&buf[..len])
+    };
+
+    if read_dword("ProxyEnable").unwrap_or(0) == 0 {
+        return Vec::new();
+    }
+    let server = read_string("ProxyServer");
+    let override_list = read_string("ProxyOverride");
+    parse_windows_proxy_server(&server, &override_list)
+}
+
+#[cfg(target_os = "linux")]
+fn discover_linux_gnome_proxies() -> Vec<SystemProxyCandidate> {
+    let gsettings = |schema: &str, key: &str| -> Option<String> {
+        let out = std::process::Command::new("gsettings")
+            .args(["get", schema, key])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        Some(
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .trim_matches('\'')
+                .to_owned(),
+        )
+    };
+    if gsettings("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for (sub, scheme) in [("socks", "socks5"), ("https", "http"), ("http", "http")] {
+        let schema = format!("org.gnome.system.proxy.{sub}");
+        let host = gsettings(&schema, "host").unwrap_or_default();
+        let port = gsettings(&schema, "port")
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(0);
+        if !host.is_empty() && port > 0 {
+            let formatted = if host.contains(':') {
+                format!("{scheme}://[{host}]:{port}")
+            } else {
+                format!("{scheme}://{host}:{port}")
+            };
+            out.extend(parse_proxy_url(&formatted, ""));
+        }
+    }
+    out
+}
+
+pub(crate) fn discover_system_proxies() -> Vec<SystemProxyCandidate> {
+    let mut out = Vec::new();
+    let no_proxy = std::env::var("NO_PROXY")
+        .or_else(|_| std::env::var("no_proxy"))
+        .unwrap_or_default();
+    let bypass = normalize_proxy_bypass(&no_proxy);
+    for key in [
+        "ALL_PROXY",
+        "all_proxy",
+        "HTTPS_PROXY",
+        "https_proxy",
+        "HTTP_PROXY",
+        "http_proxy",
+    ] {
+        if let Ok(value) = std::env::var(key) {
+            for candidate in parse_proxy_url(&value, &bypass) {
+                if !out.iter().any(|existing: &SystemProxyCandidate| {
+                    existing.route.kind == candidate.route.kind
+                        && existing.route.host == candidate.route.host
+                        && existing.route.port == candidate.route.port
+                }) {
+                    out.push(candidate);
+                }
+            }
+        }
+    }
+    #[cfg(windows)]
+    for candidate in discover_windows_registry_proxies() {
+        if !out.iter().any(|existing: &SystemProxyCandidate| {
+            existing.route.kind == candidate.route.kind
+                && existing.route.host == candidate.route.host
+                && existing.route.port == candidate.route.port
+        }) {
+            out.push(candidate);
+        }
+    }
+    #[cfg(target_os = "linux")]
+    for candidate in discover_linux_gnome_proxies() {
+        if !out.iter().any(|existing: &SystemProxyCandidate| {
+            existing.route.kind == candidate.route.kind
+                && existing.route.host == candidate.route.host
+                && existing.route.port == candidate.route.port
+        }) {
+            out.push(candidate);
+        }
+    }
+    out
+}
+
+pub(crate) fn dial_via_system_proxy(
+    candidate: &SystemProxyCandidate,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    stop: &AtomicBool,
+) -> Result<TcpStream> {
+    if stop.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    let mut route = candidate.route.clone();
+    route.bypass.clear();
+    network_proxy::connect_explicit_route(&route, &candidate.password, host, port, timeout)
+        .with_context(|| format!("System proxy {}", candidate.label))
+}
+
+

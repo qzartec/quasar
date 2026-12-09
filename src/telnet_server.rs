@@ -216,6 +216,8 @@ fn serve(
                 Ok(Event::Data(bytes)) => socket.write_all(&Decoder::escape(&bytes))?,
                 Ok(
                     Event::ConnectLog(_)
+                    | Event::ConnectMethodResolved(_)
+                    | Event::OpenSshFallback(_)
                     | Event::Status(_)
                     | Event::StatusPhrase(_)
                     | Event::StatusExit(_)

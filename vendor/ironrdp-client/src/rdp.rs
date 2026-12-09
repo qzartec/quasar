@@ -946,7 +946,7 @@ pub struct RdpInputSender {
     #[cfg(feature = "rdpdr")]
     rdpdr_drive_hotplug_available: Arc<AtomicBool>,
     session_status: Arc<SessionStatus>,
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     runtime_usb: Arc<std::sync::Mutex<Option<Arc<ironrdp_rdpeusb_native::RuntimeUsbControl>>>>,
     #[cfg(all(windows, feature = "private-dvc-pipe"))]
     private_dvc: Option<PrivateDvcAccess>,
@@ -988,7 +988,7 @@ impl RdpInputSender {
                 session_status: Arc::default(),
                 #[cfg(all(windows, feature = "private-dvc-pipe"))]
                 private_dvc: None,
-                #[cfg(all(windows, feature = "usb"))]
+                #[cfg(feature = "usb")]
                 runtime_usb: Arc::default(),
             },
             input_receiver,
@@ -1120,7 +1120,7 @@ impl RdpInputSender {
         if let Some(private_dvc) = &self.private_dvc {
             private_dvc.revoke();
         }
-        #[cfg(all(windows, feature = "usb"))]
+        #[cfg(feature = "usb")]
         self.revoke_runtime_usb_access();
     }
 
@@ -1131,13 +1131,13 @@ impl RdpInputSender {
     /// immediately cancel a connection attempt or active session instead.
     pub fn request_graceful_close(&self) {
         self.graceful_close_sender.send_replace(true);
-        #[cfg(all(windows, feature = "usb"))]
+        #[cfg(feature = "usb")]
         self.revoke_runtime_usb_access();
     }
 
     /// Returns this transport's explicit USB handle, if enabled and allowed by routing policy.
     /// Inventory and offers remain unavailable until login and URBDRC negotiation are complete.
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     pub fn runtime_usb(&self) -> Option<Arc<ironrdp_rdpeusb_native::RuntimeUsbControl>> {
         let control = self.runtime_usb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if *self.close_sender.borrow() || *self.graceful_close_sender.borrow() {
@@ -1146,7 +1146,7 @@ impl RdpInputSender {
         control.clone()
     }
 
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     fn revoke_runtime_usb_access(&self) {
         let control = self.runtime_usb.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
         if let Some(control) = control {
@@ -1154,7 +1154,7 @@ impl RdpInputSender {
         }
     }
 
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     fn replace_runtime_usb(&self, mut next: Option<Arc<ironrdp_rdpeusb_native::RuntimeUsbControl>>) {
         let previous = {
             let mut control = self.runtime_usb.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2248,13 +2248,13 @@ impl RdpClient {
                 &self.input_event_sender.session_status,
                 #[cfg(all(windows, feature = "private-dvc-pipe"))]
                 self.private_dvc.as_ref().map(|owner| &owner.0),
-                #[cfg(all(windows, feature = "usb"))]
+                #[cfg(feature = "usb")]
                 self.input_event_sender.runtime_usb(),
                 #[cfg(feature = "telemetry")]
                 connection_started,
             )
             .await;
-            #[cfg(all(windows, feature = "usb"))]
+            #[cfg(feature = "usb")]
             self.input_event_sender.replace_runtime_usb(None);
             // An iteration that ends the session, by terminating or failing, exits before the session loop delivers
             // the events dynamic channel handlers raised during it. A closed output channel leaves nobody to tell.
@@ -2383,7 +2383,7 @@ impl RdpClient {
         }
         *server_redirections += 1;
 
-        #[cfg(all(windows, feature = "usb"))]
+        #[cfg(feature = "usb")]
         self.input_event_sender.replace_runtime_usb(None);
         let target = crate::redirection::apply_server_redirection(&mut self.config, redirection)?;
 
@@ -5429,7 +5429,7 @@ async fn active_session(
     session_status: &SessionStatus,
     #[cfg(all(windows, feature = "private-dvc-pipe"))]
     private_dvc: Option<&PrivateDvcAccess>,
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     runtime_usb: Option<Arc<ironrdp_rdpeusb_native::RuntimeUsbControl>>,
     #[cfg(feature = "telemetry")] connection_started: Instant,
 ) -> SessionResult<RdpControlFlow> {
@@ -6684,7 +6684,7 @@ async fn active_session(
                             ));
                         }
                     }
-                    #[cfg(all(windows, feature = "usb"))]
+                    #[cfg(feature = "usb")]
                     if let Some(control) = &runtime_usb {
                         control.login_completed();
                     }
@@ -9223,7 +9223,7 @@ mod tests {
             &status,
             #[cfg(all(windows, feature = "private-dvc-pipe"))]
             None,
-            #[cfg(all(windows, feature = "usb"))]
+            #[cfg(feature = "usb")]
             None,
             #[cfg(feature = "telemetry")]
             Instant::now(),

@@ -1299,35 +1299,27 @@ fn validate_key(key: &str) -> Result<()> {
 }
 
 pub fn save_api_key(binding: &str, key: &str) -> Result<()> {
-    #[cfg(not(windows))]
-    {
-        let _ = (binding, key);
-        bail!(crate::i18n::text("msg.f9321f6160f260c0"));
-    }
-    #[cfg(windows)]
-    {
-        let binding = binding_hash(binding)?;
-        validate_key(key)?;
-        let payload = KeyPayload {
-            purpose: String::from_utf8_lossy(KEY_PURPOSE).into_owned(),
-            binding: binding.clone(),
-            key: key.into(),
-        };
-        let plaintext = Zeroizing::new(
-            serde_json::to_vec(&payload).context(crate::i18n::text("msg.4c13fb0afc659179"))?,
-        );
-        let ciphertext = crate::dpapi::protect_for(&plaintext, KEY_PURPOSE)
-            .context(crate::i18n::text("msg.36ddbd95b4ad0640"))?;
-        crate::storage::save(
-            KEY_FILE,
-            &KeyEnvelope {
-                version: 1,
-                binding,
-                ciphertext,
-            },
-        )
-        .context(crate::i18n::text("msg.8420744bbee1142e"))
-    }
+    let binding = binding_hash(binding)?;
+    validate_key(key)?;
+    let payload = KeyPayload {
+        purpose: String::from_utf8_lossy(KEY_PURPOSE).into_owned(),
+        binding: binding.clone(),
+        key: key.into(),
+    };
+    let plaintext = Zeroizing::new(
+        serde_json::to_vec(&payload).context(crate::i18n::text("msg.4c13fb0afc659179"))?,
+    );
+    let ciphertext = crate::dpapi::protect_for(&plaintext, KEY_PURPOSE)
+        .context(crate::i18n::text("msg.36ddbd95b4ad0640"))?;
+    crate::storage::save(
+        KEY_FILE,
+        &KeyEnvelope {
+            version: 1,
+            binding,
+            ciphertext,
+        },
+    )
+    .context(crate::i18n::text("msg.8420744bbee1142e"))
 }
 
 pub fn load_api_key(binding: &str) -> Result<Option<Zeroizing<String>>> {
@@ -1358,24 +1350,16 @@ pub fn load_api_key(binding: &str) -> Result<Option<Zeroizing<String>>> {
     if envelope.binding != expected {
         return Ok(None);
     }
-    #[cfg(not(windows))]
-    {
-        let _ = envelope;
-        bail!(crate::i18n::text("msg.2de3f9d07a6ceba0"));
-    }
-    #[cfg(windows)]
-    {
-        let plaintext = crate::dpapi::unprotect_for(&envelope.ciphertext, KEY_PURPOSE)
-            .context(crate::i18n::text("msg.c646f97fd085bb6f"))?;
-        let mut payload: KeyPayload = serde_json::from_slice(&plaintext)
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.36acf9200bdc4db8")))?;
-        ensure!(
-            payload.purpose.as_bytes() == KEY_PURPOSE && payload.binding == expected,
-            crate::i18n::text("msg.da2a7e9604855f4f")
-        );
-        validate_key(&payload.key)?;
-        Ok(Some(Zeroizing::new(std::mem::take(&mut payload.key))))
-    }
+    let plaintext = crate::dpapi::unprotect_for(&envelope.ciphertext, KEY_PURPOSE)
+        .context(crate::i18n::text("msg.c646f97fd085bb6f"))?;
+    let mut payload: KeyPayload = serde_json::from_slice(&plaintext)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.36acf9200bdc4db8")))?;
+    ensure!(
+        payload.purpose.as_bytes() == KEY_PURPOSE && payload.binding == expected,
+        crate::i18n::text("msg.da2a7e9604855f4f")
+    );
+    validate_key(&payload.key)?;
+    Ok(Some(Zeroizing::new(std::mem::take(&mut payload.key))))
 }
 
 pub fn clear_api_key() -> Result<()> {

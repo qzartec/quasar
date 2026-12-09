@@ -1922,15 +1922,7 @@ impl Manager {
                             egui::Color32::from_rgba_unmultiplied(214, 102, 18, 120);
                         ui.visuals_mut().selection.stroke =
                             egui::Stroke::new(1., egui::Color32::WHITE);
-                        ui.horizontal(|ui| {
-                            let available = ui.available_width();
-                            let action_width = composer_action_width;
-                            let input_margin = egui::Margin::symmetric(4., 2.);
-                            let input_width = (available
-                                - input_margin.sum().x
-                                - action_width
-                                - ui.spacing().item_spacing.x)
-                                .max(24.);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let input_id = egui::Id::new(("ai-chat-input", id));
                             let focused = ui.memory(|memory| memory.has_focus(input_id));
                             let submitted_input = focused
@@ -1951,6 +1943,85 @@ impl Manager {
                             if newer {
                                 session.browse_input_history(false);
                             }
+                            let can_stop_ai = session.job.is_some()
+                                || session.waiting.is_some()
+                                || session.awaiting_network
+                                || session.auto.as_ref().is_some_and(|auto| auto.job.is_some())
+                                || session
+                                    .rows
+                                    .iter()
+                                    .any(|r| matches!(r.state, RowState::Pending | RowState::Sent));
+                            let stop_fill = if can_stop_ai {
+                                egui::Color32::from_rgb(208, 56, 52)
+                            } else {
+                                egui::Color32::from_rgb(76, 32, 32)
+                            };
+                            let stop_stroke = if can_stop_ai {
+                                egui::Color32::from_rgb(248, 128, 120)
+                            } else {
+                                egui::Color32::from_rgb(112, 56, 56)
+                            };
+                            let stop_fg = if can_stop_ai {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)
+                            };
+                            let stop_button = ui.add_enabled(
+                                can_stop_ai,
+                                egui::Button::new(
+                                    egui::RichText::new(crate::i18n::text(
+                                        "msg.3396400da0c46e24",
+                                    ))
+                                    .strong()
+                                    .color(stop_fg),
+                                )
+                                .fill(stop_fill)
+                                .stroke(egui::Stroke::new(1.5, stop_stroke))
+                                .min_size(egui::vec2(0.0, composer_action_width)),
+                            );
+                            
+                            if stop_button.clicked() {
+                                cancel_chain = true;
+                            }
+
+                            let can_send = session.can_chat()
+                                && session.job.is_none()
+                                && session.waiting.is_none()
+                                && !session.draft.trim().is_empty();
+                            let send_fill = if can_send {
+                                egui::Color32::from_rgb(30, 168, 92)
+                            } else {
+                                egui::Color32::from_rgb(24, 72, 46)
+                            };
+                            let send_stroke = if can_send {
+                                egui::Color32::from_rgb(92, 232, 148)
+                            } else {
+                                egui::Color32::from_rgb(48, 108, 72)
+                            };
+                            let send_fg = if can_send {
+                                egui::Color32::WHITE
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
+                            };
+                            let send_button = ui
+                                .add_enabled(
+                                    can_send,
+                                    egui::Button::new(
+                                        egui::RichText::new(crate::i18n::text(
+                                            "msg.ceb68a9287da00d8",
+                                        ))
+                                        .strong()
+                                        .color(send_fg),
+                                    )
+                                    .fill(send_fill)
+                                    .stroke(egui::Stroke::new(1.5, send_stroke))
+                                    .min_size(egui::vec2(0.0, composer_action_width)),
+                                )
+                                .on_hover_text(crate::i18n::text("msg.2d7386b1a5888324"));
+                            
+
+                            let input_margin = egui::Margin::symmetric(4., 2.);
+                            let input_width = (ui.available_width() - input_margin.sum().x).max(24.);
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut session.draft)
                                     .desired_width(input_width)
@@ -1973,18 +2044,6 @@ impl Manager {
                             if std::mem::take(&mut session.focus_chat_input) {
                                 response.request_focus();
                             }
-                            let can_send = session.can_chat()
-                                && session.job.is_none()
-                                && session.waiting.is_none()
-                                && !session.draft.trim().is_empty();
-                            let send_button = ui
-                                .add_enabled(
-                                    can_send,
-                                    egui::Button::new("→")
-                                        .min_size(egui::vec2(action_width, action_width)),
-                                )
-                                .on_hover_text(crate::i18n::text("msg.2d7386b1a5888324"));
-                            
                             send = send_button.clicked() || (submitted_input && can_send);
                             if send {
                                 response.request_focus();
@@ -2133,7 +2192,6 @@ impl Manager {
             }
         } else if !self.vault_migrated {
             self.vault_migrated = true;
-            #[cfg(windows)]
             if let Ok(Some(dpapi_key)) = ai_security::load_api_key(&binding) {
                 if !dpapi_key.trim().is_empty() {
                     vault.store_other_password(
@@ -2203,15 +2261,8 @@ impl Manager {
             }
             return Ok(Zeroizing::new(String::new()));
         }
-        #[cfg(windows)]
-        {
-            Ok(ai_security::load_api_key(&binding)?
-                .unwrap_or_else(|| Zeroizing::new(String::new())))
-        }
-        #[cfg(not(windows))]
-        {
-            Ok(Zeroizing::new(String::new()))
-        }
+        Ok(ai_security::load_api_key(&binding)?
+            .unwrap_or_else(|| Zeroizing::new(String::new())))
     }
     fn send_user(&mut self, id: u64) {
         if !self.active(id) {
@@ -2863,18 +2914,6 @@ impl Manager {
                         } else {
                             followups.push(id);
                         }
-                    } else if elapsed > Duration::from_secs(120) {
-                        session.waiting = None;
-                        session.chain_cancelled = true;
-                        interrupted.push(id);
-                        for row in &mut session.rows {
-                            row.state = match row.state {
-                                RowState::Pending => RowState::Cancelled,
-                                RowState::Sent => RowState::SentStopped,
-                                state => state,
-                            };
-                        }
-                        session.error = SessionError::Phrase("msg.51f93442289ed9e3");
                     }
                 } else {
                     let progress = read_progress(
@@ -4132,10 +4171,7 @@ impl Manager {
                         binding.clone(),
                         Zeroizing::new(self.key_draft.to_string()),
                     ));
-                    #[cfg(windows)]
-                    {
-                        let _ = ai_security::save_api_key(&binding, &self.key_draft);
-                    }
+                    let _ = ai_security::save_api_key(&binding, &self.key_draft);
                 }
                 crate::storage::save("ai-settings.json", &self.draft)?;
                 self.disable_all();

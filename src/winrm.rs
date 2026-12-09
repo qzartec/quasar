@@ -150,21 +150,96 @@ fn spawn(endpoint: String, host: &str, user: &str) -> anyhow::Result<crate::term
         crate::i18n::text("msg.c6ac35c4c88a2fd6")
     );
     crate::network_proxy::require_direct_transport(host_for_proxy(host), "WinRM")?;
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
-    let mut buffer = [0u16; 32768];
-    let length = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    if length == 0 || length >= buffer.len() {
-        return Err(std::io::Error::last_os_error().into());
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
+        let mut buffer = [0u16; 32768];
+        let length =
+            unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+        if length == 0 || length >= buffer.len() {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        let directory =
+            std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
+        let mut command = CommandBuilder::new(directory.join("winrs.exe"));
+        command.arg(format!("/r:{endpoint}"));
+        if !user.is_empty() {
+            command.arg(format!("/u:{user}"));
+        }
+        command.arg("cmd.exe");
+        crate::terminal::Terminal::spawn(format!("WinRM · {host}"), command)
     }
-    let directory = std::path::PathBuf::from(std::ffi::OsString::from_wide(&buffer[..length]));
-    let mut command = CommandBuilder::new(directory.join("winrs.exe"));
-    command.arg(format!("/r:{endpoint}"));
-    if !user.is_empty() {
-        command.arg(format!("/u:{user}"));
+    #[cfg(not(windows))]
+    {
+        let command = build_unix_winrm_command(&endpoint, host, user)?;
+        crate::terminal::Terminal::spawn(format!("WinRM · {host}"), command)
     }
-    command.arg("cmd.exe");
-    crate::terminal::Terminal::spawn(format!("WinRM · {host}"), command)
+}
+
+#[cfg(not(windows))]
+fn find_in_path(binary: &str) -> Option<std::path::PathBuf> {
+    let path_var = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path_var) {
+        let candidate = dir.join(binary);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+#[cfg(not(windows))]
+fn build_unix_winrm_command(
+    endpoint: &str,
+    host: &str,
+    user: &str,
+) -> anyhow::Result<CommandBuilder> {
+    if let Some(pwsh) = find_in_path("pwsh") {
+        let mut command = CommandBuilder::new(pwsh);
+        command.arg("-NoLogo");
+        command.arg("-NoExit");
+        command.arg("-Command");
+        let ps_endpoint = endpoint.replace('\'', "''");
+        let script = if user.is_empty() {
+            format!("Enter-PSSession -ConnectionUri '{ps_endpoint}'")
+        } else {
+            let ps_user = user.replace('\'', "''");
+            format!("Enter-PSSession -ConnectionUri '{ps_endpoint}' -Credential '{ps_user}'")
+        };
+        command.arg(script);
+        return Ok(command);
+    }
+    if let Some(evil_winrm) = find_in_path("evil-winrm") {
+        let https = endpoint.starts_with("https://");
+        let port = endpoint
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .unwrap_or(if https { 5986 } else { 5985 });
+        let mut command = CommandBuilder::new(evil_winrm);
+        command.arg("-i");
+        command.arg(host_for_proxy(host));
+        command.arg("-P");
+        command.arg(port.to_string());
+        if https {
+            command.arg("-S");
+        }
+        if !user.is_empty() {
+            command.arg("-u");
+            command.arg(user);
+        }
+        return Ok(command);
+    }
+    if let Some(winrs) = find_in_path("winrs") {
+        let mut command = CommandBuilder::new(winrs);
+        command.arg(format!("/r:{endpoint}"));
+        if !user.is_empty() {
+            command.arg(format!("/u:{user}"));
+        }
+        command.arg("cmd.exe");
+        return Ok(command);
+    }
+    anyhow::bail!("WinRM client not found in PATH (install pwsh or evil-winrm)")
 }
 
 

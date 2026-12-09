@@ -546,7 +546,7 @@ pub struct ChannelConfig {
     #[cfg(feature = "usb")]
     pub usb: Option<ironrdp_rdpeusb_native::UsbRedirectionConfig>,
     /// Enables Windows URBDRC with no automatic USB selection.
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     pub runtime_usb: bool,
 
     /// Plug and Play devices to redirect over MS-RDPEPNP, or `None` to leave the channels unregistered.
@@ -619,7 +619,7 @@ impl Default for ChannelConfig {
             video: crate::video::VideoConfig::default(),
             #[cfg(feature = "usb")]
             usb: None,
-            #[cfg(all(windows, feature = "usb"))]
+            #[cfg(feature = "usb")]
             runtime_usb: false,
             #[cfg(feature = "pnp")]
             pnp: None,
@@ -2222,7 +2222,7 @@ impl ConfigBuilder {
     }
 
     /// Enables explicit-only Windows USB redirection. Static selection rules are ignored in this mode.
-    #[cfg(all(windows, feature = "usb"))]
+    #[cfg(feature = "usb")]
     #[must_use]
     pub fn with_runtime_usb(mut self, enabled: bool) -> Self {
         self.channels.runtime_usb = enabled;

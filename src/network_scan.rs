@@ -1,13 +1,13 @@
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::{self, Receiver, TryRecvError},
-        Arc,
+        Arc, Mutex, OnceLock,
     },
     thread,
     time::{Duration, Instant},
@@ -50,8 +50,89 @@ impl Drop for Running {
 
 enum Event {
     Open(crate::network_probe::Port),
+    Intercepted,
     Finished,
     Failed(std::io::Error),
+}
+
+fn scan_plan_with_probe<F>(
+    plan: &Plan,
+    information: bool,
+    cancelled: &AtomicBool,
+    completed: &AtomicUsize,
+    send: &mpsc::Sender<Event>,
+    probe_fn: &F,
+) -> Option<std::io::Error>
+where
+    F: Fn(IpAddr, u16, Duration, bool) -> Option<crate::network_probe::Port> + Sync,
+{
+    let next = AtomicUsize::new(0);
+    let check_canaries = plan.ports.len() >= 16;
+    let canaries = crate::network_probe::pick_canary_ports(
+        *plan.ports.first().unwrap_or(&1),
+        *plan.ports.last().unwrap_or(&65535),
+    );
+    let canary_timeout = plan.timeout.min(Duration::from_millis(300));
+    let canary_cache: Mutex<BTreeMap<IpAddr, Arc<OnceLock<bool>>>> = Mutex::new(BTreeMap::new());
+    let intercepted_any = AtomicBool::new(false);
+    let mut launch_error = None;
+    thread::scope(|scope| {
+        let next = &next;
+        let canary_cache = &canary_cache;
+        let intercepted_any = &intercepted_any;
+        for index in 0..64.min(plan.total) {
+            let worker = thread::Builder::new()
+                .name(format!("codebase-tcp-check-{index}"))
+                .spawn_scoped(scope, move || {
+                    while !cancelled.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        if index >= plan.total {
+                            break;
+                        }
+                        let address = plan.first.at(index / plan.ports.len());
+                        let port = plan.ports[index % plan.ports.len()];
+                        if check_canaries {
+                            let cell = {
+                                let mut guard = canary_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard
+                                    .entry(address)
+                                    .or_insert_with(|| Arc::new(OnceLock::new()))
+                                    .clone()
+                            };
+                            let intercepted = *cell.get_or_init(|| {
+                                crate::network_probe::is_tcp_catch_all(
+                                    &canaries,
+                                    canary_timeout,
+                                    |canary, timeout| probe_fn(address, canary, timeout, false).is_some(),
+                                )
+                            });
+                            if intercepted {
+                                intercepted_any.store(true, Ordering::Release);
+                                completed.fetch_add(1, Ordering::Relaxed);
+                                continue;
+                            }
+                        }
+                        if let Some(result) = probe_fn(address, port, plan.timeout, information) {
+                            if send.send(Event::Open(result)).is_err() {
+                                break;
+                            }
+                        }
+                        completed.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            if let Err(error) = worker {
+                cancelled.store(true, Ordering::Relaxed);
+                launch_error = Some(error);
+                break;
+            }
+        }
+    });
+    if launch_error.is_none() && intercepted_any.load(Ordering::Acquire) {
+        let _ = send.send(Event::Intercepted);
+    }
+    launch_error
 }
 
 #[derive(Default)]
@@ -174,45 +255,14 @@ impl Manager {
         let launch = thread::Builder::new()
             .name("codebase-network-scan".into())
             .spawn(move || {
-                let next = AtomicUsize::new(0);
-                let mut launch_error = None;
-                thread::scope(|scope| {
-                    let plan = &plan;
-                    let next = &next;
-                    for index in 0..64.min(plan.total) {
-                        let cancelled = &cancelled;
-                        let completed = &completed;
-                        let send = &send;
-                        let worker = thread::Builder::new()
-                            .name(format!("codebase-tcp-check-{index}"))
-                            .spawn_scoped(scope, move || {
-                                while !cancelled.load(Ordering::Relaxed) {
-                                    let index = next.fetch_add(1, Ordering::Relaxed);
-                                    if index >= plan.total {
-                                        break;
-                                    }
-                                    let address = plan.first.at(index / plan.ports.len());
-                                    let port = plan.ports[index % plan.ports.len()];
-                                    if let Some(result) = crate::network_probe::probe(
-                                        address,
-                                        port,
-                                        plan.timeout,
-                                        information,
-                                    ) {
-                                        if send.send(Event::Open(result)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                    completed.fetch_add(1, Ordering::Relaxed);
-                                }
-                            });
-                        if let Err(error) = worker {
-                            cancelled.store(true, Ordering::Relaxed);
-                            launch_error = Some(error);
-                            break;
-                        }
-                    }
-                });
+                let launch_error = scan_plan_with_probe(
+                    &plan,
+                    information,
+                    &cancelled,
+                    &completed,
+                    &send,
+                    &crate::network_probe::probe,
+                );
                 let _ = send.send(match launch_error {
                     Some(error) => Event::Failed(error),
                     None => Event::Finished,
@@ -254,6 +304,9 @@ impl Manager {
                         ));
                     }
                     self.details.push(result);
+                }
+                Ok(Event::Intercepted) => {
+                    self.error = ScanError::Phrase("msg.ace8194008762970");
                 }
                 Ok(Event::Finished) => {
                     let done = running.done.load(Ordering::Relaxed);

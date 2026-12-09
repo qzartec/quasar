@@ -100,12 +100,12 @@ fn parse_drive_letters(value: &str) -> Option<Vec<char>> {
 }
 
 fn parse(text: &str) -> Result<Imported> {
-    parse_with_monitors(text, cfg!(windows), |ids| {
-        #[cfg(windows)]
+    parse_with_monitors(text, cfg!(any(windows, target_os = "linux")), |ids| {
+        #[cfg(any(windows, target_os = "linux"))]
         {
             crate::rdp_transport::local_monitor_names(ids, crate::rdp_transport::local_monitors())
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = ids;
             None
@@ -354,14 +354,14 @@ pub fn export(path: &Path, profile: &Profile) -> Result<()> {
 
 fn encode(profile: &Profile) -> Result<String> {
     encode_with_monitors(profile, |profile| {
-        #[cfg(windows)]
+        #[cfg(any(windows, target_os = "linux"))]
         {
             crate::rdp_transport::profile_local_monitors(profile, crate::rdp_transport::local_monitors())?
                 .into_iter()
                 .map(|monitor| monitor.rdp_id.ok_or_else(|| RdpText("msg.99379237b59c3804").into()))
                 .collect()
         }
-        #[cfg(not(windows))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         {
             let _ = profile;
             bail!(RdpText("msg.99379237b59c3804"));

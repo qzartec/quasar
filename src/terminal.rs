@@ -241,6 +241,14 @@ pub struct Terminal {
     ssh_shell_ended: bool,
     ssh_connect_log: Vec<String>,
     ssh_connect_failed: bool,
+    ssh_connect_method_resolved: Option<crate::ssh_options::ConnectMethod>,
+    ssh_openssh_fallback: Option<String>,
+    pub(crate) ssh_last_raw_error: Option<String>,
+    pub(crate) ssh_active_method: crate::ssh_options::ConnectMethod,
+    pub(crate) ssh_fallback_tried_builtin: bool,
+    pub(crate) ssh_fallback_tried_openssh: Vec<crate::ssh_options::ConnectMethod>,
+    pub(crate) ssh_fallback_origin_profile: Option<crate::session::Session>,
+    pub(crate) ssh_fallback_exhausted: bool,
     quiet_close: bool,
     pub selection: Option<crate::terminal_selection::HistorySelection>,
     size: (u16, u16),
@@ -351,6 +359,14 @@ impl Terminal {
             ssh_shell_ended: false,
             ssh_connect_log: Vec::new(),
             ssh_connect_failed: false,
+            ssh_connect_method_resolved: None,
+            ssh_openssh_fallback: None,
+            ssh_last_raw_error: None,
+            ssh_active_method: crate::ssh_options::ConnectMethod::Auto,
+            ssh_fallback_tried_builtin: false,
+            ssh_fallback_tried_openssh: Vec::new(),
+            ssh_fallback_origin_profile: None,
+            ssh_fallback_exhausted: false,
             history_prompt: None,
             history_echo: None,
             quiet_close: false,
@@ -797,6 +813,60 @@ impl Terminal {
         self.ssh_connect_failed
     }
 
+    pub fn take_resolved_connect_method(&mut self) -> Option<crate::ssh_options::ConnectMethod> {
+        self.ssh_connect_method_resolved.take()
+    }
+
+    pub fn take_openssh_fallback(&mut self) -> Option<String> {
+        self.ssh_openssh_fallback.take()
+    }
+
+    pub fn push_ssh_connect_log(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        for part in line.lines() {
+            let trimmed = part.trim_end();
+            if !trimmed.is_empty() && self.ssh_connect_log.last().map(String::as_str) != Some(trimmed) {
+                self.ssh_connect_log.push(trimmed.to_owned());
+                if self.ssh_connect_log.len() > 200 {
+                    self.ssh_connect_log.remove(0);
+                }
+            }
+        }
+    }
+
+    pub fn carry_ssh_connect_log(&mut self, previous: &[String]) {
+        let current = std::mem::take(&mut self.ssh_connect_log);
+        for line in previous {
+            self.push_ssh_connect_log(line.clone());
+        }
+        for line in current {
+            self.push_ssh_connect_log(line);
+        }
+    }
+
+    pub fn mark_ssh_connect_failed(&mut self, raw_error: String) {
+        self.ssh_connect_failed = true;
+        self.ssh_last_raw_error = Some(raw_error.clone());
+        for part in raw_error.lines() {
+            let trimmed = part.trim_end();
+            if !trimmed.is_empty() {
+                self.push_ssh_connect_log(format!("ERROR: {trimmed}"));
+            }
+        }
+        self.error = crate::connection_errors::describe("SSH / SFTP", &raw_error);
+    }
+
+    pub fn update_ssh_profile_connect_method(&mut self, method: crate::ssh_options::ConnectMethod) {
+        self.ssh_active_method = method;
+        if let Some(directory) = &mut self.ssh_directory {
+            directory.profile.options.connect_method = method;
+        }
+    }
+
+    pub fn ssh_exit_code(&self) -> Option<u32> {
+        self.status_exit
+    }
+
     pub fn show_ssh_connect_screen(&self) -> bool {
         self.ssh_host().is_some()
             && !self.has_visible_output()
@@ -808,17 +878,16 @@ impl Terminal {
         for _ in 0..64 {
             match self.io.events.try_recv() {
                 Ok(Event::ConnectLog(line)) => {
-                    for part in line.lines() {
-                        let trimmed = part.trim_end();
-                        if !trimmed.is_empty() {
-                            if self.ssh_connect_log.last().map(String::as_str) != Some(trimmed) {
-                                self.ssh_connect_log.push(trimmed.to_owned());
-                                if self.ssh_connect_log.len() > 200 {
-                                    self.ssh_connect_log.remove(0);
-                                }
-                            }
-                        }
-                    }
+                    self.push_ssh_connect_log(line);
+                }
+                Ok(Event::ConnectMethodResolved(method)) => {
+                    self.ssh_connect_method_resolved = Some(method);
+                    self.update_ssh_profile_connect_method(method);
+                    self.push_ssh_connect_log(format!("Connected via: {}", method.log_name()));
+                }
+                Ok(Event::OpenSshFallback(last_error)) => {
+                    self.ssh_openssh_fallback = Some(last_error);
+                    self.push_ssh_connect_log("Built-in SSH routes failed; trying system OpenSSH...");
                 }
                 Ok(Event::SshInfo(info)) => {
                     self.process_text(&info.render());
@@ -888,14 +957,12 @@ impl Terminal {
                 Ok(Event::Error(error)) => {
                     let protocol = if self.ssh_directory.is_some() {
                         if !self.ssh_authenticated {
+                            self.ssh_last_raw_error = Some(error.clone());
                             self.ssh_connect_failed = true;
                             for part in error.lines() {
                                 let trimmed = part.trim_end();
                                 if !trimmed.is_empty() {
-                                    self.ssh_connect_log.push(format!("ERROR: {trimmed}"));
-                                    if self.ssh_connect_log.len() > 200 {
-                                        self.ssh_connect_log.remove(0);
-                                    }
+                                    self.push_ssh_connect_log(format!("ERROR: {trimmed}"));
                                 }
                             }
                         }

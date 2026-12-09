@@ -704,7 +704,12 @@ fn has_peer_process_in_os() -> bool {
             let is_helper = cmdline.split(|&b| b == 0).any(|arg| {
                 matches!(
                     arg,
-                    b"--network-proxy-stdio" | b"--ssh-proxy-stdio" | b"--vault-clipboard-qa"
+                    b"--network-proxy-stdio"
+                        | b"--ssh-proxy-stdio"
+                        | b"--vault-clipboard-qa"
+                        | b"--webview"
+                        | b"--network-webview"
+                        | b"--tray-helper"
                 )
             });
             if is_helper {

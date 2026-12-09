@@ -167,7 +167,6 @@ impl Host {
 }
 
 enum ScanTask {
-    Discover(Ipv4Addr, Subnet),
     Ports(Ipv4Addr, u16, u16),
     Information(Ipv4Addr),
 }
@@ -204,10 +203,172 @@ fn scan_addresses(subnets: &[Subnet]) -> Result<Vec<(Ipv4Addr, Subnet)>> {
     ensure!(!addresses.is_empty(), NetworkError("msg.2275631de40e7979"));
     Ok(addresses.into_iter().collect())
 }
+const CATCH_ALL_ERROR_KEY: &str = "msg.ace8194008762970";
+const TCP_CATCH_ALL_WARNING_KEY: &str = "msg.8bb55a3bce5ed6af";
+const DISCOVERY_TCP_KEY: &str = "msg.12dfdbc4da456b6c";
+const DISCOVERY_TCP_RST_KEY: &str = "msg.8d2ff9681de0a054";
+
+fn interface_tokens(name: &str) -> Vec<String> {
+    name.to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn token_with_optional_digits(token: &str, prefix: &str) -> bool {
+    token == prefix
+        || (token.starts_with(prefix)
+            && token.len() > prefix.len()
+            && token[prefix.len()..].bytes().all(|b| b.is_ascii_digit()))
+}
+
+pub(crate) fn is_l3_tunnel_interface(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    if [
+        "wintun",
+        "wireguard",
+        "tailscale",
+        "zerotier",
+        "happ",
+        "xray",
+        "sing-box",
+        "singbox",
+        "mihomo",
+        "clash",
+        "hiddify",
+        "v2ray",
+        "nekoray",
+        "outline",
+        "openvpn",
+        "nordlynx",
+        "mullvad",
+        "proton",
+        "amnezia",
+        "hamachi",
+        "radmin",
+        "cloudflare",
+        "warp",
+        "vpn",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    interface_tokens(&lower).iter().any(|tok| {
+        token_with_optional_digits(tok, "tun")
+            || token_with_optional_digits(tok, "utun")
+            || token_with_optional_digits(tok, "wg")
+            || token_with_optional_digits(tok, "zt")
+            || token_with_optional_digits(tok, "ppp")
+    })
+}
+
+pub(crate) fn is_virtual_or_vpn_interface(name: &str) -> bool {
+    if is_l3_tunnel_interface(name) {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    if lower.starts_with("br-")
+        || [
+            "vethernet",
+            "hyper-v",
+            "wsl",
+            "docker",
+            "podman",
+            "virbr",
+            "vboxnet",
+            "vmnet",
+            "veth",
+            "flannel",
+            "calico",
+            "teredo",
+            "isatap",
+            "loopback",
+        ]
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        return true;
+    }
+    interface_tokens(&lower).iter().any(|tok| {
+        token_with_optional_digits(tok, "tap") || token_with_optional_digits(tok, "cni")
+    })
+}
+
+fn is_tun_subnet(subnet: &Subnet) -> bool {
+    subnet.gateway.trim() == "0.0.0.0" || is_l3_tunnel_interface(&subnet.interface)
+}
+
+fn default_selected_subnets(subnets: &[Subnet]) -> BTreeSet<usize> {
+    let mut selected = BTreeSet::new();
+    let mut total_addrs = 0usize;
+    for (index, subnet) in subnets.iter().enumerate() {
+        if subnet.ip.is_link_local()
+            || !(20..=30).contains(&subnet.prefix)
+            || subnet.gateway.trim() == "0.0.0.0"
+            || is_virtual_or_vpn_interface(&subnet.interface)
+        {
+            continue;
+        }
+        let Ok((first, last)) = subnet.bounds() else {
+            continue;
+        };
+        let count = (last - first) as usize + 1;
+        if selected.is_empty() || total_addrs.saturating_add(count) <= 4096 {
+            selected.insert(index);
+            total_addrs = total_addrs.saturating_add(count);
+        }
+    }
+    if !selected.is_empty() {
+        return selected;
+    }
+    for (index, subnet) in subnets.iter().enumerate() {
+        if !subnet.ip.is_link_local()
+            && (16..=30).contains(&subnet.prefix)
+            && subnet.gateway.trim() != "0.0.0.0"
+            && !is_virtual_or_vpn_interface(&subnet.interface)
+            && subnet.bounds().is_ok_and(|(a, b)| (b - a) < 65_536)
+        {
+            selected.insert(index);
+            return selected;
+        }
+    }
+    if let Some((index, _)) = subnets
+        .iter()
+        .enumerate()
+        .find(|(_, s)| s.bounds().is_ok_and(|(a, b)| (b - a) < 65_536))
+    {
+        selected.insert(index);
+    }
+    selected
+}
+
 trait TopologyBackend: Sync {
     fn link_address(&self, ip: Ipv4Addr) -> Option<String>;
     fn echo(&self, ip: Ipv4Addr) -> Result<Echo>;
     fn probe(&self, ip: Ipv4Addr, port: u16, timeout: Duration, information: bool) -> Option<Port>;
+    fn probe_popular(
+        &self,
+        ip: Ipv4Addr,
+        ports: &[u16],
+        timeout: Duration,
+    ) -> network_probe::DiscoveryTcpResult {
+        for &port in ports {
+            if let Some(found) = self.probe(ip, port, timeout, false) {
+                return network_probe::DiscoveryTcpResult::Open(found);
+            }
+        }
+        network_probe::DiscoveryTcpResult::Silent
+    }
+    fn discover_multicast(
+        &self,
+        _local_ips: &[Ipv4Addr],
+        _stop: &AtomicBool,
+    ) -> BTreeMap<Ipv4Addr, network_probe::MulticastHost> {
+        BTreeMap::new()
+    }
     fn name(&self, ip: Ipv4Addr) -> Option<String>;
     fn neighbors(&self, stop: &AtomicBool) -> BTreeMap<String, (String, String)>;
 }
@@ -222,13 +383,88 @@ impl TopologyBackend for RealTopology {
     fn probe(&self, ip: Ipv4Addr, port: u16, timeout: Duration, information: bool) -> Option<Port> {
         network_probe::probe(IpAddr::V4(ip), port, timeout, information)
     }
+    fn probe_popular(
+        &self,
+        ip: Ipv4Addr,
+        ports: &[u16],
+        timeout: Duration,
+    ) -> network_probe::DiscoveryTcpResult {
+        network_probe::probe_popular_tcp(IpAddr::V4(ip), ports, timeout)
+    }
+    fn discover_multicast(
+        &self,
+        local_ips: &[Ipv4Addr],
+        stop: &AtomicBool,
+    ) -> BTreeMap<Ipv4Addr, network_probe::MulticastHost> {
+        network_probe::discover_multicast_hosts(local_ips, stop)
+    }
     fn name(&self, ip: Ipv4Addr) -> Option<String> {
-        network_probe::netbios_name(ip)
+        network_probe::reverse_dns_timeout(IpAddr::V4(ip), Duration::from_millis(400))
     }
     fn neighbors(&self, stop: &AtomicBool) -> BTreeMap<String, (String, String)> {
         neighbors(stop)
     }
 }
+
+fn sample_indices(len: usize, limit: usize) -> Vec<usize> {
+    if len == 0 || limit == 0 {
+        return Vec::new();
+    }
+    if len <= limit {
+        return (0..len).collect();
+    }
+    if limit == 1 {
+        return vec![0];
+    }
+    if limit == 2 {
+        return vec![0, len - 1];
+    }
+    vec![0, len / 2, len - 1]
+}
+
+fn sample_tcp_catch_all(
+    ips: &[Ipv4Addr],
+    canaries: &[u16; 3],
+    timeout: Duration,
+    backend: &impl TopologyBackend,
+) -> bool {
+    let picked: Vec<Ipv4Addr> = sample_indices(ips.len(), 3)
+        .into_iter()
+        .map(|idx| ips[idx])
+        .collect();
+    if picked.is_empty() {
+        return false;
+    }
+    let required = if picked.len() >= 2 { 2 } else { 1 };
+    let mut hits = 0usize;
+    for ip in picked {
+        if network_probe::is_tcp_catch_all(canaries, timeout, |port, t| {
+            backend.probe(ip, port, t, false).is_some()
+        }) {
+            hits += 1;
+            if hits >= required {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn system_hint_from_text(text: &str) -> Option<SystemHint> {
+    let lower = text.to_ascii_lowercase();
+    for (marker, system) in [
+        ("ubuntu", "Ubuntu"),
+        ("debian", "Debian"),
+        ("windows", "Windows"),
+        ("freebsd", "FreeBSD"),
+    ] {
+        if lower.contains(marker) {
+            return Some(SystemHint::Banner(system));
+        }
+    }
+    None
+}
+
 fn run_topology(
     plan: ScanPlan,
     stop: &AtomicBool,
@@ -251,26 +487,69 @@ fn run_topology(
     );
     let workers = worker_count.clamp(1, 100);
     let total = addresses.len();
+    let port_count = usize::from(last) - usize::from(first) + 1;
+    let discovery_canaries = network_probe::pick_canary_ports(first, last);
+    let multicast_hosts = if manual {
+        BTreeMap::new()
+    } else {
+        let local_ips: Vec<Ipv4Addr> = subnets
+            .iter()
+            .filter(|s| !is_tun_subnet(s))
+            .map(|s| s.ip)
+            .collect();
+        backend.discover_multicast(&local_ips, stop)
+    };
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let hosts = Mutex::new(BTreeMap::<Ipv4Addr, Host>::new());
+    let rst_candidates = Mutex::new(BTreeMap::<Ipv4Addr, (Subnet, u32)>::new());
+    let silent_l3_count = AtomicUsize::new(0);
+    let tcp_intercepted_discovery = AtomicUsize::new(0);
+    let early_checked = AtomicBool::new(false);
+    let early_intercepted = AtomicBool::new(false);
     let _ = send.send(Event::Stage(1, 0, total));
     thread::scope(|scope| {
         for _ in 0..workers {
-            let (addresses, next, done, hosts) = (&addresses, &next, &done, &hosts);
+            let (
+                addresses,
+                subnets,
+                multicast_hosts,
+                next,
+                done,
+                hosts,
+                rst_candidates,
+                silent_l3_count,
+                tcp_intercepted_discovery,
+                early_checked,
+                early_intercepted,
+            ) = (
+                &addresses,
+                &subnets,
+                &multicast_hosts,
+                &next,
+                &done,
+                &hosts,
+                &rst_candidates,
+                &silent_l3_count,
+                &tcp_intercepted_discovery,
+                &early_checked,
+                &early_intercepted,
+            );
             scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
+                while !stop.load(Ordering::Relaxed) && !early_intercepted.load(Ordering::Acquire) {
                     let index = next.fetch_add(1, Ordering::Relaxed);
                     let Some((ip, subnet)) = addresses.get(index) else {
                         break;
                     };
+                    let l3_mode = manual || is_tun_subnet(subnet);
                     let mac = if manual {
                         None
                     } else {
                         backend.link_address(*ip)
                     };
                     let own = !manual && *ip == subnet.ip;
-                    let echo = if manual || mac.is_some() || own {
+                    let mcast = (!manual).then(|| multicast_hosts.get(ip)).flatten();
+                    let echo = if l3_mode || mac.is_some() || own || mcast.is_some() {
                         backend
                             .echo(*ip)
                             .ok()
@@ -278,17 +557,22 @@ fn run_topology(
                     } else {
                         None
                     };
-                    if mac.is_some() || own || (manual && echo.is_some()) {
+                    if mac.is_some() || own || (l3_mode && echo.is_some()) || mcast.is_some() {
                         let discovery_key = if own {
                             "msg.be3e636ed8980e91"
-                        } else if manual {
+                        } else if mac.is_some() {
+                            "msg.a98c891870237de9"
+                        } else if l3_mode && echo.is_some() {
                             "msg.75e38a3c567f5baf"
+                        } else if let Some(m) = mcast {
+                            m.discovery_key
                         } else {
                             "msg.a98c891870237de9"
                         };
-                        let host = Host {
+                        let mut host = Host {
                             ip: ip.to_string(),
                             mac: mac.unwrap_or_default(),
+                            name: mcast.map(|m| m.name.clone()).unwrap_or_default(),
                             subnet: subnet.label(),
                             interface: subnet.interface.clone(),
                             discovery: crate::i18n::text(discovery_key).into(),
@@ -297,37 +581,213 @@ fn run_topology(
                             observed: chrono::Utc::now().to_rfc3339(),
                             ..Default::default()
                         };
+                        if let Some(hint) = mcast.and_then(|m| system_hint_from_text(&m.hint)) {
+                            host.system = hint.display();
+                            host.system_hint = Some(hint);
+                        }
                         hosts
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
                             .insert(*ip, host);
+                    } else if l3_mode && !stop.load(Ordering::Relaxed) {
+                        match backend.probe_popular(
+                            *ip,
+                            &network_probe::DISCOVERY_TCP_PORTS,
+                            Duration::from_millis(150),
+                        ) {
+                            network_probe::DiscoveryTcpResult::Open(port) => {
+                                if network_probe::is_tcp_catch_all(
+                                    &discovery_canaries,
+                                    Duration::from_millis(150),
+                                    |p, t| backend.probe(*ip, p, t, false).is_some(),
+                                ) {
+                                    let hits = tcp_intercepted_discovery
+                                        .fetch_add(1, Ordering::AcqRel)
+                                        + 1;
+                                    if hits >= 2 || (total <= 4 && hits >= 1) {
+                                        early_intercepted.store(true, Ordering::Release);
+                                    }
+                                } else {
+                                    let mut host = Host {
+                                        ip: ip.to_string(),
+                                        mac: String::new(),
+                                        subnet: subnet.label(),
+                                        interface: subnet.interface.clone(),
+                                        discovery: crate::i18n::text(DISCOVERY_TCP_KEY).into(),
+                                        discovery_key: Some(DISCOVERY_TCP_KEY),
+                                        latency_ms: Some(port.latency_ms.round().max(0.0) as u32),
+                                        ports: vec![port],
+                                        observed: chrono::Utc::now().to_rfc3339(),
+                                        ..Default::default()
+                                    };
+                                    if let Some((hint, _)) = system_hint(&host.ports) {
+                                        host.system = hint.display();
+                                        host.system_hint = Some(hint);
+                                    }
+                                    hosts
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(*ip, host);
+                                }
+                            }
+                            network_probe::DiscoveryTcpResult::Refused(rtt_ms) => {
+                                silent_l3_count.fetch_add(1, Ordering::Relaxed);
+                                rst_candidates
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(*ip, (subnet.clone(), rtt_ms));
+                            }
+                            network_probe::DiscoveryTcpResult::Silent => {
+                                silent_l3_count.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                     }
                     let count = done.fetch_add(1, Ordering::Relaxed) + 1;
                     let _ = send.send(Event::Stage(1, count, total));
+                    if l3_mode
+                        && total >= 32
+                        && count >= 24
+                        && !early_checked.swap(true, Ordering::AcqRel)
+                    {
+                        let sample_ips: Vec<Ipv4Addr> = hosts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .iter()
+                            .filter(|(addr, h)| {
+                                h.mac.is_empty() && !subnets.iter().any(|s| s.ip == **addr)
+                            })
+                            .map(|(addr, _)| *addr)
+                            .collect();
+                        if sample_ips.len() >= 22
+                            && sample_tcp_catch_all(
+                                &sample_ips,
+                                &discovery_canaries,
+                                Duration::from_millis(200),
+                                backend,
+                            )
+                        {
+                            early_intercepted.store(true, Ordering::Release);
+                        }
+                    }
                 }
             });
         }
     });
+    if early_intercepted.load(Ordering::Acquire) {
+        bail!(crate::network_diagnostics::NetworkError(
+            CATCH_ALL_ERROR_KEY
+        ));
+    }
     ensure!(
         !stop.load(Ordering::Relaxed),
         crate::network_diagnostics::NetworkError("msg.bf9060c43cea4af8")
     );
     let mut discovered = hosts.lock().unwrap_or_else(|e| e.into_inner());
-    let gateway_macs: Vec<_> = subnets
+    let rst_map = std::mem::take(&mut *rst_candidates.lock().unwrap_or_else(|e| e.into_inner()));
+    let silent_total = silent_l3_count.load(Ordering::Relaxed);
+    let rst_count = rst_map.len();
+    let spoofed_rst = (total >= 16 && silent_total > 0 && rst_count * 100 >= silent_total * 50)
+        || (total >= 16 && rst_count >= 12 && rst_count * 100 >= total * 35);
+    if rst_count > 0 && !spoofed_rst {
+        let rst_ips: Vec<Ipv4Addr> = rst_map.keys().copied().collect();
+        if !sample_tcp_catch_all(
+            &rst_ips,
+            &discovery_canaries,
+            Duration::from_millis(150),
+            backend,
+        ) {
+            for (ip, (subnet, rtt_ms)) in rst_map {
+                discovered.entry(ip).or_insert_with(|| Host {
+                    ip: ip.to_string(),
+                    mac: String::new(),
+                    subnet: subnet.label(),
+                    interface: subnet.interface,
+                    discovery: crate::i18n::text(DISCOVERY_TCP_RST_KEY).into(),
+                    discovery_key: Some(DISCOVERY_TCP_RST_KEY),
+                    latency_ms: Some(rtt_ms),
+                    observed: chrono::Utc::now().to_rfc3339(),
+                    ..Default::default()
+                });
+            }
+        }
+    }
+    let empty_mac_non_own: Vec<Ipv4Addr> = discovered
+        .iter()
+        .filter(|(ip, h)| h.mac.is_empty() && !subnets.iter().any(|s| s.ip == **ip))
+        .map(|(ip, _)| *ip)
+        .collect();
+    if !empty_mac_non_own.is_empty()
+        && empty_mac_non_own.len() * 100 >= total * 85
+        && (total >= 16 || (manual && ports && port_count >= 16))
+        && sample_tcp_catch_all(
+            &empty_mac_non_own,
+            &discovery_canaries,
+            Duration::from_millis(200),
+            backend,
+        )
+    {
+        bail!(crate::network_diagnostics::NetworkError(
+            CATCH_ALL_ERROR_KEY
+        ));
+    }
+    if total >= 60 && empty_mac_non_own.len() * 100 >= total * 98 {
+        bail!(crate::network_diagnostics::NetworkError(
+            CATCH_ALL_ERROR_KEY
+        ));
+    }
+    let gateway_ips: BTreeSet<Ipv4Addr> = subnets
         .iter()
         .filter_map(|s| s.gateway.parse::<Ipv4Addr>().ok())
+        .collect();
+    let gateway_macs: Vec<_> = gateway_ips
+        .iter()
         .filter_map(|ip| {
             discovered
-                .get(&ip)
+                .get(ip)
                 .filter(|h| !h.mac.is_empty())
-                .map(|h| (ip, h.mac.clone()))
+                .map(|h| (*ip, h.mac.to_ascii_uppercase()))
         })
         .collect();
     discovered.retain(|ip, h| {
         !gateway_macs.iter().any(|(gateway, mac)| {
-            ip != gateway && h.mac == *mac && !subnets.iter().any(|s| s.ip == *ip)
+            ip != gateway
+                && h.mac.eq_ignore_ascii_case(mac)
+                && !subnets.iter().any(|s| s.ip == *ip)
         })
     });
+    if total >= 16 {
+        let mut mac_ips = BTreeMap::<String, Vec<Ipv4Addr>>::new();
+        for (&ip, host) in discovered.iter() {
+            if !host.mac.is_empty() && !subnets.iter().any(|s| s.ip == ip) {
+                mac_ips
+                    .entry(host.mac.to_ascii_uppercase())
+                    .or_default()
+                    .push(ip);
+            }
+        }
+        let mut flood_keepers = BTreeMap::<String, Ipv4Addr>::new();
+        for (mac, ips) in mac_ips {
+            if ips.len() >= 8 && ips.len() * 100 >= total * 50 {
+                let keeper = ips
+                    .iter()
+                    .copied()
+                    .find(|ip| gateway_ips.contains(ip))
+                    .unwrap_or(ips[0]);
+                flood_keepers.insert(mac, keeper);
+            }
+        }
+        if !flood_keepers.is_empty() {
+            discovered.retain(|ip, h| {
+                if h.mac.is_empty() || subnets.iter().any(|s| s.ip == *ip) {
+                    return true;
+                }
+                match flood_keepers.get(&h.mac.to_ascii_uppercase()) {
+                    Some(keeper) => ip == keeper,
+                    None => true,
+                }
+            });
+        }
+    }
     let mut unique = BTreeMap::<String, Host>::new();
     for (_, host) in std::mem::take(&mut *discovered) {
         let key = if host.mac.is_empty() {
@@ -349,94 +809,247 @@ fn run_topology(
         discovered.insert(ip, host);
     }
     drop(discovered);
-    let port_count = usize::from(last) - usize::from(first) + 1;
-    let host_count = hosts.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let host_ips: Vec<Ipv4Addr> = hosts
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .keys()
+        .copied()
+        .collect();
+    let host_count = host_ips.len();
     let checks = if ports { host_count * port_count } else { 0 };
     ensure!(
         checks <= 1_048_576,
         crate::network_diagnostics::NetworkError("msg.658fc729391126a1")
     );
-    let mut tasks = Vec::new();
-    for ip in hosts.lock().unwrap_or_else(|e| e.into_inner()).keys() {
-        if information {
-            tasks.push(ScanTask::Information(*ip));
-        }
-        if ports {
-            for start in (u32::from(first)..=u32::from(last)).step_by(8) {
-                tasks.push(ScanTask::Ports(
-                    *ip,
-                    start as u16,
-                    (start + 7).min(u32::from(last)) as u16,
-                ));
-            }
-        }
-    }
     let _ = send.send(Event::Stage(1, total, total));
     let _ = send.send(Event::Stage(2, 0, checks));
     let _ = send.send(Event::Stage(3, 0, if information { host_count } else { 0 }));
-    let next = AtomicUsize::new(0);
-    let port_done = AtomicUsize::new(0);
-    let info_done = AtomicUsize::new(0);
-    thread::scope(|scope| {
-        for _ in 0..workers {
-            let (next, tasks, hosts, port_done, info_done) =
-                (&next, &tasks, &hosts, &port_done, &info_done);
-            scope.spawn(move || {
-                while !stop.load(Ordering::Relaxed) {
-                    let index = next.fetch_add(1, Ordering::Relaxed);
-                    let Some(task) = tasks.get(index) else { break };
-                    match *task {
-                        ScanTask::Information(ip) => {
-                            let name = backend.name(ip).unwrap_or_default();
-                            if let Some(h) = hosts
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get_mut(&ip)
-                            {
-                                h.name = name;
-                                let _ = send.send(Event::Host(h.clone()));
-                            }
-                            let n = info_done.fetch_add(1, Ordering::Relaxed) + 1;
-                            let _ = send.send(Event::Stage(3, n, host_count));
-                        }
-                        ScanTask::Ports(ip, from, to) => {
-                            for port in from..=to {
-                                if stop.load(Ordering::Relaxed) {
-                                    break;
-                                }
-                                if let Some(port) =
-                                    backend.probe(ip, port, Duration::from_millis(200), information)
-                                {
-                                    if let Some(h) = hosts
-                                        .lock()
-                                        .unwrap_or_else(|e| e.into_inner())
-                                        .get_mut(&ip)
-                                    {
-                                        if let Some((hint, stronger)) =
-                                            system_hint(std::slice::from_ref(&port))
-                                        {
-                                            if h.system.is_empty() || stronger {
-                                                h.system = hint.display();
-                                                h.system_hint = Some(hint);
-                                            }
-                                        }
-                                        let mut update = h.clone();
-                                        update.ports = vec![port];
-                                        let _ = send.send(Event::Host(update));
-                                    }
-                                }
-                                let n = port_done.fetch_add(1, Ordering::Relaxed) + 1;
-                                if n % 32 == 0 || n == checks {
-                                    let _ = send.send(Event::Stage(2, n, checks));
-                                }
+    if ports && checks > 0 {
+        let _ = send.send(Event::Stage(2, 0, checks));
+        let intercepted_hosts = Mutex::new(BTreeSet::<Ipv4Addr>::new());
+        let port_done = AtomicUsize::new(0);
+        if port_count >= 16 {
+            let next_canary = AtomicUsize::new(0);
+            thread::scope(|scope| {
+                for _ in 0..workers.min(host_count) {
+                    let (host_ips, next_canary, intercepted_hosts, port_done) =
+                        (&host_ips, &next_canary, &intercepted_hosts, &port_done);
+                    scope.spawn(move || {
+                        while !stop.load(Ordering::Relaxed) {
+                            let idx = next_canary.fetch_add(1, Ordering::Relaxed);
+                            let Some(&ip) = host_ips.get(idx) else {
+                                break;
+                            };
+                            if network_probe::is_tcp_catch_all(
+                                &discovery_canaries,
+                                Duration::from_millis(200),
+                                |port, timeout| backend.probe(ip, port, timeout, false).is_some(),
+                            ) {
+                                intercepted_hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .insert(ip);
+                                let n = port_done.fetch_add(port_count, Ordering::Relaxed)
+                                    + port_count;
+                                let _ = send.send(Event::Stage(2, n.min(checks), checks));
                             }
                         }
-                        ScanTask::Discover(..) => unreachable!(),
-                    }
+                    });
                 }
             });
+            ensure!(
+                !stop.load(Ordering::Relaxed),
+                crate::network_diagnostics::NetworkError("msg.bf9060c43cea4af8")
+            );
         }
-    });
+        let mut port_tasks = Vec::new();
+        {
+            let skipped = intercepted_hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for &ip in &host_ips {
+                if skipped.contains(&ip) {
+                    continue;
+                }
+                for start in (u32::from(first)..=u32::from(last)).step_by(8) {
+                    port_tasks.push(ScanTask::Ports(
+                        ip,
+                        start as u16,
+                        (start + 7).min(u32::from(last)) as u16,
+                    ));
+                }
+            }
+        }
+        let host_port_stats = Mutex::new(BTreeMap::<Ipv4Addr, (usize, usize)>::new());
+        let next = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let (next, port_tasks, hosts, port_done, intercepted_hosts, host_port_stats) = (
+                    &next,
+                    &port_tasks,
+                    &hosts,
+                    &port_done,
+                    &intercepted_hosts,
+                    &host_port_stats,
+                );
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(task) = port_tasks.get(index) else {
+                            break;
+                        };
+                        let ScanTask::Ports(ip, from, to) = *task else {
+                            unreachable!()
+                        };
+                        let chunk_len = usize::from(to) - usize::from(from) + 1;
+                        if intercepted_hosts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .contains(&ip)
+                        {
+                            let n =
+                                port_done.fetch_add(chunk_len, Ordering::Relaxed) + chunk_len;
+                            if n % 32 == 0 || n >= checks {
+                                let _ = send.send(Event::Stage(2, n.min(checks), checks));
+                            }
+                            continue;
+                        }
+                        for port in from..=to {
+                            if stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            if intercepted_hosts
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .contains(&ip)
+                            {
+                                let remaining = usize::from(to) - usize::from(port) + 1;
+                                let n = port_done.fetch_add(remaining, Ordering::Relaxed)
+                                    + remaining;
+                                if n % 32 == 0 || n >= checks {
+                                    let _ = send.send(Event::Stage(2, n.min(checks), checks));
+                                }
+                                break;
+                            }
+                            let probed = backend.probe(
+                                ip,
+                                port,
+                                Duration::from_millis(200),
+                                information,
+                            );
+                            let mut tripped_flood = false;
+                            if port_count >= 64 {
+                                let mut stats = host_port_stats
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                let entry = stats.entry(ip).or_insert((0, 0));
+                                entry.0 += 1;
+                                if probed.is_some() {
+                                    entry.1 += 1;
+                                }
+                                if entry.1 >= 64 && entry.1 * 100 >= entry.0 * 80 {
+                                    tripped_flood = intercepted_hosts
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .insert(ip);
+                                }
+                            }
+                            if tripped_flood {
+                                if let Some(h) = hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(&ip)
+                                {
+                                    h.ports.clear();
+                                }
+                                let _ = send.send(Event::ClearHostPorts(ip.to_string()));
+                            } else if let Some(found_port) = probed {
+                                if let Some(h) = hosts
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .get_mut(&ip)
+                                {
+                                    if let Some((hint, stronger)) =
+                                        system_hint(std::slice::from_ref(&found_port))
+                                    {
+                                        if h.system.is_empty() || stronger {
+                                            h.system = hint.display();
+                                            h.system_hint = Some(hint);
+                                        }
+                                    }
+                                    let mut update = h.clone();
+                                    update.ports = vec![found_port];
+                                    let _ = send.send(Event::Host(update));
+                                }
+                            }
+                            let n = port_done.fetch_add(1, Ordering::Relaxed) + 1;
+                            if n % 32 == 0 || n >= checks {
+                                let _ = send.send(Event::Stage(2, n.min(checks), checks));
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            crate::network_diagnostics::NetworkError("msg.bf9060c43cea4af8")
+        );
+        let _ = send.send(Event::Stage(2, checks, checks));
+        let intercepted_count = intercepted_hosts
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .len();
+        if intercepted_count > 0 {
+            let all_empty_mac = hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .values()
+                .all(|h| h.mac.is_empty());
+            if (manual || all_empty_mac) && intercepted_count * 100 >= host_count * 80 {
+                let _ = send.send(Event::ClearHosts);
+                bail!(crate::network_diagnostics::NetworkError(
+                    CATCH_ALL_ERROR_KEY
+                ));
+            }
+            let _ = send.send(Event::Warning(TCP_CATCH_ALL_WARNING_KEY));
+        }
+    }
+    if information && host_count > 0 {
+        let _ = send.send(Event::Stage(3, 0, host_count));
+        let info_tasks: Vec<ScanTask> = host_ips.iter().copied().map(ScanTask::Information).collect();
+        let next = AtomicUsize::new(0);
+        let info_done = AtomicUsize::new(0);
+        thread::scope(|scope| {
+            for _ in 0..workers {
+                let (next, info_tasks, hosts, info_done) =
+                    (&next, &info_tasks, &hosts, &info_done);
+                scope.spawn(move || {
+                    while !stop.load(Ordering::Relaxed) {
+                        let index = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(ScanTask::Information(ip)) = info_tasks.get(index) else {
+                            break;
+                        };
+                        let name = backend.name(*ip).unwrap_or_default();
+                        if let Some(h) = hosts
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get_mut(ip)
+                        {
+                            if !name.is_empty() {
+                                h.name = name;
+                            }
+                            if !h.name.is_empty() {
+                                let _ = send.send(Event::Host(h.clone()));
+                            }
+                        }
+                        let n = info_done.fetch_add(1, Ordering::Relaxed) + 1;
+                        let _ = send.send(Event::Stage(3, n, host_count));
+                    }
+                });
+            }
+        });
+    }
     ensure!(
         !stop.load(Ordering::Relaxed),
         crate::network_diagnostics::NetworkError("msg.bf9060c43cea4af8")
@@ -537,6 +1150,9 @@ impl ExportMessage {
 enum Event {
     Subnets(Result<Vec<Subnet>>),
     Host(Host),
+    ClearHosts,
+    ClearHostPorts(String),
+    Warning(&'static str),
     Progress(usize, usize),
     Finished(Result<()>),
     Echo(Result<Echo>),
@@ -654,6 +1270,10 @@ pub(crate) struct Manager {
     map_ready: bool,
     topology_view: crate::network_embedded::View,
     trace_view: crate::network_embedded::View,
+    #[cfg(target_os = "linux")]
+    native_topology: crate::network_native_view::NativeTopologyView,
+    #[cfg(target_os = "linux")]
+    native_map: crate::network_native_view::NativeMapView,
     geo: Option<Job>,
     map_points: String,
     export_job: Option<mpsc::Receiver<Result<bool>>>,
@@ -706,6 +1326,10 @@ impl Default for Manager {
             map_ready: Default::default(),
             topology_view: Default::default(),
             trace_view: Default::default(),
+            #[cfg(target_os = "linux")]
+            native_topology: Default::default(),
+            #[cfg(target_os = "linux")]
+            native_map: Default::default(),
             geo: Default::default(),
             export_job: Default::default(),
             export_task: None,
@@ -867,15 +1491,168 @@ fn system_json(script: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
     );
     Ok(bytes)
 }
+#[allow(dead_code)]
+fn parse_linux_ip_addr_and_routes(addr_output: &str, route_output: &str) -> Vec<Subnet> {
+    let mut gateways: BTreeMap<String, String> = BTreeMap::new();
+    for line in route_output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.first().copied() != Some("default") {
+            continue;
+        }
+        let via = tokens
+            .windows(2)
+            .find(|w| w[0] == "via")
+            .map(|w| w[1].to_owned());
+        let dev = tokens
+            .windows(2)
+            .find(|w| w[0] == "dev")
+            .map(|w| w[1].to_owned());
+        if let (Some(dev), Some(via)) = (dev, via) {
+            gateways.entry(dev).or_insert(via);
+        }
+    }
+    let mut subnets = Vec::new();
+    for line in addr_output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 4 {
+            continue;
+        }
+        let iface = tokens[1]
+            .trim_end_matches(':')
+            .split('@')
+            .next()
+            .unwrap_or("")
+            .to_owned();
+        if iface.is_empty() || iface == "lo" {
+            continue;
+        }
+        let Some(inet_pos) = tokens.iter().position(|&t| t == "inet") else {
+            continue;
+        };
+        let Some(cidr) = tokens.get(inet_pos + 1) else {
+            continue;
+        };
+        let Some((ip_str, prefix_str)) = cidr.split_once('/') else {
+            continue;
+        };
+        let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+            continue;
+        };
+        let Ok(prefix) = prefix_str.parse::<u8>() else {
+            continue;
+        };
+        if ip.is_loopback() {
+            continue;
+        }
+        let gateway = gateways.get(&iface).cloned().unwrap_or_default();
+        let subnet = Subnet {
+            ip,
+            prefix,
+            interface: iface,
+            gateway,
+        };
+        if subnet.bounds().is_ok() {
+            subnets.push(subnet);
+        }
+    }
+    subnets.sort_by_key(|s| (s.ip, s.prefix));
+    subnets.dedup_by(|a, b| a.ip == b.ip && a.prefix == b.prefix && a.interface == b.interface);
+    subnets
+}
+
+#[allow(dead_code)]
+fn parse_linux_proc_arp(content: &str) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    for line in content.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        if cols[0].parse::<Ipv4Addr>().is_err() {
+            continue;
+        }
+        let mac = cols[3].trim();
+        if mac.is_empty() || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        let state = match cols[2] {
+            "0x2" => "Reachable",
+            "0x6" => "Permanent",
+            _ => "Stale",
+        };
+        out.insert(
+            cols[0].to_owned(),
+            (mac.to_ascii_uppercase(), state.to_owned()),
+        );
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn parse_linux_ip_neigh(output: &str) -> BTreeMap<String, (String, String)> {
+    let mut out = BTreeMap::new();
+    for line in output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let Some(ip) = tokens.first().copied() else {
+            continue;
+        };
+        if ip.parse::<Ipv4Addr>().is_err() {
+            continue;
+        }
+        let Some(ll_pos) = tokens.iter().position(|&t| t == "lladdr") else {
+            continue;
+        };
+        let Some(mac) = tokens.get(ll_pos + 1).copied() else {
+            continue;
+        };
+        if mac.is_empty() || mac == "00:00:00:00:00:00" {
+            continue;
+        }
+        let state = tokens.last().copied().unwrap_or("REACHABLE");
+        out.insert(
+            ip.to_owned(),
+            (mac.to_ascii_uppercase(), state.to_owned()),
+        );
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn filter_linux_link_subnets(subnets: Vec<Subnet>, link_output: &str) -> Vec<Subnet> {
+    let mut blocked = BTreeSet::new();
+    for line in link_output.lines() {
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        if tokens.len() < 3 {
+            continue;
+        }
+        let iface = tokens[1]
+            .trim_end_matches(':')
+            .split('@')
+            .next()
+            .unwrap_or("");
+        let flags = tokens[2].trim_matches(['<', '>']);
+        let is_bad = flags.split(',').any(|flag| {
+            matches!(flag, "NO-CARRIER" | "POINTOPOINT" | "NOARP" | "LOOPBACK")
+        });
+        if is_bad && !iface.is_empty() {
+            blocked.insert(iface.to_owned());
+        }
+    }
+    subnets
+        .into_iter()
+        .filter(|s| s.prefix < 32 && !blocked.contains(&s.interface))
+        .collect()
+}
+
 fn discover_subnets(stop: &AtomicBool) -> Result<Vec<Subnet>> {
     #[cfg(windows)]
     {
-        let script = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $rows=@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' -and $_.InterfaceAlias -notmatch 'Loopback' } | ForEach-Object { $g=Get-NetRoute -InterfaceIndex $_.InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1; @{ip=$_.IPAddress;prefix=[int]$_.PrefixLength;interface=$_.InterfaceAlias;gateway=[string]$g.NextHop} }); ConvertTo-Json -InputObject $rows -Compress";
+        let script = "$ErrorActionPreference='Stop';[Console]::OutputEncoding=[Text.UTF8Encoding]::new(); $up=@(Get-NetIPInterface -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object { $_.ConnectionState -eq 'Connected' } | ForEach-Object { $_.ifIndex }); $rows=@(Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' -and $_.InterfaceAlias -notmatch 'Loopback' -and $_.PrefixLength -lt 32 -and ($up.Count -eq 0 -or $up -contains $_.InterfaceIndex) } | ForEach-Object { $g=Get-NetRoute -InterfaceIndex $_.InterfaceIndex -DestinationPrefix '0.0.0.0/0' -ErrorAction SilentlyContinue | Select-Object -First 1; @{ip=$_.IPAddress;prefix=[int]$_.PrefixLength;interface=$_.InterfaceAlias;gateway=[string]$g.NextHop} }); ConvertTo-Json -InputObject $rows -Compress";
         let output = system_json(script, stop)?;
         let mut subnets: Vec<Subnet> = serde_json::from_slice(&output).context(
             crate::network_diagnostics::NetworkError("msg.4348d1f36064e1d7"),
         )?;
-        subnets.retain(|s| s.bounds().is_ok());
+        subnets.retain(|s| s.prefix < 32 && s.bounds().is_ok());
         subnets.sort_by_key(|s| (s.ip, s.prefix));
         ensure!(
             !subnets.is_empty(),
@@ -883,8 +1660,63 @@ fn discover_subnets(stop: &AtomicBool) -> Result<Vec<Subnet>> {
         );
         Ok(subnets)
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     {
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            crate::network_diagnostics::NetworkError("msg.90dae2bf7bd0a56b")
+        );
+        let addr_out = std::process::Command::new("ip")
+            .env("LC_ALL", "C")
+            .args(["-4", "-o", "addr", "show", "up"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .context(crate::network_diagnostics::NetworkError(
+                "msg.4348d1f36064e1d7",
+            ))?;
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            crate::network_diagnostics::NetworkError("msg.90dae2bf7bd0a56b")
+        );
+        let route_out = std::process::Command::new("ip")
+            .env("LC_ALL", "C")
+            .args(["-4", "route", "show", "default"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let link_out = std::process::Command::new("ip")
+            .env("LC_ALL", "C")
+            .args(["-o", "link", "show"])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()
+            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .unwrap_or_default();
+        let parsed = parse_linux_ip_addr_and_routes(
+            &String::from_utf8_lossy(&addr_out.stdout),
+            &route_out,
+        );
+        let subnets = if link_out.is_empty() {
+            parsed.into_iter().filter(|s| s.prefix < 32).collect()
+        } else {
+            let filtered = filter_linux_link_subnets(parsed.clone(), &link_out);
+            if filtered.is_empty() {
+                parsed.into_iter().filter(|s| s.prefix < 32).collect()
+            } else {
+                filtered
+            }
+        };
+        ensure!(
+            !subnets.is_empty(),
+            crate::network_diagnostics::NetworkError("msg.5004b0d043df4792")
+        );
+        Ok(subnets)
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = stop;
         bail!(crate::network_diagnostics::NetworkError(
             "msg.12ac11962842d0a9"
         ))
@@ -907,12 +1739,60 @@ fn neighbors(stop: &AtomicBool) -> BTreeMap<String, (String, String)> {
                     .collect();
             }
         }
+        BTreeMap::new()
     }
-    BTreeMap::new()
+    #[cfg(target_os = "linux")]
+    {
+        let mut map = std::fs::read_to_string("/proc/net/arp")
+            .map(|content| parse_linux_proc_arp(&content))
+            .unwrap_or_default();
+        if !stop.load(Ordering::Relaxed) {
+            if let Ok(output) = std::process::Command::new("ip")
+                .env("LC_ALL", "C")
+                .args(["-4", "neigh", "show"])
+                .stdin(std::process::Stdio::null())
+                .output()
+            {
+                for (ip, entry) in parse_linux_ip_neigh(&String::from_utf8_lossy(&output.stdout)) {
+                    map.entry(ip).or_insert(entry);
+                }
+            }
+        }
+        map
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        let _ = stop;
+        BTreeMap::new()
+    }
 }
 
 impl Manager {
     const TRACE_WINDOW_ID: &'static str = "network-trace";
+
+    pub(crate) fn reset_topology_results(&mut self) {
+        if self.job.is_some() {
+            return;
+        }
+        self.hosts.clear();
+        self.stages = [(0, 0); 4];
+        self.active_stage = 0;
+        self.topology_done = false;
+        self.status = ScanStatus::Empty;
+        self.error.clear();
+        self.error_detail = None;
+        self.results_visible = false;
+        self.topology_view.hide();
+        self.topology_view = Default::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.native_topology = Default::default();
+        }
+        self.export_requested = false;
+        self.export_task = None;
+        self.export_feedback.busy = false;
+        self.snapshot_dirty = true;
+    }
 
     pub(crate) fn focus_trace(ctx: &egui::Context) {
         crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(Self::TRACE_WINDOW_ID));
@@ -966,6 +1846,10 @@ impl Manager {
         self.trace_job = None;
         self.geo = None;
         self.trace_view = Default::default();
+        #[cfg(target_os = "linux")]
+        {
+            self.native_map = Default::default();
+        }
         self.snapshot_dirty = true;
     }
 
@@ -995,6 +1879,8 @@ impl Manager {
                 let _ = send.send(Event::Subnets(discover_subnets(&stop)));
             }) {
             Ok(_) => {
+                self.error.clear();
+                self.error_detail = None;
                 self.job = Some(Job { cancel, receive });
                 self.snapshot_dirty = true;
             }
@@ -1071,6 +1957,11 @@ impl Manager {
             Ok(_) => {
                 self.hosts.clear();
                 self.error.clear();
+                self.error_detail = None;
+                #[cfg(target_os = "linux")]
+                {
+                    self.native_topology = Default::default();
+                }
                 self.status = ScanStatus::Discovering;
                 self.job = Some(Job { cancel, receive });
                 self.snapshot_dirty = true;
@@ -1268,6 +2159,10 @@ impl Manager {
                     Ok(false) => ExportMessage::Canceled,
                     Err(error) => ExportMessage::Failed(error),
                 };
+                self.export_feedback.message = self.export_message.display();
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.export = self.export_feedback.clone();
+                }
                 self.snapshot_dirty = true;
             }
         }
@@ -1358,7 +2253,7 @@ impl Manager {
                             match result {
                                 Ok(subnets) => {
                                     self.subnets = subnets;
-                                    self.selected = (0..self.subnets.len()).collect();
+                                    self.selected = default_selected_subnets(&self.subnets);
                                 }
                                 Err(e) => {
                                     self.error = e.to_string();
@@ -1388,6 +2283,19 @@ impl Manager {
                             } else {
                                 self.hosts.push(host);
                             }
+                        }
+                        Event::ClearHosts => {
+                            self.hosts.clear();
+                        }
+                        Event::ClearHostPorts(ip) => {
+                            if let Some(host) = self.hosts.iter_mut().find(|h| h.ip == ip) {
+                                host.ports.clear();
+                            }
+                        }
+                        Event::Warning(key) => {
+                            let err: anyhow::Error = NetworkError(key).into();
+                            self.error = err.to_string();
+                            self.error_detail = Some((self.error.clone(), err));
                         }
                         Event::Progress(done, total) => {
                             self.status = ScanStatus::Progress {
@@ -1528,6 +2436,10 @@ impl Manager {
                     Ok(false) => ExportMessage::Canceled,
                     Err(error) => ExportMessage::Failed(error),
                 };
+                self.export_feedback.message = self.export_message.display();
+                if let Ok(mut shared) = self.shared.lock() {
+                    shared.export = self.export_feedback.clone();
+                }
                 self.snapshot_dirty = true;
             }
         }
@@ -1562,12 +2474,7 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.24ee71c3e41eb1bb"),
                             );
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.cidr)
-                                    .hint_text("10.8.200.0/24")
-                                    .char_limit(32)
-                                    .desired_width(ui.available_width()),
-                            );
+                            ui.add(topology_cidr_input(&mut self.cidr, ui.available_width()));
                         });
                         let render_interfaces = |this: &mut Self, ui: &mut egui::Ui| {
                             ui.add_enabled_ui(this.cidr.trim().is_empty(), |ui| {
@@ -1754,6 +2661,20 @@ impl Manager {
                         {
                             self.results_visible = true;
                         }
+                        let has_results = !self.hosts.is_empty()
+                            || self.topology_done
+                            || self.stages.iter().any(|&(done, total)| done > 0 || total > 0)
+                            || !matches!(self.status, ScanStatus::Empty)
+                            || !self.error.is_empty();
+                        if ui
+                            .add_enabled(
+                                self.job.is_none() && has_results,
+                                egui::Button::new(crate::i18n::text("msg.14b4afa6ab38f7e4")),
+                            )
+                            .clicked()
+                        {
+                            self.reset_topology_results();
+                        }
                     });
                 });
             self.visible = open;
@@ -1763,8 +2684,11 @@ impl Manager {
             }
         }
         if self.results_visible {
+            #[cfg(not(target_os = "linux"))]
             self.open_web();
             let mut open = true;
+            #[cfg(target_os = "linux")]
+            let mut native_actions = Vec::new();
             crate::ui_dialogs::Window::new("msg.571bde60049e9756")
                 .open(&mut open)
                 .default_size([1350., 800.])
@@ -1808,6 +2732,23 @@ impl Manager {
                             }
                         }
                     }
+                    #[cfg(target_os = "linux")]
+                    {
+                        let status_text = self.status.display();
+                        let export_msg = self.export_message.display();
+                        let export_notice = (!export_msg.is_empty())
+                            .then_some((export_msg.as_str(), self.export_feedback.error));
+                        native_actions = self.native_topology.show(
+                            ui,
+                            &self.hosts,
+                            &self.subnets,
+                            self.job.is_some(),
+                            &status_text,
+                            self.export_feedback.busy,
+                            export_notice,
+                        );
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     if let Some(web) = &self.web {
                         let height = ui.available_height().max(1.);
                         if let Err(error) = self.topology_view.show(ui, &web.url(false), height) {
@@ -1817,6 +2758,40 @@ impl Manager {
                         crate::ui_widgets::error_notification(ui, &self.display_error());
                     }
                 });
+            #[cfg(target_os = "linux")]
+            for action in native_actions {
+                match action {
+                    crate::network_native_view::TopologyAction::StopScan => {
+                        if let Some(job) = &self.job {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    crate::network_native_view::TopologyAction::ExportXlsx => {
+                        if self.export_job.is_none()
+                            && self.export_task.is_none()
+                            && !self.export_requested
+                            && !self.hosts.is_empty()
+                        {
+                            self.export_feedback.busy = true;
+                            self.export_message = ExportMessage::Empty;
+                            self.export_requested = true;
+                            self.snapshot_dirty = true;
+                        }
+                    }
+                    crate::network_native_view::TopologyAction::ScanHost(ip) => {
+                        scanner.open_host(&ip);
+                    }
+                    crate::network_native_view::TopologyAction::PingHost(ip) => {
+                        self.ping_address = ip.clone();
+                        self.ping_visible = true;
+                        self.ping_monitor.open(&ip);
+                    }
+                    crate::network_native_view::TopologyAction::TraceHost(ip) => {
+                        self.trace_address = ip;
+                        self.trace_visible = true;
+                    }
+                }
+            }
             self.results_visible = open;
             if !open {
                 self.topology_view = Default::default();
@@ -1933,6 +2908,7 @@ impl Manager {
                     );
                     table.set_clip_rect(panes[0].intersect(ui.clip_rect()));
                     self.trace_rows(&mut table, panes[0].height());
+                    #[cfg(not(target_os = "linux"))]
                     self.open_web();
                     let mut map = ui.new_child(
                         egui::UiBuilder::new()
@@ -1940,6 +2916,16 @@ impl Manager {
                             .layout(egui::Layout::top_down(egui::Align::Min)),
                     );
                     map.set_clip_rect(panes[1].intersect(ui.clip_rect()));
+                    #[cfg(target_os = "linux")]
+                    {
+                        self.native_map.show(
+                            &mut map,
+                            &self.map_points,
+                            self.trace.len(),
+                            panes[1].height(),
+                        );
+                    }
+                    #[cfg(not(target_os = "linux"))]
                     if let Some(web) = &self.web {
                         if let Err(e) =
                             self.trace_view
@@ -2072,3 +3058,13 @@ fn valid_echo_target(target: &str) -> bool {
 
 
 
+
+fn topology_cidr_input<'a>(cidr: &'a mut String, width: f32) -> egui::TextEdit<'a> {
+    egui::TextEdit::singleline(cidr)
+        .hint_text(
+            egui::RichText::new("10.8.200.0/24").color(egui::Color32::from_rgb(92, 96, 98)),
+        )
+        .text_color(egui::Color32::WHITE)
+        .char_limit(32)
+        .desired_width(width)
+}

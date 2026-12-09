@@ -543,7 +543,12 @@ impl<'app> GlowWinitRunning<'app> {
 
         for event in events {
             match event {
-                UiEvent::HoverMove { surface_id, x, y } => {
+                UiEvent::HoverMove {
+                    surface_id,
+                    x,
+                    y,
+                    external,
+                } => {
                     if let Some(vp_id) = find_viewport(&glutin, surface_id) {
                         if let Some(vp) = glutin.viewports.get_mut(&vp_id) {
                             if let (Some(window), Some(egui_winit)) =
@@ -559,7 +564,16 @@ impl<'app> GlowWinitRunning<'app> {
                                         position,
                                     },
                                 );
-                                if resp.repaint {
+                                if external && egui_winit.egui_input_mut().hovered_files.is_empty() {
+                                    let _ = self.integration.on_window_event(
+                                        window,
+                                        egui_winit,
+                                        &winit::event::WindowEvent::HoveredFile(
+                                            std::path::PathBuf::new(),
+                                        ),
+                                    );
+                                }
+                                if resp.repaint || external {
                                     repaint_window.get_or_insert(window.id());
                                 }
                             }
@@ -589,6 +603,7 @@ impl<'app> GlowWinitRunning<'app> {
                     x,
                     y,
                     paths,
+                    rejected_hint,
                 } => {
                     if let Some(vp_id) = find_viewport(&glutin, surface_id) {
                         if let Some(vp) = glutin.viewports.get_mut(&vp_id) {
@@ -605,12 +620,24 @@ impl<'app> GlowWinitRunning<'app> {
                                         position,
                                     },
                                 );
-                                for path in paths {
-                                    let _ = self.integration.on_window_event(
-                                        window,
-                                        egui_winit,
-                                        &winit::event::WindowEvent::DroppedFile(path),
-                                    );
+                                if !paths.is_empty() {
+                                    for path in paths {
+                                        let _ = self.integration.on_window_event(
+                                            window,
+                                            egui_winit,
+                                            &winit::event::WindowEvent::DroppedFile(path),
+                                        );
+                                    }
+                                } else if let Some(hint) = rejected_hint {
+                                    egui_winit.egui_input_mut().hovered_files.clear();
+                                    egui_winit
+                                        .egui_input_mut()
+                                        .dropped_files
+                                        .push(egui::DroppedFile {
+                                            name: hint,
+                                            path: None,
+                                            ..Default::default()
+                                        });
                                 }
                                 repaint_window = Some(window.id());
                             }

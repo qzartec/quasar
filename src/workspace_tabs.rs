@@ -41,6 +41,9 @@ fn normalize(mut snapshot: Snapshot) -> Snapshot {
     snapshot.split = snapshot
         .split
         .filter(|split| split.valid(snapshot.tabs.len()));
+    if snapshot.tabs.is_empty() || !snapshot.tab_meta.iter().any(|meta| meta.pinned) {
+        snapshot.sessions_collapsed = false;
+    }
     snapshot
 }
 
@@ -133,6 +136,8 @@ pub struct Snapshot {
     pub split: Option<Split>,
     #[serde(default)]
     pub tab_meta: Vec<TabMeta>,
+    #[serde(default)]
+    pub sessions_collapsed: bool,
 }
 
 struct SnapshotWriter {

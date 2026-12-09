@@ -27,10 +27,72 @@ pub enum Highlight {
     Custom,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ConnectMethod {
+    #[default]
+    Auto,
+    Direct,
+    DirectIpv4,
+    BypassVpn,
+    SystemProxy,
+    DirectCompat,
+    OpenSsh,
+    OpenSshBypassVpn,
+}
+
+impl ConnectMethod {
+    pub const ALL: [Self; 8] = [
+        Self::Auto,
+        Self::Direct,
+        Self::DirectIpv4,
+        Self::BypassVpn,
+        Self::SystemProxy,
+        Self::DirectCompat,
+        Self::OpenSsh,
+        Self::OpenSshBypassVpn,
+    ];
+
+    pub fn is_auto(&self) -> bool {
+        matches!(self, Self::Auto)
+    }
+
+    pub fn is_openssh(self) -> bool {
+        matches!(self, Self::OpenSsh | Self::OpenSshBypassVpn)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => crate::i18n::text("msg.531d280ecbe738cb"),
+            Self::Direct => crate::i18n::text("msg.a84cac774fc63e03"),
+            Self::DirectIpv4 => crate::i18n::text("msg.2c75cdca96a72097"),
+            Self::BypassVpn => crate::i18n::text("msg.49cd932bb3fafb9c"),
+            Self::SystemProxy => crate::i18n::text("msg.d81bad253ecbe433"),
+            Self::DirectCompat => crate::i18n::text("msg.d5283ce87ea66cea"),
+            Self::OpenSsh => crate::i18n::text("msg.0301670a057d4063"),
+            Self::OpenSshBypassVpn => crate::i18n::text("msg.49e568fbef62580a"),
+        }
+    }
+
+    pub fn log_name(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Direct => "Direct (default route)",
+            Self::DirectIpv4 => "Direct (IPv4 only)",
+            Self::BypassVpn => "Bypass VPN (physical NIC)",
+            Self::SystemProxy => "System Proxy",
+            Self::DirectCompat => "Compatibility mode (VPN/MTU)",
+            Self::OpenSsh => "OpenSSH (system)",
+            Self::OpenSshBypassVpn => "OpenSSH (bypass VPN)",
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
     pub client: Client,
+    #[serde(default, skip_serializing_if = "ConnectMethod::is_auto")]
+    pub connect_method: ConnectMethod,
     pub browser: Browser,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub browser_port: Option<u16>,
@@ -57,6 +119,7 @@ impl Default for Options {
     fn default() -> Self {
         Self {
             client: Client::Automatic,
+            connect_method: ConnectMethod::Auto,
             browser: Browser::Sftp,
             browser_port: None,
             follow_directory: true,
@@ -135,6 +198,19 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
                         ui.selectable_value(&mut options.client, client, client.label());
                     }
                 });
+        });
+        connection_field(ui, text("msg.bd0e8f49c7cbfdcc"), false, |ui| {
+            egui::ComboBox::from_id_salt("ssh-connect-method")
+                .width(ui.available_width())
+                .truncate()
+                .selected_text(options.connect_method.label())
+                .show_ui(ui, |ui| {
+                    for method in ConnectMethod::ALL {
+                        ui.selectable_value(&mut options.connect_method, method, method.label());
+                    }
+                })
+                .response
+                .on_hover_text(text("msg.d83f9917feb5e403"));
         });
         checkbox_enabled(ui,
             !terminal_is_openssh,

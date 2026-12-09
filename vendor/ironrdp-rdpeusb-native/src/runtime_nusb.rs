@@ -21,9 +21,15 @@ struct Attachment {
 
 impl Attachment {
     fn from_info(info: &nusb::DeviceInfo) -> Self {
+        #[cfg(windows)]
+        let instance = info.instance_id().to_owned();
+        #[cfg(target_os = "linux")]
+        let instance = info.sysfs_path().as_os_str().to_owned();
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let instance = OsString::from(format!("{}:{}", info.bus_id(), info.device_address()));
         Self {
             id: info.id(),
-            instance: info.instance_id().to_owned(),
+            instance,
             bus: info.bus_id().to_owned(),
             port: info.port_chain().to_vec(),
             address: info.device_address(),
@@ -48,8 +54,13 @@ impl RuntimeUsbDevice {
 }
 
 fn eligible(info: &nusb::DeviceInfo) -> bool {
-    info.driver()
-        .is_some_and(|driver| driver.eq_ignore_ascii_case("WinUSB"))
+    #[cfg(windows)]
+    let driver_ok = info
+        .driver()
+        .is_some_and(|driver| driver.eq_ignore_ascii_case("WinUSB"));
+    #[cfg(not(windows))]
+    let driver_ok = true;
+    driver_ok
         && !DEFAULT_LOCAL_CLASSES.contains(&info.class())
         && !info
             .interfaces()
@@ -95,7 +106,10 @@ impl RuntimeUsbControl {
                     identity: identity(&info),
                     manufacturer: info.manufacturer_string().map(str::to_owned),
                     product: info.product_string().map(str::to_owned),
+                    #[cfg(windows)]
                     driver: info.driver().map(str::to_owned),
+                    #[cfg(not(windows))]
+                    driver: None,
                 },
             })
             .collect())
@@ -119,9 +133,23 @@ impl RuntimeUsbControl {
                 &selected.attachment,
                 nusb::list_devices().wait().ok()?.filter(eligible),
                 Attachment::from_info,
-                || crate::tsusb::permits_runtime_usb() && claim.is_current(),
+                || {
+                    #[cfg(windows)]
+                    let permitted = crate::tsusb::permits_runtime_usb();
+                    #[cfg(not(windows))]
+                    let permitted = true;
+                    permitted && claim.is_current()
+                },
                 |info| {
-                    OpenedDevice::open_without_driver_changes(&info, &identity(&info), || claim.is_current())
+                    #[cfg(windows)]
+                    let opened = OpenedDevice::open_without_driver_changes(
+                        &info,
+                        &identity(&info),
+                        || claim.is_current(),
+                    );
+                    #[cfg(not(windows))]
+                    let opened = OpenedDevice::open(&info, &identity(&info));
+                    opened
                         .ok()
                         .map(|device| Box::new(device) as Box<dyn RedirectableDevice>)
                 },
