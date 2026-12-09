@@ -1,11 +1,156 @@
 # QUASAR — история выпусков
 
-## 6.29.0-1.fc45
+## 6.34.0-1.fc45
 
-- Redesigned the in-app update experience: the bottom-right notification banner now announces a new version without percentages and opens a modal window displaying the formatted release notes when clicked.
-- Added three actions to the update modal across all 6 languages: **Skip** (permanently hides only this version while still offering future versions), **Remind later** (snoozes the banner until the next day), and **Update now** (starts the download with the progress bar and installs on exit as before).
-- Migrated official releases, source code, and automatic update checks to `https://github.com/qzartec/quasar`, improved GitHub API pagination/redirect handling and foreground banner visibility, and fixed Fedora local RPM digest verification with SHA-256 checks.
-- Synchronized with Windows `6.29.0.1` from the same source tree.
+- **Full Windows/Linux Parity & Native Linux Topology/Map**: Added built-in native egui 3D Network Topology and OpenStreetMap Traceroute views inside Linux windows, Linux system tray (`--tray-helper`), full Linux RDP parity (USB redirection, Entra ID / AAD, multi-folder RDPDR, Touch Input, Relative Mouse, multi-monitor), Linux SMB/NFS/WinRM clients, TPM/PIV hardware vault support, and Linux X11/Wayland desktop macro recording.
+- **GNOME / Wayland & X11 Drag-and-Drop Fixes**: Fixed bidirectional Drag & Drop between GNOME Files / Nautilus and QUASAR's SSH Explorer and File Manager — draining the Wayland socket before `start_drag` so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files on X11, fixing XWayland detection, and showing clear inline error banners and localized notifications.
+- **Adaptive SSH Connection Routing & Automatic 20s Keepalive**: Added automatic multi-method SSH probing under active VPN/TUN adapters (`SO_BINDTODEVICE` physical-NIC bypass + direct uplink DNS, GNOME/env system proxy, IPv4-only, VPN/MTU compat, OpenSSH) with per-server route memory, plus automatic 20-second SSH keepalives and TCP `SO_KEEPALIVE`.
+- **SSH Workspace, Passwords Submenu & Error Logs**: Added SSH terminal auto-focus, per-connection right-click **Passwords** submenu with fading cursor bubble, Saved Connections collapse persistence with pinned tabs, and the redesigned 5-column sortable Connection Error Log table with framed zoomable select-to-copy details.
+- **Network Topology & Map Traceroute Upgrades**: Added transparent-proxy / VPN catch-all detection, multi-layer local discovery, Reset button, severity-colored topology nodes (orange/red/green) with two-line Name + IP labels, dark-gray CIDR placeholder with bright-white input text, and 5-point red map traceroute lines.
+- Synchronized with Windows `6.34.0.1` from the same source tree.
+
+## 6.34.0.1
+
+- **Adaptive SSH Connection Routing & VPN Fallback**: Added automatic multi-method SSH connection probing when direct routing fails under an active VPN/TUN adapter — trying direct routing, physical-NIC VPN bypass (`IP_UNICAST_IF` + physical IPv4 source + direct uplink DNS for FakeIP), OS system proxy (HTTP CONNECT / SOCKS5), IPv4-only routing, VPN/MTU compatibility handshake, and system OpenSSH. Once authenticated, QUASAR remembers the working method in the server card (**Connection method**) and tries it first on future launches.
+- **Automatic SSH Keepalive Heartbeat**: Enabled automatic 20-second SSH keepalive packets across all open SSH connections (built-in terminal workspace, standalone SFTP/SCP, SSH Explorer, jump hosts, SSH proxy gateways, and OpenSSH) plus OS-level TCP `SO_KEEPALIVE` so idle servers and NAT firewalls do not drop open sessions.
+- **SSH Workspace & Passwords Submenu**: Added automatic terminal focus on SSH connect, a right-click **Passwords** submenu for per-connection encrypted vault passwords (create, edit, delete, and instant insert with a fading cursor bubble), and Saved Connections panel collapse persistence when closed collapsed with pinned connection tabs.
+- **SSH Explorer & File Manager Drag-and-Drop and Error Feedback**: Improved drag-and-drop reliability between OS file managers and QUASAR's SSH Explorer and File Manager panels with full-row directory drop targets, live hover highlights, strict viewport isolation on overlapping windows, symlink-safe file resolution, active outgoing drag polling, and clear dismissible inline error banners and notifications.
+- **Redesigned Connection Error Logs**: Rebuilt Error Logs with a full-width search bar and 5-column sortable table (**Protocol**, **Name**, **IP**, European **Date** `DD.MM.YYYY`, **Time** `HH:MM:SS`), paired with a framed details pane displaying active row metadata on the top-left border, persisted zoom (`Ctrl+Wheel`, `Ctrl++`/`-`/`0`), and automatic select-to-copy with a fading cursor confirmation bubble.
+- **Network Topology & Map Traceroute Upgrades**: Added transparent-proxy / VPN catch-all detection, multi-layer local discovery (ARP, ICMP, popular TCP ports, mDNS, SSDP, Reverse DNS/NetBIOS), a Reset button, severity-colored topology nodes (orange for open ports, red for critical/high-exposure open ports, green when none) with two-line Name + IP labels, dark-gray CIDR placeholder with bright-white input text, and 5-point red map traceroute lines.
+- **SSH AI Assistant Polish**: Removed the 120-second timeout for long-running shell commands and added prominent **Send** and **Stop** controls.
+- Synchronized with Fedora `6.34.0-1.fc45` from the same source tree.
+
+## 6.33.6.2
+
+- **SSH Explorer & File Manager Drag-and-Drop and Error Feedback**: Improved drag-and-drop reliability between OS file managers and QUASAR's SSH Explorer and File Manager panels across Windows, GNOME/Wayland, and X11. Fixed drop-zone coverage across full directory rows, live drop-target highlights for external and cross-pane drags, strict viewport isolation when windows overlap, symlink-safe external file resolution, and outgoing drag polling under idle repaint throttling. Ensured transfer and drag-and-drop errors always appear visibly in connected SSH Explorer and File Manager via dismissible inline error banners and localized notifications (including unsupported virtual drops and disconnected remote panels).
+- **Error Logs Redesign**: Rebuilt the Connection Error Log window with a full-width search field on top and a 5-column sortable table (**Protocol**, **Name**, **IP**, European **Date** `DD.MM.YYYY`, **Time** `HH:MM:SS`) supporting click-to-sort headers. Replaced the right pane with a framed detail box showing the active row's protocol, name, IP, date, and time on the top-left border, zoomable details (`Ctrl+Wheel`, `Ctrl++`/`-`/`0`) with persisted zoom, and automatic select-to-copy to clipboard with a fading confirmation bubble near the mouse pointer.
+- **Saved Connections Collapse Persistence**: When the Saved Connections sidebar panel is closed while collapsed and at least one pinned connection tab exists, QUASAR now reopens with the Saved Connections panel collapsed; without pinned connections, the panel reopens expanded as before.
+- **Map Traceroute & Network Topology UI Polish**: Styled map traceroute route lines to be consistently red (`#e53935`) with 5-point line width, colored network topology host nodes orange (`#ff9800`) for open ports and red (`#e53935`) for critical/high-exposure open ports (green when none), labeled topology host nodes with both hostname and IP address underneath, and styled the Network Topology IPv4 range (`CIDR`) field with a subtle dark-gray placeholder hint and bright-white typed input text.
+- Synchronized with Fedora `6.33.6-1.fc45` from the same source tree.
+
+## 6.33.6-1.fc45
+
+- **SSH Explorer & File Manager Drag-and-Drop and Error Feedback**: Fixed GNOME/Wayland and X11 drag-and-drop between Nautilus / OS file managers and QUASAR's SSH Explorer and File Manager panels — draining the Wayland socket before starting outgoing drags so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files during asynchronous X11 transfers, and fixing XWayland backend detection. Added dismissible error banners and localized notifications for transfer, virtual-URI, and disconnected-panel drops.
+- **Error Logs Redesign**: Rebuilt the Connection Error Log window with a full-width search field on top and a 5-column sortable table (**Protocol**, **Name**, **IP**, European **Date** `DD.MM.YYYY`, **Time** `HH:MM:SS`) supporting click-to-sort headers. Replaced the right pane with a framed detail box showing the active row's protocol, name, IP, date, and time on the top-left border, zoomable details (`Ctrl+Wheel`, `Ctrl++`/`-`/`0`) with persisted zoom, and automatic select-to-copy to clipboard with a fading confirmation bubble near the mouse pointer.
+- **Saved Connections Collapse Persistence**: When the Saved Connections sidebar panel is closed while collapsed and at least one pinned connection tab exists, QUASAR now reopens with the Saved Connections panel collapsed; without pinned connections, the panel reopens expanded as before.
+- **Map Traceroute & Network Topology UI Polish**: Styled native map traceroute lines (both contiguous and dashed segments) to be consistently red (`#e53935`) with 5-point line width, colored native topology host nodes orange (`#ff9800`) for open ports and red (`#e53935`) for critical/high-exposure open ports (green when none), labeled topology host nodes with both hostname and IP address underneath, and styled the Network Topology IPv4 range (`CIDR`) field with a subtle dark-gray placeholder hint and bright-white typed input text.
+- Synchronized with Windows `6.33.6.2` from the same source tree.
+
+## 6.33.5.1
+
+- **Adaptive SSH Connection Routing & VPN Fallback**: Added automatic multi-method SSH connection probing when direct routing fails under an active VPN/TUN adapter. QUASAR automatically tries standard direct routing, VPN bypass bound directly to the physical network adapter (`IP_UNICAST_IF` + physical IPv4 source + direct uplink DNS to bypass FakeIP/TUN interception), OS-configured system proxy (HTTP CONNECT / SOCKS5 from WinINET / environment variables), IPv4-only routing, VPN/MTU compatibility handshake mode, and system OpenSSH (`OpenSSH` and `OpenSSH` bound to the physical adapter).
+- **Per-Server Connection Method Memory**: Once an SSH server connects and authenticates, QUASAR automatically saves the working connection method in the server's card (**Connection method** field, localized in all 6 languages) without altering Vault credential keys. On subsequent launches, QUASAR immediately tries the saved method first and automatically falls back through the remaining methods (updating the card) if network or VPN conditions change.
+- Synchronized with Fedora `6.33.5-1.fc45` from the same source tree.
+
+## 6.33.5-1.fc45
+
+- **Adaptive SSH Connection Routing & VPN Fallback**: Added automatic multi-method SSH connection probing when direct routing fails under an active VPN/TUN adapter. QUASAR automatically tries standard direct routing, VPN bypass bound directly to the physical network adapter (`SO_BINDTODEVICE` + physical IPv4 source + direct uplink DNS to bypass FakeIP/TUN interception), OS-configured system proxy (HTTP CONNECT / SOCKS5 from GNOME proxy settings / environment variables), IPv4-only routing, VPN/MTU compatibility handshake mode, and system OpenSSH (`OpenSSH` and `OpenSSH` bound to the physical adapter).
+- **Per-Server Connection Method Memory**: Once an SSH server connects and authenticates, QUASAR automatically saves the working connection method in the server's card (**Connection method** field, localized in all 6 languages) without altering Vault credential keys. On subsequent launches, QUASAR immediately tries the saved method first and automatically falls back through the remaining methods (updating the card) if network or VPN conditions change.
+- Synchronized with Windows `6.33.5.1` from the same source tree.
+
+## 6.33.4.1
+
+- **Automatic SSH Heartbeat (Keepalive)**: Enabled automatic periodic SSH keepalive packets every 20 seconds by default (`keepalive_seconds = 0`) across all open SSH connections — built-in SSH terminal workspaces, standalone SFTP/SCP file panels, separate SSH Explorer sessions, jump hosts, SSH gateways/proxies, and OpenSSH terminal sessions (`ServerAliveInterval=20`, `ServerAliveCountMax=3`, `TCPKeepAlive=yes`) — so idle servers, NAT routers, and firewalls no longer drop open connections while respecting any custom non-zero profile interval.
+- **Built-in SSH Transport Reliability**: Switched built-in `libssh2` keepalives to `want_reply = false` (preventing unbounded `SSH_MSG_REQUEST_FAILURE` packet queue accumulation during multi-day sessions), propagated profile keepalive intervals to jump hosts and SSH proxy gateways, enabled OS-level TCP `SO_KEEPALIVE` (`SIO_KEEPALIVE_VALS` on Windows) on built-in SSH sockets, and updated the Keepalive field tooltip across all 6 interface languages.
+- Synchronized with Fedora `6.33.4-1.fc45` from the same source tree.
+
+## 6.33.4-1.fc45
+
+- **Automatic SSH Heartbeat (Keepalive)**: Enabled automatic periodic SSH keepalive packets every 20 seconds by default (`keepalive_seconds = 0`) across all open SSH connections — built-in SSH terminal workspaces, standalone SFTP/SCP file panels, separate SSH Explorer sessions, jump hosts, SSH gateways/proxies, and OpenSSH terminal sessions (`ServerAliveInterval=20`, `ServerAliveCountMax=3`, `TCPKeepAlive=yes`) — so idle servers, NAT routers, and firewalls no longer drop open connections while respecting any custom non-zero profile interval.
+- **Built-in SSH Transport Reliability**: Switched built-in `libssh2` keepalives to `want_reply = false` (preventing unbounded `SSH_MSG_REQUEST_FAILURE` packet queue accumulation during multi-day sessions), propagated profile keepalive intervals to jump hosts and SSH proxy gateways, enabled OS-level TCP `SO_KEEPALIVE` (`TCP_KEEPIDLE`/`TCP_KEEPINTVL`/`TCP_KEEPCNT` on Linux) on built-in SSH sockets, and updated the Keepalive field tooltip across all 6 interface languages.
+- Synchronized with Windows `6.33.4.1` from the same source tree.
+
+## 6.33.3.1
+
+- **Network Topology & Port Scanner**: Added transparent proxy / VPN / TUN catch-all detection using unassigned canary ports and in-scan flood guards so synthetic responses no longer populate entire IP ranges or report every TCP port as open; on manual CIDR / L3 tunnel scans, interception aborts cleanly with a clear localized notice, while real MAC-verified LAN devices are preserved with fake open ports hidden and a warning banner.
+- **Network Discovery Improvements**: Added multi-layer local discovery without extra dependencies: parallel popular-port TCP probing (`21, 22, 80, 443, 445, 3389, 8080, 8443`) and anti-spoofed TCP RST detection when ICMP ping is blocked, local mDNS (UDP 5353) and SSDP/UPnP (UDP 1900) multicast discovery, timeout-bounded Reverse DNS (PTR) alongside NetBIOS for Stage 3 hostnames, generalized Proxy-ARP flood filtering, Windows ARP neighbor-state validation (`ResolveIpNetEntry2`), smart interface auto-selection skipping VPN/TUN/virtual/APIPA/disconnected adapters, and sequential Stage 2 → Stage 3 progress reporting.
+- **SSH Passwords Submenu**: Editing an existing saved password via the SSH terminal right-click **Passwords** submenu now immediately inserts the updated password into the active SSH terminal and displays the fading insertion confirmation near the cursor, matching direct selection.
+- Synchronized with Fedora `6.33.3-1.fc45` from the same source tree.
+
+## 6.33.3-1.fc45
+
+- **Network Topology & Port Scanner**: Added transparent proxy / VPN / TUN catch-all detection using unassigned canary ports and in-scan flood guards so synthetic responses no longer populate entire IP ranges or report every TCP port as open; on manual CIDR / L3 tunnel scans, interception aborts cleanly with a clear localized notice, while real MAC-verified LAN devices are preserved with fake open ports hidden and a warning banner.
+- **Network Discovery Improvements**: Added multi-layer local discovery without extra dependencies: parallel popular-port TCP probing (`21, 22, 80, 443, 445, 3389, 8080, 8443`) and anti-spoofed TCP RST detection when ICMP ping is blocked, local mDNS (UDP 5353) and SSDP/UPnP (UDP 1900) multicast discovery, timeout-bounded Reverse DNS (PTR) alongside NetBIOS for Stage 3 hostnames, generalized Proxy-ARP flood filtering, stricter Linux `ip neigh` / `ping` responder verification and `NO-CARRIER` / `POINTOPOINT` / `NOARP` interface filtering, smart interface auto-selection skipping VPN/TUN/virtual/APIPA adapters, native topology/map view state reset, and sequential Stage 2 → Stage 3 progress reporting.
+- **SSH Passwords Submenu**: Editing an existing saved password via the SSH terminal right-click **Passwords** submenu now immediately inserts the updated password into the active SSH terminal and displays the fading insertion confirmation near the cursor, matching direct selection.
+- Synchronized with Windows `6.33.3.1` from the same source tree.
+
+## 6.33.2.1
+
+- Fixed SSH terminal right-click **Passwords** submenu layout and interaction across all screen corners: locked compact submenu width (`248 px`), switched to top-left positioning with `UiKind::Menu` + `Sense::hover()` so clicks on saved passwords, **Create**, **Edit**, and **Delete** always execute reliably, eliminated overlap with the parent menu, and preserved the submenu during diagonal mouse movement to upward-opened lists.
+- Synchronized with Fedora `6.33.2-1.fc45` from the same source tree.
+
+## 6.33.2-1.fc45
+
+- Fixed SSH terminal right-click **Passwords** submenu layout and interaction across all screen corners: locked compact submenu width (`248 px`), switched to top-left positioning with `UiKind::Menu` + `Sense::hover()` so clicks on saved passwords, **Create**, **Edit**, and **Delete** always execute reliably, eliminated overlap with the parent menu, and preserved the submenu during diagonal mouse movement to upward-opened lists.
+- Synchronized with Windows `6.33.2.1` from the same source tree.
+
+## 6.33.1.1
+
+- Fixed SSH terminal right-click **Passwords** submenu clicks so selecting a saved password, creating a new password, editing an existing password, and deleting a password all execute reliably without the parent menu closing prematurely on mouse-down.
+- Synchronized with Fedora `6.33.1-1.fc45` from the same source tree.
+
+## 6.33.1-1.fc45
+
+- Fixed SSH terminal right-click **Passwords** submenu clicks so selecting a saved password, creating a new password, editing an existing password, and deleting a password all execute reliably without the parent menu closing prematurely on mouse-down.
+- Synchronized with Windows `6.33.1.1` from the same source tree.
+
+## 6.33.0.1
+
+- Improved the SSH terminal right-click **Passwords** submenu: left-aligned password names, automatic upward placement anchored to the **Passwords** row when opened near the bottom edge of the screen, and an inline **Edit password** icon on every row that opens the password modal with the name pre-filled and focus on the empty password field to overwrite the stored secret.
+- Improved the AI Assistant for long-running SSH commands (such as system updates): removed the 120-second command timeout so active commands remain highlighted until the shell prompt returns, replaced the send arrow with a bright **Send** button with white text, and added a **Stop** button right after it to immediately halt all AI requests and terminal command execution.
+- Added native in-window rendering for **Network Topology** (interactive 3D graph, table view, search, node inspector, and XLSX export) and **Traceroute on Map** (interactive cached OpenStreetMap tiles and route markers) on Linux so maps open directly inside the application windows.
+- Synchronized with Fedora `6.33.0-1.fc45` from the same source tree.
+
+## 6.33.0-1.fc45
+
+- Replaced the separate map window on Linux with native in-window rendering for **Network Topology** (interactive 3D graph, table view, search, node inspector with Scan/Ping/Trace actions, and XLSX export) and **Traceroute on Map** (cached OpenStreetMap tiles, pan/zoom, dashed/solid route segments, and hop markers directly inside the window).
+- Improved the SSH terminal right-click **Passwords** submenu: left-aligned password names, automatic upward placement anchored to the **Passwords** row when opened near the bottom edge of the screen, and an inline **Edit password** icon on every row to overwrite the stored password in the encrypted Vault.
+- Improved the AI Assistant for long-running SSH commands: removed the 120-second command timeout so active commands remain highlighted until the shell prompt returns, added a bright **Send** button with white text, and added a **Stop** button right after it to immediately halt all AI interaction and terminal sending.
+- Synchronized with Windows `6.33.0.1` from the same source tree.
+
+## 6.32.0.1
+
+- Completed a full Windows/Linux cross-platform parity pass across all user subsystems from a single source tree.
+- Improved local archive creation (`compress_local`) to resolve the system `tar` binary consistently, and synchronized RDP USB/Entra/touch/relative-mouse/multi-folder capabilities with Linux.
+- Synchronized with Fedora `6.32.0-1.fc45` from the same source tree.
+
+## 6.32.0-1.fc45
+
+- **Network & Topology**: Implemented Linux LAN MAC resolution (`link_address`) via `/proc/net/arp`, `ip -4 neigh show`, and unprivileged UDP ARP probing so automatic Network Topology discovery finds all LAN hosts; added distinct `Host Unreachable` (`11003`) and `Net Unreachable` (`11002`) ICMP status parsing; fixed map window reopen error propagation.
+- **Desktop Shell, Tray & Windowing**: Added frameless main window edge/corner resizing (`ViewportCommand::BeginResize`), native Linux system tray via an isolated GTK/AppIndicator helper (`--tray-helper`), X11 saved window position restoration (`_NET_WORKAREA` / `restore_linux_x11` / browser `outer_position`), standard Linux FHS search paths for **Third-Party Notices**, and `zenity`/`kdialog` fatal startup error fallback.
+- **RDP Parity**: Enabled USB redirection (MS-RDPEUSB via `nusb`/`usbfs`), Entra ID / AAD authentication, multi-folder and read-only RDPDR shared folders (`STATUS_MEDIA_WRITE_PROTECTED`), Touch input (MS-RDPEI via `egui::Event::Touch`), Relative Mouse capture (`CursorGrab::Locked`), system timezone forwarding, physical multi-monitor enumeration (`xrandr --query`), X11 Caps/Num/Scroll Lock sync (`XkbGetIndicatorState`), and RDP trace auto-open.
+- **Credentials, Vault & Automation**: Enabled persistent encrypted AI credentials (v2 and legacy) on Linux via Secret Service (`keyring`) + `ChaCha20Poly1305` with purpose-bound AAD; added Linux TPM (`tpm2_rsaencrypt`/`tpm2_rsadecrypt`) and PIV/SmartCard (`pkcs11-tool`) hardware vault factor support; scoped `system_store` `secret-tool` entries per profile; added X11 desktop macro recording and input injection (`libX11`/`libXtst` + Wayland `wtype` fallback).
+- **Connections, Shares, Drag & Drop & Servers**: Added Linux SMB (`gio mount` / `cifs`) and NFS (`mount -t nfs`) client mounting with lease cleanup, Unix domain socket connections in **Ports**, Linux **WinRM** client launcher (`pwsh`/`evil-winrm`/`winrs`), X11 outgoing XDND v5 drag-and-drop, Wayland screen capture/input backend (`grim`/`spectacle`/`gnome-screenshot` + `ydotool`) for the built-in VNC server, Unix process-group cleanup (`terminal_io`, `x11_nested`, `ai_cli_process`, `browser_runtime`), `pw-play`/`paplay` terminal bell fallback, and `sshd` PATH discovery.
+- Synchronized with Windows `6.32.0.1` from the same source tree.
+
+## 6.31.0.1
+
+- Added a **Reset** button on the Network Topology form to clear previous scan results, progress stages, status, and errors while keeping discovered network interfaces and options intact.
+- Enabled **Traceroute on Map** and **Network Topology** on Linux via a native WebKitGTK map window (`--network-webview`), Linux IPv4 subnet/gateway discovery (`ip addr` / `ip route`), and Linux ARP/neighbor MAC table parsing (`/proc/net/arp` and `ip neigh`).
+- Synchronized with Fedora `6.31.0-1.fc45` from the same source tree.
+
+## 6.31.0-1.fc45
+
+- Fixed **Traceroute on Map** on Linux by opening the interactive OpenStreetMap route view in a dedicated native WebKitGTK window (`--network-webview`) with loopback URL restriction, tile caching, and automatic lifecycle cleanup, plus improved Linux `ping` stderr/RTT hop parsing.
+- Fixed **Network Topology** on Linux by implementing IPv4 subnet and default gateway discovery (`ip -4 -o addr show` and `ip -4 route show default`), ARP/neighbor MAC discovery (`/proc/net/arp` and `ip -4 neigh show`), and the interactive WebKitGTK topology results view.
+- Added a **Reset** button on the Network Topology form to clear previous scan results, progress stages, status, and errors while preserving discovered interfaces.
+- Synchronized with Windows `6.31.0.1` from the same source tree.
+
+## 6.30.0.1
+
+- Automatically focus the SSH terminal canvas as soon as the SSH connection authenticates and displays output (keeping focus pending until the connect screen finishes and any modal closes).
+- Added a **Passwords** submenu to the SSH terminal right-click menu (after Cut, Copy, Paste, and a separator) with **Create**, a separator, and an alphabetically sorted per-connection list of saved passwords stored in the encrypted Vault (with a visible vertical scrollbar when more than 15 entries are present).
+- Clicking a saved password name immediately pastes it into the active SSH terminal, closes the menu, and displays a smooth-fading **Password pasted** cursor bubble; each entry also includes a right-side delete icon with a confirmation modal.
+- Added the **Create password** modal dialog with **Hint** and masked **Password** fields (Enter submits OK by default) that saves the password to the encrypted Vault for the current SSH connection and immediately pastes it into the terminal with the fading cursor bubble.
+- Synchronized with Fedora `6.30.0-1.fc45` from the same source tree.
+
+## 6.30.0-1.fc45
+
+- Automatically focus the SSH terminal canvas as soon as the SSH connection authenticates and displays output (keeping focus pending until the connect screen finishes and any modal closes).
+- Added a **Passwords** submenu to the SSH terminal right-click menu (after Cut, Copy, Paste, and a separator) with **Create**, a separator, and an alphabetically sorted per-connection list of saved passwords stored in the encrypted Vault (with a visible vertical scrollbar when more than 15 entries are present).
+- Clicking a saved password name immediately pastes it into the active SSH terminal, closes the menu, and displays a smooth-fading **Password pasted** cursor bubble; each entry also includes a right-side delete icon with a confirmation modal.
+- Added the **Create password** modal dialog with **Hint** and masked **Password** fields (Enter submits OK by default) that saves the password to the encrypted Vault for the current SSH connection and immediately pastes it into the terminal with the fading cursor bubble.
+- Synchronized with Windows `6.30.0.1` from the same source tree.
 
 ## 6.29.0.1
 
@@ -13,6 +158,13 @@
 - Added three actions to the update modal across all 6 languages: **Skip** (permanently hides only this version while still offering future versions), **Remind later** (snoozes the banner until the next day), and **Update now** (starts the download with the progress bar and installs on exit as before).
 - Migrated official releases, source code, and automatic update checks to `https://github.com/qzartec/quasar` with improved GitHub API pagination, redirect handling, and foreground banner visibility.
 - Synchronized with Fedora `6.29.0-1.fc45` from the same source tree.
+
+## 6.29.0-1.fc45
+
+- Redesigned the in-app update experience: the bottom-right notification banner now announces a new version without percentages and opens a modal window displaying the formatted release notes when clicked.
+- Added three actions to the update modal across all 6 languages: **Skip** (permanently hides only this version while still offering future versions), **Remind later** (snoozes the banner until the next day), and **Update now** (starts the download with the progress bar and installs on exit as before).
+- Migrated official releases, source code, and automatic update checks to `https://github.com/qzartec/quasar`, improved GitHub API pagination/redirect handling and foreground banner visibility, and fixed Fedora local RPM digest verification with SHA-256 checks.
+- Synchronized with Windows `6.29.0.1` from the same source tree.
 
 ## 6.28.0.1
 
