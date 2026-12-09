@@ -11,10 +11,14 @@ Built for speed and transparency — no Electron, no account, no subscription, a
 [![License](https://img.shields.io/badge/License-Apache--2.0-2ea043?style=flat-square)](LICENSE)
 [![CI](https://github.com/qzartec/quasar/actions/workflows/ci.yml/badge.svg)](https://github.com/qzartec/quasar/actions/workflows/ci.yml)
 [![Latest Release](https://img.shields.io/github/v/release/qzartec/quasar?style=flat-square&color=f0883e)](https://github.com/qzartec/quasar/releases)
+[![Downloads](https://img.shields.io/github/downloads/qzartec/quasar/total?style=flat-square&color=8957e5)](https://github.com/qzartec/quasar/releases)
 [![Platforms](https://img.shields.io/badge/Platforms-Windows%20x64%20%7C%20Linux%20x86__64-1f6feb?style=flat-square)](https://github.com/qzartec/quasar/releases)
+[![Discussions](https://img.shields.io/badge/GitHub-Discussions-39c5cf?style=flat-square)](https://github.com/qzartec/quasar/discussions)
 [![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-dea584?style=flat-square)](Cargo.toml)
 
 **English** | [Deutsch](docs/i18n/README.de.md) | [Español](docs/i18n/README.es.md) | [Français](docs/i18n/README.fr.md) | [简体中文](docs/i18n/README.zh-CN.md) | [Русский](docs/i18n/README.ru.md)
+
+[Screenshots](#screenshots) · [Capabilities](#supported-protocols--capabilities) · [Why Native Rust?](#why-native-rust) · [Installation](#installation) · [Security](#security--supply-chain-transparency) · [Roadmap](ROADMAP.md) · [FAQ](#frequently-asked-questions)
 
 <br />
 
@@ -72,43 +76,84 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (libssh2), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
-| **Remote Desktop** | RDP (IronRDP: multi-monitor, clipboard control, drive redirection, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
-| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy |
+| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, per-connection **Passwords** quick-insert menu, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
+| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, safe `sudo` save fallback |
-| **Network Diagnostics** | Multi-host Ping monitor with RTT charts and CSV export, Traceroute with interactive map, TCP port scanner, SSH reachability check, Wake-on-LAN, full IPv6 support |
+| **Network Diagnostics** | Interactive 3D Network Topology (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
-| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation |
-| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, Fedora RPM), 75%–250% DPI scaling, 6 UI languages |
+| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
+| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), 75%–250% DPI scaling, 6 UI languages |
 
 ---
 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Browse remote directories, drag and drop files directly between your desktop and remote hosts, keep the file tree synchronized with `cd` commands, monitor live remote CPU usage, and automatically reconnect after server reboots.
+A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Automatic **20-second keepalive heartbeats** keep idle sessions alive, while **adaptive connection routing** automatically probes direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility, and OpenSSH routes — remembering the working method per server. Browse remote directories, drag and drop files directly between your desktop (Windows, GNOME/Wayland, X11) and remote hosts with clear inline error feedback, insert per-connection vault passwords from the terminal right-click **Passwords** submenu, and keep pinned workspaces tidy with Saved Connections collapse persistence.
 
 ### Dual-Pane Cross-Protocol File Manager
-Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on both Windows and Linux Wayland (`wl_data_device`).
+Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
 
-### Built-in Code Editor & Network Utilities
-Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation when editing protected system files. Diagnose connectivity without leaving the workspace using the multi-host Ping monitor, Traceroute map, port scanner, and Wake-on-LAN tools with full IPv6 support.
+### Built-in Code Editor, Network Topology & Error Logs
+Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation. Map local networks in interactive 3D with severity-colored open-port nodes (orange/red) labeled by hostname and IP, trace routes on a live OpenStreetMap canvas with bold red 5pt paths (WebView2 on Windows, native egui renderer on Linux), monitor multi-host Ping RTT charts, and inspect connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
 
 ### Privacy-Preserving Optional AI Assistant
 The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local model server (Ollama, vLLM, LM Studio) or an external OpenAI-compatible provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
 
 ---
 
+## Why Native Rust?
+
+| Dimension | QUASAR Terminal | Electron-based Clients | Proprietary Commercial Suites |
+|---|---|---|---|
+| **Runtime & Startup** | Single native Rust (`egui`) binary, instant start | Bundled Chromium + Node.js runtime | Native or .NET/Java, heavier installers |
+| **Idle CPU / GPU Load** | Event-driven wakeup (`~0%` idle CPU/GPU) | Persistent browser/renderer processes | Varies by engine |
+| **Protocols Included** | SSH/SFTP/SCP, RDP, VNC, FTP/FTPS, SMB, NFS, S3, Serial | Usually SSH/SFTP only (RDP/VNC via plugins or missing) | Full suite often gated behind paid tiers |
+| **Linux & Wayland** | First-class Linux support + native Wayland DnD & clipboard | XWayland or Chromium wrapper | Often Windows-only or limited Linux support |
+| **Commercial / Team Use** | **100% free** — unlimited sessions, no per-seat fees | Free core, paid sync/team add-ons | Per-seat license or recurring subscription |
+| **Privacy & Accounts** | Offline-first, zero telemetry, no account required | Often prompts for cloud account / sync | License activation or cloud sync |
+| **License & Auditability** | **Apache-2.0** + CycloneDX SBOM included | Open source (varies) | Closed source |
+
+---
+
 ## Installation
 
-### Pre-built Releases
-Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases):
+### Pre-built Releases & Package Managers
+Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates notify you when a new version is available and display full release notes with **Skip**, **Remind later**, and **Update now**:
 
-- **Windows x64:** Download `QUASAR-<version>-win64.zip`, extract, and launch `QUASAR.exe` (use `--portable` for portable profile storage).
-- **Fedora Linux x86_64:** Download `quasar-terminal-<version>.x86_64.rpm` and install:
-  ```bash
-  sudo dnf install ./quasar-terminal-*.x86_64.rpm
+- **Windows x64 (Scoop):**
+  ```powershell
+  scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
+  scoop install qzartec/quasar-terminal
   ```
+- **Windows x64 (`winget` — all checks & CLA passed in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404), awaiting final merge):**
+  ```powershell
+  winget install Qzartec.QuasarTerminal
+  ```
+- **Windows x64 (`Chocolatey` — automated checks passed on [community.chocolatey.org](https://community.chocolatey.org/packages/quasar-terminal), awaiting moderator approval):**
+  ```powershell
+  choco install quasar-terminal
+  ```
+- **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip` from [GitHub Releases](https://github.com/qzartec/quasar/releases), extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
+- **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — recommended, Fedora 43–45 with automatic `dnf` updates):**
+  ```bash
+  sudo dnf copr enable qzartec/quasar-terminal
+  sudo dnf install quasar-terminal
+  ```
+- **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
+  ```bash
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/quasar-terminal-6.34.0-1.fc45.x86_64.rpm
+  ```
+- **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/QUASAR-Terminal-6.34.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.34.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  ```
+- **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
+
+> **More Package Managers:** Arch Linux `AUR` (`quasar-terminal-bin`) is prepared and tracked in [ROADMAP.md](ROADMAP.md).
 
 ### Build from Source
 
@@ -155,9 +200,12 @@ Yes. The AI assistant is disabled by default; once enabled for a session, it wor
 
 ---
 
-## Contributing
+## Contributing & Community
 
-Bug reports, feature ideas, and pull requests are welcome. Please review [CONTRIBUTING.md](CONTRIBUTING.md) before submitting changes.
+Bug reports, feature ideas, and pull requests are welcome!
+- Join [GitHub Discussions](https://github.com/qzartec/quasar/discussions) for questions, tips, and feature requests.
+- See [ROADMAP.md](ROADMAP.md) for planned milestones and package-manager rollouts.
+- Please review [CONTRIBUTING.md](CONTRIBUTING.md) and our [Code of Conduct](CODE_OF_CONDUCT.md) before submitting changes.
 
 ---
 
