@@ -1,4 +1,4 @@
-use anyhow::{ensure, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
@@ -188,12 +188,57 @@ fn clean_release_notes(raw: &str) -> String {
     lines.join("\n").trim().to_owned()
 }
 
+fn collect_release_notes(
+    releases: &[GitHubRelease],
+    platform: Platform,
+    eligible: &impl Fn(Version) -> bool,
+) -> Vec<(Version, String, String)> {
+    releases
+        .iter()
+        .filter(|release| {
+            !release.draft && !release.prerelease && release.target_commitish == platform.branch()
+        })
+        .filter_map(|release| {
+            let number = platform.number(&release.tag_name)?;
+            if !eligible(number) {
+                return None;
+            }
+            let version = release.tag_name.trim_start_matches('v').to_owned();
+            let cleaned = clean_release_notes(release.body.as_deref().unwrap_or_default());
+            Some((number, version, cleaned))
+        })
+        .collect()
+}
+
+fn compose_release_notes(entries: &[(Version, String, String)], target: Version) -> String {
+    let mut relevant: Vec<(Version, &str, &str)> = entries
+        .iter()
+        .filter(|(number, _, _)| *number <= target)
+        .map(|(number, version, notes)| (*number, version.as_str(), notes.as_str()))
+        .collect();
+    relevant.sort_by(|a, b| b.0.cmp(&a.0));
+    relevant.dedup_by_key(|(number, _, _)| *number);
+    if relevant.len() <= 1 {
+        return relevant
+            .first()
+            .map(|(_, _, notes)| (*notes).to_owned())
+            .unwrap_or_default();
+    }
+    let sections: Vec<String> = relevant
+        .into_iter()
+        .filter(|(_, _, notes)| !notes.is_empty())
+        .map(|(_, version, notes)| format!("## v{version}\n{notes}"))
+        .collect();
+    sections.join("\n\n")
+}
+
 fn select_release(
     releases: Vec<GitHubRelease>,
     platform: Platform,
     eligible: impl Fn(Version) -> bool,
 ) -> Option<(Version, Release)> {
-    releases
+    let notes_entries = collect_release_notes(&releases, platform, &eligible);
+    let (target_number, mut selected) = releases
         .into_iter()
         .filter(|release| {
             !release.draft && !release.prerelease && release.target_commitish == platform.branch()
@@ -228,7 +273,12 @@ fn select_release(
                 },
             ))
         })
-        .max_by_key(|(number, _)| *number)
+        .max_by_key(|(number, _)| *number)?;
+    let composed = compose_release_notes(&notes_entries, target_number);
+    if !composed.is_empty() {
+        selected.notes = composed;
+    }
+    Some((target_number, selected))
 }
 
 fn runtime() -> Result<tokio::runtime::Runtime> {
@@ -322,6 +372,7 @@ async fn discover_from(
             .timeout(Duration::from_secs(25)),
     )?;
     let mut latest = None;
+    let mut collected_notes = Vec::new();
     let mut page1_etag = None;
     let mut single_page = false;
     for page in 1..=10 {
@@ -329,7 +380,7 @@ async fn discover_from(
             .get(releases_url)
             .header(reqwest::header::ACCEPT, "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
-            .query(&[("per_page", 30), ("page", page)]);
+            .query(&[("per_page", 100), ("page", page)]);
         if page == 1 {
             if let Some(tag) = etag {
                 request = request.header(reqwest::header::IF_NONE_MATCH, tag);
@@ -341,7 +392,9 @@ async fn discover_from(
         }
         ensure!(
             response.status().is_success(),
-            crate::i18n::text("msg.a3a3f339cb45fe61")
+            "{} (HTTP {})",
+            crate::i18n::text("msg.a3a3f339cb45fe61"),
+            response.status()
         );
         if page == 1 {
             page1_etag = response
@@ -359,11 +412,12 @@ async fn discover_from(
             json.extend_from_slice(&chunk);
         }
         let items: Vec<serde_json::Value> = serde_json::from_slice(&json)?;
-        let last = items.len() < 30;
+        let last = items.len() < 100;
         let releases: Vec<GitHubRelease> = items
             .into_iter()
             .filter_map(|item| serde_json::from_value(item).ok())
             .collect();
+        collected_notes.extend(collect_release_notes(&releases, platform, &eligible));
         if let Some(found) = select_release(releases, platform, &eligible) {
             if latest.as_ref().is_none_or(|(number, _)| found.0 > *number) {
                 latest = Some(found);
@@ -374,8 +428,15 @@ async fn discover_from(
             break;
         }
     }
+    let release = latest.map(|(target_number, mut release)| {
+        let composed = compose_release_notes(&collected_notes, target_number);
+        if !composed.is_empty() {
+            release.notes = composed;
+        }
+        release
+    });
     Ok(DiscoverOutcome::Found {
-        release: latest.map(|(_, release)| release),
+        release,
         etag: if single_page { page1_etag } else { None },
     })
 }
@@ -479,7 +540,9 @@ async fn download(
     );
     ensure!(
         response.status().is_success(),
-        crate::i18n::text("msg.fcfd897173c7ee76")
+        "{} (HTTP {})",
+        crate::i18n::text("msg.fcfd897173c7ee76"),
+        response.status()
     );
     let mut received = 0;
     let mut hash = Sha256::new();
@@ -507,7 +570,16 @@ async fn download(
         crate::i18n::text(UPDATE_CANCELLED)
     );
     ensure!(
-        received == release.size && format!("{:x}", hash.finalize()) == release.sha256,
+        received == release.size,
+        "{} (size mismatch: received {} of {} bytes)",
+        crate::i18n::text("msg.990e7529fcf7b0ea"),
+        received,
+        release.size
+    );
+    let actual_sha256 = format!("{:x}", hash.finalize());
+    ensure!(
+        actual_sha256 == release.sha256,
+        "{} (SHA-256 mismatch)",
         crate::i18n::text("msg.990e7529fcf7b0ea")
     );
     Ok(())
@@ -575,11 +647,13 @@ impl Prepared {
                 &self.target,
                 &self.candidate_sha256,
                 &self.recovery_sha256,
+                &std::process::id().to_string(),
             ])
             .current_dir(self.stage.path())
             .env_remove("QUASAR_UPDATE_FAILED")
             .env_remove("QUASAR_UPDATE_RECOVERY")
             .env_remove("QUASAR_UPDATE_CANCELLED")
+            .env_remove("QUASAR_UPDATE_ERROR")
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -677,10 +751,20 @@ fn prepare_windows(
         "title": crate::i18n::text(UPDATE_TITLE),
     });
     std::fs::write(dir.join("plan.json"), serde_json::to_vec(&base_plan)?)?;
-    ensure!(
-        prepared.command("Prepare").status()?.success(),
-        crate::i18n::text("msg.6c719bd1ea288c39")
-    );
+    let prepare_output = prepared
+        .command("Prepare")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()?;
+    if !prepare_output.status.success() {
+        let stderr = String::from_utf8_lossy(&prepare_output.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&prepare_output.stdout).trim().to_owned();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        if detail.is_empty() {
+            bail!("{}", crate::i18n::text("msg.6c719bd1ea288c39"));
+        }
+        bail!("{}: {detail}", crate::i18n::text("msg.6c719bd1ea288c39"));
+    }
     ensure!(
         !cancel.load(Ordering::Relaxed),
         crate::i18n::text(UPDATE_CANCELLED)
@@ -726,13 +810,21 @@ fn verify_rpm(path: &Path, version: &str) -> Result<()> {
         .arg(path)
         .output()?;
     let sig_text = String::from_utf8_lossy(&sig_output.stdout);
+    let sig_err = String::from_utf8_lossy(&sig_output.stderr);
     ensure!(
         rpm_digest_ok(sig_output.status.success(), &sig_text),
-        "RPM digest verification failed"
+        "RPM digest verification failed: {} {}",
+        sig_text.trim(),
+        sig_err.trim()
     );
     let mut rpm = Command::new("/usr/bin/rpm");
     rpm.arg("-qp").arg(path);
-    ensure!(rpm_version(rpm).as_deref() == Some(version));
+    let actual = rpm_version(rpm);
+    ensure!(
+        actual.as_deref() == Some(version),
+        "RPM package version mismatch: expected {version}, found {}",
+        actual.as_deref().unwrap_or("unknown")
+    );
     Ok(())
 }
 
@@ -746,26 +838,40 @@ fn prepare_fedora(
         !cancel.load(Ordering::Relaxed),
         crate::i18n::text(UPDATE_CANCELLED)
     );
-    let platform = Platform::installed().context("Fedora package changed")?;
+    let platform = Platform::installed()
+        .context("Fedora package changed or /usr/bin/dnf5 / /usr/bin/pkexec missing")?;
     let installed = env!("QUASAR_RELEASE_VERSION");
     let version = platform
         .number(installed)
         .context("Invalid installed RPM version")?;
     let dir = prepared.stage.path();
     verify_rpm(&dir.join("candidate.rpm"), &release.version)?;
-    let runtime = runtime()?;
-    let recovery = runtime
-        .block_on(discover(platform, |number| number == version))?
-        .context("No verified recovery RPM")?;
-    let backup = dir.join("recovery.rpm");
-    runtime.block_on(download(
-        &recovery,
-        std::fs::File::create_new(&backup)?,
-        cancel,
-        |_| {},
-    ))?;
-    verify_rpm(&backup, installed)?;
-    prepared.recovery_sha256 = recovery.sha256;
+    if let Ok(rt) = runtime() {
+        let recovery = rt
+            .block_on(tokio::time::timeout(
+                Duration::from_secs(15),
+                discover(platform, |number| number == version),
+            ))
+            .ok()
+            .and_then(|res| res.ok())
+            .flatten();
+        if let Some(recovery) = recovery {
+            let backup = dir.join("recovery.rpm");
+            if let Ok(file) = std::fs::File::create_new(&backup) {
+                if rt.block_on(download(&recovery, file, cancel, |_| {})).is_ok()
+                    && verify_rpm(&backup, installed).is_ok()
+                {
+                    prepared.recovery_sha256 = recovery.sha256;
+                } else {
+                    let _ = std::fs::remove_file(&backup);
+                }
+            }
+        }
+    }
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::i18n::text(UPDATE_CANCELLED)
+    );
     std::fs::copy(FEDORA_EXE, dir.join("quasar-recovery"))?;
     std::fs::write(dir.join("update.sh"), include_bytes!("app_update.sh"))?;
     Ok(())
@@ -791,23 +897,22 @@ pub(crate) struct InstallOnExit(Rc<RefCell<Option<Prepared>>>);
 impl InstallOnExit {
     pub(crate) fn launch(self) {
         if let Some(prepared) = self.0.borrow_mut().take() {
-            if prepared.launch().is_err() {
+            if let Err(error) = prepared.launch() {
+                let reason = format!("{error:#}");
                 #[cfg(windows)]
                 {
                     use windows_sys::Win32::UI::WindowsAndMessaging::{
                         MessageBoxW, MB_ICONERROR, MB_SETFOREGROUND, MB_TOPMOST,
                     };
-                    let wide = |key| {
-                        crate::i18n::text(key)
-                            .encode_utf16()
-                            .chain([0])
-                            .collect::<Vec<_>>()
+                    let wide = |text: &str| {
+                        text.encode_utf16().chain([0]).collect::<Vec<_>>()
                     };
+                    let body = format!("{}\n\n{reason}", crate::i18n::text(UPDATE_ERROR));
                     unsafe {
                         MessageBoxW(
                             std::ptr::null_mut(),
-                            wide(UPDATE_ERROR).as_ptr(),
-                            wide(UPDATE_TITLE).as_ptr(),
+                            wide(&body).as_ptr(),
+                            wide(crate::i18n::text(UPDATE_TITLE)).as_ptr(),
                             MB_ICONERROR | MB_TOPMOST | MB_SETFOREGROUND,
                         );
                     }
@@ -829,6 +934,7 @@ impl InstallOnExit {
                         .env_remove("QUASAR_UPDATE_RECOVERY")
                         .env_remove("QUASAR_UPDATE_CANCELLED")
                         .env("QUASAR_UPDATE_FAILED", "1")
+                        .env("QUASAR_UPDATE_ERROR", &reason)
                         .spawn();
                 }
             }
@@ -849,6 +955,7 @@ pub(crate) struct Update {
     progress: Option<f32>,
     extracting: bool,
     failed: bool,
+    failure_detail: Option<String>,
     cancelled: bool,
     recovery: Option<String>,
     preparing_generation: Option<u64>,
@@ -911,6 +1018,10 @@ impl Update {
             self.failed = std::env::var_os("QUASAR_UPDATE_FAILED").is_some();
             self.cancelled = !self.failed && std::env::var_os("QUASAR_UPDATE_CANCELLED").is_some();
             self.recovery = std::env::var("QUASAR_UPDATE_RECOVERY").ok();
+            self.failure_detail = std::env::var("QUASAR_UPDATE_ERROR")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
         }
         self.next_check = Some(Instant::now());
         self.check(ctx);
@@ -1011,6 +1122,7 @@ impl Update {
                     self.worker_cancel = None;
                     self.preparing_generation = None;
                     self.progress = None;
+                    self.extracting = false;
                     self.confirm = true;
                 }
                 Ok(Event::Progress(fraction)) => self.progress = Some(fraction),
@@ -1026,7 +1138,10 @@ impl Update {
                             self.ready = Some((generation, prepared));
                             self.waiting_disconnect = active_connections;
                         }
-                        Err(_) => self.failed = true,
+                        Err(error) => {
+                            self.failed = true;
+                            self.failure_detail = Some(format!("{error:#}"));
+                        }
                     }
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
@@ -1314,10 +1429,14 @@ impl Update {
             let mut decline = false;
             let mut remind_later = false;
             let mut install = false;
+            let screen = ctx.screen_rect();
+            let modal_w = (screen.width() - 48.0).clamp(480.0, 1080.0);
+            let modal_h = (screen.height() - 64.0).clamp(360.0, 740.0);
+            let notes_max_height = (modal_h - 140.0).max(160.0);
             crate::ui_dialogs::Window::new(UPDATE_TITLE)
                 .id(egui::Id::new("batat-update-confirmation"))
-                .default_width(540.0)
-                .modal_min_width(420.0)
+                .default_size(egui::vec2(modal_w, modal_h))
+                .modal_min_width(540.0)
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)
@@ -1325,10 +1444,12 @@ impl Update {
                     ui.strong(crate::tr_format!("msg.46ca806fb2b8ea75", version = version));
                     ui.add_space(6.0);
                     ui.spacing_mut().scroll.floating = false;
+                    let scroll_h = (ui.available_height() - 48.0).clamp(140.0, notes_max_height);
                     egui::ScrollArea::vertical()
                         .id_salt("quasar-update-release-notes")
-                        .auto_shrink([false, true])
-                        .max_height(300.0)
+                        .auto_shrink([false, false])
+                        .min_scrolled_height(scroll_h)
+                        .max_height(scroll_h)
                         .show(ui, |ui| {
                             if release.notes.is_empty() {
                                 ui.add(
@@ -1340,13 +1461,16 @@ impl Update {
                                     let line = raw_line.trim();
                                     if line.is_empty() {
                                         ui.add_space(4.0);
-                                    } else if let Some(heading) = line
-                                        .strip_prefix("### ")
-                                        .or_else(|| line.strip_prefix("## "))
-                                    {
+                                    } else if let Some(heading) = line.strip_prefix("## ") {
+                                        ui.add_space(6.0);
+                                        ui.strong(egui::RichText::new(heading).size(14.5));
+                                    } else if let Some(heading) = line.strip_prefix("### ") {
                                         ui.add_space(4.0);
                                         ui.strong(heading);
-                                    } else if let Some(bullet) = line.strip_prefix("- ") {
+                                    } else if let Some(bullet) = line
+                                        .strip_prefix("- ")
+                                        .or_else(|| line.strip_prefix("* "))
+                                    {
                                         ui.add(
                                             egui::Label::new(format!("• {bullet}")).wrap(),
                                         );
@@ -1389,7 +1513,9 @@ impl Update {
                             return;
                         }
                         let result = latest_update().and_then(|candidate| {
-                            candidate.context(crate::i18n::text(UPDATE_ERROR))
+                            candidate.context(
+                                "Selected release is no longer available on GitHub Releases.",
+                            )
                         });
                         if worker_cancel.load(Ordering::Relaxed) {
                             return;
@@ -1414,7 +1540,10 @@ impl Update {
                         self.preparing_generation = Some(generation);
                         self.progress = Some(0.0);
                     }
-                    Err(_) => self.failed = true,
+                    Err(error) => {
+                        self.failed = true;
+                        self.failure_detail = Some(error.to_string());
+                    }
                 }
             }
             self.confirm = open && !decline && !remind_later && !install;
@@ -1465,7 +1594,12 @@ impl Update {
                 input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
                     || input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
             });
-            let card_width = (screen.width() - 32.0).clamp(240.0, 440.0);
+            let max_card = if self.failure_detail.is_some() {
+                560.0
+            } else {
+                440.0
+            };
+            let card_width = (screen.width() - 32.0).clamp(240.0, max_card);
             egui::Area::new(egui::Id::new("quasar-update-notice-card"))
                 .order(egui::Order::Tooltip)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
@@ -1511,6 +1645,32 @@ impl Update {
                                         egui::Label::new(crate::i18n::text(UPDATE_ERROR)).wrap(),
                                     );
                                 }
+                                if let Some(detail) = &self.failure_detail {
+                                    ui.add_space(6.0);
+                                    egui::Frame::none()
+                                        .fill(ui.visuals().extreme_bg_color)
+                                        .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                                        .rounding(4.0)
+                                        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            egui::ScrollArea::vertical()
+                                                .id_salt("quasar-update-failure-detail")
+                                                .max_height(180.0)
+                                                .show(ui, |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(detail)
+                                                                .monospace()
+                                                                .small()
+                                                                .color(egui::Color32::LIGHT_RED),
+                                                        )
+                                                        .wrap()
+                                                        .selectable(true),
+                                                    );
+                                                });
+                                        });
+                                }
                             } else {
                                 ui.add(
                                     egui::Label::new(crate::i18n::text(UPDATE_CANCELLED)).wrap(),
@@ -1531,6 +1691,7 @@ impl Update {
                 });
             if dismiss {
                 self.failed = false;
+                self.failure_detail = None;
                 self.cancelled = false;
                 self.recovery = None;
             }

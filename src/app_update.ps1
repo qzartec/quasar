@@ -1,6 +1,7 @@
 param([Parameter(Mandatory=$true)][ValidateSet('Prepare','Install')][string]$Mode)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
 $plan = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'plan.json') -Raw -Encoding UTF8 | ConvertFrom-Json
 $payload = Join-Path $PSScriptRoot 'payload'
 $install = [IO.Path]::GetDirectoryName($plan.exe)
@@ -178,6 +179,30 @@ function Expand-Release {
     $stream.Dispose()
 }
 
+function Invoke-FileReplaceWithRetry([string]$source, [string]$destination) {
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            [IO.File]::Replace($source, $destination, [NullString]::Value, $true)
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 12) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
+function Invoke-FileMoveWithRetry([string]$source, [string]$destination) {
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            [IO.File]::Move($source, $destination)
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 12) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 function Start-Quasar {
     $start = [Diagnostics.ProcessStartInfo]::new($plan.exe)
     $start.WorkingDirectory = $install
@@ -186,7 +211,7 @@ function Start-Quasar {
     $started = [Diagnostics.Process]::Start($start)
     try {
         if ($started.WaitForExit(1500) -and $started.ExitCode -ne 0) {
-            throw 'QUASAR exited with an error'
+            throw "QUASAR exited immediately with code $($started.ExitCode)"
         }
     } finally { $started.Dispose() }
 }
@@ -205,10 +230,16 @@ function Show-UpdateError([string]$message) {
 }
 
 if ($Mode -eq 'Prepare') {
-    Assert-PlainPath $install
-    Assert-PlainPath $plan.exe
-    Expand-Release
-    exit 0
+    try {
+        Assert-PlainPath $install
+        Assert-PlainPath $plan.exe
+        Expand-Release
+        exit 0
+    } catch {
+        $msg = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { "$_" }
+        [Console]::Error.WriteLine($msg)
+        exit 1
+    }
 }
 
 $transaction = $null
@@ -219,7 +250,7 @@ try {
     $parent = Get-Process -Id $plan.pid -ErrorAction SilentlyContinue
     if ($parent) {
         try {
-            if (-not $parent.WaitForExit(60000)) { throw 'QUASAR did not exit' }
+            if (-not $parent.WaitForExit(60000)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
         } finally { $parent.Dispose() }
     }
     Assert-PlainPath $install
@@ -290,9 +321,9 @@ try {
         if ($existed) {
             [IO.File]::Copy($destination, $backup)
             $changes.Add(@{ Target = $destination; Backup = $backup; Existed = $true })
-            [IO.File]::Replace($incoming, $destination, [NullString]::Value, $true)
+            Invoke-FileReplaceWithRetry $incoming $destination
         } else {
-            [IO.File]::Move($incoming, $destination)
+            Invoke-FileMoveWithRetry $incoming $destination
             $changes.Add(@{ Target = $destination; Backup = $backup; Existed = $false })
         }
     }
@@ -316,10 +347,15 @@ try {
     if ($lock -and -not $rollbackFailed) {
         try { Start-Quasar } catch {}
     }
+    $reason = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { '' }
     if ($rollbackFailed) {
-        Show-UpdateError ($plan.rollback_error + [Environment]::NewLine + $transaction)
+        $msg = $plan.rollback_error + [Environment]::NewLine + $transaction
+        if ($reason) { $msg += [Environment]::NewLine + [Environment]::NewLine + $reason }
+        Show-UpdateError $msg
     } else {
-        Show-UpdateError $plan.error
+        $msg = $plan.error
+        if ($reason) { $msg += [Environment]::NewLine + [Environment]::NewLine + $reason }
+        Show-UpdateError $msg
     }
     exit 1
 } finally {
