@@ -34,23 +34,23 @@ set_error() {
 
 relaunch_after_failure() {
     if [ "$keep" -eq 1 ]; then
-        QUASAR_UPDATE_FAILED=1 QUASAR_UPDATE_RECOVERY="$stage" QUASAR_UPDATE_ERROR="$err_detail" start_app "$stage/quasar-recovery"
+        start_app /usr/bin/env QUASAR_UPDATE_FAILED=1 QUASAR_UPDATE_RECOVERY="$stage" QUASAR_UPDATE_ERROR="$err_detail" "$stage/quasar-recovery"
     else
-        QUASAR_UPDATE_FAILED=1 QUASAR_UPDATE_ERROR="$err_detail" start_app "$exe"
+        start_app /usr/bin/env QUASAR_UPDATE_FAILED=1 QUASAR_UPDATE_ERROR="$err_detail" "$exe"
     fi
 }
 
 relaunch_after_cancel() {
-    QUASAR_UPDATE_CANCELLED=1 start_app "$exe"
+    start_app /usr/bin/env QUASAR_UPDATE_CANCELLED=1 "$exe"
 }
 
 installed() {
-    /usr/bin/rpm -q --queryformat '%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}\n' quasar-terminal 2>/dev/null
+    LC_ALL=C LANG=C LANGUAGE= /usr/bin/rpm -q --queryformat '%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}\n' quasar-terminal 2>/dev/null
 }
 
 valid() {
     [ "$(installed)" = "quasar-terminal 0 $1 x86_64" ] &&
-        [ -x "$exe" ] && /usr/bin/rpm -V --nomtime --nocontexts --nocaps quasar-terminal >/dev/null 2>&1
+        [ -x "$exe" ] && LC_ALL=C LANG=C LANGUAGE= /usr/bin/rpm -V --nomtime --nocontexts --nocaps quasar-terminal >/dev/null 2>&1
 }
 
 wait_parent() {
@@ -58,7 +58,7 @@ wait_parent() {
         ''|*[!0-9]*) return 0 ;;
     esac
     i=0
-    while [ "$i" -lt 50 ] && kill -0 "$parent_pid" 2>/dev/null; do
+    while [ "$i" -lt 150 ] && kill -0 "$parent_pid" 2>/dev/null; do
         /usr/bin/sleep 0.2
         i=$((i + 1))
     done
@@ -66,7 +66,7 @@ wait_parent() {
 
 verify_sha256() {
     [ -n "$2" ] || return 1
-    actual=$(/usr/bin/sha256sum -- "$1" 2>/dev/null | /usr/bin/awk '{print $1}')
+    actual=$(LC_ALL=C LANG=C LANGUAGE= /usr/bin/sha256sum -- "$1" 2>/dev/null | /usr/bin/awk '{print $1}')
     [ "$actual" = "$2" ]
 }
 
@@ -127,7 +127,7 @@ if [ "$dnf_rc" -ne 0 ]; then
         set_error "dnf5 upgrade failed (exit $dnf_rc)."
     fi
 else
-    verify_out=$(/usr/bin/rpm -V --nomtime --nocontexts --nocaps quasar-terminal 2>&1 | /usr/bin/tail -c 800)
+    verify_out=$(LC_ALL=C LANG=C LANGUAGE= /usr/bin/rpm -V --nomtime --nocontexts --nocaps quasar-terminal 2>&1 | /usr/bin/tail -c 800)
     if [ -n "$verify_out" ]; then
         set_error "RPM verification failed after dnf5 upgrade (installed: $(installed)): ${verify_out}"
     else

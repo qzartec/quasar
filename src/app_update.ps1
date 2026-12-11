@@ -332,7 +332,7 @@ try {
         $backup = Join-Path $transaction ("backup-" + $changes.Count)
         $payloadSource = Join-Path $payload $path
         Assert-PlainPath $payloadSource
-        [IO.File]::Copy($payloadSource, $incoming)
+        [IO.File]::Copy($payloadSource, $incoming, $true)
         if ((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash -ine $expectedHashes[$path]) {
             throw "Incoming file integrity check failed: $path"
         }

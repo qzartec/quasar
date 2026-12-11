@@ -1,5 +1,28 @@
 # QUASAR Terminal — Release Notes
 
+## 6.36.0.1
+
+Reliable locale-independent updates and a redesigned web-style What's New dialog.
+
+### Interface
+- **Web-Style What's New Modal**: Rebuilt the update announcement window with a dark emerald gradient hero header, QUASAR emblem, version transition badge, package size and platform chips, color-coded vector category icons, elevated feature cards, and readable typography with styled inline `code` pills across all 6 interface languages and 75–250% DPI scaling.
+
+### Bug Fixes
+- **Updater Staging & Handoff Hardening**: Ensured downloaded update archives are flushed before verification and enabled safe overwrite handling for staged incoming files in `app_update.ps1` during transactional replacement.
+- Synchronized with Fedora `6.36.0-1.fc45` from the same source tree.
+
+## 6.36.0-1.fc45
+
+Fixes in-app Fedora RPM updates on Russian and non-English locales and introduces a web-style What's New dialog.
+
+### Bug Fixes
+- **Locale-Independent Fedora RPM Verification**: Replaced fragile text-matching of localized `rpm -K --nosignature` output (such as localized status and digest labels on Russian, German, Spanish, French, and Chinese systems) with strict exit-code verification plus structured `%{SHA256HEADER}` and package identity `--queryformat` checks (with `LC_ALL=C` retained for uniform diagnostics), while keeping the user's desktop locale intact when relaunching QUASAR.
+- **Resilient Fedora Update Script & Rollback**: Added a 30-second timeout for optional `recovery.rpm` backup downloads, extended parent-exit waiting in `app_update.sh` to 30 seconds, flushed downloaded packages before verification, and passed relaunch status variables cleanly via `/usr/bin/env`.
+
+### Interface
+- **Web-Style What's New Modal**: Rebuilt the update announcement window with a dark emerald gradient hero header, QUASAR emblem, version transition badge, package size and platform chips, color-coded vector category icons, elevated feature cards, and readable typography with styled inline `code` pills across all 6 interface languages and 75–250% DPI scaling.
+- Synchronized with Windows `6.36.0.1` from the same source tree.
+
 ## 6.35.0.1
 
 - **SSH Terminal Quick Submenus (`Shift` & `Alt` 0.5-Second Hold)**: Holding `Shift` for 0.5 seconds in a focused SSH terminal opens the **Passwords** quick submenu with enlarged circular `1`–`9` badges for instant `Shift+1`–`Shift+9` insertion (`Up`/`Down` + `Enter` also supported). Holding `Alt` for 0.5 seconds opens the **Command History** quick submenu with top-to-bottom `1`–`9` badges for `Alt+1`–`Alt+9`. Releasing `Shift` or `Alt` immediately dismisses the submenu and returns focus to the terminal, and smart placement keeps a one-row bottom margin by flipping upward from the cursor when needed.

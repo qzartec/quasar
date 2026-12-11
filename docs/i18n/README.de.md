@@ -51,8 +51,8 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — kein Electron,
 - **RDP & VNC (Windows & Linux):** Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway und `.rdp`-Import/Export.
 - **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
 - **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
-- **Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Orange/Rot) und Name+IP-Beschriftung, Traceroute-Karte (5 pt rote Linie, nativ unter Linux), Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export, Port-Scanner, Wake-on-LAN, IPv6, manuelle Update-Prüfung in den Einstellungen und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
-- **6 Oberflächensprachen:** English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–250 %).
+- **Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Orange/Rot) und Name+IP-Beschriftung, Traceroute-Karte (5 pt rote Linie, nativ unter Linux), Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export, Port-Scanner, Wake-on-LAN, IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
+- **In-App-Updates & 6 Oberflächensprachen:** Gebietsschema-unabhängige In-App-Updates (Windows ZIP & Fedora RPM sowie manuelle Prüfung in den Einstellungen) mit einem modernen Web-Style-Changelog-Fenster (Karten, Vektor-Icons, Code-Badges); English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–250 %).
 
 ## Installation
 
@@ -77,12 +77,12 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — kein Electron,
   ```
 - **Fedora Linux x86_64 (Direktes RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (Universelles AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — Manifest vorbereitet, Prüfung ausstehend):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).

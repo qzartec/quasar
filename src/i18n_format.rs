@@ -5722,6 +5722,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("编辑器 · {}{}" $(, $($args)*)?),
         }
     };
+    ("Релизов: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.18e80979c45603dc" $(, $($args)*)?)
+    };
+    ("msg.18e80979c45603dc" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Releases: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Релизов: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Versionen: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Versiones: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Versions : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("版本数：{count}" $(, $($args)*)?),
+        }
+    };
     ("Решение не сохранено: {error}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.8beb9c3af381fbaa" $(, $($args)*)?)
     };

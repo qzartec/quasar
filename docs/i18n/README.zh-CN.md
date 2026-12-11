@@ -51,8 +51,8 @@
 - **RDP 与 VNC（Windows 与 Linux 全功能对等）：** 多显示器、剪贴板方向控制、驱动器与 USB 重定向、Entra ID、触控与相对鼠标、音频、智能卡认证、RD 网关及 `.rdp` 导入导出。
 - **双栏文件管理器：** 左右面板独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索以及 Windows / GNOME Wayland / X11 原生拖拽。
 - **内置代码编辑器与错误日志：** `syntect`/`two-face` 语法高亮、正则浮动查找替换、JSON/XML 格式化、多阶段远程 `sudo`/`doas` 保存与 `0600 root` 读取，以及支持搜索与表头排序的错误日志表格（详情区支持持久化缩放与划选自动复制气泡提示）。
-- **网络拓扑、路由追踪与本地服务：** Windows 与 Linux 统一原生 3D 网络拓扑（防 VPN/透明代理拦截、按开放端口风险橙/红着色并显示主机名+IP）、5pt 红色地图路由追踪（Linux 原生 OpenStreetMap 视图）、多主机 Ping 监控与 RTT 图表/CSV 导出、端口扫描、网络唤醒、IPv6、设置菜单手动检查更新及内置 SFTP/HTTP/TFTP/VNC/NFS 服务。
-- **6 种界面语言：** English、Deutsch、Español、Français、简体中文、Русский，完整适配 75%–250% DPI 缩放。
+- **网络拓扑、路由追踪与本地服务：** Windows 与 Linux 统一原生 3D 网络拓扑（防 VPN/透明代理拦截、按开放端口风险橙/红着色并显示主机名+IP）、5pt 红色地图路由追踪（Linux 原生 OpenStreetMap 视图）、多主机 Ping 监控与 RTT 图表/CSV 导出、端口扫描、网络唤醒、IPv6 及内置 SFTP/HTTP/TFTP/VNC/NFS 服务。
+- **内置更新与 6 种界面语言：** 独立于系统区域设置的内置更新（Windows ZIP 与 Fedora RPM，支持在设置菜单手动检查），配备网页风格更新日志弹窗（分类卡片、矢量图标与内联代码标签）；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–250% DPI 缩放。
 
 ## 安装方式
 
@@ -77,12 +77,12 @@
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux（Flatpak / Flathub — 清单已就绪，待审核）：** `io.github.qzartec.QuasarTerminal`（[qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)）。

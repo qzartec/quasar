@@ -51,8 +51,8 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
 - **RDP & VNC (Windows & Linux) :** multi-écrans, contrôle du presse-papiers, redirection de lecteurs et USB, Entra ID, tactile et souris relative, audio, carte à puce, passerelle RD et import/export `.rdp`.
 - **Gestionnaire de fichiers à double panneau :** endpoints indépendants (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copie serveur-à-serveur, progression à deux niveaux, recherche récursive et glisser-déposer natif sous Windows, GNOME/Wayland et X11.
 - **Éditeur de code & journal d'erreurs :** coloration syntaxique (`syntect`/`two-face`), Rechercher & Remplacer avec regex, formatage JSON/XML, sauvegarde distante multi-étapes avec `sudo`/`doas` et lecture `0600 root`, et tableau d'erreurs triable avec recherche, zoom persistant et copie à la sélection.
-- **Topologie réseau, Traceroute et serveurs locaux :** topologie 3D native unifiée sous Windows et Linux avec garde VPN/proxy, nœuds colorés selon la criticité des ports (orange/rouge) étiquetés Nom + IP, carte Traceroute en ligne rouge 5 pt (rendu natif Linux), moniteur Ping avec graphiques RTT et CSV, scanner de ports, Wake-on-LAN, IPv6, vérification manuelle des mises à jour dans les Paramètres et serveurs locaux SFTP/HTTP/TFTP/VNC/NFS.
-- **6 langues d'interface :** English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–250 %).
+- **Topologie réseau, Traceroute et serveurs locaux :** topologie 3D native unifiée sous Windows et Linux avec garde VPN/proxy, nœuds colorés selon la criticité des ports (orange/rouge) étiquetés Nom + IP, carte Traceroute en ligne rouge 5 pt (rendu natif Linux), moniteur Ping avec graphiques RTT et CSV, scanner de ports, Wake-on-LAN, IPv6 et serveurs locaux SFTP/HTTP/TFTP/VNC/NFS.
+- **Mises à jour intégrées et 6 langues :** mises à jour indépendantes de la locale (Windows ZIP et Fedora RPM, plus vérification manuelle dans les Paramètres) avec une fenêtre « Nouveautés » au style web (cartes par catégorie, icônes vectorielles et puces de code) ; English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–250 %).
 
 ## Installation
 
@@ -77,12 +77,12 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
   ```
 - **Fedora Linux x86_64 (RPM direct) :**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (AppImage universel — Ubuntu, Debian, Mint, Arch, Fedora) :**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifeste prêt, en attente de validation) :** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).

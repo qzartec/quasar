@@ -51,8 +51,8 @@
 - **RDP и VNC (Windows и Linux):** несколько мониторов, управление буфером обмена, проброс дисков и USB, Entra ID, Touch и Relative Mouse, звук, смарт-карты, RD Gateway и импорт/экспорт `.rdp`.
 - **Двухпанельный файловый менеджер:** независимые endpoints (локальный диск, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), межсерверное копирование, двухслойный индикатор прогресса, рекурсивный поиск и нативный Drag & Drop на Windows, GNOME/Wayland и X11.
 - **Встроенный редактор кода и логи ошибок:** подсветка синтаксиса (`syntect`/`two-face`), плавающий «Поиск и замена» с регулярными выражениями, форматирование JSON/XML, многоступенчатое сохранение удалённых файлов через `sudo`/`doas` и чтение `0600 root`, а также сортируемая таблица логов ошибок с поиском, зумом деталировки и копированием выделения.
-- **Сетевая топология, трассировка и серверы:** единая нативная 3D-топология на Windows и Linux с защитой от VPN-перехвата, цветовой индикацией открытых портов (оранжевый/красный) и подписями Имя + IP, трассировка на карте (нативный OpenStreetMap на Linux и WebView2 на Windows) с красной линией 5 pt, Ping-монитор с графиками RTT и CSV, сканер портов, Wake-on-LAN, IPv6, ручная проверка обновлений в Настройках и локальные серверы SFTP/HTTP/TFTP/VNC/NFS.
-- **6 языков интерфейса:** English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–250%).
+- **Сетевая топология, трассировка и серверы:** единая нативная 3D-топология на Windows и Linux с защитой от VPN-перехвата, цветовой индикацией открытых портов (оранжевый/красный) и подписями Имя + IP, трассировка на карте (нативный OpenStreetMap на Linux и WebView2 на Windows) с красной линией 5 pt, Ping-монитор с графиками RTT и CSV, сканер портов, Wake-on-LAN, IPv6 и локальные серверы SFTP/HTTP/TFTP/VNC/NFS.
+- **Удобные обновления и 6 языков интерфейса:** встроенные языконезависимые обновления (Windows ZIP и Fedora RPM, плюс ручная проверка в Настройках) с веб-окном «Что нового» (карточки изменений, векторная иконографика, бейджи версий и кода); English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–250%).
 
 ## Установка
 
@@ -77,12 +77,12 @@
   ```
 - **Fedora Linux x86_64 (прямой RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (универсальный AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — манифест готов, ожидает публикации):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).

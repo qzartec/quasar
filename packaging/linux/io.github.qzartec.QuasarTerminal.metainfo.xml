@@ -20,7 +20,7 @@
       <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with native Wayland/GNOME and X11 Drag and Drop</li>
       <li>Syntax-highlighted code editor with floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
       <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
-      <li>Optional opt-in AI terminal assistant (disabled by default) with secret redaction and manual command confirmation</li>
+      <li>Optional opt-in AI terminal assistant (disabled by default) with secret redaction and manual command confirmation, plus locale-independent in-app updates with a web-style What's New changelog modal</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.qzartec.QuasarTerminal.desktop</launchable>
@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.36.0" date="2026-12-11">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.36.0-1.fc45</url>
+      <description>
+        <p>Reliable locale-independent updates and a redesigned web-style What's New dialog.</p>
+      </description>
+    </release>
     <release version="6.35.0" date="2026-12-11">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.35.0-1.fc45</url>
       <description>

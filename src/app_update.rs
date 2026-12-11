@@ -1,3 +1,6 @@
+#[path = "app_update_notes.rs"]
+mod notes;
+
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use serde::Deserialize;
@@ -715,6 +718,7 @@ async fn download(
         "{} (SHA-256 mismatch)",
         crate::i18n::text("msg.990e7529fcf7b0ea")
     );
+    file.flush()?;
     Ok(())
 }
 
@@ -798,8 +802,24 @@ impl Prepared {
 
 
 
-fn rpm_digest_ok(status_ok: bool, output: &str) -> bool {
-    status_ok && output.contains("digests") && output.contains("OK") && !output.contains("NOT OK")
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn configure_posix_locale(command: &mut Command) {
+    command
+        .env("LC_ALL", "C")
+        .env("LANG", "C")
+        .env_remove("LANGUAGE")
+        .env_remove("LC_MESSAGES");
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rpm_digest_ok(status_ok: bool, _output: &str) -> bool {
+    status_ok
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn rpm_header_sha256_valid(value: &str) -> bool {
+    let trimmed = value.trim();
+    trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn prepare(
@@ -948,7 +968,15 @@ const FEDORA_EXE: &str = "/usr/bin/quasar-terminal";
 const RPM_FORMAT: &str = "%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}\n";
 
 #[cfg(target_os = "linux")]
+fn rpm_command() -> Command {
+    let mut cmd = Command::new("/usr/bin/rpm");
+    configure_posix_locale(&mut cmd);
+    cmd
+}
+
+#[cfg(target_os = "linux")]
 fn rpm_version(mut command: Command) -> Option<String> {
+    configure_posix_locale(&mut command);
     let output = command.args(["--queryformat", RPM_FORMAT]).output().ok()?;
     if !output.status.success() {
         return None;
@@ -962,14 +990,14 @@ fn rpm_version(mut command: Command) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 fn fedora_installed() -> Option<String> {
-    let mut rpm = Command::new("/usr/bin/rpm");
+    let mut rpm = rpm_command();
     rpm.args(["-qf", FEDORA_EXE]);
     rpm_version(rpm)
 }
 
 #[cfg(target_os = "linux")]
 fn verify_rpm(path: &Path, version: &str) -> Result<()> {
-    let sig_output = Command::new("/usr/bin/rpm")
+    let sig_output = rpm_command()
         .args(["-K", "--nosignature"])
         .arg(path)
         .output()?;
@@ -977,12 +1005,22 @@ fn verify_rpm(path: &Path, version: &str) -> Result<()> {
     let sig_err = String::from_utf8_lossy(&sig_output.stderr);
     ensure!(
         rpm_digest_ok(sig_output.status.success(), &sig_text),
-        "RPM digest verification failed: {} {}",
+        "RPM digest verification failed (exit {:?}): {} {}",
+        sig_output.status.code(),
         sig_text.trim(),
         sig_err.trim()
     );
-    let mut rpm = Command::new("/usr/bin/rpm");
-    rpm.arg("-qp").arg(path);
+    let header_sha_out = rpm_command()
+        .args(["-qp", "--nosignature", "--queryformat", "%{SHA256HEADER}"])
+        .arg(path)
+        .output()?;
+    let header_sha = String::from_utf8_lossy(&header_sha_out.stdout);
+    ensure!(
+        header_sha_out.status.success() && rpm_header_sha256_valid(&header_sha),
+        "RPM package missing valid SHA256HEADER digest tag"
+    );
+    let mut rpm = rpm_command();
+    rpm.args(["-qp", "--nosignature"]).arg(path);
     let actual = rpm_version(rpm);
     ensure!(
         actual.as_deref() == Some(version),
@@ -1010,24 +1048,31 @@ fn prepare_fedora(
         .context("Invalid installed RPM version")?;
     let dir = prepared.stage.path();
     verify_rpm(&dir.join("candidate.rpm"), &release.version)?;
-    if let Ok(rt) = runtime() {
-        let recovery = rt
-            .block_on(tokio::time::timeout(
-                Duration::from_secs(15),
-                discover(platform, |number| number == version),
-            ))
-            .ok()
-            .and_then(|res| res.ok())
-            .flatten();
-        if let Some(recovery) = recovery {
-            let backup = dir.join("recovery.rpm");
-            if let Ok(file) = std::fs::File::create_new(&backup) {
-                if rt.block_on(download(&recovery, file, cancel, |_| {})).is_ok()
-                    && verify_rpm(&backup, installed).is_ok()
-                {
-                    prepared.recovery_sha256 = recovery.sha256;
-                } else {
-                    let _ = std::fs::remove_file(&backup);
+    if !cancel.load(Ordering::Relaxed) {
+        if let Ok(rt) = runtime() {
+            let recovery = rt
+                .block_on(tokio::time::timeout(
+                    Duration::from_secs(15),
+                    discover(platform, |number| number == version),
+                ))
+                .ok()
+                .and_then(|res| res.ok())
+                .flatten();
+            if let Some(recovery) = recovery {
+                let backup = dir.join("recovery.rpm");
+                if let Ok(file) = std::fs::File::create_new(&backup) {
+                    let downloaded = rt
+                        .block_on(tokio::time::timeout(
+                            Duration::from_secs(30),
+                            download(&recovery, file, cancel, |_| {}),
+                        ))
+                        .ok()
+                        .is_some_and(|res| res.is_ok());
+                    if downloaded && verify_rpm(&backup, installed).is_ok() {
+                        prepared.recovery_sha256 = recovery.sha256;
+                    } else {
+                        let _ = std::fs::remove_file(&backup);
+                    }
                 }
             }
         }
@@ -1698,57 +1743,33 @@ impl Update {
             let mut remind_later = false;
             let mut install = false;
             let screen = ctx.screen_rect();
-            let modal_w = (screen.width() - 48.0).clamp(480.0, 1080.0);
-            let modal_h = (screen.height() - 64.0).clamp(360.0, 740.0);
-            let notes_max_height = (modal_h - 140.0).max(160.0);
+            let modal_w = (screen.width() - 48.0).clamp(500.0, 1080.0);
+            let modal_h = (screen.height() - 64.0).clamp(380.0, 760.0);
             crate::ui_dialogs::Window::new(UPDATE_TITLE)
                 .id(egui::Id::new("batat-update-confirmation"))
                 .default_size(egui::vec2(modal_w, modal_h))
                 .modal_min_width(540.0)
+                .body_scroll(false)
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)
                 .show(ctx, |ui| {
-                    ui.strong(crate::tr_format!("msg.46ca806fb2b8ea75", version = version));
+                    let footer_reserve = if crate::ui_dialogs::native_modal(ui.ctx()) {
+                        12.0
+                    } else {
+                        54.0
+                    };
+                    notes::show_release_notes_view(
+                        ui,
+                        version,
+                        env!("QUASAR_RELEASE_VERSION"),
+                        release.size,
+                        &release.notes,
+                        footer_reserve,
+                    );
                     ui.add_space(6.0);
-                    ui.spacing_mut().scroll.floating = false;
-                    let scroll_h = (ui.available_height() - 48.0).clamp(140.0, notes_max_height);
-                    egui::ScrollArea::vertical()
-                        .id_salt("quasar-update-release-notes")
-                        .auto_shrink([false, false])
-                        .min_scrolled_height(scroll_h)
-                        .max_height(scroll_h)
-                        .show(ui, |ui| {
-                            if release.notes.is_empty() {
-                                ui.add(
-                                    egui::Label::new(crate::i18n::text("msg.71ff47b9c27790ae"))
-                                        .wrap(),
-                                );
-                            } else {
-                                for raw_line in release.notes.lines() {
-                                    let line = raw_line.trim();
-                                    if line.is_empty() {
-                                        ui.add_space(4.0);
-                                    } else if let Some(heading) = line.strip_prefix("## ") {
-                                        ui.add_space(6.0);
-                                        ui.strong(egui::RichText::new(heading).size(14.5));
-                                    } else if let Some(heading) = line.strip_prefix("### ") {
-                                        ui.add_space(4.0);
-                                        ui.strong(heading);
-                                    } else if let Some(bullet) = line
-                                        .strip_prefix("- ")
-                                        .or_else(|| line.strip_prefix("* "))
-                                    {
-                                        ui.add(
-                                            egui::Label::new(format!("• {bullet}")).wrap(),
-                                        );
-                                    } else {
-                                        ui.add(egui::Label::new(line).wrap());
-                                    }
-                                }
-                            }
-                        });
-                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(4.0);
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         install = crate::ui_widgets::primary_action(
                             ui,
