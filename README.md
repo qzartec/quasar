@@ -76,11 +76,11 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, per-connection **Passwords** quick-insert menu, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
 | **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
 | **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
-| **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, safe `sudo` save fallback |
-| **Network Diagnostics** | Interactive 3D Network Topology (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
+| **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
+| **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
 | **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
 | **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), 75%–250% DPI scaling, 6 UI languages |
@@ -90,13 +90,13 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Automatic **20-second keepalive heartbeats** keep idle sessions alive, while **adaptive connection routing** automatically probes direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility, and OpenSSH routes — remembering the working method per server. Browse remote directories, drag and drop files directly between your desktop (Windows, GNOME/Wayland, X11) and remote hosts with clear inline error feedback, insert per-connection vault passwords from the terminal right-click **Passwords** submenu, and keep pinned workspaces tidy with Saved Connections collapse persistence.
+A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Automatic **20-second keepalive heartbeats** keep idle sessions alive, while **adaptive connection routing** automatically probes direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility, and OpenSSH routes — remembering the working method per server. Hold **`Shift`** (0.5s) for the **Passwords** quick submenu (`Shift+1`–`9`) or **`Alt`** (0.5s) for **Command History** (`Alt+1`–`9`) right at the cursor, browse remote directories, drag and drop files directly between your desktop (Windows, GNOME/Wayland, X11) and remote hosts with clear inline error feedback, and keep pinned workspaces tidy with Saved Connections collapse persistence.
 
 ### Dual-Pane Cross-Protocol File Manager
 Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
 
 ### Built-in Code Editor, Network Topology & Error Logs
-Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and seamless `sudo` save escalation. Map local networks in interactive 3D with severity-colored open-port nodes (orange/red) labeled by hostname and IP, trace routes on a live OpenStreetMap canvas with bold red 5pt paths (WebView2 on Windows, native egui renderer on Linux), monitor multi-host Ping RTT charts, and inspect connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
+Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and a multi-stage `sudo` / `doas` remote save pipeline (supporting atomic SFTP, bind-mount/ACL in-place fallback, session password reuse, and privileged `0600 root` reading). Map local networks in a unified native **3D Network Topology** across Windows and Linux with severity-colored open-port nodes (orange/red) labeled by hostname and IP, trace routes on a live OpenStreetMap canvas with bold red 5pt paths, monitor multi-host Ping RTT charts, and inspect connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
 
 ### Privacy-Preserving Optional AI Assistant
 The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local model server (Ollama, vLLM, LM Studio) or an external OpenAI-compatible provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
@@ -120,7 +120,7 @@ The built-in AI assistant makes **zero network requests** unless explicitly enab
 ## Installation
 
 ### Pre-built Releases & Package Managers
-Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates notify you when a new version is available and display full release notes with **Skip**, **Remind later**, and **Update now**:
+Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates (plus manual **Settings → Check for updates**) notify you when a new version is available and display full aggregated release notes with **Skip**, **Remind later**, and **Update now**:
 
 - **Windows x64 (Scoop):**
   ```powershell
@@ -143,13 +143,13 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/quasar-terminal-6.34.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/QUASAR-Terminal-6.34.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.34.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 
