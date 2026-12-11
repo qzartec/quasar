@@ -66,9 +66,16 @@ impl State {
     }
 
     pub(crate) fn startup_fit(self) -> StartupFit {
+        let mode = if cfg!(target_os = "linux") && self.mode == Mode::Fullscreen && is_gnome() {
+            Mode::Maximized
+        } else {
+            self.mode
+        };
         StartupFit {
-            normal_size: (cfg!(target_os = "linux") && self.mode == Mode::Normal)
+            normal_size: (cfg!(target_os = "linux") && mode == Mode::Normal)
                 .then(|| self.size()),
+            expect_maximized: mode == Mode::Maximized,
+            expect_fullscreen: mode == Mode::Fullscreen,
             ..Default::default()
         }
     }
@@ -109,8 +116,12 @@ impl State {
             .map(Pos2::from)
             .filter(|position| position.is_finite());
         let size = self.size();
-        let probe = position.map_or(Pos2::ZERO, |position| position + size * 0.5);
-        let Some((work, scale)) = crate::ui_dialogs::native_work_area_with_scale(probe) else {
+        let initial_probe = position.unwrap_or(Pos2::ZERO);
+        let initial = crate::ui_dialogs::native_work_area_with_scale(initial_probe);
+        let initial_scale = initial.map_or(1.0, |(_, scale)| scale);
+        let probe = probe_center_pixels(position, size, initial_scale);
+        let Some((work, scale)) = crate::ui_dialogs::native_work_area_with_scale(probe).or(initial)
+        else {
             return builder;
         };
         let desired_origin = position.unwrap_or(work.center() - size * scale * 0.5);
@@ -132,14 +143,53 @@ impl State {
             .map(egui::Pos2::from)
             .filter(|position| position.is_finite());
         let size = self.size();
-        let probe = position.map_or(egui::Pos2::ZERO, |position| position + size * 0.5);
+        let scale = linux_x11_scale_factor();
+        let probe = probe_center_pixels(position, size, scale);
         let Some(work) = crate::ui_dialogs::native_work_area(probe) else {
             return builder;
         };
-        let desired_origin = position.unwrap_or(work.center() - size * 0.5);
-        let (position, size) = fit(desired_origin, size, work, 1.0);
-        builder.with_inner_size(size).with_position(position)
+        let desired_origin = position.unwrap_or(work.center() - size * scale * 0.5);
+        let (position, size) = fit(desired_origin, size, work, scale);
+        builder
+            .with_inner_size(size)
+            .with_position(position / scale)
     }
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn probe_center_pixels(position: Option<egui::Pos2>, size: Vec2, scale: f32) -> egui::Pos2 {
+    let scale = if scale.is_finite() && scale > 0. {
+        scale
+    } else {
+        1.0
+    };
+    position.map_or(egui::Pos2::ZERO, |position| position + size * scale * 0.5)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_x11_scale_factor() -> f32 {
+    if let Ok(raw) = std::env::var("GDK_SCALE") {
+        if let Ok(v) = raw.trim().parse::<f32>() {
+            if v.is_finite() && (0.75..=2.5).contains(&v) {
+                return v;
+            }
+        }
+    }
+    if gtk::init().is_ok() {
+        use gtk::gdk::prelude::*;
+        if let Some(display) = gtk::gdk::Display::default() {
+            if let Some(monitor) = display
+                .primary_monitor()
+                .or_else(|| display.monitor(0))
+            {
+                let factor = monitor.scale_factor() as f32;
+                if factor.is_finite() && factor >= 1.0 {
+                    return factor;
+                }
+            }
+        }
+    }
+    1.0
 }
 
 #[cfg(any(windows, target_os = "linux", test))]
@@ -152,7 +202,11 @@ fn fit(position: egui::Pos2, size: Vec2, work: egui::Rect, scale: f32) -> (egui:
 #[derive(Default)]
 pub(crate) struct StartupFit {
     normal_size: Option<Vec2>,
+    expect_maximized: bool,
+    expect_fullscreen: bool,
     unmaximize_deadline: Option<f64>,
+    maximize_deadline: Option<f64>,
+    fullscreen_deadline: Option<f64>,
     done: bool,
 }
 
@@ -160,6 +214,52 @@ impl StartupFit {
     pub(crate) fn settle(&mut self, ctx: &egui::Context) -> bool {
         if self.done || ctx.embed_viewports() {
             return true;
+        }
+        if self.expect_fullscreen {
+            let (fullscreen, now) = ctx.input(|input| {
+                let viewport = input.viewport();
+                (viewport.fullscreen, input.time)
+            });
+            if fullscreen == Some(true) {
+                self.expect_fullscreen = false;
+                self.done = true;
+                return true;
+            }
+            if let Some(deadline) = self.fullscreen_deadline {
+                if now < deadline {
+                    return false;
+                }
+                self.expect_fullscreen = false;
+                self.done = true;
+                return true;
+            }
+            self.fullscreen_deadline = Some(now + 1.);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return false;
+        }
+        if self.expect_maximized {
+            let (maximized, fullscreen, now) = ctx.input(|input| {
+                let viewport = input.viewport();
+                (viewport.maximized, viewport.fullscreen, input.time)
+            });
+            if maximized == Some(true) || fullscreen == Some(true) {
+                self.expect_maximized = false;
+                self.done = true;
+                return true;
+            }
+            if let Some(deadline) = self.maximize_deadline {
+                if now < deadline {
+                    return false;
+                }
+                self.expect_maximized = false;
+                self.done = true;
+                return true;
+            }
+            self.maximize_deadline = Some(now + 1.);
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            ctx.request_repaint_after(std::time::Duration::from_secs(1));
+            return false;
         }
         if self.normal_size.is_some() {
             let (maximized, fullscreen, monitor, now) = ctx.input(|input| {
@@ -268,19 +368,87 @@ fn parse_gnome_dock_margins(
     margins
 }
 
-#[cfg(target_os = "linux")]
-fn read_dconf(path: &str) -> Option<String> {
-    let output = std::process::Command::new("dconf")
-        .args(["read", path])
-        .stdin(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
+#[cfg(any(target_os = "linux", test))]
+fn parse_dconf_extensions_dump(dump: &str) -> [f32; 4] {
+    let mut section = "";
+    let mut dock_fixed = None;
+    let mut intellihide = None;
+    let mut dock_position = None;
+    let mut icon_size = None;
+    let mut panel_sizes = None;
+    let mut panel_positions = None;
+    for raw_line in dump.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            section = inner.trim();
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let value = value.trim();
+        match (section, key) {
+            ("dash-to-dock", "dock-fixed") => dock_fixed = Some(value),
+            ("dash-to-dock", "intellihide") => intellihide = Some(value),
+            ("dash-to-dock", "dock-position") => dock_position = Some(value),
+            ("dash-to-dock", "dash-max-icon-size") => icon_size = Some(value),
+            ("dash-to-panel", "panel-sizes") => panel_sizes = Some(value),
+            ("dash-to-panel", "panel-positions") => panel_positions = Some(value),
+            _ => {}
+        }
     }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    (!text.is_empty()).then_some(text)
+    parse_gnome_dock_margins(
+        dock_fixed,
+        intellihide,
+        dock_position,
+        icon_size,
+        panel_sizes,
+        panel_positions,
+    )
+}
+
+#[cfg(target_os = "linux")]
+fn read_dconf_extensions_dump(timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("dconf")
+        .args(["dump", "/org/gnome/shell/extensions/"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                return Some(stdout);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -311,15 +479,10 @@ fn linux_dock_margins() -> [f32; 4] {
             }
         }
         if is_gnome() {
-            return parse_gnome_dock_margins(
-                read_dconf("/org/gnome/shell/extensions/dash-to-dock/dock-fixed").as_deref(),
-                read_dconf("/org/gnome/shell/extensions/dash-to-dock/intellihide").as_deref(),
-                read_dconf("/org/gnome/shell/extensions/dash-to-dock/dock-position").as_deref(),
-                read_dconf("/org/gnome/shell/extensions/dash-to-dock/dash-max-icon-size")
-                    .as_deref(),
-                read_dconf("/org/gnome/shell/extensions/dash-to-panel/panel-sizes").as_deref(),
-                read_dconf("/org/gnome/shell/extensions/dash-to-panel/panel-positions").as_deref(),
-            );
+            if let Some(dump) = read_dconf_extensions_dump(std::time::Duration::from_millis(300)) {
+                return parse_dconf_extensions_dump(&dump);
+            }
+            return parse_gnome_dock_margins(None, None, None, None, None, None);
         }
         [16., 48., 16., 16.]
     })

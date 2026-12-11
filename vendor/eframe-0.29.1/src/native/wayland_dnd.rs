@@ -137,6 +137,8 @@ struct ActiveOffer {
     dropped: bool,
 }
 
+const OWN_CLIPBOARD_MIME: &str = "application/x-qzartec-own-clipboard";
+
 struct ActiveOutgoing {
     source: WlDataSource,
     prepare_requested: Arc<AtomicBool>,
@@ -147,11 +149,28 @@ struct ActiveOutgoing {
 }
 
 impl ActiveOutgoing {
+    fn wake_waiters(&self) {
+        let (lock, cvar) = &*self.shared_paths;
+        if let Ok(mut guard) = lock.lock() {
+            if guard.is_none() {
+                *guard = Some(Vec::new());
+                cvar.notify_all();
+            }
+        }
+    }
+
     fn finish(&mut self, outcome: DragOutcome) {
+        self.wake_waiters();
         if let Some(tx) = self.outcome_tx.take() {
             let _ = tx.send(outcome);
         }
         self.ctx.request_repaint();
+    }
+}
+
+impl Drop for ActiveOutgoing {
+    fn drop(&mut self) {
+        self.wake_waiters();
     }
 }
 
@@ -240,19 +259,15 @@ fn fd_is_readable(fd: std::os::fd::RawFd) -> bool {
 #[allow(unsafe_code)]
 fn make_cloexec_pipe() -> Option<(std::fs::File, std::fs::File)> {
     use std::os::fd::FromRawFd as _;
-    const F_SETFD: i32 = 2;
-    const FD_CLOEXEC: i32 = 1;
+    const O_CLOEXEC: i32 = 0o2000000;
     extern "C" {
-        fn pipe(fds: *mut i32) -> i32;
-        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn pipe2(fds: *mut i32, flags: i32) -> i32;
     }
     let mut fds = [-1i32; 2];
-    if unsafe { pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { pipe2(fds.as_mut_ptr(), O_CLOEXEC) } != 0 {
         return None;
     }
     unsafe {
-        let _ = fcntl(fds[0], F_SETFD, FD_CLOEXEC);
-        let _ = fcntl(fds[1], F_SETFD, FD_CLOEXEC);
         Some((
             std::fs::File::from_raw_fd(fds[0]),
             std::fs::File::from_raw_fd(fds[1]),
@@ -398,6 +413,12 @@ impl DndState {
             let _ = drag.outcome_tx.send(DragOutcome::Cancelled);
             return;
         };
+
+        if !origin.is_alive() {
+            self.last_left_press = None;
+            let _ = drag.outcome_tx.send(DragOutcome::Cancelled);
+            return;
+        }
 
         if let Some(mut previous) = self.outgoing.take() {
             previous.finish(DragOutcome::Cancelled);
@@ -548,6 +569,9 @@ impl Dnd {
         if let Some(previous) = self.state.clipboard_source.take() {
             previous.destroy();
         }
+        if self.state.latest_serial == 0 {
+            return;
+        }
         if let (Some(manager), Some(data_device), Some(qh)) = (
             &self.state.manager,
             &self.state.data_device,
@@ -557,6 +581,7 @@ impl Dnd {
             source.offer("text/plain;charset=utf-8".into());
             source.offer("UTF8_STRING".into());
             source.offer("text/plain".into());
+            source.offer(OWN_CLIPBOARD_MIME.into());
             data_device.set_selection(Some(&source), self.state.latest_serial);
             let _ = self.connection.flush();
             self.state.clipboard_source = Some(source);
@@ -737,7 +762,15 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                         .undetermined_offers
                         .remove(&offer.id())
                         .unwrap_or_default();
+                    let is_own = mimes.iter().any(|mime| mime == OWN_CLIPBOARD_MIME);
+                    if !is_own {
+                        if let Some(stale) = state.clipboard_source.take() {
+                            stale.destroy();
+                        }
+                    }
                     state.selection_offer = Some((offer, mimes));
+                } else if let Some(stale) = state.clipboard_source.take() {
+                    stale.destroy();
                 }
             }
             wl_data_device::Event::Enter {
@@ -759,7 +792,10 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                     .undetermined_offers
                     .remove(&offer.id())
                     .unwrap_or_default();
-                let is_self = state.outgoing.is_some();
+                let is_self = state
+                    .outgoing
+                    .as_ref()
+                    .is_some_and(|o| !o.dropped_externally);
                 let chosen_mime = if is_self {
                     Some("text/uri-list".to_owned())
                 } else {
@@ -997,6 +1033,13 @@ impl Dispatch<WlDataSource, ()> for DndState {
                 });
             }
             wl_data_source::Event::DndDropPerformed => {
+                if state
+                    .active_offer
+                    .as_ref()
+                    .is_some_and(|offer| offer.is_self)
+                {
+                    return;
+                }
                 outgoing.dropped_externally = true;
                 outgoing.prepare_requested.store(true, Ordering::Release);
                 if let Some(tx) = &outgoing.outcome_tx {
@@ -1285,6 +1328,50 @@ mod tests {
                 std::path::PathBuf::from("/tmp/тест 1.txt"),
                 std::path::PathBuf::from("/var/tmp/a"),
             ]
+        );
+    }
+
+    #[test]
+    fn cloexec_pipe_sets_fd_cloexec_flag_atomically() {
+        const F_GETFD: i32 = 1;
+        const FD_CLOEXEC: i32 = 1;
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        }
+        let (r, w) = make_cloexec_pipe().expect("pipe2");
+        let rf = unsafe { fcntl(r.as_raw_fd(), F_GETFD) };
+        let wf = unsafe { fcntl(w.as_raw_fd(), F_GETFD) };
+        assert_ne!(rf & FD_CLOEXEC, 0, "read end must have FD_CLOEXEC");
+        assert_ne!(wf & FD_CLOEXEC, 0, "write end must have FD_CLOEXEC");
+    }
+
+    #[test]
+    fn waking_shared_paths_unblocks_send_waiter_immediately() {
+        let shared = Arc::new((Mutex::new(None::<Vec<PathBuf>>), Condvar::new()));
+        let waiter = Arc::clone(&shared);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            let (lock, cvar) = &*waiter;
+            let guard = lock.lock().unwrap();
+            let (g, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(10), |v| v.is_none())
+                .unwrap();
+            g.clone().unwrap_or_default()
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        {
+            let (lock, cvar) = &*shared;
+            let mut guard = lock.lock().unwrap();
+            if guard.is_none() {
+                *guard = Some(Vec::new());
+                cvar.notify_all();
+            }
+        }
+        let paths = handle.join().unwrap();
+        assert!(paths.is_empty());
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cancelled outgoing drag must wake Send waiter immediately"
         );
     }
 }

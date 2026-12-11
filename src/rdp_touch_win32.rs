@@ -69,10 +69,23 @@ struct Entry {
     route: Option<(DesktopRect, RdpeiInputState)>,
     mapper: Option<TouchInput>,
     claims: VecDeque<(u32, bool)>,
+    seen_pointer_frames: VecDeque<(u32, u32, u32)>,
     wake: Rc<dyn Fn()>,
 }
 
+const MAX_SEEN_POINTER_FRAMES: usize = 64;
+
 impl Entry {
+    fn is_duplicate_pointer_frame(&mut self, key: (u32, u32, u32)) -> bool {
+        if self.seen_pointer_frames.contains(&key) {
+            return true;
+        }
+        if self.seen_pointer_frames.len() >= MAX_SEEN_POINTER_FRAMES {
+            self.seen_pointer_frames.pop_front();
+        }
+        self.seen_pointer_frames.push_back(key);
+        false
+    }
     fn interrupt(&mut self) {
         self.batch.interrupt();
         self.map_observations(false, false);
@@ -178,6 +191,7 @@ impl DigitizerObserver {
                     route: None,
                     mapper: None,
                     claims: VecDeque::new(),
+                    seen_pointer_frames: VecDeque::new(),
                     wake: Rc::new(wake),
                 },
             );
@@ -353,8 +367,9 @@ unsafe extern "system" fn observe(
                 }
 
                 let now_us = u64::try_from(entry.epoch.elapsed().as_micros()).unwrap_or(u64::MAX);
-                let samples = match message {
-                    WM_TOUCH => read_touch(window, wparam as u16 as usize, lparam, now_us),
+                let samples: Option<Vec<(Option<(u32, u32, u32)>, NativeSample)>> = match message {
+                    WM_TOUCH => read_touch(window, wparam as u16 as usize, lparam, now_us)
+                        .map(|v| v.into_iter().map(|s| (None, s)).collect()),
                     WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP | WM_POINTERENTER
                     | WM_POINTERLEAVE => {
                         read_pointer(window, wparam as u16 as u32, message, now_us)
@@ -364,7 +379,12 @@ unsafe extern "system" fn observe(
                 match samples {
                     Some(samples) if samples.is_empty() => return None,
                     Some(samples) => {
-                        for sample in samples {
+                        for (frame_key, sample) in samples {
+                            if let Some(key) = frame_key {
+                                if entry.is_duplicate_pointer_frame(key) {
+                                    continue;
+                                }
+                            }
                             if !entry.batch.push(Observation::Sample(sample)) {
                                 break;
                             }
@@ -430,7 +450,12 @@ fn read_history<T: Copy>(
     )
 }
 
-fn read_pointer(window: HWND, id: u32, message: u32, now_us: u64) -> Option<Vec<NativeSample>> {
+fn read_pointer(
+    window: HWND,
+    id: u32,
+    message: u32,
+    now_us: u64,
+) -> Option<Vec<(Option<(u32, u32, u32)>, NativeSample)>> {
     let mut kind = PT_POINTER;
     if unsafe { GetPointerType(id, &mut kind) } == 0 {
         return None;
@@ -459,6 +484,7 @@ fn read_pointer(window: HWND, id: u32, message: u32, now_us: u64) -> Option<Vec<
                             pressure,
                             timestamp(now_us, latest, info.dwTime),
                         )
+                        .map(|sample| (Some((info.frameId, info.pointerId, info.dwTime)), sample))
                     })
                     .collect(),
             )
@@ -500,6 +526,16 @@ fn read_pointer(window: HWND, id: u32, message: u32, now_us: u64) -> Option<Vec<
                             pressure,
                             timestamp(now_us, latest, row.pointerInfo.dwTime),
                         )
+                        .map(|sample| {
+                            (
+                                Some((
+                                    row.pointerInfo.frameId,
+                                    row.pointerInfo.pointerId,
+                                    row.pointerInfo.dwTime,
+                                )),
+                                sample,
+                            )
+                        })
                     })
                     .collect(),
             )

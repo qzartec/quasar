@@ -263,17 +263,23 @@ fn run_piped_child(
     };
     struct ChildGuard {
         child: std::process::Child,
+        terminated: bool,
+        reaped: bool,
         #[cfg(windows)]
         process_tree: Option<ProcessTree>,
     }
     impl ChildGuard {
         fn terminate_tree(&mut self) {
+            if self.terminated {
+                return;
+            }
+            self.terminated = true;
             #[cfg(windows)]
             {
                 self.process_tree.take();
             }
             #[cfg(unix)]
-            {
+            if !self.reaped {
                 let pid = self.child.id();
                 if pid > 0 {
                     unsafe {
@@ -281,8 +287,11 @@ fn run_piped_child(
                     }
                 }
             }
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            if !self.reaped {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                self.reaped = true;
+            }
         }
     }
     impl Drop for ChildGuard {
@@ -301,6 +310,8 @@ fn run_piped_child(
             .context(crate::i18n::text("msg.9e07ff26a6c86714"))?;
         ChildGuard {
             child: spawned,
+            terminated: false,
+            reaped: false,
             process_tree: Some(tree),
         }
     };
@@ -314,7 +325,11 @@ fn run_piped_child(
         let spawned = command
             .spawn()
             .context(crate::i18n::text("msg.9e07ff26a6c86714"))?;
-        ChildGuard { child: spawned }
+        ChildGuard {
+            child: spawned,
+            terminated: false,
+            reaped: false,
+        }
     };
     let mut child_input = child
         .child
@@ -336,23 +351,30 @@ fn run_piped_child(
         })
         .context(crate::i18n::text("msg.ae58a5fcab6b3974"))?;
     let output_broken = downstream_broken.clone();
+    let output_writing = Arc::new(AtomicBool::new(false));
+    let output_writing_flag = output_writing.clone();
     let (output_done_tx, output_done_rx) = mpsc::channel();
     let output_thread = std::thread::Builder::new()
         .name("proxy-child-output".into())
         .spawn(move || {
             let mut output = output;
             let mut bytes = [0u8; 32768];
-            while let Ok(count) = child_output.read(&mut bytes) {
-                if count == 0 {
-                    break;
-                }
-                if output
-                    .write_all(&bytes[..count])
-                    .and_then(|_| output.flush())
-                    .is_err()
-                {
-                    output_broken.store(true, Ordering::Release);
-                    break;
+            loop {
+                match child_output.read(&mut bytes) {
+                    Ok(0) => break,
+                    Ok(count) => {
+                        output_writing_flag.store(true, Ordering::Release);
+                        let write_res = output
+                            .write_all(&bytes[..count])
+                            .and_then(|_| output.flush());
+                        output_writing_flag.store(false, Ordering::Release);
+                        if write_res.is_err() {
+                            output_broken.store(true, Ordering::Release);
+                            break;
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
                 }
             }
             let _ = output_done_tx.send(());
@@ -365,13 +387,20 @@ fn run_piped_child(
             .try_wait()
             .context(crate::i18n::text("msg.fe8900af98d417bf"))?
         {
-            if output_done_rx.recv_timeout(OUTPUT_DRAIN_TIMEOUT).is_err() {
+            child.reaped = true;
+            loop {
+                if output_done_rx.recv_timeout(OUTPUT_DRAIN_TIMEOUT).is_ok() {
+                    let _ = output_thread.join();
+                    break;
+                }
+                if output_writing.load(Ordering::Acquire) {
+                    continue;
+                }
                 child.terminate_tree();
                 if output_done_rx.recv_timeout(OUTPUT_DRAIN_TIMEOUT).is_ok() {
                     let _ = output_thread.join();
                 }
-            } else {
-                let _ = output_thread.join();
+                break;
             }
             anyhow::ensure!(
                 status.success(),

@@ -443,13 +443,13 @@ impl Store {
         let Some(slot) = self.disk.slots.get(id) else {
             return Ok(None);
         };
+        if slot.ciphertext.is_empty() {
+            return Ok(None);
+        }
         ensure!(
             slot.binding == hash,
             crate::ai_runtime::RuntimePhrase("msg.8df9034344b246ef")
         );
-        if slot.ciphertext.is_empty() {
-            return Ok(None);
-        };
         let plain = crate::dpapi::unprotect_for(&slot.ciphertext, PURPOSE).map_err(|_| {
             anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.c25297112da2ab8a"),)
         })?;

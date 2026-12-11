@@ -126,7 +126,7 @@ pub fn install_qzartec_auth_network_gate(gate: AuthNetworkGate) {
     ironrdp_mstsgu::set_auth_network_gate(check_auth_network_policy);
 }
 
-pub(crate) fn check_auth_network_policy() -> Result<(), &'static str> {
+pub fn check_auth_network_policy() -> Result<(), &'static str> {
     QZARTEC_AUTH_NETWORK_GATE.get().map_or(Ok(()), |gate| gate())
 }
 
@@ -2446,7 +2446,7 @@ impl RdpClient {
         // Keep bounded retries from exhausting their budget before a transient
         // network failure has had time to clear. A close during the wait is
         // handled by the connection loop before another connection attempt starts.
-        cancelable_operation(tokio::time::sleep(Duration::from_secs(1)), &mut self.close_receiver)
+        cancelable_operation(tokio::time::sleep(auto_reconnect_backoff(attempt)), &mut self.close_receiver)
             .await
             .is_some()
     }
@@ -2477,15 +2477,233 @@ impl AutoReconnectPolicy {
     }
 }
 
+/// Exponential backoff with small jitter (`1s -> 2s -> 4s -> 8s`, capped at `15s`).
+fn auto_reconnect_backoff(attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(4);
+    let base_secs = (1u64 << shift).min(15);
+    let jitter_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::from(d.subsec_nanos() % 250))
+        .unwrap_or(0);
+    Duration::from_secs(base_secs)
+        .saturating_add(Duration::from_millis(jitter_ms))
+        .min(Duration::from_secs(15))
+}
+
+#[cfg(feature = "gateway")]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum GatewayFailureClass {
+    AuthDenied,
+    PolicyOrGatewayDenied,
+    TunnelError,
+}
+
+#[cfg(feature = "gateway")]
+pub fn classify_gateway_error(error: &(dyn core::error::Error + 'static)) -> Option<GatewayFailureClass> {
+    let mut cause = Some(error);
+    while let Some(err) = cause {
+        if let Some(gw_err) = err.downcast_ref::<ironrdp_mstsgu::Error>() {
+            return Some(match gw_err.kind() {
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(401 | 403) => GatewayFailureClass::AuthDenied,
+                ironrdp_mstsgu::GwErrorKind::GatewayCode(_)
+                | ironrdp_mstsgu::GwErrorKind::ConsentDeclined => GatewayFailureClass::PolicyOrGatewayDenied,
+                _ => GatewayFailureClass::TunnelError,
+            });
+        }
+        cause = err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn core::error::Error + 'static))
+            .or_else(|| err.source());
+    }
+    None
+}
+
+#[cfg(all(windows, feature = "clipboard"))]
+pub struct WinClipboardStaGuard {
+    thread_id: u32,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+#[cfg(all(windows, feature = "clipboard"))]
+impl WinClipboardStaGuard {
+    pub fn spawn(
+        input: RdpInputSender,
+        file_transfer: bool,
+    ) -> Option<(Self, Box<dyn CliprdrBackendFactory + Send>)> {
+        #[repr(C)]
+        struct WinPoint {
+            x: i32,
+            y: i32,
+        }
+        #[repr(C)]
+        struct WinMsg {
+            hwnd: *mut core::ffi::c_void,
+            message: u32,
+            wparam: usize,
+            lparam: isize,
+            time: u32,
+            pt: WinPoint,
+        }
+        #[link(name = "ole32")]
+        unsafe extern "system" {
+            fn OleInitialize(pv_reserved: *const core::ffi::c_void) -> i32;
+            fn OleUninitialize();
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetMessageW(
+                lp_msg: *mut WinMsg,
+                hwnd: *mut core::ffi::c_void,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+            ) -> i32;
+            fn TranslateMessage(lp_msg: *const WinMsg) -> i32;
+            fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
+        }
+
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, Box<dyn CliprdrBackendFactory + Send>), String>>(1);
+        let handle = std::thread::Builder::new()
+            .name("rdp-win-clipboard".into())
+            .spawn(move || {
+                // SAFETY: Initializes COM STA and OLE on this dedicated clipboard thread.
+                let ole_hr = unsafe { OleInitialize(core::ptr::null()) };
+                let ole_ok = ole_hr >= 0;
+                if !ole_ok {
+                    warn!(
+                        hr = format_args!("0x{:08X}", ole_hr as u32),
+                        "OleInitialize failed on rdp-win-clipboard STA thread"
+                    );
+                }
+                // SAFETY: Always safe to query current thread ID.
+                let thread_id = unsafe { GetCurrentThreadId() };
+                let proxy = crate::clipboard::ClientClipboardMessageProxy::new(input);
+                match ironrdp_cliprdr_native::WinClipboard::with_file_transfer(proxy, file_transfer) {
+                    Ok(clipboard) => {
+                        let factory = clipboard.backend_factory();
+                        let _ = tx.send(Ok((thread_id, factory)));
+                        let mut msg = WinMsg {
+                            hwnd: core::ptr::null_mut(),
+                            message: 0,
+                            wparam: 0,
+                            lparam: 0,
+                            time: 0,
+                            pt: WinPoint { x: 0, y: 0 },
+                        };
+                        loop {
+                            // SAFETY: Standard Win32 message loop for this STA thread.
+                            let res = unsafe { GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) };
+                            if res <= 0 {
+                                break;
+                            }
+                            // SAFETY: Translates and dispatches messages retrieved by GetMessageW.
+                            unsafe {
+                                TranslateMessage(&msg);
+                                DispatchMessageW(&msg);
+                            }
+                        }
+                        drop(clipboard);
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
+                    }
+                }
+                if ole_ok {
+                    // SAFETY: Balances OleInitialize on the same thread.
+                    unsafe { OleUninitialize() };
+                }
+            })
+            .ok()?;
+
+        match rx.recv() {
+            Ok(Ok((thread_id, factory))) => Some((
+                Self {
+                    thread_id,
+                    handle: Some(handle),
+                },
+                factory,
+            )),
+            Ok(Err(err)) => {
+                warn!(error = %err, "Dedicated Windows clipboard STA thread failed to initialize");
+                let _ = handle.join();
+                None
+            }
+            Err(_) => {
+                let _ = handle.join();
+                None
+            }
+        }
+    }
+}
+
+#[cfg(all(windows, feature = "clipboard"))]
+impl Drop for WinClipboardStaGuard {
+    fn drop(&mut self) {
+        const WM_QUIT: u32 = 0x0012;
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        }
+        if self.thread_id != 0 {
+            for _ in 0..10 {
+                // SAFETY: Posting WM_QUIT to our own dedicated STA thread.
+                if unsafe { PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0) } != 0 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Detects a socket failure that may be transient, including inside an I/O adapter.
 pub fn is_retryable_connection_error(error: &(dyn core::error::Error + 'static)) -> bool {
     let mut cause = Some(error);
     while let Some(error) = cause {
+        #[cfg(feature = "gateway")]
+        if let Some(gw_err) = error.downcast_ref::<ironrdp_mstsgu::Error>() {
+            match gw_err.kind() {
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(429 | 502 | 503 | 504)
+                | ironrdp_mstsgu::GwErrorKind::PacketEof
+                | ironrdp_mstsgu::GwErrorKind::StreamClosed => return true,
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(401 | 403)
+                | ironrdp_mstsgu::GwErrorKind::GatewayCode(_)
+                | ironrdp_mstsgu::GwErrorKind::ConsentDeclined
+                | ironrdp_mstsgu::GwErrorKind::InvalidGwTarget
+                | ironrdp_mstsgu::GwErrorKind::InvalidCertificateValidation
+                | ironrdp_mstsgu::GwErrorKind::UnsupportedFeature
+                | ironrdp_mstsgu::GwErrorKind::UnsupportedExtendedAuthentication(_) => return false,
+                _ => {}
+            }
+        }
         if let Some(io) = error.downcast_ref::<io::Error>() {
             if matches!(io.kind(), io::ErrorKind::ConnectionAborted | io::ErrorKind::ConnectionRefused
                 | io::ErrorKind::ConnectionReset | io::ErrorKind::TimedOut | io::ErrorKind::BrokenPipe
                 | io::ErrorKind::UnexpectedEof | io::ErrorKind::NetworkUnreachable | io::ErrorKind::HostUnreachable
                 | io::ErrorKind::NotConnected | io::ErrorKind::WriteZero)
+            {
+                return true;
+            }
+            // Transient DNS lookup failures (e.g. right after wake from sleep or VPN/Wi-Fi switch).
+            #[cfg(windows)]
+            if matches!(io.raw_os_error(), Some(11001 | 11002 | 11004)) {
+                return true;
+            }
+            #[cfg(unix)]
+            if io.kind() == io::ErrorKind::NotFound
+                || (io.get_ref().is_none()
+                    && {
+                        let msg = io.to_string();
+                        msg.contains("Temporary failure in name resolution")
+                            || msg.contains("Name or service not known")
+                    })
             {
                 return true;
             }
@@ -5783,9 +6001,21 @@ async fn active_session(
                                 ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)
                             }
                             #[cfg(feature = "usb")]
-                            Some(RdpInputEvent::Urbdrc(event)) => urbdrc_iteration(&mut active_stage, event)?,
+                            Some(RdpInputEvent::Urbdrc(event)) => match urbdrc_iteration(&mut active_stage, event) {
+                                Ok(iteration) => iteration,
+                                Err(error) => {
+                                    warn!(%error, "Ignoring non-fatal URBDRC channel error to preserve RDP session");
+                                    ActiveSessionIteration::outputs(Vec::new())
+                                }
+                            },
                             #[cfg(feature = "pnp")]
-                            Some(RdpInputEvent::Pnp(request)) => pnp_iteration(&mut active_stage, request)?,
+                            Some(RdpInputEvent::Pnp(request)) => match pnp_iteration(&mut active_stage, request) {
+                                Ok(iteration) => iteration,
+                                Err(error) => {
+                                    warn!(%error, "Ignoring non-fatal PnP channel error to preserve RDP session");
+                                    ActiveSessionIteration::outputs(Vec::new())
+                                }
+                            },
                             // Only clipboard, USB and PnP events are queued on this channel.
                             Some(_) => ActiveSessionIteration::outputs(Vec::new()),
                             None => return Err(ironrdp_session::general_err!("clipboard event channel closed")),
@@ -7230,6 +7460,7 @@ fn process_clipboard_message(
         ClipboardMessage::SendInitiateFileCopy(_)
             | ClipboardMessage::SendFormatData(_)
             | ClipboardMessage::SendInitiatePaste(_)
+            | ClipboardMessage::SendFileContentsRequest(_)
             | ClipboardMessage::SendFileContentsResponse(_)
     );
     if needs_ready && !cliprdr_client.is_ready() {
@@ -7238,48 +7469,33 @@ fn process_clipboard_message(
     }
 
     let svc_messages = match event {
-        ClipboardMessage::SendInitiateCopy(formats) => Some(
-            cliprdr_client
-                .initiate_copy(&formats)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiateFileCopy(files) => Some(
-            cliprdr_client
-                .initiate_file_copy(files)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFormatData(response) => Some(
-            cliprdr_client
-                .submit_format_data(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendInitiatePaste(format) => Some(
-            cliprdr_client
-                .initiate_paste(format)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsRequest(request) => Some(
-            cliprdr_client
-                .request_file_contents(request)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
-        ClipboardMessage::SendFileContentsResponse(response) => Some(
-            cliprdr_client
-                .submit_file_contents(response)
-                .map_err(|e| ironrdp_session::custom_err!("CLIPRDR", e))?,
-        ),
+        ClipboardMessage::SendInitiateCopy(formats) => cliprdr_client.initiate_copy(&formats),
+        ClipboardMessage::SendInitiateFileCopy(files) => cliprdr_client.initiate_file_copy(files),
+        ClipboardMessage::SendFormatData(response) => cliprdr_client.submit_format_data(response),
+        ClipboardMessage::SendInitiatePaste(format) => cliprdr_client.initiate_paste(format),
+        ClipboardMessage::SendFileContentsRequest(request) => cliprdr_client.request_file_contents(request),
+        ClipboardMessage::SendFileContentsResponse(response) => cliprdr_client.submit_file_contents(response),
         ClipboardMessage::Error(error) => {
             error!("Clipboard backend error: {error}");
-            None
+            return Ok(Vec::new());
         }
     };
 
-    let Some(svc_messages) = svc_messages else {
-        return Ok(Vec::new());
+    let svc_messages = match svc_messages {
+        Ok(messages) => messages,
+        Err(error) => {
+            warn!(%error, "Ignoring non-fatal CLIPRDR error to preserve RDP session");
+            return Ok(Vec::new());
+        }
     };
 
-    let frame = active_stage.process_svc_processor_messages(svc_messages)?;
-    Ok(vec![ActiveStageOutput::ResponseFrame(frame)])
+    match active_stage.process_svc_processor_messages(svc_messages) {
+        Ok(frame) => Ok(vec![ActiveStageOutput::ResponseFrame(frame)]),
+        Err(error) => {
+            warn!(%error, "Ignoring non-fatal CLIPRDR encoding error to preserve RDP session");
+            Ok(Vec::new())
+        }
+    }
 }
 
 #[cfg(feature = "__test")]
@@ -9747,6 +9963,61 @@ mod tests {
     fn rdpsnd_backend_kind_playback_only_without_rdpdr() {
         assert_eq!(rdpsnd_backend_kind(true, false), Some(RdpsndBackendKind::Playback));
         assert_eq!(rdpsnd_backend_kind(false, false), None);
+    }
+
+    #[test]
+    fn retryable_connection_error_classifies_dns_and_gateway_errors() {
+        #[cfg(windows)]
+        {
+            assert!(is_retryable_connection_error(&io::Error::from_raw_os_error(11001)));
+            assert!(is_retryable_connection_error(&io::Error::from_raw_os_error(11002)));
+            assert!(is_retryable_connection_error(&io::Error::from_raw_os_error(11004)));
+        }
+        #[cfg(feature = "gateway")]
+        {
+            assert!(is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "http",
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(503),
+            )));
+            assert!(is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "eof",
+                ironrdp_mstsgu::GwErrorKind::PacketEof,
+            )));
+            assert!(is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "closed",
+                ironrdp_mstsgu::GwErrorKind::StreamClosed,
+            )));
+            assert!(!is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "auth",
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(401),
+            )));
+            assert!(!is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "auth",
+                ironrdp_mstsgu::GwErrorKind::HttpStatus(403),
+            )));
+            assert!(!is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "ChannelClose",
+                ironrdp_mstsgu::GwErrorKind::GatewayCode(0x8007_59D8),
+            )));
+            assert!(!is_retryable_connection_error(&ironrdp_mstsgu::Error::new(
+                "invalid proxy URL",
+                ironrdp_mstsgu::GwErrorKind::Connect,
+            )));
+        }
+    }
+
+    #[test]
+    fn auto_reconnect_backoff_grows_and_caps() {
+        let d1 = auto_reconnect_backoff(1);
+        let d2 = auto_reconnect_backoff(2);
+        let d3 = auto_reconnect_backoff(3);
+        let d4 = auto_reconnect_backoff(4);
+        let d10 = auto_reconnect_backoff(10);
+        assert!(d1 >= Duration::from_secs(1) && d1 < Duration::from_secs(2));
+        assert!(d2 >= Duration::from_secs(2) && d2 < Duration::from_secs(3));
+        assert!(d3 >= Duration::from_secs(4) && d3 < Duration::from_secs(5));
+        assert!(d4 >= Duration::from_secs(8) && d4 < Duration::from_secs(9));
+        assert!(d10 <= Duration::from_secs(15));
     }
 }
 

@@ -837,6 +837,7 @@ impl PasswordState {
             self.save = false;
             self.connect = false;
             self.connect_key = None;
+            self.requested = false;
             return false;
         }
         if self.waiting && vault.cancellation_epoch() != self.epoch {
@@ -908,3 +909,5 @@ impl PasswordState {
         false
     }
 }
+
+

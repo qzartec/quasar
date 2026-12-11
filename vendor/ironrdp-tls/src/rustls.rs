@@ -15,6 +15,15 @@ where
     upgrade_with_certificate_validation(stream, server_name, CertificateValidation::default()).await
 }
 
+fn normalize_tls_server_name(server_name: &str) -> &str {
+    if let Some(inner) = server_name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner;
+        }
+    }
+    server_name
+}
+
 /// Upgrades `stream` to TLS using the explicitly selected certificate-validation policy.
 ///
 /// The dangerous policy is intended only for controlled development and test environments.
@@ -26,6 +35,7 @@ pub async fn upgrade_with_certificate_validation<S>(
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
+    let server_name = normalize_tls_server_name(server_name);
     let mut tls_stream = {
         let config = Arc::new(crate::rustls_client_config(certificate_validation, server_name, None)?);
 
@@ -81,6 +91,7 @@ pub async fn upgrade_with_certificate_validation_callback_for_endpoint<S>(
 where
     S: Unpin + AsyncRead + AsyncWrite,
 {
+    let server_name = normalize_tls_server_name(server_name);
     let config = crate::rustls_client_config(CertificateValidation::Strict, endpoint, Some(callback))?;
     let domain = ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
     let mut tls_stream = tokio_rustls::TlsConnector::from(Arc::new(config))
@@ -112,5 +123,18 @@ pub fn negotiated<S>(stream: &TlsStream<S>) -> crate::NegotiatedTls {
         cipher_suite: connection
             .negotiated_cipher_suite()
             .map(|suite| format!("{:?}", suite.suite())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bracketed_ipv6_normalizes_for_rustls_server_name() {
+        let normalized = normalize_tls_server_name("[::1]");
+        assert_eq!(normalized, "::1");
+        let parsed = ServerName::try_from(normalized.to_owned()).expect("bare IPv6 should parse as IpAddress");
+        assert!(matches!(parsed, ServerName::IpAddress(_)));
     }
 }

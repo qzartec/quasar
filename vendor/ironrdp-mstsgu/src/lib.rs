@@ -181,7 +181,7 @@ pub struct GwRpchRedirectionFlags {
 /// [MS-TSGU 2.2.10.22]: https://winprotocoldocs-bhdugrdyduf5h2e4.b02.azurefd.net/MS-TSGU/%5bMS-TSGU%5d.pdf#page=73
 pub type GwConsentCallback<'a> = dyn FnMut(&str) -> bool + Send + 'a;
 
-type Error = ironrdp_error::Error<GwErrorKind>;
+pub type Error = ironrdp_error::Error<GwErrorKind>;
 
 /// Gateway authentication selected for the current HTTP connection.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -213,6 +213,7 @@ pub enum GwErrorKind {
     GatewayCode(u32),
     HttpStatus(u16),
     PacketEof,
+    StreamClosed,
     UnsupportedFeature,
     UnsupportedExtendedAuthentication(GwExtendedAuthentication),
     ConsentDeclined,
@@ -249,6 +250,7 @@ impl Display for GwErrorKind {
             },
             GwErrorKind::HttpStatus(status) => return write!(f, "unexpected http status {status}"),
             GwErrorKind::PacketEof => "PacketEOF",
+            GwErrorKind::StreamClosed => "gateway stream closed",
             GwErrorKind::UnsupportedFeature => "unsupported feature",
             GwErrorKind::UnsupportedExtendedAuthentication(method) => {
                 return write!(f, "unsupported extended authentication method {method:?}");
@@ -299,11 +301,27 @@ fn network_transport_factory(
     })
 }
 
+#[derive(Clone, Debug)]
+struct SharedGwError(std::sync::Arc<Error>);
+
+impl Display for SharedGwError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        Display::fmt(&*self.0, f)
+    }
+}
+
+impl core::error::Error for SharedGwError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        Some(self.0.as_ref())
+    }
+}
+
 pub struct GwClient {
     work: tokio::task::JoinHandle<Result<(), Error>>,
     /// Set once the work task has completed; its `JoinHandle` must not be polled again
     /// (tokio panics if a completed `JoinHandle` is polled).
     work_done: bool,
+    work_error: Option<SharedGwError>,
     rx: tokio::sync::mpsc::Receiver<Bytes>,
     rx_bufs: Vec<Bytes>,
     tx: PollSender<Bytes>,
@@ -610,6 +628,12 @@ impl GwClient {
                                     };
                                     gw.io.send_bytes(&wsbuf[..pos]).await?;
                                 }
+                                if close.status_code != 0 {
+                                    return Err(Error::new(
+                                        "ChannelClose",
+                                        GwErrorKind::GatewayCode(close.status_code),
+                                    ));
+                                }
                                 return Ok(());
                             },
                             x => {
@@ -639,6 +663,7 @@ impl GwClient {
         Ok(GwClient {
             work,
             work_done: false,
+            work_error: None,
             rx: in_rx,
             rx_bufs: vec![],
             tx: PollSender::new(out_tx),
@@ -676,7 +701,7 @@ impl GwConn {
             .io
             .read_packet_buf()
             .await?
-            .ok_or_else(|| Error::new("Stream closed", GwErrorKind::Connect))?;
+            .ok_or_else(|| Error::new("Stream closed", GwErrorKind::StreamClosed))?;
         let mut cur = ReadCursor::new(&msg);
 
         let hdr = PktHdr::decode(&mut cur).map_err(|_| Error::new("PktHdr", GwErrorKind::Decode))?;
@@ -932,7 +957,9 @@ impl AsyncRead for GwClient {
                 }
                 Poll::Ready(Ok(Err(e))) => {
                     self.work_done = true;
-                    return Poll::Ready(Err(io::Error::other(e)));
+                    let shared = SharedGwError(std::sync::Arc::new(e));
+                    self.work_error = Some(shared.clone());
+                    return Poll::Ready(Err(io::Error::other(shared)));
                 }
                 Poll::Ready(Ok(Ok(()))) => {
                     self.work_done = true;
@@ -965,6 +992,9 @@ impl AsyncRead for GwClient {
             return Poll::Ready(Ok(()));
         }
         if self.work_done {
+            if let Some(err) = self.work_error.clone() {
+                return Poll::Ready(Err(io::Error::other(err)));
+            }
             // The work task ended and no data is buffered: the gateway stream is closed.
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
@@ -990,7 +1020,9 @@ impl AsyncWrite for GwClient {
                 }
                 Poll::Ready(Ok(Err(e))) => {
                     self.work_done = true;
-                    return Poll::Ready(Err(io::Error::other(e)));
+                    let shared = SharedGwError(std::sync::Arc::new(e));
+                    self.work_error = Some(shared.clone());
+                    return Poll::Ready(Err(io::Error::other(shared)));
                 }
                 Poll::Ready(Ok(Ok(()))) => {
                     self.work_done = true;
@@ -1065,6 +1097,7 @@ mod write_size_tests {
         let mut gateway = GwClient {
             work,
             work_done: false,
+            work_error: None,
             rx,
             rx_bufs: Vec::new(),
             tx: PollSender::new(send),
@@ -1090,5 +1123,38 @@ mod write_size_tests {
             tokio::join!(write, read)
         }).await.unwrap();
         assert_eq!(actual, input);
+    }
+
+    #[tokio::test]
+    async fn poll_read_preserves_gateway_code_from_channel_close() {
+        use tokio::io::AsyncReadExt as _;
+
+        let (_inbound, rx) = mpsc::channel(1);
+        let (send, _outbound) = mpsc::channel(1);
+        let work = tokio::spawn(async {
+            Err(Error::new("ChannelClose", GwErrorKind::GatewayCode(0x8007_59D8)))
+        });
+        let mut gateway = GwClient {
+            work,
+            work_done: false,
+            work_error: None,
+            rx,
+            rx_bufs: Vec::new(),
+            tx: PollSender::new(send),
+            policy: GwTunnelPolicy::default(),
+            session_authentication: GwSessionAuthentication::Http,
+        };
+        let mut buf = [0u8; 16];
+        let err = gateway.read(&mut buf).await.unwrap_err();
+        let mut cur: Option<&(dyn core::error::Error + 'static)> = err.get_ref().map(|e| e as _);
+        let mut found = None;
+        while let Some(e) = cur {
+            if let Some(gw_err) = e.downcast_ref::<Error>() {
+                found = Some(gw_err.kind());
+                break;
+            }
+            cur = e.source();
+        }
+        assert!(matches!(found, Some(GwErrorKind::GatewayCode(0x8007_59D8))));
     }
 }

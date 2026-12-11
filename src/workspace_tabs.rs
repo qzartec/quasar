@@ -109,15 +109,29 @@ impl Split {
     }
 }
 
-pub fn save_pinned(snapshot: &Snapshot) {
+fn save_pinned_preserving_corrupt(snapshot: &Snapshot) -> Result<()> {
     let normalized = normalize(snapshot.clone());
-    let _ = crate::storage::save(PINNED_FILE_NAME, &normalized);
+    let (mut existing, loaded) = crate::storage::JsonSnapshot::load::<Snapshot>(PINNED_FILE_NAME);
+    if loaded.is_err() || existing.is_blocked() {
+        existing.replace_with_backup(PINNED_FILE_NAME, &normalized)?;
+        Ok(())
+    } else {
+        crate::storage::save(PINNED_FILE_NAME, &normalized)
+    }
+}
+
+pub fn save_pinned(snapshot: &Snapshot) {
+    let _ = save_pinned_preserving_corrupt(snapshot);
+}
+
+pub fn load_pinned_checked() -> Result<Option<Snapshot>> {
+    let snapshot: Snapshot = crate::storage::load(PINNED_FILE_NAME)?;
+    let snapshot = normalize(snapshot);
+    Ok((!snapshot.tabs.is_empty()).then_some(snapshot))
 }
 
 pub fn load_pinned() -> Option<Snapshot> {
-    let snapshot: Snapshot = crate::storage::load(PINNED_FILE_NAME).ok()?;
-    let snapshot = normalize(snapshot);
-    (!snapshot.tabs.is_empty()).then_some(snapshot)
+    load_pinned_checked().ok().flatten()
 }
 
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,6 +159,7 @@ struct SnapshotWriter {
     receive: std::sync::mpsc::Receiver<Result<Snapshot, String>>,
     worker: Option<std::thread::JoinHandle<()>>,
     pending: bool,
+    dead: bool,
 }
 impl SnapshotWriter {
     fn start() -> Result<Self> {
@@ -170,6 +185,7 @@ impl SnapshotWriter {
             receive,
             worker: Some(worker),
             pending: false,
+            dead: false,
         })
     }
     fn poll(&mut self, wait: bool) -> Option<Result<Snapshot, String>> {
@@ -177,12 +193,21 @@ impl SnapshotWriter {
             return None;
         }
         let result = if wait {
-            self.receive.recv().map_err(|e| e.to_string())
+            match self.receive.recv() {
+                Ok(value) => Ok(value),
+                Err(error) => {
+                    self.dead = true;
+                    Err(error.to_string())
+                }
+            }
         } else {
             match self.receive.try_recv() {
                 Ok(value) => Ok(value),
                 Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    self.dead = true;
+                    Err(error.to_string())
+                }
             }
         };
         self.pending = false;
@@ -206,12 +231,8 @@ struct PinnedWriter {
 }
 impl PinnedWriter {
     fn start() -> Result<Self> {
-        let destination = crate::storage::path(PINNED_FILE_NAME)?;
         Self::start_with(move |snapshot| {
-            let bytes =
-                serde_json::to_vec_pretty(snapshot).map_err(|error| format!("{error:#}"))?;
-            crate::storage::write_atomic(&destination, &bytes, false, || Ok(()))
-                .map_err(|error| format!("{error:#}"))
+            save_pinned_preserving_corrupt(snapshot).map_err(|error| format!("{error:#}"))
         })
     }
     fn start_with(save: impl Fn(&Snapshot) -> Result<(), String> + Send + 'static) -> Result<Self> {
@@ -261,6 +282,7 @@ pub struct Manager {
     pinned_writer: Option<PinnedWriter>,
     pub visible: bool,
     lock: Option<File>,
+    corrupt_on_disk: bool,
     secondary_instance: bool,
     previous: Option<Snapshot>,
     saved: Option<Snapshot>,
@@ -496,9 +518,25 @@ impl Manager {
             review.active = false;
         }
         self.unsaved_shutdown = None;
+        if value == ShutdownDecision::Retry && self.corrupt_on_disk {
+            let _ = self.recover_corrupt_snapshot();
+        }
         if value != ShutdownDecision::CloseWithoutState {
             self.staged = None;
         }
+    }
+
+    pub fn is_corrupt_on_disk(&self) -> bool {
+        self.corrupt_on_disk
+    }
+
+    pub fn recover_corrupt_snapshot(&mut self) -> Result<Option<std::path::PathBuf>> {
+        let (mut existing, _) = crate::storage::JsonSnapshot::load::<Snapshot>(FILE_NAME);
+        let backup = existing.replace_with_backup(FILE_NAME, &Snapshot::default())?;
+        self.corrupt_on_disk = false;
+        self.saved = Some(Snapshot::default());
+        self.error.clear();
+        Ok(backup)
     }
     
     pub(crate) fn report_restoration(&mut self, failures: Vec<String>) {
@@ -510,6 +548,7 @@ impl Manager {
     pub fn open() -> Self {
         enum OpenOutcome {
             Primary(File, Snapshot),
+            PrimaryCorrupt(File, anyhow::Error),
             Secondary,
         }
         let result = (|| -> Result<OpenOutcome> {
@@ -536,18 +575,24 @@ impl Manager {
                     return Err(error).context(crate::i18n::text("msg.14a38628ff978435"));
                 }
             }
-            let mut snapshot: Snapshot = crate::storage::load(FILE_NAME)?;
-            if snapshot.tabs.len() > LIMIT
-                || snapshot
-                    .selected
-                    .is_some_and(|index| index >= snapshot.tabs.len())
-            {
-                bail!(crate::i18n::text("msg.4fa8d9befa0f7f1a"));
+            let loaded = (|| -> Result<Snapshot> {
+                let mut snapshot: Snapshot = crate::storage::load(FILE_NAME)?;
+                if snapshot.tabs.len() > LIMIT
+                    || snapshot
+                        .selected
+                        .is_some_and(|index| index >= snapshot.tabs.len())
+                {
+                    bail!(crate::i18n::text("msg.4fa8d9befa0f7f1a"));
+                }
+                snapshot.split = snapshot
+                    .split
+                    .filter(|split| split.valid(snapshot.tabs.len()));
+                Ok(snapshot)
+            })();
+            match loaded {
+                Ok(snapshot) => Ok(OpenOutcome::Primary(lock, snapshot)),
+                Err(error) => Ok(OpenOutcome::PrimaryCorrupt(lock, error)),
             }
-            snapshot.split = snapshot
-                .split
-                .filter(|split| split.valid(snapshot.tabs.len()));
-            Ok(OpenOutcome::Primary(lock, snapshot))
         })();
         match result {
             Ok(OpenOutcome::Primary(lock, snapshot)) => Self {
@@ -556,12 +601,18 @@ impl Manager {
                 lock: Some(lock),
                 ..Self::default()
             },
+            Ok(OpenOutcome::PrimaryCorrupt(lock, error)) => Self {
+                lock: Some(lock),
+                corrupt_on_disk: true,
+                error: crate::tr_format!("msg.4c97a643748bdba2", error = format!("{error:#}")),
+                ..Self::default()
+            },
             Ok(OpenOutcome::Secondary) => Self {
                 secondary_instance: true,
                 ..Self::default()
             },
             Err(error) => Self {
-                error: crate::tr_format!("msg.4c97a643748bdba2", error = error),
+                error: crate::tr_format!("msg.4c97a643748bdba2", error = format!("{error:#}")),
                 ..Self::default()
             },
         }
@@ -596,8 +647,11 @@ impl Manager {
                     }
                 }
             }
+            if writer.dead {
+                self.writer = None;
+            }
         }
-        if self.lock.is_none() {
+        if self.lock.is_none() || self.corrupt_on_disk {
             return;
         }
         if !self.observed_open_tabs {
@@ -631,6 +685,7 @@ impl Manager {
                 }
             }
         }
+        let mut writer_dead = false;
         let writer = self.writer.as_mut().unwrap();
         if let Some(result) = writer.poll(flush) {
             match result {
@@ -642,6 +697,11 @@ impl Manager {
                     self.error = crate::tr_format!("msg.bb601b773dc18e93", error = error);
                 }
             }
+            writer_dead = writer.dead;
+        }
+        if writer_dead {
+            self.writer = None;
+            return;
         }
         if writer.pending {
             return;
@@ -651,6 +711,7 @@ impl Manager {
             return;
         }
         if writer.send.send(next).is_err() {
+            self.writer = None;
             self.error = crate::i18n::text("msg.789f940e8946b422").into();
             return;
         }
@@ -666,6 +727,9 @@ impl Manager {
                     Err(error) => {
                         self.error = crate::tr_format!("msg.bb601b773dc18e93", error = error)
                     }
+                }
+                if writer.dead {
+                    self.writer = None;
                 }
             }
         }

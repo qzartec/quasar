@@ -34,6 +34,11 @@ impl From<&str> for ServerName {
 }
 
 fn sanitize_server_name(name: String) -> String {
+    if let Some(inner) = name.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<core::net::Ipv6Addr>().is_ok() {
+            return inner.to_owned();
+        }
+    }
     if let Some(addr_split) = name.rsplit_once(':') {
         if let Ok(sock_addr) = name.parse::<core::net::SocketAddr>() {
             // A socket address, including a port
@@ -48,5 +53,19 @@ fn sanitize_server_name(name: String) -> String {
     } else {
         // An IPv4 address or server hostname which does not include a port, already sane
         name
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ServerName;
+
+    #[test]
+    fn bracketed_ipv6_is_sanitized_to_bare_address() {
+        assert_eq!(ServerName::new("[::1]").as_str(), "::1");
+        assert_eq!(ServerName::new("[2001:db8::1]").as_str(), "2001:db8::1");
+        assert_eq!(ServerName::new("[2001:db8::1]:3389").as_str(), "2001:db8::1");
+        assert_eq!(ServerName::new("2001:db8::1").as_str(), "2001:db8::1");
+        assert_eq!(ServerName::new("rdp.example.com:3389").as_str(), "rdp.example.com");
     }
 }

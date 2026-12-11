@@ -72,6 +72,9 @@ impl Monitor {
         self.launch(host, Instant::now());
     }
     fn launch(&mut self, host: &str, now: Instant) {
+        if crate::network_proxy::connection_uses_proxy(host.trim_matches(['[', ']'])) {
+            return;
+        }
         if self.entries.values().filter(|entry| entry.pending).count() >= 8 {
             return;
         }
@@ -130,6 +133,9 @@ impl Monitor {
 
 fn probe(host: &str) -> (Instant, Probe) {
     let trimmed = host.trim_matches(['[', ']']);
+    if crate::network_proxy::connection_uses_proxy(trimmed) {
+        return (Instant::now(), Probe::NoIpv4);
+    }
     let mut ipv4 = None;
     let mut ipv6 = None;
     if let Ok(ip) = trimmed.parse::<std::net::IpAddr>() {

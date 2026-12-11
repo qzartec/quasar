@@ -51,7 +51,11 @@ async fn inference_http_error(
     let diagnosed = |reason| HttpInferenceFailure { status, reason }.into();
     match status {
         401 | 403 => diagnosed(InferenceFailure::Authorization),
+        402 => diagnosed(InferenceFailure::QuotaExceeded),
         429 => diagnosed(InferenceFailure::RateLimit(
+            response.headers().get(reqwest::header::RETRY_AFTER).and_then(retry_after_seconds),
+        )),
+        503 | 529 => diagnosed(InferenceFailure::Overloaded(
             response.headers().get(reqwest::header::RETRY_AFTER).and_then(retry_after_seconds),
         )),
         413 => diagnosed(InferenceFailure::ContextLimit),
@@ -282,7 +286,11 @@ impl RequestLease {
         self.check_scope()
     }
 
-    fn check_scope(&self) -> Result<()> {
+    pub(crate) fn is_expired(&self) -> bool {
+        Instant::now() >= self.expires
+    }
+
+    pub(crate) fn check_scope(&self) -> Result<()> {
         let s = self
             .authority
             .state
@@ -459,14 +467,22 @@ pub fn canonical_destination(url: &Url) -> Result<Url> {
                 !p.is_empty() && p.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             });
     let aws_page = url.scheme() == "https"
-        && url.path() == "/inference-profiles"
+        && matches!(url.path(), "/inference-profiles" | "/foundation-models")
         && url
             .host_str()
             .and_then(|h| h.strip_prefix("bedrock."))
-            .and_then(|h| h.strip_suffix(".amazonaws.com"))
+            .and_then(|h| {
+                h.strip_suffix(".amazonaws.com")
+                    .or_else(|| h.strip_suffix(".amazonaws.com.cn"))
+            })
             .is_some_and(|r| {
                 !r.is_empty() && r.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
             });
+    let databricks_page = url.scheme() == "https" && url.path() == "/api/2.0/serving-endpoints";
+    let sap_page = url.scheme() == "https"
+        && (url.path() == "/v2/lm/deployments" || url.path().ends_with("/v2/lm/deployments"));
+    let watsonx_page =
+        url.scheme() == "https" && url.path() == "/ml/v1/foundation_model_specs";
     let azure_page = url.scheme() == "https"
         && url.host_str() == Some("management.azure.com")
         && {
@@ -493,6 +509,7 @@ pub fn canonical_destination(url: &Url) -> Result<Url> {
                         .bytes()
                         .all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c))
             }
+            "alt" => url.path().ends_with(":streamGenerateContent") && value == "sse",
             "type" => {
                 url.scheme() == "https"
                     && url.host_str() == Some("models.opencode.ai")
@@ -512,6 +529,21 @@ pub fn canonical_destination(url: &Url) -> Result<Url> {
                     && !value.chars().any(|c| c.is_whitespace() || c.is_control())
             }
             "maxResults" => aws_page && value.parse::<u16>().is_ok_and(|n| n > 0 && n <= 1000),
+            "page_token" => {
+                databricks_page
+                    && !value.is_empty()
+                    && value.len() <= 8192
+                    && !value.chars().any(char::is_control)
+            }
+            "$skip" => sap_page && value.len() <= 10 && value.parse::<u64>().is_ok(),
+            "$top" => sap_page && value.parse::<u16>().is_ok_and(|n| n > 0 && n <= 1000),
+            "start" => {
+                watsonx_page
+                    && !value.is_empty()
+                    && value.len() <= 2048
+                    && !value.chars().any(char::is_control)
+            }
+            "limit" => watsonx_page && value.parse::<u16>().is_ok_and(|n| n > 0 && n <= 1000),
             "$skiptoken" => {
                 azure_page
                     && !value.is_empty()
@@ -556,13 +588,16 @@ pub enum OAuthResponse {
     ExpiredToken,
 }
 pub async fn execute_oauth(request: HttpRequest, lease: &RequestLease) -> Result<OAuthResponse> {
+    use zeroize::Zeroize;
     ensure!(
         lease.consent.operation == Operation::Authentication,
         crate::ai_runtime::RuntimePhrase("msg.d8cc4a2243b3ee91")
     );
-    let response = execute_inner(request, lease, true, None).await?;
+    let mut response = execute_inner(request, lease, true, None).await?;
     if response.status == 400 {
-        let value: serde_json::Value = serde_json::from_slice(&response.body)?;
+        let parsed = serde_json::from_slice::<serde_json::Value>(&response.body);
+        response.body.zeroize();
+        let value = parsed?;
         return match value["error"].as_str() {
             Some("authorization_pending") => Ok(OAuthResponse::AuthorizationPending),
             Some("slow_down") => Ok(OAuthResponse::SlowDown),
@@ -671,7 +706,15 @@ async fn execute_inner_config(
     if url.query_pairs().any(|(k, _)| {
         matches!(
             k.as_ref(),
-            "pageToken" | "nextToken" | "maxResults" | "$skiptoken"
+            "pageToken"
+                | "nextToken"
+                | "maxResults"
+                | "$skiptoken"
+                | "page_token"
+                | "$skip"
+                | "$top"
+                | "start"
+                | "limit"
         )
     }) {
         ensure!(
@@ -820,28 +863,51 @@ async fn execute_inner_config(
         body.extend_from_slice(&chunk);
     }
     lease.check()?;
-    if status == 400 {
-        let mut value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
-            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.6e78c4f212f93d38"))
-        })?;
-        let error = value["error"]
-            .as_str()
-            .filter(|s| {
-                matches!(
-                    *s,
+    if oauth_errors && (status == 400 || (200..300).contains(&status)) {
+        if status == 400 {
+            let mut value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.6e78c4f212f93d38"))
+            })?;
+            let error = value["error"]
+                .as_str()
+                .filter(|s| {
+                    matches!(
+                        *s,
+                        "authorization_pending" | "slow_down" | "access_denied" | "expired_token"
+                    )
+                })
+                .map(str::to_owned);
+            zeroize_json(&mut value);
+            let error = error.ok_or_else(|| {
+                anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.7965516698040feb"))
+            })?;
+            return Ok(HttpResponse {
+                status: 400,
+                content_type,
+                body: serde_json::to_vec(&serde_json::json!({"error":error}))?,
+            });
+        }
+        if let Ok(mut value) = serde_json::from_slice::<serde_json::Value>(&body) {
+            let raw_error = value
+                .get("error")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
+            zeroize_json(&mut value);
+            if let Some(raw_error) = raw_error {
+                let allowed = matches!(
+                    raw_error.as_str(),
                     "authorization_pending" | "slow_down" | "access_denied" | "expired_token"
-                )
-            })
-            .map(str::to_owned);
-        zeroize_json(&mut value);
-        let error = error.ok_or_else(|| {
-            anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.7965516698040feb"))
-        })?;
-        return Ok(HttpResponse {
-            status,
-            content_type,
-            body: serde_json::to_vec(&serde_json::json!({"error":error}))?,
-        });
+                );
+                if !allowed {
+                    bail!(crate::ai_runtime::RuntimePhrase("msg.7965516698040feb"));
+                }
+                return Ok(HttpResponse {
+                    status: 400,
+                    content_type,
+                    body: serde_json::to_vec(&serde_json::json!({"error":raw_error}))?,
+                });
+            }
+        }
     }
     Ok(HttpResponse {
         status,

@@ -221,6 +221,7 @@ pub(in crate::files) struct Commander {
     error: String,
     error_phrase: Option<(&'static str, String)>,
     error_detail: Option<(String, CommanderError)>,
+    batch_failures: usize,
     result: String,
     confirm_move: Option<(usize, Vec<Entry>)>,
     comparison: Option<Comparison>,
@@ -392,7 +393,19 @@ impl Commander {
         }
     }
     pub(in crate::files) fn open_local_folder(&mut self, path: PathBuf) {
+        if self.current.is_some() || !self.queue.is_empty() {
+            self.error = crate::i18n::text("msg.f35c809845592ec1").into();
+            return;
+        }
         if self.panes[0].choice != Choice::Computer {
+            if self.panes[0]
+                .manager
+                .as_ref()
+                .is_some_and(|manager| manager.has_unsaved_editor_work())
+            {
+                self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
+                return;
+            }
             self.panes[0].select(Choice::Computer, 0, None);
         }
         if let Some(manager) = &mut self.panes[0].manager {
@@ -415,6 +428,7 @@ impl Commander {
             error: String::new(),
             error_phrase: None,
             error_detail: None,
+            batch_failures: 0,
             result: String::new(),
             confirm_move: None,
             comparison: None,
@@ -469,7 +483,11 @@ impl Commander {
     pub(in crate::files) fn poll_explorer(&mut self, parent: &mut Manager) {
         self.poll(parent);
         if !self.error.is_empty() {
-            parent.error = self.error.clone();
+            parent.error = std::mem::take(&mut self.error);
+            parent.error_phrase = None;
+            parent.error_detail = None;
+            self.error_phrase = None;
+            self.error_detail = None;
         }
         if !self.result.is_empty() {
             parent.status = FileStatus::External(std::mem::take(&mut self.result));
@@ -623,10 +641,7 @@ impl Commander {
         );
         if choice != self.panes[index].choice {
             let manager = self.panes[index].manager(parent);
-            if manager.editor.saving.is_some()
-                || manager.editor.opening.is_some()
-                || manager.editor.text != manager.editor.original
-            {
+            if manager.has_unsaved_editor_work() {
                 self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
             } else {
                 let scope = self
@@ -1702,14 +1717,22 @@ impl Commander {
                     },
                     transfer.entry.name
                 );
-                self.error.clear();
+                if self.batch_failures == 0 {
+                    self.error.clear();
+                    self.error_phrase = None;
+                    self.error_detail = None;
+                }
             }
             Err(error) => {
+                self.batch_failures += 1;
                 self.set_error_detail(CommanderError::Transfer {
                     name: transfer.entry.name.clone(),
                     error,
                 });
             }
+        }
+        if self.queue.is_empty() {
+            self.batch_failures = 0;
         }
         thread::spawn(move || drop(transfer));
     }

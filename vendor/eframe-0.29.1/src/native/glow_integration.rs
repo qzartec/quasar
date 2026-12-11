@@ -1123,6 +1123,19 @@ impl<'app> GlowWinitRunning<'app> {
     }
 }
 
+fn report_viewport_error(ctx: &egui::Context, id: ViewportId, error: &dyn std::fmt::Display) {
+    log::error!("Could not initialize viewport {id:?}: {error}");
+    if id != ViewportId::ROOT {
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new(("qzartec-native-viewport-error", id)),
+                error.to_string(),
+            );
+        });
+        ctx.request_repaint_of(ViewportId::ROOT);
+    }
+}
+
 fn change_gl_context(
     current_gl_context: &mut Option<glutin::context::PossiblyCurrentContext>,
     not_current_gl_context: &mut Option<glutin::context::NotCurrentContext>,
@@ -1146,17 +1159,27 @@ fn change_gl_context(
 
     let not_current = if let Some(not_current_context) = not_current_gl_context.take() {
         not_current_context
-    } else {
+    } else if let Some(current) = current_gl_context.take() {
         crate::profile_scope!("make_not_current");
-        current_gl_context
-            .take()
-            .unwrap()
-            .make_not_current()
-            .unwrap()
+        match current.make_not_current() {
+            Ok(not_current) => not_current,
+            Err(err) => {
+                log::error!("Failed to make GL context not current: {err}");
+                return;
+            }
+        }
+    } else {
+        log::error!("GL context unavailable when switching viewport surface");
+        return;
     };
 
     crate::profile_scope!("make_current");
-    *current_gl_context = Some(not_current.make_current(gl_surface).unwrap());
+    match not_current.make_current(gl_surface) {
+        Ok(current) => *current_gl_context = Some(current),
+        Err(err) => {
+            log::error!("Failed to make GL context current: {err}");
+        }
+    }
 }
 
 #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -1410,7 +1433,7 @@ impl GlutinWindowContext {
 
         for viewport_id in viewports {
             if let Err(err) = self.initialize_window(viewport_id, event_loop) {
-                log::error!("Failed to initialize a window for viewport {viewport_id:?}: {err}");
+                report_viewport_error(&self.egui_ctx, viewport_id, &err);
             }
         }
     }
@@ -1518,12 +1541,13 @@ impl GlutinWindowContext {
             let not_current_gl_context =
                 if let Some(not_current_context) = self.not_current_gl_context.take() {
                     not_current_context
+                } else if let Some(current) = self.current_gl_context.take() {
+                    current.make_not_current()?
                 } else {
-                    self.current_gl_context
-                        .take()
-                        .unwrap()
-                        .make_not_current()
-                        .unwrap()
+                    return Err(crate::Error::AppCreation(Box::new(std::io::Error::new(
+                        std::io::ErrorKind::Other,
+                        "GL context unavailable",
+                    ))));
                 };
             let current_gl_context = not_current_gl_context.make_current(&gl_surface)?;
 
@@ -1820,9 +1844,7 @@ fn render_immediate_viewport(
         });
 
         if let Some(Err(err)) = ret {
-            log::error!(
-                "Failed to initialize a window for immediate viewport {viewport_id:?}: {err}"
-            );
+            report_viewport_error(egui_ctx, viewport_id, &err);
             return;
         }
         #[cfg(all(target_os = "linux", feature = "wayland"))]

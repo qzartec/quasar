@@ -273,8 +273,16 @@ fn read_directory(
                 "picker directory entry limit exceeded",
             ));
         }
-        let item = item?;
-        let file_type = item.file_type()?;
+        let item = match item {
+            Ok(item) => item,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
+        let file_type = match item.file_type() {
+            Ok(file_type) => file_type,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(err),
+        };
         let symlink = file_type.is_symlink();
         let directory = file_type.is_dir()
             || (symlink && std::fs::metadata(item.path()).is_ok_and(|m| m.is_dir()));
@@ -708,7 +716,7 @@ impl Picker {
                         let address = address
                             .strip_prefix('"')
                             .and_then(|address| address.strip_suffix('"'))
-                            .unwrap_or(&self.address_edit);
+                            .unwrap_or(address);
                         PathBuf::from(address)
                     } else {
                         self.directory.clone()

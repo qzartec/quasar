@@ -361,6 +361,7 @@ mod imp {
 
     type Display = c_void;
     type Window = c_ulong;
+    type Atom = c_ulong;
     type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
     type XCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
     type XDefaultRootWindow = unsafe extern "C" fn(*mut Display) -> Window;
@@ -377,50 +378,196 @@ mod imp {
         *mut c_int,
         *mut c_uint,
     ) -> c_int;
+    type XInternAtom = unsafe extern "C" fn(*mut Display, *const c_char, c_int) -> Atom;
+    type XGetWindowProperty = unsafe extern "C" fn(
+        *mut Display,
+        Window,
+        Atom,
+        libc::c_long,
+        libc::c_long,
+        c_int,
+        Atom,
+        *mut Atom,
+        *mut c_int,
+        *mut c_ulong,
+        *mut c_ulong,
+        *mut *mut u8,
+    ) -> c_int;
+    type XFree = unsafe extern "C" fn(*mut c_void) -> c_int;
+
+    struct DlHandle(*mut c_void);
+    unsafe impl Send for DlHandle {}
+    impl Drop for DlHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::dlclose(self.0);
+                }
+            }
+        }
+    }
+
+    struct XDisplayGuard {
+        display: *mut Display,
+        close: XCloseDisplay,
+    }
+    unsafe impl Send for XDisplayGuard {}
+    impl Drop for XDisplayGuard {
+        fn drop(&mut self) {
+            if !self.display.is_null() {
+                unsafe {
+                    (self.close)(self.display);
+                }
+            }
+        }
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        let ptr = libc::dlsym(handle, name.as_ptr().cast());
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute_copy(&ptr))
+    }
+
+    unsafe fn active_window_pid(
+        display: *mut Display,
+        root: Window,
+        active_atom: Atom,
+        pid_atom: Atom,
+        get_prop: XGetWindowProperty,
+        xfree: XFree,
+    ) -> Option<u32> {
+        if active_atom == 0 || pid_atom == 0 {
+            return None;
+        }
+        let mut actual_type: Atom = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut prop: *mut u8 = std::ptr::null_mut();
+        if get_prop(
+            display,
+            root,
+            active_atom,
+            0,
+            1,
+            0,
+            0,
+            &mut actual_type,
+            &mut actual_format,
+            &mut nitems,
+            &mut bytes_after,
+            &mut prop,
+        ) != 0
+            || prop.is_null()
+            || nitems == 0
+        {
+            if !prop.is_null() {
+                xfree(prop.cast());
+            }
+            return None;
+        }
+        let active_win = *(prop as *const Window);
+        xfree(prop.cast());
+        if active_win == 0 {
+            return None;
+        }
+        let mut prop_pid: *mut u8 = std::ptr::null_mut();
+        let mut pid_items: c_ulong = 0;
+        if get_prop(
+            display,
+            active_win,
+            pid_atom,
+            0,
+            1,
+            0,
+            0,
+            &mut actual_type,
+            &mut actual_format,
+            &mut pid_items,
+            &mut bytes_after,
+            &mut prop_pid,
+        ) != 0
+            || prop_pid.is_null()
+            || pid_items == 0
+        {
+            if !prop_pid.is_null() {
+                xfree(prop_pid.cast());
+            }
+            return None;
+        }
+        let pid = *(prop_pid as *const c_ulong) as u32;
+        xfree(prop_pid.cast());
+        Some(pid)
+    }
 
     pub struct Recorder {
         stop: Arc<AtomicBool>,
+        overflow: Arc<AtomicBool>,
         rx: Receiver<Event>,
         handle: Option<JoinHandle<()>>,
     }
 
     impl Recorder {
         pub fn start(desktop: bool) -> Result<Self> {
-            let x11 = unsafe { libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY) };
-            if x11.is_null() {
+            let x11_raw =
+                unsafe { libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY) };
+            if x11_raw.is_null() {
                 bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
             }
-            let open_display: XOpenDisplay =
-                unsafe { std::mem::transmute(libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast())) };
-            let close_display: XCloseDisplay = unsafe {
-                std::mem::transmute(libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast()))
-            };
-            let default_root: XDefaultRootWindow = unsafe {
-                std::mem::transmute(libc::dlsym(x11, b"XDefaultRootWindow\0".as_ptr().cast()))
-            };
-            let query_keymap: XQueryKeymap =
-                unsafe { std::mem::transmute(libc::dlsym(x11, b"XQueryKeymap\0".as_ptr().cast())) };
-            let keycode_to_keysym: XKeycodeToKeysym = unsafe {
-                std::mem::transmute(libc::dlsym(x11, b"XKeycodeToKeysym\0".as_ptr().cast()))
-            };
-            let query_pointer: XQueryPointer = unsafe {
-                std::mem::transmute(libc::dlsym(x11, b"XQueryPointer\0".as_ptr().cast()))
-            };
+            let x11 = DlHandle(x11_raw);
+            let open_display: XOpenDisplay = unsafe { load_sym(x11.0, b"XOpenDisplay\0") }
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let close_display: XCloseDisplay = unsafe { load_sym(x11.0, b"XCloseDisplay\0") }
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let default_root: XDefaultRootWindow =
+                unsafe { load_sym(x11.0, b"XDefaultRootWindow\0") }
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let query_keymap: XQueryKeymap = unsafe { load_sym(x11.0, b"XQueryKeymap\0") }
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let keycode_to_keysym: XKeycodeToKeysym =
+                unsafe { load_sym(x11.0, b"XKeycodeToKeysym\0") }
+                    .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let query_pointer: XQueryPointer = unsafe { load_sym(x11.0, b"XQueryPointer\0") }
+                .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.cd038d2a0b975cd4")))?;
+            let intern_atom: Option<XInternAtom> = unsafe { load_sym(x11.0, b"XInternAtom\0") };
+            let get_prop: Option<XGetWindowProperty> =
+                unsafe { load_sym(x11.0, b"XGetWindowProperty\0") };
+            let xfree: Option<XFree> = unsafe { load_sym(x11.0, b"XFree\0") };
 
-            let display = unsafe { open_display(std::ptr::null()) };
-            if display.is_null() {
+            let display_raw = unsafe { open_display(std::ptr::null()) };
+            if display_raw.is_null() {
                 bail!(crate::i18n::text("msg.cd038d2a0b975cd4"));
             }
-            let display_addr = display as usize;
+            let display_guard = XDisplayGuard {
+                display: display_raw,
+                close: close_display,
+            };
             let stop = Arc::new(AtomicBool::new(false));
             let stop_flag = stop.clone();
+            let overflow = Arc::new(AtomicBool::new(false));
+            let overflow_flag = overflow.clone();
             let (tx, rx) = mpsc::sync_channel::<Event>(4096);
+            let own_pid = std::process::id();
 
             let handle = thread::Builder::new()
                 .name("quasar-linux-input-record".into())
                 .spawn(move || {
-                    let display = display_addr as *mut Display;
+                    let _x11_keepalive = x11;
+                    let display_guard = display_guard;
+                    let display = display_guard.display;
                     let root = unsafe { default_root(display) };
+                    let (active_atom, pid_atom) = match intern_atom {
+                        Some(intern) => unsafe {
+                            (
+                                intern(display, b"_NET_ACTIVE_WINDOW\0".as_ptr().cast(), 1),
+                                intern(display, b"_NET_WM_PID\0".as_ptr().cast(), 1),
+                            )
+                        },
+                        None => (0, 0),
+                    };
                     let mut prev_keys = [0u8; 32];
                     unsafe {
                         query_keymap(display, prev_keys.as_mut_ptr());
@@ -432,24 +579,38 @@ mod imp {
                     let mut first_pointer = true;
 
                     while !stop_flag.load(Ordering::Relaxed) {
+                        let own_focused = if desktop {
+                            true
+                        } else if let (Some(gp), Some(xf)) = (get_prop, xfree) {
+                            unsafe {
+                                active_window_pid(display, root, active_atom, pid_atom, gp, xf)
+                                    == Some(own_pid)
+                            }
+                        } else {
+                            false
+                        };
                         let mut keys = [0u8; 32];
                         unsafe {
                             query_keymap(display, keys.as_mut_ptr());
                         }
-                        for byte_idx in 0..32 {
-                            let diff = keys[byte_idx] ^ prev_keys[byte_idx];
-                            if diff == 0 {
-                                continue;
-                            }
-                            for bit in 0..8 {
-                                if (diff & (1 << bit)) != 0 {
-                                    let keycode = (byte_idx * 8 + bit) as u8;
-                                    let pressed = (keys[byte_idx] & (1 << bit)) != 0;
-                                    let sym =
-                                        unsafe { keycode_to_keysym(display, keycode, 0) } as u64;
-                                    if let Some(vk) = x11_keysym_to_vk(sym) {
-                                        if tx.try_send(Event::Key(vk, pressed)).is_err() {
-                                            let _ = tx.try_send(Event::Overflow);
+                        if own_focused {
+                            for byte_idx in 0..32 {
+                                let diff = keys[byte_idx] ^ prev_keys[byte_idx];
+                                if diff == 0 {
+                                    continue;
+                                }
+                                for bit in 0..8 {
+                                    if (diff & (1 << bit)) != 0 {
+                                        let keycode = (byte_idx * 8 + bit) as u8;
+                                        let pressed = (keys[byte_idx] & (1 << bit)) != 0;
+                                        let sym = unsafe { keycode_to_keysym(display, keycode, 0) }
+                                            as u64;
+                                        if let Some(vk) = x11_keysym_to_vk(sym) {
+                                            if let Err(mpsc::TrySendError::Full(_)) =
+                                                tx.try_send(Event::Key(vk, pressed))
+                                            {
+                                                overflow_flag.store(true, Ordering::Release);
+                                            }
                                         }
                                     }
                                 }
@@ -478,20 +639,12 @@ mod imp {
                             )
                         };
                         if ok != 0 {
-                            let mut buttons = 0u8;
-                            if (mask & (1 << 8)) != 0 {
-                                buttons |= 1; // Button1Mask
-                            }
-                            if (mask & (1 << 9)) != 0 {
-                                buttons |= 2; // Button2Mask
-                            }
-                            if (mask & (1 << 10)) != 0 {
-                                buttons |= 4; // Button3Mask
-                            }
+                            let buttons = super::x11_pointer_mask_to_quasar_buttons(mask);
                             let moved = !first_pointer && (root_x != prev_x || root_y != prev_y);
                             let btn_changed = !first_pointer && buttons != prev_buttons;
-                            if btn_changed
-                                || (moved && last_move.elapsed() >= Duration::from_millis(20))
+                            if own_focused
+                                && (btn_changed
+                                    || (moved && last_move.elapsed() >= Duration::from_millis(20)))
                             {
                                 let ev = if desktop {
                                     Event::ScreenPointer(root_x, root_y, buttons)
@@ -502,7 +655,9 @@ mod imp {
                                         buttons,
                                     )
                                 };
-                                let _ = tx.try_send(ev);
+                                if let Err(mpsc::TrySendError::Full(_)) = tx.try_send(ev) {
+                                    overflow_flag.store(true, Ordering::Release);
+                                }
                                 last_move = Instant::now();
                             }
                             prev_x = root_x;
@@ -512,13 +667,12 @@ mod imp {
                         }
                         thread::sleep(Duration::from_millis(16));
                     }
-                    unsafe {
-                        close_display(display);
-                    }
+                    drop(display_guard);
                 })?;
 
             Ok(Self {
                 stop,
+                overflow,
                 rx,
                 handle: Some(handle),
             })
@@ -528,6 +682,9 @@ mod imp {
             let mut out = Vec::new();
             while let Ok(ev) = self.rx.try_recv() {
                 out.push(ev);
+            }
+            if self.overflow.swap(false, Ordering::AcqRel) {
+                out.push(Event::Overflow);
             }
             out
         }
@@ -558,6 +715,21 @@ mod imp {
             Vec::new()
         }
     }
+}
+
+#[allow(dead_code)]
+fn x11_pointer_mask_to_quasar_buttons(mask: u32) -> u8 {
+    let mut buttons = 0u8;
+    if (mask & (1 << 8)) != 0 {
+        buttons |= 1; // X11 Button1Mask -> QUASAR Left (1)
+    }
+    if (mask & (1 << 9)) != 0 {
+        buttons |= 4; // X11 Button2Mask -> QUASAR Middle (4)
+    }
+    if (mask & (1 << 10)) != 0 {
+        buttons |= 2; // X11 Button3Mask -> QUASAR Right (2)
+    }
+    buttons
 }
 
 pub const SUPPORTED: bool = cfg!(any(windows, target_os = "linux"));

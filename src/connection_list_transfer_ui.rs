@@ -70,7 +70,7 @@ enum Stage {
         selected: BTreeSet<String>,
     },
     Picker(picker::Ticket, Work),
-    File(Receiver<Result<Complete, &'static str>>),
+    File(Receiver<Result<Complete, String>>),
 }
 
 struct Transfer {
@@ -207,15 +207,15 @@ impl Manager {
                     };
                     match job.start(ctx, path) {
                         Ok(receiver) => Stage::File(receiver),
-                        Err(key) => {
-                            app.error = text(key).to_owned();
+                        Err(message) => {
+                            app.error = message;
                             return;
                         }
                     }
                 }
                 Some(picker::Reply::Cancelled) => return,
-                Some(picker::Reply::Failed(_)) => {
-                    app.error = text("msg.1a74e45d37d452c6").to_owned();
+                Some(picker::Reply::Failed(error)) => {
+                    app.error = format!("{}: {error}", text("msg.1a74e45d37d452c6"));
                     return;
                 }
             },
@@ -253,8 +253,8 @@ impl Manager {
                     }
                     return;
                 }
-                Ok(Err(key)) => {
-                    app.error = text(key).to_owned();
+                Ok(Err(message)) => {
+                    app.error = message;
                     return;
                 }
                 Err(TryRecvError::Disconnected) => {
@@ -450,11 +450,13 @@ impl FileJob {
         self,
         ctx: &egui::Context,
         path: PathBuf,
-    ) -> Result<Receiver<Result<Complete, &'static str>>, &'static str> {
+    ) -> Result<Receiver<Result<Complete, String>>, String> {
         let key = match &self {
             Self::Export(..) => "msg.d59192c3a76cd5dc",
             Self::Import(_) => "msg.1391f9d46507c8e1",
         };
+        let base = text(key).to_owned();
+        let spawn_base = base.clone();
         let (send, receiver) = mpsc::sync_channel(1);
         let repaint = ctx.clone();
         std::thread::Builder::new()
@@ -468,10 +470,10 @@ impl FileJob {
                         exchange::import(&path, &existing).map(Complete::Imported)
                     }
                 };
-                let _ = send.send(result.map_err(|_| key));
+                let _ = send.send(result.map_err(|error| format!("{base}: {error:#}")));
                 repaint.request_repaint();
             })
-            .map_err(|_| key)?;
+            .map_err(|error| format!("{spawn_base}: {error:#}"))?;
         Ok(receiver)
     }
 }

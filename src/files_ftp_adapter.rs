@@ -744,13 +744,19 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     }
                 }
             }
-            let connection = ftp::Connection::start(
+            let keepalive = if profile.keepalive > 0 {
+                profile.keepalive
+            } else {
+                60
+            };
+            let connection = ftp::Connection::start_with_keepalive(
                 profile.host,
                 profile.port,
                 profile.user,
                 password,
                 profile.security,
                 profile.active,
+                keepalive,
             );
             let mut failure = None;
             loop {
@@ -777,6 +783,10 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                 }
             }
             while !stop.load(Ordering::Relaxed) {
+                if connection.is_stopped() {
+                    connection.shutdown_and_wait();
+                    return Ok(());
+                }
                 let request = match receive.recv_timeout(Duration::from_millis(50)) {
                     Ok(request) => request,
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,

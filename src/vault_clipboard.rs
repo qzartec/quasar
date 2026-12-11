@@ -7,6 +7,8 @@ use zeroize::Zeroizing;
 
 const LIFETIME: Duration = Duration::from_secs(30);
 const RETRY: Duration = Duration::from_millis(50);
+const MAX_CLEAR_ATTEMPTS: u32 = 10;
+const MAX_CLEAR_DURATION: Duration = Duration::from_secs(10);
 
 #[cfg(any(windows, test))]
 fn still_ours(marked: bool, current: Option<&str>, expected: &str) -> bool {
@@ -40,6 +42,8 @@ struct Shared {
 #[derive(Default)]
 struct State {
     item: Option<(Instant, Arc<platform::Item>)>,
+    #[cfg(all(not(windows), not(test)))]
+    pending_copy: Option<(Zeroizing<String>, Option<isize>, Duration)>,
     stopping: bool,
 }
 
@@ -56,12 +60,29 @@ impl Shared {
     }
 
     fn run(&self) {
+        let mut last_item: Option<Arc<platform::Item>> = None;
+        let mut clear_attempts: u32 = 0;
+        let mut clear_started: Option<Instant> = None;
         loop {
-            let state = self.lock();
+            let mut state = self.lock();
             if state.stopping {
                 return;
             }
+            #[cfg(all(not(windows), not(test)))]
+            if let Some((password, owner, lifetime)) = state.pending_copy.take() {
+                drop(state);
+                if let Ok(item) = platform::Item::copy(password, owner) {
+                    let mut state = self.lock();
+                    if !state.stopping {
+                        state.item = Some((Instant::now() + lifetime, Arc::new(item)));
+                    }
+                }
+                continue;
+            }
             let Some((deadline, item)) = &state.item else {
+                last_item = None;
+                clear_attempts = 0;
+                clear_started = None;
                 self.wait(state, None);
                 continue;
             };
@@ -72,8 +93,38 @@ impl Shared {
             }
             let item = item.clone();
             drop(state);
-            if !self.clear(&item) {
-                self.wait(self.lock(), Some(RETRY));
+            if !last_item
+                .as_ref()
+                .is_some_and(|prev| Arc::ptr_eq(prev, &item))
+            {
+                last_item = Some(item.clone());
+                clear_attempts = 0;
+                clear_started = Some(Instant::now());
+            }
+            if self.clear(&item) {
+                last_item = None;
+                clear_attempts = 0;
+                clear_started = None;
+            } else {
+                clear_attempts = clear_attempts.saturating_add(1);
+                let timed_out = clear_started
+                    .is_some_and(|started| started.elapsed() >= MAX_CLEAR_DURATION);
+                if clear_attempts >= MAX_CLEAR_ATTEMPTS || timed_out {
+                    item.force_zeroize();
+                    let mut state = self.lock();
+                    if state
+                        .item
+                        .as_ref()
+                        .is_some_and(|(_, active)| Arc::ptr_eq(active, &item))
+                    {
+                        state.item = None;
+                    }
+                    last_item = None;
+                    clear_attempts = 0;
+                    clear_started = None;
+                } else {
+                    self.wait(self.lock(), Some(RETRY));
+                }
             }
         }
     }
@@ -119,12 +170,17 @@ impl ClipboardOverlay for Shared {
     }
 
     fn revoke(&self) {
-        let item = self.lock().item.as_mut().map(|(deadline, item)| {
-            *deadline = Instant::now();
-            item.clone()
-        });
+        let item = {
+            let mut state = self.lock();
+            #[cfg(all(not(windows), not(test)))]
+            {
+                state.pending_copy = None;
+            }
+            state.item.take().map(|(_, item)| item)
+        };
         if let Some(item) = item {
-            self.clear(&item);
+            let _ = item.clear();
+            item.force_zeroize();
         }
         self.changed.notify_one();
     }
@@ -160,10 +216,21 @@ impl Clipboard {
                     .map_err(|_| ())?,
             );
         }
-        let item = Arc::new(platform::Item::copy(password, owner)?);
-        self.shared.lock().item = Some((Instant::now() + lifetime, item));
-        self.shared.changed.notify_one();
-        Ok(())
+        #[cfg(all(not(windows), not(test)))]
+        {
+            let mut state = self.shared.lock();
+            state.pending_copy = Some((password, owner, lifetime));
+            drop(state);
+            self.shared.changed.notify_one();
+            return Ok(());
+        }
+        #[cfg(any(windows, test))]
+        {
+            let item = Arc::new(platform::Item::copy(password, owner)?);
+            self.shared.lock().item = Some((Instant::now() + lifetime, item));
+            self.shared.changed.notify_one();
+            Ok(())
+        }
     }
 
     pub(super) fn clear(&self) {
@@ -248,6 +315,14 @@ mod unix_backend {
             } else {
                 false
             }
+        }
+
+        pub(super) fn force_zeroize(&self) {
+            let mut guard = self
+                .secret
+                .lock()
+                .unwrap_or_else(|error| error.into_inner());
+            *guard = None;
         }
 
         
@@ -440,6 +515,10 @@ mod platform {
         pub(super) fn clear(&self) -> bool {
             self.0.clear()
         }
+
+        pub(super) fn force_zeroize(&self) {
+            self.0.force_zeroize();
+        }
     }
 }
 
@@ -622,6 +701,8 @@ mod platform {
             }
             unsafe { EmptyClipboard() != 0 }
         }
+
+        pub(super) fn force_zeroize(&self) {}
     }
 }
 

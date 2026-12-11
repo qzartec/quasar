@@ -6,6 +6,7 @@ pub struct Dialog {
     host: String,
     user: String,
     https: bool,
+    error: String,
 }
 
 impl Default for Dialog {
@@ -15,6 +16,7 @@ impl Default for Dialog {
             host: String::new(),
             user: String::new(),
             https: true,
+            error: String::new(),
         }
     }
 }
@@ -69,9 +71,14 @@ fn endpoint(host: &str, https: bool) -> Option<String> {
 fn valid_user(user: &str) -> bool {
     user.len() <= 256
         && !user.starts_with('/')
-        && !user
-            .chars()
-            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '"' || ch == '\'')
+        && !user.starts_with('-')
+        && !user.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || ch == '"'
+                || ch == '\''
+                || ('\u{2018}'..='\u{201F}').contains(&ch)
+        })
 }
 
 fn host_for_proxy(raw: &str) -> &str {
@@ -113,20 +120,38 @@ impl Dialog {
             .show(ctx, |ui| {
                 ui.horizontal(|ui| {
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.33edf4aa196a838e"));
-                    ui.add(egui::TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY));
+                    if ui
+                        .add(egui::TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY))
+                        .changed()
+                    {
+                        self.error.clear();
+                    }
                 });
                 ui.horizontal(|ui| {
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.68aa11f9a8330f1b"));
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.user)
-                            .hint_text(crate::i18n::text("msg.68aa11f9a8330f1b"))
-                            .desired_width(f32::INFINITY),
-                    );
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut self.user)
+                                .hint_text(crate::i18n::text("msg.68aa11f9a8330f1b"))
+                                .desired_width(f32::INFINITY),
+                        )
+                        .changed()
+                    {
+                        self.error.clear();
+                    }
                 });
-                ui.checkbox(&mut self.https, "HTTPS");
+                if ui.checkbox(&mut self.https, "HTTPS").changed() {
+                    self.error.clear();
+                }
                 let endpoint = endpoint(&self.host, self.https);
                 let user = self.user.trim();
                 let valid = valid_user(user);
+                if !self.host.trim().is_empty() && endpoint.is_none() {
+                    ui.small(crate::i18n::text("msg.d3965a29ac061db4"));
+                } else if !valid {
+                    ui.small(crate::i18n::text("msg.c6ac35c4c88a2fd6"));
+                }
+                crate::ui_widgets::error_notification(ui, &self.error);
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     if crate::ui_widgets::primary_enabled(
                         ui,
@@ -139,8 +164,14 @@ impl Dialog {
                     }
                 });
             });
-        self.open = open && launch.is_none();
-        launch
+        let succeeded = matches!(&launch, Some(Ok(_)));
+        if let Some(Err(error)) = &launch {
+            self.error = format!("{error:#}");
+        } else if succeeded || !open {
+            self.error.clear();
+        }
+        self.open = open && !succeeded;
+        launch.map(|result| result.map_err(|error| anyhow::anyhow!("{error:#}")))
     }
 }
 
@@ -189,6 +220,27 @@ fn find_in_path(binary: &str) -> Option<std::path::PathBuf> {
     None
 }
 
+#[cfg_attr(windows, allow(dead_code))]
+fn build_pwsh_command(
+    pwsh: std::path::PathBuf,
+    endpoint: &str,
+    user: &str,
+) -> CommandBuilder {
+    let mut command = CommandBuilder::new(pwsh);
+    command.arg("-NoLogo");
+    command.arg("-NoExit");
+    command.arg("-Command");
+    command.env("QUASAR_WINRM_URI", endpoint);
+    let script = if user.is_empty() {
+        "$u=$env:QUASAR_WINRM_URI; Remove-Item Env:QUASAR_WINRM_URI -ErrorAction SilentlyContinue; Enter-PSSession -ConnectionUri $u"
+    } else {
+        command.env("QUASAR_WINRM_USER", user);
+        "$u=$env:QUASAR_WINRM_URI; $c=$env:QUASAR_WINRM_USER; Remove-Item Env:QUASAR_WINRM_URI,Env:QUASAR_WINRM_USER -ErrorAction SilentlyContinue; Enter-PSSession -ConnectionUri $u -Credential $c"
+    };
+    command.arg(script);
+    command
+}
+
 #[cfg(not(windows))]
 fn build_unix_winrm_command(
     endpoint: &str,
@@ -196,19 +248,7 @@ fn build_unix_winrm_command(
     user: &str,
 ) -> anyhow::Result<CommandBuilder> {
     if let Some(pwsh) = find_in_path("pwsh") {
-        let mut command = CommandBuilder::new(pwsh);
-        command.arg("-NoLogo");
-        command.arg("-NoExit");
-        command.arg("-Command");
-        let ps_endpoint = endpoint.replace('\'', "''");
-        let script = if user.is_empty() {
-            format!("Enter-PSSession -ConnectionUri '{ps_endpoint}'")
-        } else {
-            let ps_user = user.replace('\'', "''");
-            format!("Enter-PSSession -ConnectionUri '{ps_endpoint}' -Credential '{ps_user}'")
-        };
-        command.arg(script);
-        return Ok(command);
+        return Ok(build_pwsh_command(pwsh, endpoint, user));
     }
     if let Some(evil_winrm) = find_in_path("evil-winrm") {
         let https = endpoint.starts_with("https://");

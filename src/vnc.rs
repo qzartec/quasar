@@ -62,7 +62,7 @@ impl Profile {
     }
 }
 
-fn credential_key(profile: &Profile) -> String {
+fn legacy_credential_key(profile: &Profile) -> String {
     let identity = if let Some(ssh) = &profile.ssh {
         serde_json::to_vec(&(
             "vnc-ssh",
@@ -77,6 +77,46 @@ fn credential_key(profile: &Profile) -> String {
     }
     .unwrap_or_default();
     format!("{:x}", Sha256::digest(identity))
+}
+
+fn credential_key(profile: &Profile) -> String {
+    if profile.username.is_empty() {
+        return legacy_credential_key(profile);
+    }
+    let identity = if let Some(ssh) = &profile.ssh {
+        serde_json::to_vec(&(
+            "vnc-ssh-v2",
+            &profile.host,
+            profile.port,
+            &profile.username,
+            vault::profile_key(ssh),
+            &ssh.jump,
+            &ssh.file_proxy,
+        ))
+    } else {
+        serde_json::to_vec(&("vnc-v2", &profile.host, profile.port, &profile.username))
+    }
+    .unwrap_or_default();
+    format!("{:x}", Sha256::digest(identity))
+}
+
+fn lookup_vault_key(profile: &Profile, vault: &vault::Manager) -> Option<String> {
+    let primary = credential_key(profile);
+    if vault.has_key(&primary) {
+        return Some(primary);
+    }
+    if !profile.username.is_empty() {
+        let legacy = legacy_credential_key(profile);
+        if vault.has_key(&legacy) {
+            return Some(legacy);
+        }
+    }
+    None
+}
+
+fn matches_credential_key(profile: &Profile, key: &str) -> bool {
+    credential_key(profile) == key
+        || (!profile.username.is_empty() && legacy_credential_key(profile) == key)
 }
 
 struct Cursor {
@@ -182,6 +222,7 @@ struct Client {
     height: u16,
     status: VncStatus,
     error: String,
+    error_fatal: bool,
     error_phrase: Option<(&'static str, String)>,
     error_detail: Option<(String, std::sync::Arc<anyhow::Error>)>,
     pending_error_detail: Option<(String, std::sync::Arc<anyhow::Error>)>,
@@ -202,7 +243,11 @@ struct Client {
 
 impl Client {
     fn set_error_detail(&mut self, error: anyhow::Error) {
+        if self.error_fatal {
+            return;
+        }
         self.error = error.to_string();
+        self.error_phrase = None;
         self.error_detail = Some((self.error.clone(), std::sync::Arc::new(error)));
     }
     fn new(
@@ -234,6 +279,7 @@ impl Client {
             height: 0,
             status: VncStatus::Phrase("msg.0417fd2655173fd0"),
             error: String::new(),
+            error_fatal: false,
             error_phrase: None,
             error_detail: None,
             pending_error_detail: None,
@@ -272,6 +318,9 @@ impl Client {
         self.pointer = None;
         self.connected = false;
         self.error.clear();
+        self.error_fatal = false;
+        self.error_phrase = None;
+        self.error_detail = None;
         self.status = VncStatus::Connecting(self.profile.host.clone(), self.profile.port);
         self.ssh_gateway = self
             .profile
@@ -322,9 +371,10 @@ impl Client {
         let events: Vec<_> = self
             .connection
             .as_ref()
-            .map(|c| c.events.try_iter().take(8).collect())
+            .map(|c| c.events.try_iter().take(16).collect())
             .unwrap_or_default();
-        let mut newest = None;
+        let mut newest: Option<(u16, u16, Vec<u8>)> = None;
+        let mut saw_channel_frame = false;
         for event in events {
             match event {
                 Event::Ssh(event) => {
@@ -371,7 +421,12 @@ impl Client {
                 } => {
                     self.width = width;
                     self.height = height;
-                    newest = Some((width, height, rgba));
+                    saw_channel_frame = true;
+                    if let Some((_, _, old)) = newest.replace((width, height, rgba)) {
+                        if let Some(connection) = &self.connection {
+                            connection.recycle_frame(old);
+                        }
+                    }
                 }
                 Event::Cursor {
                     width,
@@ -386,8 +441,11 @@ impl Client {
                         || height as usize > ctx.input(|i| i.max_texture_side)
                     {
                         const CURSOR_LIMIT_ERROR: &str = "msg.40ea58aa24c47807";
-                        self.error = crate::i18n::text(CURSOR_LIMIT_ERROR).into();
-                        self.error_phrase = Some((CURSOR_LIMIT_ERROR, self.error.clone()));
+                        if !self.error_fatal {
+                            self.error = crate::i18n::text(CURSOR_LIMIT_ERROR).into();
+                            self.error_phrase = Some((CURSOR_LIMIT_ERROR, self.error.clone()));
+                            self.error_detail = None;
+                        }
                         self.cursor = None;
                     } else {
                         let image = egui::ColorImage::from_rgba_unmultiplied(
@@ -424,15 +482,16 @@ impl Client {
                     } else {
                         None
                     };
-                    if self.error.is_empty()
-                        || self.error_detail.as_ref().is_some_and(|(_, detail)| {
-                            detail
-                                .downcast_ref::<crate::rfb::RfbText>()
-                                .is_some_and(|text| text.0 == "msg.2b080663c66f4176")
-                        })
-                    {
+                    let nonfatal = detail
+                        .as_ref()
+                        .is_some_and(|(_, err)| crate::rfb::is_nonfatal_error(err));
+                    if !self.error_fatal {
                         self.error = error;
                         self.error_detail = detail;
+                        self.error_phrase = None;
+                        if !nonfatal {
+                            self.error_fatal = true;
+                        }
                     }
                 }
                 Event::Disconnected => {
@@ -449,6 +508,15 @@ impl Client {
                 }
             }
         }
+        if let Some(connection) = &self.connection {
+            if let Some((width, height, rgba)) = connection.take_latest_frame(saw_channel_frame) {
+                self.width = width;
+                self.height = height;
+                if let Some((_, _, old)) = newest.replace((width, height, rgba)) {
+                    connection.recycle_frame(old);
+                }
+            }
+        }
         if self.connected {
             for symbol in self.pending_key_releases.clone() {
                 self.key(symbol, false);
@@ -460,10 +528,14 @@ impl Client {
         if let Some((width, height, pixels)) = newest {
             if let Err(error) = self.update_frame(ctx, width as usize, height as usize, &pixels) {
                 self.error = error.to_string();
+                self.error_fatal = true;
+                self.error_phrase = None;
                 self.error_detail = Some((self.error.clone(), std::sync::Arc::new(error)));
                 self.connection = None;
                 self.connected = false;
                 self.tiles.clear();
+            } else if let Some(connection) = &self.connection {
+                connection.recycle_frame(pixels);
             }
         }
     }
@@ -845,6 +917,7 @@ impl Client {
     fn show(
         &mut self,
         ui: &mut egui::Ui,
+        vault: &mut vault::Manager,
         fit: bool,
         view_only: bool,
         outgoing: &mut String,
@@ -875,6 +948,21 @@ impl Client {
                 .clicked()
                 {
                     self.start(agent_socket);
+                }
+                if crate::ui_widgets::icon_button(
+                    ui,
+                    crate::ui_widgets::Icon::Vault,
+                    crate::i18n::text("msg.21ad6639e17daf9c"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    self.password.zeroize();
+                    self.vault_password = false;
+                    let key = lookup_vault_key(&self.profile, vault)
+                        .unwrap_or_else(|| credential_key(&self.profile));
+                    vault.request_key(key);
                 }
                 if ui
                     .add(
@@ -1487,14 +1575,17 @@ impl Manager {
         self.saved_epoch = vault.cancellation_epoch();
         self.connect_saved_requested = true;
         self.connect_saved_key = self.credential_key();
-        self.saved_waiting = vault.is_unlocked() && vault.has_key(&self.credential_key());
-        if self.saved_waiting {
-            vault.request_key(self.credential_key());
+        let request_key = lookup_vault_key(&self.draft, vault);
+        self.saved_waiting = vault.is_unlocked() && request_key.is_some();
+        if let Some(key) = request_key {
+            if self.saved_waiting {
+                vault.request_key(key);
+            }
         }
     }
     pub fn fill_saved(&mut self, key: &str, credentials: &mut vault::Credentials) {
         let mut used = false;
-        if self.visible && self.credential_key() == key {
+        if self.visible && matches_credential_key(&self.draft, key) {
             self.saved_waiting = false;
             if self.password.is_empty() || self.vault_password {
                 self.password.zeroize();
@@ -1505,7 +1596,7 @@ impl Manager {
             }
         }
         for client in &mut self.clients {
-            if client.connection.is_some() || credential_key(&client.profile) != key {
+            if client.connection.is_some() || !matches_credential_key(&client.profile, key) {
                 continue;
             }
             if !client.vault_password && !client.password.is_empty() {
@@ -1573,10 +1664,21 @@ impl Manager {
             self.saved_waiting = false;
             return;
         }
-        if self.password.is_empty() && vault.available() && vault.has_key(&self.credential_key()) {
-            vault.request_key(self.credential_key());
+        if self.password.is_empty() && vault.available() {
+            if let Some(key) = lookup_vault_key(&self.draft, vault) {
+                vault.request_key(key);
+            }
         }
-        if self.saved_waiting && vault.available() && !vault.has_key(&self.credential_key()) {
+        if vault.available() {
+            if let Some(client) = self.clients.get(self.selected) {
+                if client.connection.is_none() && client.password.is_empty() {
+                    if let Some(key) = lookup_vault_key(&client.profile, vault) {
+                        vault.request_key(key);
+                    }
+                }
+            }
+        }
+        if self.saved_waiting && vault.available() && lookup_vault_key(&self.draft, vault).is_none() {
             self.saved_waiting = false;
         }
         if self.saved_waiting && self.saved_epoch != vault.cancellation_epoch() {
@@ -1707,7 +1809,9 @@ impl Manager {
                                 self.password.zeroize();
                                 self.vault_password = false;
                                 self.credential_save.changed();
-                                vault.request_key(self.credential_key());
+                                let key = lookup_vault_key(&self.draft, vault)
+                                    .unwrap_or_else(|| self.credential_key());
+                                vault.request_key(key);
                             }
                         });
                         ui.end_row();
@@ -1715,10 +1819,17 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.2a5c42af7c00743b"),
                         );
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.draft.username)
-                                .hint_text(crate::i18n::text("msg.734e3785d3c27965")),
-                        );
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut self.draft.username)
+                                    .hint_text(crate::i18n::text("msg.734e3785d3c27965")),
+                            )
+                            .changed()
+                        {
+                            self.password.zeroize();
+                            self.vault_password = false;
+                            self.credential_save.changed();
+                        }
                         ui.end_row();
                         crate::ui_widgets::field_label(
                             ui,
@@ -1846,7 +1957,9 @@ impl Manager {
                             self.password.zeroize();
                             self.vault_password = false;
                             self.credential_save.changed();
-                            vault.request_key(self.credential_key());
+                            let key = lookup_vault_key(&self.draft, vault)
+                                .unwrap_or_else(|| self.credential_key());
+                            vault.request_key(key);
                         }
                         if crate::ui_widgets::save_button(
                             ui,
@@ -1985,6 +2098,7 @@ impl Manager {
             if let Some(client) = self.clients.get_mut(self.selected) {
                 client.show(
                     ui,
+                    vault,
                     self.fit,
                     self.view_only,
                     &mut self.outgoing,

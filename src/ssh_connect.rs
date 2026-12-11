@@ -201,6 +201,14 @@ pub(crate) fn primary_physical_ipv4() -> Option<Ipv4Addr> {
     discover_uplink_state().uplinks.first().map(|u| u.ipv4)
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) fn primary_physical_interface() -> Option<String> {
+    discover_uplink_state()
+        .uplinks
+        .first()
+        .map(|u| u.name.clone())
+}
+
 #[cfg(windows)]
 pub(crate) fn discover_uplink_state() -> UplinkState {
     #[repr(C)]
@@ -728,14 +736,17 @@ pub(crate) fn dial_via_uplink(
     #[cfg(target_os = "linux")]
     if let Ok(name) = std::ffi::CString::new(uplink.name.as_str()) {
         // SAFETY: `fd` is valid and `name` is a NUL-terminated C string.
-        unsafe {
-            let _ = libc::setsockopt(
+        if unsafe {
+            libc::setsockopt(
                 fd,
                 libc::SOL_SOCKET,
                 libc::SO_BINDTODEVICE,
                 name.as_ptr().cast(),
                 name.as_bytes_with_nul().len() as libc::socklen_t,
-            );
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
     }
 
@@ -922,7 +933,25 @@ fn bind_udp_via_uplink(uplink: &PhysicalUplink) -> std::io::Result<UdpSocket> {
 
 #[cfg(not(windows))]
 fn bind_udp_via_uplink(uplink: &PhysicalUplink) -> std::io::Result<UdpSocket> {
-    UdpSocket::bind((uplink.ipv4, 0))
+    let socket = UdpSocket::bind((uplink.ipv4, 0))?;
+    #[cfg(target_os = "linux")]
+    if let Ok(name) = std::ffi::CString::new(uplink.name.as_str()) {
+        use std::os::unix::io::AsRawFd;
+        // SAFETY: `socket` is a valid open UDP fd and `name` is NUL-terminated.
+        if unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_BINDTODEVICE,
+                name.as_ptr().cast(),
+                name.as_bytes_with_nul().len() as libc::socklen_t,
+            )
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(socket)
 }
 
 pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
@@ -946,6 +975,14 @@ pub(crate) fn encode_dns_a_query(host: &str, txid: u16) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Vec<Ipv4Addr> {
+    decode_dns_a_response_for_host(packet, expected_txid, None)
+}
+
+pub(crate) fn decode_dns_a_response_for_host(
+    packet: &[u8],
+    expected_txid: u16,
+    expected_host: Option<&str>,
+) -> Vec<Ipv4Addr> {
     if packet.len() < 12 {
         return Vec::new();
     }
@@ -959,6 +996,48 @@ pub(crate) fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Vec<Ip
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]) as usize;
     let ancount = u16::from_be_bytes([packet[6], packet[7]]) as usize;
     let mut pos = 12usize;
+    let read_name = |mut idx: usize| -> Option<(String, usize)> {
+        let mut labels = Vec::new();
+        let mut jumped = false;
+        let mut end_idx = idx;
+        let mut steps = 0usize;
+        while idx < packet.len() && steps < 128 {
+            steps += 1;
+            let len = packet[idx];
+            if len == 0 {
+                if !jumped {
+                    end_idx = idx + 1;
+                }
+                return Some((labels.join("."), end_idx));
+            }
+            if (len & 0xc0) == 0xc0 {
+                if idx + 1 >= packet.len() {
+                    return None;
+                }
+                if !jumped {
+                    end_idx = idx + 2;
+                    jumped = true;
+                }
+                let ptr = (usize::from(len & 0x3f) << 8) | usize::from(packet[idx + 1]);
+                if ptr >= packet.len() {
+                    return None;
+                }
+                idx = ptr;
+                continue;
+            }
+            if (len & 0xc0) != 0 {
+                return None;
+            }
+            let start = idx + 1;
+            let next = start.checked_add(usize::from(len))?;
+            if next > packet.len() {
+                return None;
+            }
+            labels.push(String::from_utf8_lossy(&packet[start..next]).into_owned());
+            idx = next;
+        }
+        None
+    };
     let skip_name = |mut idx: usize| -> Option<usize> {
         let mut steps = 0usize;
         while idx < packet.len() && steps < 128 {
@@ -980,6 +1059,18 @@ pub(crate) fn decode_dns_a_response(packet: &[u8], expected_txid: u16) -> Vec<Ip
         }
         None
     };
+    if let Some(expected) = expected_host {
+        if qdcount == 0 {
+            return Vec::new();
+        }
+        let expected_norm = expected.trim().trim_end_matches('.');
+        let Some((qname, _)) = read_name(pos) else {
+            return Vec::new();
+        };
+        if !qname.eq_ignore_ascii_case(expected_norm) {
+            return Vec::new();
+        }
+    }
     for _ in 0..qdcount {
         let Some(next) = skip_name(pos) else {
             return Vec::new();
@@ -1055,34 +1146,72 @@ pub(crate) fn resolve_ipv4_for_uplink(
     if let Ok(socket) = bind_udp_via_uplink(uplink) {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = socket.set_write_timeout(Some(Duration::from_millis(500)));
-        let txid: u16 = (std::process::id() as u16) ^ 0x51a7;
-        if let Some(query) = encode_dns_a_query(bare, txid) {
-            let servers = [
-                uplink.gateway,
-                Ipv4Addr::new(1, 1, 1, 1),
-                Ipv4Addr::new(8, 8, 8, 8),
-            ];
-            for dns_ip in servers {
-                if stop.load(Ordering::Relaxed) || dns_ip.is_unspecified() {
+        let servers = [
+            uplink.gateway,
+            Ipv4Addr::new(1, 1, 1, 1),
+            Ipv4Addr::new(8, 8, 8, 8),
+        ];
+        for dns_ip in servers {
+            if stop.load(Ordering::Relaxed) {
+                break;
+            }
+            if dns_ip.is_unspecified() {
+                continue;
+            }
+            let mut tx_bytes = [0u8; 2];
+            rand_core::RngCore::fill_bytes(&mut rand_core::OsRng, &mut tx_bytes);
+            let txid = u16::from_be_bytes(tx_bytes);
+            let Some(query) = encode_dns_a_query(bare, txid) else {
+                break;
+            };
+            let target = SocketAddrV4::new(dns_ip, 53);
+            if socket.send_to(&query, target).is_err() {
+                continue;
+            }
+            let mut buf = [0u8; 512];
+            for _ in 0..4 {
+                if stop.load(Ordering::Relaxed) {
                     break;
                 }
-                if socket.send_to(&query, SocketAddrV4::new(dns_ip, 53)).is_err() {
-                    continue;
-                }
-                let mut buf = [0u8; 512];
-                if let Ok((len, _)) = socket.recv_from(&mut buf) {
-                    let ips = decode_dns_a_response(&buf[..len], txid);
-                    if !ips.is_empty() {
-                        return ips
-                            .into_iter()
-                            .map(|ip| SocketAddrV4::new(ip, port))
-                            .collect();
+                match socket.recv_from(&mut buf) {
+                    Ok((len, from)) => {
+                        if from != SocketAddr::V4(target) {
+                            continue;
+                        }
+                        let ips = decode_dns_a_response_for_host(&buf[..len], txid, Some(bare));
+                        if !ips.is_empty() {
+                            return ips
+                                .into_iter()
+                                .map(|ip| SocketAddrV4::new(ip, port))
+                                .collect();
+                        }
                     }
+                    Err(_) => break,
                 }
             }
         }
     }
     os_v4
+}
+
+fn percent_decode(input: &str) -> Zeroizing<String> {
+    let bytes = input.as_bytes();
+    let mut decoded = Zeroizing::new(Vec::with_capacity(bytes.len()));
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                decoded.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        decoded.push(bytes[i]);
+        i += 1;
+    }
+    Zeroizing::new(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandidate> {
@@ -1104,15 +1233,15 @@ pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandida
     let Some(port) = parsed.port_or_known_default().filter(|&p| p > 0) else {
         return Vec::new();
     };
-    let user = parsed.username().to_owned();
-    let password = Zeroizing::new(parsed.password().unwrap_or_default().to_owned());
+    let user = percent_decode(parsed.username()).as_str().to_owned();
+    let password = percent_decode(parsed.password().unwrap_or_default());
     let host_owned = host.trim_matches(['[', ']']).to_owned();
     let mut out = Vec::new();
     if explicit_scheme {
         let (kind, remote_dns, label_kind) = match parsed.scheme().to_ascii_lowercase().as_str() {
             "socks5" | "socks5h" | "socks" => (ProxyKind::Socks5, true, "SOCKS5"),
             "socks4" | "socks4a" => (ProxyKind::Socks4, true, "SOCKS4a"),
-            "http" | "https" => (ProxyKind::Http, false, "HTTP CONNECT"),
+            "http" => (ProxyKind::Http, false, "HTTP CONNECT"),
             _ => return Vec::new(),
         };
         out.push(SystemProxyCandidate {
@@ -1123,7 +1252,7 @@ pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandida
                 port,
                 user,
                 remote_dns,
-                bypass: bypass.to_owned(),
+                bypass: normalize_proxy_bypass(bypass),
             },
             password,
             label: format!("{label_kind} {host_owned}:{port}"),
@@ -1137,7 +1266,7 @@ pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandida
                 port,
                 user: user.clone(),
                 remote_dns: false,
-                bypass: bypass.to_owned(),
+                bypass: normalize_proxy_bypass(bypass),
             },
             password: password.clone(),
             label: format!("HTTP CONNECT {host_owned}:{port}"),
@@ -1150,7 +1279,7 @@ pub(crate) fn parse_proxy_url(raw: &str, bypass: &str) -> Vec<SystemProxyCandida
                 port,
                 user,
                 remote_dns: true,
-                bypass: bypass.to_owned(),
+                bypass: normalize_proxy_bypass(bypass),
             },
             password,
             label: format!("SOCKS5 {host_owned}:{port}"),
@@ -1200,11 +1329,31 @@ pub(crate) fn parse_windows_proxy_server(
 fn normalize_proxy_bypass(raw: &str) -> String {
     raw.split([';', ',', '\n'])
         .map(str::trim)
-        .filter(|entry| !entry.is_empty() && !entry.eq_ignore_ascii_case("<local>"))
-        .map(|entry| entry.trim_start_matches('*'))
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| {
+            if entry.eq_ignore_ascii_case("<local>") {
+                "<local>"
+            } else {
+                entry.trim_start_matches('*')
+            }
+        })
         .filter(|entry| !entry.is_empty())
         .collect::<Vec<_>>()
         .join(",")
+}
+
+fn system_proxy_bypasses(route: &ProxyRoute, host: &str) -> bool {
+    let bare = host.trim().trim_matches(['[', ']']);
+    if route
+        .bypass
+        .split([',', ';', '\n'])
+        .any(|entry| entry.trim().eq_ignore_ascii_case("<local>"))
+        && !bare.contains('.')
+        && !bare.contains(':')
+    {
+        return true;
+    }
+    route.bypasses(bare)
 }
 
 #[cfg(windows)]
@@ -1318,6 +1467,17 @@ fn discover_linux_gnome_proxies() -> Vec<SystemProxyCandidate> {
     if gsettings("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
         return Vec::new();
     }
+    let ignore_hosts = gsettings("org.gnome.system.proxy", "ignore-hosts")
+        .map(|raw| {
+            raw.trim_matches(['[', ']'])
+                .split(',')
+                .map(|s| s.trim().trim_matches('\''))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let bypass = normalize_proxy_bypass(&ignore_hosts);
     let mut out = Vec::new();
     for (sub, scheme) in [("socks", "socks5"), ("https", "http"), ("http", "http")] {
         let schema = format!("org.gnome.system.proxy.{sub}");
@@ -1331,7 +1491,20 @@ fn discover_linux_gnome_proxies() -> Vec<SystemProxyCandidate> {
             } else {
                 format!("{scheme}://{host}:{port}")
             };
-            out.extend(parse_proxy_url(&formatted, ""));
+            let mut candidates = parse_proxy_url(&formatted, &bypass);
+            if sub == "http"
+                && gsettings(&schema, "use-authentication").as_deref() == Some("true")
+            {
+                let user = gsettings(&schema, "authentication-user").unwrap_or_default();
+                let password = Zeroizing::new(
+                    gsettings(&schema, "authentication-password").unwrap_or_default(),
+                );
+                for c in &mut candidates {
+                    c.route.user = user.clone();
+                    c.password = password.clone();
+                }
+            }
+            out.extend(candidates);
         }
     }
     out
@@ -1395,6 +1568,9 @@ pub(crate) fn dial_via_system_proxy(
 ) -> Result<TcpStream> {
     if stop.load(Ordering::Relaxed) {
         bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    if system_proxy_bypasses(&candidate.route, host) {
+        bail!("System proxy {} bypassed for {host}", candidate.label);
     }
     let mut route = candidate.route.clone();
     route.bypass.clear();

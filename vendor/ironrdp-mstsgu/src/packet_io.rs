@@ -245,7 +245,7 @@ impl PacketIo {
             PacketIo::DualHttp { in_tx, .. } => {
                 let in_tx = in_tx
                     .as_mut()
-                    .ok_or_else(|| Error::new("dual-http in stream closed", GwErrorKind::Connect))?;
+                    .ok_or_else(|| Error::new("dual-http in stream closed", GwErrorKind::StreamClosed))?;
                 in_tx
                     .send_data(Bytes::copy_from_slice(bytes))
                     .await
@@ -1235,6 +1235,24 @@ fn empty_rdg_body() -> RdgBody {
     Empty::<Bytes>::new().boxed()
 }
 
+fn format_rdg_host_header(gw_host: &str, gw_endpoint: &str) -> String {
+    let bare = gw_host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(gw_host);
+    let host_part = if bare.parse::<core::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]")
+    } else {
+        bare.to_owned()
+    };
+    let port = parse_gateway_endpoint(gw_endpoint).map(|ep| ep.port).unwrap_or(443);
+    if port != 443 {
+        format!("{host_part}:{port}")
+    } else {
+        host_part
+    }
+}
+
 fn build_rdg_request(
     context: &RdgRequestContext<'_>,
     authorization: Option<&str>,
@@ -1243,10 +1261,11 @@ fn build_rdg_request(
     body: RdgBody,
     content_type: bool,
 ) -> Result<http::Request<RdgBody>, Error> {
+    let host_header = format_rdg_host_header(context.gw_host, &context.target.gw_endpoint);
     let mut request = http::Request::builder()
         .method(context.method)
         .uri("/remoteDesktopGateway/")
-        .header(hyper::header::HOST, context.gw_host)
+        .header(hyper::header::HOST, host_header)
         .header("Rdg-Connection-Id", context.connection_id)
         .header(hyper::header::ACCEPT, "*/*")
         .header(hyper::header::CACHE_CONTROL, "no-cache")
@@ -1361,4 +1380,29 @@ async fn drain_response_body(mut body: Incoming, context: &'static str) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod host_header_tests {
+    use super::format_rdg_host_header;
+
+    #[test]
+    fn rdg_host_header_brackets_ipv6_and_appends_non_default_port() {
+        assert_eq!(
+            format_rdg_host_header("2001:db8::1", "[2001:db8::1]"),
+            "[2001:db8::1]"
+        );
+        assert_eq!(
+            format_rdg_host_header("2001:db8::1", "[2001:db8::1]:8443"),
+            "[2001:db8::1]:8443"
+        );
+        assert_eq!(
+            format_rdg_host_header("gw.example.com", "gw.example.com:8443"),
+            "gw.example.com:8443"
+        );
+        assert_eq!(
+            format_rdg_host_header("gw.example.com", "gw.example.com"),
+            "gw.example.com"
+        );
+    }
 }

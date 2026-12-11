@@ -315,6 +315,7 @@ pub struct Manager {
     error: ConnectionError,
     message: &'static str,
     pending_delete: Option<String>,
+    delete_credentials: bool,
     discovered: std::collections::BTreeMap<
         String,
         (
@@ -349,6 +350,7 @@ impl Default for Manager {
             error: ConnectionError::default(),
             message: "",
             pending_delete: None,
+            delete_credentials: false,
             discovered: Default::default(),
         }
     }
@@ -595,6 +597,7 @@ impl Manager {
                         .clicked()
                     {
                         self.pending_delete = self.selected_connection.clone();
+                        self.delete_credentials = false;
                     }
                 });
                 ui.horizontal(|ui| {
@@ -1345,23 +1348,41 @@ impl Manager {
                 .show(ctx, |ui| {
                     ui.label(crate::i18n::text("msg.58a2bd7a1bce8ffa"));
                     ui.small(crate::i18n::text("msg.d9bd7dc7cce701d4"));
+                    ui.checkbox(
+                        &mut self.delete_credentials,
+                        crate::i18n::text("msg.38fdbd53c80ee3ef"),
+                    );
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         if ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked()
                         {
                             self.pending_delete = None;
+                            self.delete_credentials = false;
                         }
                         if ui
                             .button(crate::i18n::text("msg.038edde9e7beb6d5"))
                             .clicked()
                         {
+                            let delete_creds = self.delete_credentials;
                             if let Some(loaded) = &self.loaded {
+                                let removed_profile = loaded
+                                    .store
+                                    .profiles
+                                    .iter()
+                                    .find(|p| p.id == id)
+                                    .cloned();
                                 let mut candidate = loaded.store.clone();
                                 candidate.remove(&id);
                                 self.save(candidate);
+                                if delete_creds {
+                                    if let Some(profile) = removed_profile {
+                                        let _ = remove_profile_credentials(&profile);
+                                    }
+                                }
                             }
                             self.pending_delete = None;
+                            self.delete_credentials = false;
                             self.selected_connection = None;
                             self.draft = None;
                         }
@@ -1369,8 +1390,30 @@ impl Manager {
                 });
             if !open {
                 self.pending_delete = None;
+                self.delete_credentials = false;
             }
         }
         action
     }
 }
+
+fn remove_profile_credentials(profile: &ConnectionProfile) -> anyhow::Result<()> {
+    let ids: Vec<&str> = profile
+        .credential_id
+        .as_deref()
+        .into_iter()
+        .chain(profile.access_credential_id.as_deref())
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut store = crate::ai_credentials::Store::load()?;
+    for id in ids {
+        if store.is_persisted(id) {
+            store.remove(id)?;
+        }
+    }
+    Ok(())
+}
+
+

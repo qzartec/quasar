@@ -58,20 +58,28 @@ impl EntraDraft {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 enum AttemptError {
     Runtime,
     Authorization(EntraWorkerError),
 }
 
 impl AttemptError {
-    fn label(self) -> &'static str {
+    fn label(&self) -> &'static str {
         match self {
             Self::Runtime => "msg.39958c16b6a0a46f",
             Self::Authorization(EntraWorkerError::Browser) => "msg.85301415e2e51553",
             Self::Authorization(EntraWorkerError::Expired) => "msg.18b7c6a68d079920",
             Self::Authorization(EntraWorkerError::Listener) => "msg.812c19b192a1e33b",
             Self::Authorization(_) => "msg.9c99accd24ca5a67",
+        }
+    }
+
+    fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Authorization(EntraWorkerError::ProxyBlocked(reason)) => Some(reason),
+            Self::Authorization(EntraWorkerError::TokenExchangeDetail(detail)) => Some(detail),
+            _ => None,
         }
     }
 }
@@ -212,8 +220,12 @@ impl EntraDialog {
                 if updated {
                     self.reset_attempt();
                 }
-                if let Some(error) = self.error {
-                    ui.label(text(error.label()));
+                if let Some(error) = &self.error {
+                    if let Some(detail) = error.detail() {
+                        ui.label(format!("{}: {detail}", text(error.label())));
+                    } else {
+                        ui.label(text(error.label()));
+                    }
                 } else if self.ready.is_some() {
                     ui.label(text("msg.db2b7bd8bc215d74"));
                 } else if self.attempt.is_some() {

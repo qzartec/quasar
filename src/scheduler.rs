@@ -120,7 +120,6 @@ pub struct Manager {
     running: Vec<Running>,
     history: VecDeque<String>,
     last_local: NaiveDateTime,
-    #[allow(dead_code)]
     last_offset_secs: i32,
     next_poll: Instant,
     error: String,
@@ -180,7 +179,7 @@ impl Manager {
                 .create(true)
                 .truncate(false)
                 .open(lock_path)?;
-            crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+            crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_millis(250))?;
             if crate::storage::load::<String>(FILE_NAME)? != self.saved {
                 bail!(crate::i18n::text("msg.cadd11952447729a"));
             }
@@ -191,6 +190,53 @@ impl Manager {
             Ok(jobs) => {
                 self.jobs = jobs;
                 self.saved.clone_from(&self.draft);
+                self.error.clear();
+            }
+            Err(error) => self.error = format!("{error:#}"),
+        }
+    }
+
+    fn reload(&mut self) {
+        match crate::storage::load::<String>(FILE_NAME) {
+            Ok(saved) => {
+                self.load_failed = false;
+                self.saved = saved.clone();
+                self.draft = saved;
+                match parse(&self.saved) {
+                    Ok(jobs) => {
+                        self.jobs = jobs;
+                        self.error.clear();
+                    }
+                    Err(error) => {
+                        self.jobs.clear();
+                        self.error = format!("{error:#}");
+                    }
+                }
+            }
+            Err(error) => {
+                self.load_failed = true;
+                self.error = crate::tr_format!("msg.d6a13c82429d835b", error = error);
+            }
+        }
+    }
+
+    fn reset_corrupt_with_backup(&mut self) {
+        let result = (|| -> Result<()> {
+            let path = crate::storage::path(FILE_NAME)?;
+            if path.exists() {
+                let ts = chrono::Utc::now().timestamp();
+                let backup = path.with_file_name(format!("{FILE_NAME}.corrupt-{ts}.bak"));
+                let _ = fs::copy(&path, &backup);
+            }
+            crate::storage::save(FILE_NAME, &String::new())?;
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.saved.clear();
+                self.draft.clear();
+                self.jobs.clear();
+                self.load_failed = false;
                 self.error.clear();
             }
             Err(error) => self.error = format!("{error:#}"),
@@ -231,8 +277,10 @@ impl Manager {
             return Vec::new();
         }
         if delta_mins < 0 {
+            let is_dst_fallback = now_offset < self.last_offset_secs
+                && (self.last_offset_secs - now_offset) <= 7200;
             self.last_offset_secs = now_offset;
-            if delta_mins < -MAX_CATCHUP_MINUTES {
+            if !is_dst_fallback || delta_mins < -MAX_CATCHUP_MINUTES {
                 self.last_local = now_local;
             }
             return Vec::new();
@@ -365,6 +413,19 @@ impl Manager {
                         !self.load_failed,
                     ) {
                         self.save();
+                    }
+                    if ui
+                        .button(crate::i18n::text("msg.603e460bf59cac0f"))
+                        .clicked()
+                    {
+                        self.reload();
+                    }
+                    if self.load_failed
+                        && ui
+                            .button(crate::i18n::text("msg.de3eec674f5115d9"))
+                            .clicked()
+                    {
+                        self.reset_corrupt_with_backup();
                     }
                     if self.enabled.is_some() {
                         if ui

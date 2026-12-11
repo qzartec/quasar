@@ -4,7 +4,11 @@ use std::{
     fs::OpenOptions,
     io::{BufWriter, Write},
     path::PathBuf,
-    sync::mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
+        Arc,
+    },
     thread,
     time::{Duration, Instant},
 };
@@ -27,6 +31,7 @@ impl std::error::Error for LogContext {}
 struct Worker {
     sender: Option<SyncSender<String>>,
     events: Receiver<Event>,
+    truncated: Arc<AtomicBool>,
     thread: thread::JoinHandle<()>,
 }
 
@@ -129,6 +134,8 @@ impl Log {
         let (sender, input) = mpsc::sync_channel(128);
         let (output, events) = mpsc::channel();
         let sync_frequently = self.sync_frequently;
+        let truncated = Arc::new(AtomicBool::new(false));
+        let worker_truncated = truncated.clone();
         match thread::Builder::new()
             .name("codebase-terminal-log".into())
             .spawn(move || {
@@ -137,7 +144,14 @@ impl Log {
                         ctx.request_repaint();
                     }
                 };
-                let outcome = write_destination(input, &output, sync_frequently, destination, repaint)
+                let outcome = write_destination(
+                    input,
+                    &output,
+                    sync_frequently,
+                    destination,
+                    worker_truncated,
+                    repaint,
+                )
                 .unwrap_or_else(Event::Failed);
                 let _ = output.send(outcome);
                 repaint();
@@ -146,6 +160,7 @@ impl Log {
                 self.worker = Some(Worker {
                     sender: Some(sender),
                     events,
+                    truncated,
                     thread,
                 })
             }
@@ -203,6 +218,9 @@ impl Log {
         match sender.try_send(text.to_owned()) {
             Ok(()) => {}
             Err(TrySendError::Full(_)) => {
+                if let Some(worker) = &self.worker {
+                    worker.truncated.store(true, Ordering::Release);
+                }
                 self.error = LogError::Phrase("msg.d161e6203e5ed8d3");
                 self.stop();
             }
@@ -298,6 +316,7 @@ fn write_destination(
     output: &mpsc::Sender<Event>,
     sync_frequently: bool,
     destination: Destination,
+    truncated: Arc<AtomicBool>,
     repaint: impl FnOnce(),
 ) -> Result<Event> {
     let (path, overwrite, append) = match destination {
@@ -391,7 +410,9 @@ fn write_destination(
     }
     file.flush()?;
     file.get_ref().sync_all()?;
-    crate::export_file::success();
+    if !append && !truncated.load(Ordering::Acquire) {
+        crate::export_file::success();
+    }
     Ok(Event::Saved(path))
 }
 

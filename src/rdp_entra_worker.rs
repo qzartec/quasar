@@ -50,13 +50,15 @@ impl BrowserAuthorization {
     }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) enum EntraWorkerError {
     Input(EntraInputError),
     Listener,
     Authorization,
     Browser,
+    ProxyBlocked(&'static str),
     TokenExchange,
+    TokenExchangeDetail(String),
     ConnectionConfig,
     Cancelled,
     Expired,
@@ -131,9 +133,19 @@ pub(crate) async fn sign_in_direct(
         cancel,
         |auth, code| async move {
             let state = Zeroizing::new(auth.state().to_owned());
-            auth.complete(&code, &state)
-                .await
-                .map_err(|_| EntraWorkerError::TokenExchange)
+            auth.complete(&code, &state).await.map_err(|err| {
+                let msg = err.to_string();
+                let safe: String = msg
+                    .chars()
+                    .filter(|c| !c.is_control())
+                    .take(160)
+                    .collect();
+                if safe.is_empty() {
+                    EntraWorkerError::TokenExchange
+                } else {
+                    EntraWorkerError::TokenExchangeDetail(safe)
+                }
+            })
         },
     )
     .await?;
@@ -155,6 +167,8 @@ where
     Exchange: Future<Output = Result<Session, EntraWorkerError>>,
 {
     let workflow = async move {
+        ironrdp_client::rdp::check_auth_network_policy()
+            .map_err(EntraWorkerError::ProxyBlocked)?;
         let target = EntraDirectConfig::new(
             &request.client_id,
             &request.host,

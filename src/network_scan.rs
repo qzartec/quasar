@@ -105,9 +105,17 @@ where
                                 crate::network_probe::is_tcp_catch_all(
                                     &canaries,
                                     canary_timeout,
-                                    |canary, timeout| probe_fn(address, canary, timeout, false).is_some(),
+                                    |canary, timeout| {
+                                        if cancelled.load(Ordering::Relaxed) {
+                                            return false;
+                                        }
+                                        probe_fn(address, canary, timeout, false).is_some()
+                                    },
                                 )
                             });
+                            if cancelled.load(Ordering::Relaxed) {
+                                break;
+                            }
                             if intercepted {
                                 intercepted_any.store(true, Ordering::Release);
                                 completed.fetch_add(1, Ordering::Relaxed);
@@ -689,7 +697,10 @@ fn parse_plan(range: &str, ports: &str, timeout: u16) -> Result<Plan> {
         let hosts = u64::from(last).checked_sub(u64::from(first)).context(
             crate::network_diagnostics::NetworkError("msg.4fbb85621a95c94a"),
         )? + 1;
-        if hosts > 4096 || first == 0 || last >= u32::from(Ipv4Addr::new(224, 0, 0, 0)) {
+        if hosts > 4096
+            || Ipv4Addr::from(first).octets()[0] == 0
+            || last >= u32::from(Ipv4Addr::new(224, 0, 0, 0))
+        {
             bail!(crate::network_diagnostics::NetworkError(
                 "msg.dd65c6fcf7f11e63"
             ));

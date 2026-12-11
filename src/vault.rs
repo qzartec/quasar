@@ -348,6 +348,10 @@ enum Command {
     },
     Lock,
     Put(Record),
+    ReplaceKey {
+        old_key: String,
+        record: Record,
+    },
     ClearField(String, CredentialField),
     MoveProfile(ProfileMove, mpsc::Sender<Result<bool>>),
     ImportSshCertificate(PathBuf, mpsc::Sender<Result<String>>),
@@ -1093,22 +1097,45 @@ fn move_profile_record(
     crate::session::with_locked_profiles(|profiles| {
         let _lock = file_lock()?;
         let unlocked = refresh_or_lock(state)?;
-        let Some(index) = unlocked
+        let old_term_prefix = format!("{SSH_TERMINAL_PASSWORD_PREFIX}{}:", transfer.old);
+        let new_term_prefix = format!("{SSH_TERMINAL_PASSWORD_PREFIX}{}:", transfer.new);
+        let primary_index = unlocked
             .contents
             .records
             .iter()
-            .position(|record| record.key == transfer.old)
-        else {
+            .position(|record| record.key == transfer.old);
+        let terminal_indices: Vec<usize> = unlocked
+            .contents
+            .records
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, record)| record.key.starts_with(&old_term_prefix).then_some(idx))
+            .collect();
+        if primary_index.is_none() && terminal_indices.is_empty() {
             return Ok(false);
-        };
-        anyhow::ensure!(
-            !unlocked
-                .contents
-                .records
-                .iter()
-                .any(|record| record.key == transfer.new),
-            crate::i18n::text("msg.89c5bb4c31e14b1d")
-        );
+        }
+        if primary_index.is_some() {
+            anyhow::ensure!(
+                !unlocked
+                    .contents
+                    .records
+                    .iter()
+                    .any(|record| record.key == transfer.new),
+                crate::i18n::text("msg.89c5bb4c31e14b1d")
+            );
+        }
+        for &idx in &terminal_indices {
+            let suffix = &unlocked.contents.records[idx].key[old_term_prefix.len()..];
+            let new_key = format!("{new_term_prefix}{suffix}");
+            anyhow::ensure!(
+                !unlocked
+                    .contents
+                    .records
+                    .iter()
+                    .any(|record| record.key == new_key),
+                crate::i18n::text("msg.89c5bb4c31e14b1d")
+            );
+        }
         anyhow::ensure!(
             profiles.iter().any(|profile| profile_key(profile) == transfer.new)
                 && (transfer.shared_source_confirmed
@@ -1116,8 +1143,27 @@ fn move_profile_record(
             crate::i18n::text("msg.f52d0530446cda13")
         );
         let mut updated = unlocked.contents.clone();
-        updated.records[index].key = transfer.new;
-        updated.records[index].label = transfer.label;
+        if let Some(index) = primary_index {
+            updated.records[index].key = transfer.new.clone();
+            updated.records[index].label = transfer.label.clone();
+        }
+        let mut cloned_terminal = Vec::new();
+        for idx in terminal_indices {
+            let suffix = updated.records[idx].key[old_term_prefix.len()..].to_owned();
+            let hint = ssh_terminal_password_hint(&updated.records[idx].label).to_owned();
+            let new_key = format!("{new_term_prefix}{suffix}");
+            let new_label = format!("{hint}{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", transfer.label);
+            if transfer.shared_source_confirmed {
+                let mut copy = updated.records[idx].clone();
+                copy.key = new_key;
+                copy.label = new_label;
+                cloned_terminal.push(copy);
+            } else {
+                updated.records[idx].key = new_key;
+                updated.records[idx].label = new_label;
+            }
+        }
+        updated.records.extend(cloned_terminal);
         commit_contents(unlocked, updated, now)?;
         Ok(true)
     })
@@ -1193,17 +1239,32 @@ fn execute_cancellable(
                     }
                 };
                 if let Some((envelope, hash)) = maybe_envelope {
-                    let still_current = || {
-                        file_lock().and_then(|_lock| read_envelope_with_hash())
-                            .is_ok_and(|(_, current_hash)| current_hash == hash)
-                    };
-                    let result = master_keyring::entry().and_then(|entry| {
-                        try_saved_password(&entry, envelope, hash, &check_cancelled, &still_current)
-                    });
-                    if let Ok((opened, readout)) = result {
-                        check_cancelled()?;
-                        *state = opened;
-                        return Ok(readout);
+                    if master_keyring::supported() {
+                        let still_current = || {
+                            file_lock()
+                                .and_then(|_lock| read_envelope_with_hash())
+                                .is_ok_and(|(_, current_hash)| current_hash == hash)
+                        };
+                        let result = master_keyring::entry().and_then(|entry| {
+                            try_saved_password(
+                                &entry,
+                                envelope,
+                                hash,
+                                &check_cancelled,
+                                &still_current,
+                            )
+                        });
+                        match result {
+                            Ok((opened, readout)) => {
+                                check_cancelled()?;
+                                *state = opened;
+                                return Ok(readout);
+                            }
+                            Err(error) => {
+                                check_cancelled()?;
+                                return Err(error);
+                            }
+                        }
                     }
                 }
             }
@@ -1285,8 +1346,7 @@ fn execute_cancellable(
                     }
                     match change {
                         ProtectionChange::ReplaceFiles(options) => {
-                            let unlocked = state.as_mut().context(crate::i18n::text("msg.27ca27e9592bb3e2"))?;
-                            key_files::protect(unlocked, &password, options, &check_cancelled)?;
+                            key_files::protect(state, &password, options, &check_cancelled)?;
                             None
                         }
                         ProtectionChange::Rotate(_) | ProtectionChange::PasswordOnly => {
@@ -1345,9 +1405,28 @@ fn execute_cancellable(
         }
         Command::Lock => *state = None,
         Command::SyncExternal => {
-            if state.is_some() {
+            if let Some(unlocked) = state.as_mut() {
                 if let Ok(_lock) = file_lock() {
-                    if let Err(_) = refresh_or_lock(state) {
+                    let mut last_err = None;
+                    for attempt in 0..3 {
+                        match refresh_unlocked_from_disk(unlocked) {
+                            Ok(_) => {
+                                last_err = None;
+                                break;
+                            }
+                            Err(error) => {
+                                let is_auth = error.is::<VaultAuthenticationFailed>();
+                                last_err = Some(error);
+                                if is_auth || attempt == 2 {
+                                    break;
+                                }
+                                thread::sleep(Duration::from_millis(50));
+                            }
+                        }
+                    }
+                    if let Some(error) = last_err {
+                        *state = None;
+                        return Err(error);
                     }
                 }
             }
@@ -1400,6 +1479,28 @@ fn execute_cancellable(
             let _lock = file_lock()?;
             let unlocked = refresh_or_lock(state)?;
             let mut updated = unlocked.contents.clone();
+            if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
+                std::mem::swap(&mut stored.label, &mut record.label);
+                stored.credentials.merge_from(&mut record.credentials);
+            } else {
+                updated.records.push(record);
+            }
+            commit_contents(unlocked, updated, now)?;
+        }
+        Command::ReplaceKey {
+            old_key,
+            mut record,
+        } => {
+            anyhow::ensure!(
+                !record.credentials.is_empty(),
+                crate::i18n::text("msg.be329b6b77ef08fe")
+            );
+            let _lock = file_lock()?;
+            let unlocked = refresh_or_lock(state)?;
+            let mut updated = unlocked.contents.clone();
+            if old_key != record.key {
+                updated.records.retain(|r| r.key != old_key);
+            }
             if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
                 std::mem::swap(&mut stored.label, &mut record.label);
                 stored.credentials.merge_from(&mut record.credentials);
@@ -1492,6 +1593,8 @@ pub struct Manager {
     change_protection_cancel: Option<Arc<AtomicBool>>,
     lock_requested: Arc<AtomicBool>,
     pending_records: std::collections::VecDeque<Record>,
+    pending_replaces: std::collections::VecDeque<(String, Record)>,
+    pending_removes: std::collections::VecDeque<String>,
     store_requests: std::collections::VecDeque<StoreRequest>,
     ssh_store_reply: Option<Receiver<bool>>,
     pending_profile_move: Option<(ProfileMove, mpsc::Sender<Result<bool>>)>,
@@ -1509,8 +1612,10 @@ impl Manager {
         let (send, responses) = mpsc::channel();
         let lock_requested = Arc::new(AtomicBool::new(false));
         let worker_lock = lock_requested.clone();
+        let _ = thread::Builder::new()
+            .name("vault-legacy-forget".into())
+            .spawn(forget_auto);
         thread::spawn(move || {
-            forget_auto();
             let mut state: Option<Unlocked> = None;
             let mut last_opening: Option<Arc<AtomicBool>> = None;
             let apply_lock = |state: &mut Option<Unlocked>,
@@ -1546,7 +1651,9 @@ impl Manager {
                         let is_passive_status =
                             matches!(&message.command, Command::Status | Command::SyncExternal);
                         let written_record = match &message.command {
-                            Command::Put(record) => Some((record.key.clone(), record.label.clone())),
+                            Command::Put(record) | Command::ReplaceKey { record, .. } => {
+                                Some((record.key.clone(), record.label.clone()))
+                            }
                             _ => None,
                         };
                         let was_unlocked = state.is_some();
@@ -1682,6 +1789,8 @@ impl Manager {
             change_protection_cancel: None,
             lock_requested,
             pending_records: Default::default(),
+            pending_replaces: Default::default(),
+            pending_removes: Default::default(),
             store_requests: Default::default(),
             ssh_store_reply: None,
             pending_profile_move: None,
@@ -1857,7 +1966,9 @@ impl Manager {
 
     pub(crate) fn should_offer_profile_move(&self, old: &Session, new: &Session) -> bool {
         profile_key(old) != profile_key(new)
-            && (self.has_saved(old) || (!self.is_unlocked() && self.may_have_vault()))
+            && (self.has_saved(old)
+                || !self.ssh_terminal_passwords(old).is_empty()
+                || (!self.is_unlocked() && self.may_have_vault()))
     }
 
     pub(crate) fn move_saved_profile(&mut self, transfer: ProfileMove) -> Result<Receiver<Result<bool>>> {
@@ -1930,11 +2041,42 @@ impl Manager {
         self.store_other_password(key, label, password)
     }
 
-    pub(crate) fn remove_key(&mut self, key: String) -> bool {
-        if !self.available() {
+    pub(crate) fn replace_ssh_terminal_password(
+        &mut self,
+        profile: &Session,
+        old_key: String,
+        new_hint: &str,
+        password: Zeroizing<String>,
+    ) -> bool {
+        let hint = new_hint.trim();
+        if hint.is_empty() || password.is_empty() || self.worker_dead || self.locking || !self.state.unlocked {
             return false;
         }
-        self.submit(Command::Remove(key))
+        let mut credentials = Credentials::default();
+        credentials.password = password.as_str().to_owned();
+        let record = Record {
+            key: ssh_terminal_password_key(profile, hint),
+            label: ssh_terminal_password_label(profile, hint),
+            credentials,
+        };
+        if self.available() {
+            self.submit(Command::ReplaceKey { old_key, record })
+        } else {
+            self.pending_replaces.push_back((old_key, record));
+            true
+        }
+    }
+
+    pub(crate) fn remove_key(&mut self, key: String) -> bool {
+        if !self.state.unlocked || self.worker_dead || self.locking {
+            return false;
+        }
+        if self.available() {
+            self.submit(Command::Remove(key))
+        } else {
+            self.pending_removes.push_back(key);
+            true
+        }
     }
 
     
@@ -2067,6 +2209,8 @@ impl Manager {
         self.cancellation_epoch = self.cancellation_epoch.wrapping_add(1);
         self.ignored_get_generation = self.busy.then_some(self.generation);
         self.pending_records.clear();
+        self.pending_replaces.clear();
+        self.pending_removes.clear();
         self.store_requests.clear();
         self.pending_profile_move = None;
         self.pending_get.clear();
@@ -2104,6 +2248,8 @@ impl Manager {
         self.cancel_pending_requests();
         self.clear_fields();
         self.pending_records.clear();
+        self.pending_replaces.clear();
+        self.pending_removes.clear();
         self.pending_get.clear();
         self.state.unlocked = false;
         self.auto_unlock_pending = false;
@@ -2229,6 +2375,10 @@ impl Manager {
         if self.available() {
             if let Some(record) = self.pending_records.pop_front() {
                 self.submit(Command::Put(record));
+            } else if let Some((old_key, record)) = self.pending_replaces.pop_front() {
+                self.submit(Command::ReplaceKey { old_key, record });
+            } else if let Some(key) = self.pending_removes.pop_front() {
+                self.submit(Command::Remove(key));
             } else if let Some((transfer, send)) = self.pending_profile_move.take() {
                 self.submit(Command::MoveProfile(transfer, send));
             } else if let Some(key) = self.pending_get.pop_front() {

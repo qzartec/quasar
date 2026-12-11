@@ -998,11 +998,70 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
             .iter()
             .any(|prefix| token.contains(prefix))
     };
+    let is_sensitive_dir = |arg: &str| {
+        let a = arg.trim_matches(|c| matches!(c, '\'' | '"' | '`'));
+        a == "/proc"
+            || a.starts_with("/proc/")
+            || a == "/etc"
+            || a.starts_with("/etc/")
+            || [
+                ".ssh", ".aws", ".kube", ".gnupg", ".azure", ".config", ".docker",
+            ]
+            .iter()
+            .any(|dir| {
+                a == *dir
+                    || a.ends_with(&format!("/{dir}"))
+                    || a.contains(&format!("/{dir}/"))
+                    || a.starts_with(&format!("{dir}/"))
+            })
+    };
+    let is_file_reader = |base: &str| {
+        matches!(
+            base,
+            "cat"
+                | "head"
+                | "tail"
+                | "less"
+                | "more"
+                | "nl"
+                | "od"
+                | "xxd"
+                | "hexdump"
+                | "strings"
+                | "grep"
+                | "egrep"
+                | "fgrep"
+                | "rg"
+                | "sed"
+                | "cut"
+                | "tr"
+                | "sort"
+                | "uniq"
+                | "wc"
+                | "tee"
+                | "cp"
+                | "mv"
+                | "tar"
+                | "zip"
+                | "gzip"
+                | "base64"
+                | "rev"
+                | "tac"
+                | "paste"
+                | "fold"
+                | "fmt"
+                | "pr"
+                | "dd"
+                | "bat"
+                | "batcat"
+        )
+    };
     let segment_split = |character: char| matches!(character, ';' | '&' | '|' | '(' | ')');
     let mut ps_env_flag = false;
     let mut base64_decode = false;
     let mut obfuscated_exec = false;
     for view in [lower.as_str(), posix.as_str(), compact.as_str()] {
+        let mut cd_to_sensitive = false;
         for segment in view.split(segment_split) {
             let tokens: Vec<_> = segment
                 .split(|character: char| {
@@ -1011,6 +1070,7 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
                 .filter(|token| !token.is_empty())
                 .collect();
             let mut idx = 0;
+            let mut resolved_base = "";
             while idx < tokens.len() {
                 let token = tokens[idx];
                 if token.contains('=') && !token.starts_with('-') && !token.contains('/') {
@@ -1025,23 +1085,123 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
                     .next()
                     .unwrap_or(token)
                     .trim_end_matches(".exe");
+                resolved_base = base;
                 if matches!(
                     base,
-                    "sudo" | "env" | "command" | "exec" | "nohup" | "time" | "nice"
+                    "sudo"
+                        | "env"
+                        | "command"
+                        | "exec"
+                        | "nohup"
+                        | "time"
+                        | "nice"
+                        | "timeout"
+                        | "stdbuf"
+                        | "setsid"
+                        | "chrt"
+                        | "ionice"
+                        | "taskset"
                 ) {
-                    for next in &tokens[idx + 1..] {
-                        if next.starts_with('-')
-                            || (next.contains('=') && !next.contains('/'))
-                        {
+                    idx += 1;
+                    let mut saw_cpu_list_flag = false;
+                    let mut saw_pid_flag = false;
+                    while idx < tokens.len() {
+                        let arg = tokens[idx];
+                        if arg == "--" {
+                            idx += 1;
+                            break;
+                        }
+                        if base == "env" && arg.contains('=') && !arg.starts_with('-') && !arg.contains('/') {
+                            idx += 1;
                             continue;
                         }
-                        if next.contains('^') || has_glob_or_brace(next) {
-                            obfuscated_exec = true;
+                        if !arg.starts_with('-') {
+                            break;
                         }
-                        break;
+                        if matches!(arg, "-c" | "--cpu-list") {
+                            saw_cpu_list_flag = true;
+                        }
+                        if matches!(arg, "-p" | "--pid") {
+                            saw_pid_flag = true;
+                        }
+                        let takes_value = match base {
+                            "sudo" => matches!(
+                                arg,
+                                "-u" | "-g"
+                                    | "-C"
+                                    | "-D"
+                                    | "-R"
+                                    | "-T"
+                                    | "-h"
+                                    | "-p"
+                                    | "-r"
+                                    | "-t"
+                                    | "-U"
+                                    | "--user"
+                                    | "--group"
+                                    | "--chdir"
+                                    | "--chroot"
+                                    | "--close-from"
+                                    | "--command-timeout"
+                                    | "--host"
+                                    | "--prompt"
+                                    | "--role"
+                                    | "--type"
+                                    | "--other-user"
+                            ),
+                            "env" => matches!(
+                                arg,
+                                "-u" | "-C" | "-S" | "--unset" | "--chdir" | "--split-string"
+                            ),
+                            "nice" => matches!(arg, "-n" | "--adjustment"),
+                            "timeout" => matches!(arg, "-k" | "-s" | "--kill-after" | "--signal"),
+                            "stdbuf" => {
+                                matches!(arg, "-i" | "-o" | "-e" | "--input" | "--output" | "--error")
+                            }
+                            "chrt" => matches!(arg, "-p" | "--pid"),
+                            "ionice" => matches!(
+                                arg,
+                                "-c" | "-n"
+                                    | "-p"
+                                    | "-P"
+                                    | "-u"
+                                    | "--class"
+                                    | "--classdata"
+                                    | "--pid"
+                                    | "--pgid"
+                                    | "--uid"
+                            ),
+                            "taskset" => matches!(arg, "-c" | "-p" | "--cpu-list" | "--pid"),
+                            "exec" => arg == "-a",
+                            _ => false,
+                        };
+                        idx += if takes_value { 2 } else { 1 };
                     }
+                    // Consume wrapper-specific mandatory positional argument (e.g. duration / priority / mask)
+                    if idx < tokens.len()
+                        && (base == "timeout"
+                            || (base == "chrt" && !saw_pid_flag)
+                            || (base == "taskset" && !saw_cpu_list_flag && !saw_pid_flag))
+                    {
+                        idx += 1;
+                    }
+                    continue;
                 }
                 break;
+            }
+            if matches!(resolved_base, "cd" | "pushd")
+                && tokens[idx.saturating_add(1).min(tokens.len())..]
+                    .iter()
+                    .any(|arg| is_sensitive_dir(arg))
+            {
+                cd_to_sensitive = true;
+            } else if cd_to_sensitive
+                && is_file_reader(resolved_base)
+                && tokens[idx.saturating_add(1).min(tokens.len())..]
+                    .iter()
+                    .any(|arg| has_glob_or_brace(arg))
+            {
+                obfuscated_exec = true;
             }
             if let Some(pos) = tokens
                 .iter()
@@ -1185,7 +1345,10 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
     }
     if words.iter().any(|word| {
         matches!(
-            word.rsplit('/').next().unwrap_or(word),
+            word.rsplit('/')
+                .next()
+                .unwrap_or(word)
+                .trim_end_matches(".exe"),
             "env"
                 | "printenv"
                 | "set"
@@ -1249,7 +1412,10 @@ fn delimited_environment_name(command: &str, delimiter: char) -> bool {
         let Some(end) = rest.find(delimiter) else {
             break;
         };
-        let name = &rest[..end];
+        let candidate = &rest[..end];
+        let name = candidate
+            .split_once(':')
+            .map_or(candidate, |(base, _)| base);
         if !name.is_empty()
             && name
                 .bytes()
@@ -1257,7 +1423,11 @@ fn delimited_environment_name(command: &str, delimiter: char) -> bool {
         {
             return true;
         }
-        rest = &rest[end + delimiter.len_utf8()..];
+        if end == 0 {
+            rest = &rest[delimiter.len_utf8()..];
+        } else {
+            rest = &rest[end..];
+        }
     }
     false
 }

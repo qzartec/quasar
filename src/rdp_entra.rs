@@ -427,6 +427,10 @@ fn parse_authorization_response(
     let mut rejected = false;
     let mut error_description = false;
     let mut error_uri = false;
+    let mut error_subcode = false;
+    let mut cloud_instance_name = false;
+    let mut client_info = false;
+    let mut correlation_id = false;
     for (name, value) in url::form_urlencoded::parse(body) {
         match name.as_ref() {
             "code"
@@ -451,11 +455,15 @@ fn parse_authorization_response(
             }
             "error_description" if !error_description => error_description = true,
             "error_uri" if !error_uri => error_uri = true,
+            "error_subcode" if !error_subcode => error_subcode = true,
+            "cloud_instance_name" if !cloud_instance_name => cloud_instance_name = true,
+            "client_info" if !client_info => client_info = true,
+            "correlation_id" if !correlation_id => correlation_id = true,
             _ => return Err(EntraInputError::Callback),
         }
     }
     match (received_state, code, rejected) {
-        (true, Some(code), false) if !error_description && !error_uri => {
+        (true, Some(code), false) if !error_description && !error_uri && !error_subcode => {
             Ok(AuthorizationResponse::Code(code))
         }
         (true, None, true) => Ok(AuthorizationResponse::Rejected),

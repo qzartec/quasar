@@ -322,7 +322,11 @@ impl RdCleanPathDialog {
                             self.read_selected(path, ctx.clone());
                         }
                     }
-                    Reply::Failed(_) => self.error = Some(BAD_CERT),
+                    Reply::Failed(reason) => {
+                        tracing::warn!(error = ?reason, "RDCleanPath certificate file picker failed");
+                        self.error = Some(BAD_CERT);
+                        self.error_detail = Some(format!("{reason:?}"));
+                    }
                     Reply::Cancelled => {}
                 }
             }
@@ -331,17 +335,26 @@ impl RdCleanPathDialog {
             .reading
             .as_ref()
             .and_then(|read| match read.try_recv() {
-                Ok(result) => Some(result.ok()),
-                Err(mpsc::TryRecvError::Disconnected) => Some(None),
+                Ok(result) => Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Some(Err(std::io::Error::other("certificate reader worker disconnected")))
+                }
                 Err(mpsc::TryRecvError::Empty) => None,
             })
         {
             self.reading = None;
-            if let Some(bytes) = result {
-                let fingerprint = format!("SHA-256 {:X}", Sha256::digest(&bytes));
-                self.certificate = Some((bytes, fingerprint));
-            } else {
-                self.error = Some(BAD_CERT);
+            match result {
+                Ok(bytes) => {
+                    let fingerprint = format!("SHA-256 {:X}", Sha256::digest(&bytes));
+                    self.certificate = Some((bytes, fingerprint));
+                    self.error = None;
+                    self.error_detail = None;
+                }
+                Err(err) => {
+                    tracing::warn!(kind = ?err.kind(), error = %err, "RDCleanPath certificate read failed");
+                    self.error = Some(BAD_CERT);
+                    self.error_detail = Some(format!("{:?}: {}", err.kind(), err));
+                }
             }
             ctx.request_repaint();
         }

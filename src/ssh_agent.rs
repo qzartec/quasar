@@ -390,10 +390,24 @@ impl Manager {
             return;
         };
         let failure = match agent.child.try_wait() {
-            Ok(Some(status)) => Some((
-                crate::tr_format!("msg.3be3f5ef714f3eb5", status = status),
-                None,
-            )),
+            Ok(Some(status)) => {
+                let mut detail = Vec::new();
+                if let Ok(file) = std::fs::File::open(&agent.log) {
+                    use std::io::Read;
+                    let _ = file.take(4096).read_to_end(&mut detail);
+                }
+                let stderr = String::from_utf8_lossy(&detail);
+                let stderr = stderr.trim();
+                let message = if stderr.is_empty() {
+                    crate::tr_format!("msg.3be3f5ef714f3eb5", status = status)
+                } else {
+                    format!(
+                        "{}: {stderr}",
+                        crate::tr_format!("msg.3be3f5ef714f3eb5", status = status)
+                    )
+                };
+                Some((message, None))
+            }
             Ok(None) if !agent.ready => {
                 if std::os::unix::net::UnixStream::connect(&agent.socket).is_ok() {
                     agent.ready = true;
@@ -428,6 +442,7 @@ impl Manager {
 struct PrivateAgent {
     child: std::process::Child,
     socket: PathBuf,
+    log: PathBuf,
     ready: bool,
     started: std::time::Instant,
     _directory: tempfile::TempDir,
@@ -440,17 +455,22 @@ impl PrivateAgent {
             .prefix("codebase-agent-")
             .tempdir_in("/tmp")?;
         let socket = directory.path().join("agent.sock");
+        let log = directory.path().join("agent.log");
+        let stderr = std::fs::File::create(&log)
+            .map(Stdio::from)
+            .unwrap_or_else(|_| Stdio::null());
         let child = Command::new("ssh-agent")
             .args(["-D", "-a"])
             .arg(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stderr(stderr)
             .spawn()
             .context(crate::i18n::text("msg.bae696e707e7c53c"))?;
         Ok(Self {
             child,
             socket,
+            log,
             ready: false,
             started: std::time::Instant::now(),
             _directory: directory,
@@ -473,7 +493,7 @@ fn identities(socket: Option<&Path>) -> Result<Vec<String>> {
 }
 
 fn read_identities(mut command: Command, socket: Option<&Path>) -> Result<Vec<String>> {
-    command.stdin(Stdio::null());
+    command.stdin(Stdio::null()).env("LC_ALL", "C");
     if let Some(socket) = socket {
         command.env("SSH_AUTH_SOCK", socket);
     }
@@ -490,6 +510,7 @@ fn read_identities(mut command: Command, socket: Option<&Path>) -> Result<Vec<St
 
 fn parse_identities(output: Output) -> Result<Vec<String>> {
     let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if output.status.success() {
         return Ok(stdout
             .lines()
@@ -502,16 +523,22 @@ fn parse_identities(output: Output) -> Result<Vec<String>> {
             })
             .collect());
     }
-    if output.status.code() == Some(1) && stdout.contains("The agent has no identities.") {
+    if output.status.code() == Some(1)
+        && (stdout.contains("The agent has no identities.")
+            || stderr.contains("The agent has no identities."))
+    {
         return Ok(Vec::new());
     }
     if output.status.code() == Some(2) {
         bail!(crate::i18n::text("msg.e9853c9e6bf3eacf"));
     }
-    let detail: String = String::from_utf8_lossy(&output.stderr)
-        .trim()
-        .chars()
-        .take(512)
-        .collect();
+    let raw_detail = if !stderr.trim().is_empty() {
+        stderr.trim()
+    } else {
+        stdout.trim()
+    };
+    let detail: String = raw_detail.chars().take(512).collect();
     bail!(crate::tr_format!("msg.83ad6b8b74f3fdb3", detail = detail));
 }
+
+

@@ -17,6 +17,8 @@ pub(crate) struct View {
     inner: Option<Inner>,
     #[cfg(windows)]
     hwnd_wait_started: Option<std::time::Instant>,
+    #[cfg(windows)]
+    retry_after: Option<(std::time::Instant, String)>,
     #[cfg(target_os = "linux")]
     linux_child: Option<LinuxChild>,
     #[cfg(target_os = "linux")]
@@ -218,10 +220,11 @@ fn worker(
         let state = placement.lock().unwrap();
         (state.bounds, state.visible)
     };
+    let proxy_active = crate::network_proxy::connection_proxy_active()?;
     let cache_dir = webview_cache_directory()?;
     let mut context = wry::WebContext::new(Some(cache_dir));
     let allowed = url.clone();
-    let view = wry::WebViewBuilder::new_with_web_context(&mut context)
+    let mut builder = wry::WebViewBuilder::new_with_web_context(&mut context)
         .with_url(&url)
         .with_bounds(bounds(initial))
         .with_devtools(false)
@@ -234,8 +237,26 @@ fn worker(
             if request.body() == "network-map-ready" {
                 let _ = events.send(Ok(()));
             }
-        })
-        .build_as_child(&Parent(parent))?;
+        });
+    if proxy_active {
+        let (route, _) = crate::network_proxy::connection_snapshot();
+        if route.enabled && !route.host.trim().is_empty() && route.port > 0 {
+            let endpoint = wry::ProxyEndpoint {
+                host: route.host.clone(),
+                port: route.port.to_string(),
+            };
+            match route.kind {
+                crate::network_proxy::Kind::Http => {
+                    builder = builder.with_proxy_config(wry::ProxyConfig::Http(endpoint));
+                }
+                crate::network_proxy::Kind::Socks5 => {
+                    builder = builder.with_proxy_config(wry::ProxyConfig::Socks5(endpoint));
+                }
+                crate::network_proxy::Kind::Socks4 => {}
+            }
+        }
+    }
+    let view = builder.build_as_child(&Parent(parent))?;
     let (mut previous_bounds, mut previous_visibility) = (initial, visible);
     loop {
         let mut pid = 0;
@@ -308,9 +329,12 @@ impl View {
 
     pub(crate) fn hide(&mut self) {
         #[cfg(windows)]
-        if let Some(inner) = &self.inner {
-            if let Ok(mut state) = inner.placement.lock() {
-                state.visible = false;
+        {
+            self.retry_after = None;
+            if let Some(inner) = &self.inner {
+                if let Ok(mut state) = inner.placement.lock() {
+                    state.visible = false;
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -366,6 +390,14 @@ impl View {
                 (rect.width().max(1.) as f64 * scale) as u32,
                 (rect.height().max(1.) as f64 * scale) as u32,
             );
+            if self.inner.is_none() {
+                if let Some((until, err)) = &self.retry_after {
+                    if std::time::Instant::now() < *until {
+                        anyhow::bail!(crate::tr_format!("msg.de667654a2f02a33", error = err));
+                    }
+                    self.retry_after = None;
+                }
+            }
             if self
                 .inner
                 .as_ref()
@@ -419,7 +451,12 @@ impl View {
                     }
                 }
                 ctx.data_mut(|d| d.insert_temp(marker, inner.ready));
-                if let Some(error) = &inner.error {
+                if let Some(error) = inner.error.clone() {
+                    self.inner = None;
+                    self.retry_after = Some((
+                        std::time::Instant::now() + std::time::Duration::from_secs(3),
+                        error.clone(),
+                    ));
                     anyhow::bail!(crate::tr_format!("msg.de667654a2f02a33", error = error));
                 }
                 if let Ok(mut state) = inner.placement.lock() {

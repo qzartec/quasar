@@ -193,12 +193,19 @@ struct RemoteEditor {
     path: String,
     text: String,
     original: String,
-    pending_saved_text: Option<String>,
+    original_raw: String,
+    crlf: bool,
+    bom: bool,
+    generation: u64,
+    pending_saved_text: Option<(String, String)>,
     saving: Option<u64>,
+    owner_tab: Option<u64>,
     just_saved: bool,
     saved_at: Option<f64>,
     opening: Option<u64>,
     admin: bool,
+    admin_attempt_sent: bool,
+    admin_error: String,
     admin_account: String,
     password: Zeroizing<String>,
     password_focus: bool,
@@ -209,6 +216,41 @@ struct RemoteEditor {
     confirm_save: bool,
     endpoint: Option<Endpoint>,
     tools: crate::text_editor::TextTools,
+}
+
+fn normalize_remote_text(raw: &str) -> (String, bool, bool) {
+    let (bom, content) = match raw.strip_prefix('\u{FEFF}') {
+        Some(rest) => (true, rest),
+        None => (false, raw),
+    };
+    let crlf = content.contains("\r\n")
+        && !content
+            .as_bytes()
+            .windows(2)
+            .any(|pair| pair[1] == b'\n' && pair[0] != b'\r')
+        && !content.starts_with('\n');
+    let normalized = if crlf {
+        content.replace("\r\n", "\n")
+    } else {
+        content.to_owned()
+    };
+    (normalized, bom, crlf)
+}
+
+fn format_remote_text(text: &str, bom: bool, crlf: bool) -> String {
+    let body = if crlf {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.to_owned()
+    };
+    if bom {
+        let mut out = String::with_capacity(body.len() + 3);
+        out.push('\u{FEFF}');
+        out.push_str(&body);
+        out
+    } else {
+        body
+    }
 }
 
 struct SavedRemote {
@@ -634,9 +676,29 @@ impl Manager {
         self.parked.retain(|id, _| tabs.contains(id));
         self.native_terminals.retain(|id| tabs.contains(id));
         self.terminal_passwords.retain(|id, _| tabs.contains(id));
+        if self.editor.owner_tab.is_some_and(|tab| !tabs.contains(&tab)) {
+            if self.editor.saving.is_some() || self.editor.opening.is_some() {
+                self.editor.saving = None;
+                self.editor.opening = None;
+                self.editor.pending_saved_text = None;
+                self.editor.admin = false;
+                self.editor.admin_attempt_sent = false;
+                self.editor.admin_error.clear();
+                self.editor.confirm_save = false;
+                self.set_file_error_phrase("msg.f60fc92b2f4245b3");
+            }
+            self.editor.owner_tab = None;
+        }
         if self.active_terminal.is_some_and(|id| !tabs.contains(&id)) {
             self.disconnect();
         }
+    }
+
+    pub(super) fn has_unsaved_editor_work(&self) -> bool {
+        self.editor.saving.is_some()
+            || self.editor.opening.is_some()
+            || self.editor.text != self.editor.original
+            || self.local_editor.has_unsaved_work()
     }
 
     pub fn ensure_ssh(
@@ -759,6 +821,9 @@ impl Manager {
                 crate::i18n::text("msg.ef75cabd4f4e0cc8").into(),
                 false,
             );
+            if self.editor.opening.is_some() {
+                self.editor.owner_tab = self.active_terminal;
+            }
         } else if action == 3 {
             if let Some(entry) = self
                 .remote_entries
@@ -973,7 +1038,12 @@ impl Manager {
                         );
                     });
             }
-            let document_id = egui::Id::new(("ssh-editor-document", &self.editor.path));
+            let document_id = egui::Id::new((
+                "ssh-editor-document",
+                self.ui_namespace,
+                &self.editor.path,
+                self.editor.generation,
+            ));
             crate::ui_widgets::error_notification(
                 ui,
                 &crate::connection_errors::describe(
@@ -1014,6 +1084,7 @@ impl Manager {
                 && ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
                 && modified
                 && !busy
+                && self.connected
             {
                 save = true;
             }
@@ -1057,8 +1128,19 @@ impl Manager {
                 .modal(true)
                 .resizable(true)
                 .show(ctx, |ui| {
+                    let mut account_response = None;
+                    let mut password_response = None;
                     if admin {
                         ui.label(crate::i18n::text("msg.0c72fbcdc91f2a34"));
+                        if !self.editor.admin_error.is_empty() {
+                            crate::ui_widgets::error_notification(
+                                ui,
+                                &crate::connection_errors::describe(
+                                    "SSH / SFTP",
+                                    &self.editor.admin_error,
+                                ),
+                            );
+                        }
                         let account_label = crate::i18n::text("msg.2a5c42af7c00743b");
                         let password_label = crate::i18n::text("msg.8f786f5b38e2ffed");
                         let caption_width =
@@ -1068,11 +1150,12 @@ impl Manager {
                             account_label,
                             caption_width,
                             |ui| {
-                                ui.add(egui::TextEdit::singleline(&mut self.editor.admin_account)
-                                    .desired_width(f32::INFINITY));
+                                account_response = Some(ui.add(
+                                    egui::TextEdit::singleline(&mut self.editor.admin_account)
+                                        .desired_width(f32::INFINITY),
+                                ));
                             },
                         );
-                        let mut password_response = None;
                         crate::ui_widgets::connection_field_with_width(
                             ui,
                             password_label,
@@ -1089,7 +1172,7 @@ impl Manager {
                             },
                         );
                         if self.editor.password_focus {
-                            if let Some(password) = password_response {
+                            if let Some(password) = &password_response {
                                 password.request_focus();
                             }
                             self.editor.password_focus = false;
@@ -1097,6 +1180,21 @@ impl Manager {
                         ui.small(crate::i18n::text("msg.985ad3cd5c35aab9"));
                     } else {
                         ui.label(crate::tr_format!("msg.69eee77d4683f483", self.editor.path));
+                    }
+                    let can_confirm = !busy
+                        && (!admin
+                            || (!self.editor.password.is_empty()
+                                && sftp::valid_save_account(self.editor.admin_account.trim())))
+                        && self.editor.endpoint == self.active_endpoint();
+                    let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        || account_response.as_ref().is_some_and(|r| {
+                            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        })
+                        || password_response.as_ref().is_some_and(|r| {
+                            r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        });
+                    if can_confirm && enter_pressed {
+                        decision = Some(true);
                     }
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         if ui
@@ -1108,10 +1206,7 @@ impl Manager {
 
                         if ui
                             .add_enabled(
-                                !busy
-                                    && (!admin || (!self.editor.password.is_empty()
-                                        && sftp::valid_save_account(self.editor.admin_account.trim())))
-                                    && self.editor.endpoint == self.active_endpoint(),
+                                can_confirm,
                                 crate::ui_widgets::primary_button(
                                     ui,
                                     crate::i18n::text("msg.b4d30cae52894cf0"),
@@ -1129,25 +1224,48 @@ impl Manager {
             if let Some(confirmed) = decision {
                 self.editor.confirm_save = false;
                 self.editor.admin = false;
-                if admin && !confirmed { self.editor.password.zeroize(); }
+                if !confirmed {
+                    self.editor.admin_error.clear();
+                    self.editor.admin_attempt_sent = false;
+                    if admin {
+                        self.editor.password.zeroize();
+                    }
+                }
                 if confirmed {
-                    let saved_snapshot = self.editor.text.clone();
+                    let saved_normalized = self.editor.text.clone();
+                    let saved_encoded =
+                        format_remote_text(&saved_normalized, self.editor.bom, self.editor.crlf);
+                    let original_encoded = if self.editor.original_raw.is_empty()
+                        && !self.editor.original.is_empty()
+                    {
+                        format_remote_text(&self.editor.original, self.editor.bom, self.editor.crlf)
+                    } else {
+                        self.editor.original_raw.clone()
+                    };
+                    let has_password = !self.editor.password.is_empty();
                     let operation = Operation::WriteText {
                         path: self.editor.path.clone(),
-                        text: saved_snapshot.clone(),
-                        original: self.editor.original.clone(),
-                        password: (!self.editor.password.is_empty())
-                            .then(|| {
-                                let account = self.editor.admin_account.trim();
-                                (if account.is_empty() { "root" } else { account }.to_owned(), self.editor.password.clone())
-                            }),
+                        text: saved_encoded.clone(),
+                        original: original_encoded,
+                        password: has_password.then(|| {
+                            let account = self.editor.admin_account.trim();
+                            (
+                                if account.is_empty() { "root" } else { account }.to_owned(),
+                                self.editor.password.clone(),
+                            )
+                        }),
                     };
-                    self.editor.pending_saved_text = Some(saved_snapshot);
+                    self.editor.admin_attempt_sent = has_password;
+                    self.editor.admin_error.clear();
+                    self.editor.pending_saved_text = Some((saved_normalized, saved_encoded));
                     self.editor.saving = self.queue(
                         operation,
                         crate::i18n::text("msg.69024748c0a9f52b").into(),
                         true,
                     );
+                    if self.editor.saving.is_some() {
+                        self.editor.owner_tab = self.active_terminal;
+                    }
                 }
             }
         }
@@ -1265,8 +1383,16 @@ impl Manager {
             let result = (|| -> Result<Vec<LocalEntry>> {
                 let mut entries = Vec::new();
                 for entry in std::fs::read_dir(&path)? {
-                    let entry = entry?;
-                    let metadata = std::fs::symlink_metadata(entry.path())?;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
+                    let metadata = match std::fs::symlink_metadata(entry.path()) {
+                        Ok(metadata) => metadata,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => return Err(err.into()),
+                    };
                     let link = sftp::local_link(&metadata);
                     entries.push(LocalEntry {
                         name: entry.file_name().to_string_lossy().into_owned(),
@@ -1556,10 +1682,17 @@ impl Manager {
         self.pending_connection_failure = None;
         self.connection_epoch = self.connection_epoch.wrapping_add(1);
         self.panels.take_remote();
+        self.panels.pending_remote_cut_clear = None;
         self.active_terminal = None;
         self.editor.password.zeroize();
         self.editor.opening = None;
         self.editor.saving = None;
+        self.editor.owner_tab = None;
+        self.editor.pending_saved_text = None;
+        self.editor.confirm_save = false;
+        self.editor.admin = false;
+        self.editor.admin_attempt_sent = false;
+        self.editor.admin_error.clear();
         self.tree.clear();
         self.tree_loading.clear();
         self.tree_requests.clear();
@@ -1638,6 +1771,111 @@ impl Manager {
                 Err(error) => {
                     self.panels.local_tree.insert(path, Vec::new());
                     self.set_file_error_detail(FileError::LocalDirectory(format!("{error:#}")));
+                }
+            }
+        }
+        if (self.editor.saving.is_some() || self.editor.opening.is_some())
+            && self.editor.owner_tab.is_some()
+            && self.editor.owner_tab != self.active_terminal
+        {
+            if let Some(owner_tab) = self.editor.owner_tab {
+                let parked_events: Vec<_> = self
+                    .parked
+                    .get(&owner_tab)
+                    .map(|saved| saved.connection.events.try_iter().take(64).collect())
+                    .unwrap_or_default();
+                for event in parked_events {
+                    match event {
+                        Event::Text { path, text } if self.editor.opening.is_some() => {
+                            self.editor.opening = None;
+                            self.editor.owner_tab = None;
+                            let (normalized, bom, crlf) = normalize_remote_text(&text);
+                            self.editor.tools.reset();
+                            self.editor.admin = false;
+                            self.editor.admin_attempt_sent = false;
+                            self.editor.admin_error.clear();
+                            self.editor.read_only = self.ftp_mode;
+                            self.editor.path = path;
+                            self.editor.original_raw = text;
+                            self.editor.text = normalized.clone();
+                            self.editor.original = normalized;
+                            self.editor.bom = bom;
+                            self.editor.crlf = crlf;
+                            self.editor.generation = self.editor.generation.wrapping_add(1);
+                            self.editor.saved_at = None;
+                            self.editor.just_saved = false;
+                            self.editor.confirm_save = false;
+                            self.editor.confirm_close = false;
+                            self.editor.confirm_exit = false;
+                            self.editor.pending_saved_text = None;
+                            self.editor.visible = true;
+                        }
+                        Event::TextSaved(path) if self.editor.saving.is_some() => {
+                            if self.editor.path == path {
+                                if let Some((norm, raw)) = self.editor.pending_saved_text.take() {
+                                    self.editor.original = norm;
+                                    self.editor.original_raw = raw;
+                                } else {
+                                    self.editor.original.clone_from(&self.editor.text);
+                                    self.editor.original_raw = format_remote_text(
+                                        &self.editor.text,
+                                        self.editor.bom,
+                                        self.editor.crlf,
+                                    );
+                                }
+                                self.editor.admin = false;
+                                self.editor.admin_attempt_sent = false;
+                                self.editor.admin_error.clear();
+                                self.editor.just_saved = true;
+                            }
+                        }
+                        Event::AdminRequired { id } if self.editor.saving == Some(id) => {
+                            self.editor.admin = true;
+                            if self.editor.admin_account.is_empty() {
+                                self.editor.admin_account = "root".into();
+                            }
+                            self.editor.password.zeroize();
+                            self.editor.password_focus = true;
+                            self.editor.visible = true;
+                        }
+                        Event::Finished { id } => {
+                            if self.editor.saving == Some(id) {
+                                self.editor.saving = None;
+                                self.editor.owner_tab = None;
+                            }
+                        }
+                        Event::Failed { id, message } => {
+                            let waiting_for_account =
+                                self.editor.saving == Some(id) && self.editor.admin;
+                            if self.editor.opening == Some(id) {
+                                self.editor.opening = None;
+                                self.editor.owner_tab = None;
+                            }
+                            if self.editor.saving == Some(id) {
+                                self.editor.saving = None;
+                                self.editor.owner_tab = None;
+                                self.editor.pending_saved_text = None;
+                                if waiting_for_account && self.editor.admin_attempt_sent {
+                                    self.editor.admin_error = message.clone();
+                                }
+                                self.editor.admin_attempt_sent = false;
+                            }
+                            if !waiting_for_account {
+                                self.error = message;
+                            }
+                        }
+                        Event::Disconnected => {
+                            self.editor.saving = None;
+                            self.editor.opening = None;
+                            self.editor.owner_tab = None;
+                            self.editor.pending_saved_text = None;
+                            self.editor.admin = false;
+                            self.editor.admin_attempt_sent = false;
+                            self.editor.admin_error.clear();
+                            self.set_file_error_phrase("msg.f60fc92b2f4245b3");
+                        }
+                        _ => {}
+                    }
                 }
             }
         }
@@ -1766,26 +2004,50 @@ impl Manager {
                 }
                 Event::Text { path, text } => {
                     self.editor.opening = None;
-                    self.editor.endpoint = self.active_endpoint();
+                    self.editor.owner_tab = None;
+                    let new_endpoint = self.active_endpoint();
+                    if self.editor.endpoint != new_endpoint {
+                        self.editor.password.zeroize();
+                    }
+                    self.editor.endpoint = new_endpoint;
+                    let (normalized, bom, crlf) = normalize_remote_text(&text);
                     self.editor.tools.reset();
-                    self.editor.password.zeroize();
                     self.editor.admin = false;
+                    self.editor.admin_attempt_sent = false;
+                    self.editor.admin_error.clear();
                     self.editor.read_only = self.ftp_mode;
                     self.editor.path = path;
-                    self.editor.text = text.clone();
-                    self.editor.original = text;
+                    self.editor.original_raw = text;
+                    self.editor.text = normalized.clone();
+                    self.editor.original = normalized;
+                    self.editor.bom = bom;
+                    self.editor.crlf = crlf;
+                    self.editor.generation = self.editor.generation.wrapping_add(1);
+                    self.editor.saved_at = None;
+                    self.editor.just_saved = false;
+                    self.editor.confirm_save = false;
+                    self.editor.confirm_close = false;
+                    self.editor.confirm_exit = false;
                     self.editor.pending_saved_text = None;
                     self.editor.visible = true;
                 }
                 Event::TextSaved(path) => {
                     self.error.clear();
                     if self.editor.path == path {
-                        if let Some(saved_text) = self.editor.pending_saved_text.take() {
-                            self.editor.original = saved_text;
+                        if let Some((saved_norm, saved_raw)) = self.editor.pending_saved_text.take() {
+                            self.editor.original = saved_norm;
+                            self.editor.original_raw = saved_raw;
                         } else {
                             self.editor.original.clone_from(&self.editor.text);
+                            self.editor.original_raw = format_remote_text(
+                                &self.editor.text,
+                                self.editor.bom,
+                                self.editor.crlf,
+                            );
                         }
                         self.editor.admin = false;
+                        self.editor.admin_attempt_sent = false;
+                        self.editor.admin_error.clear();
                         self.editor.just_saved = true;
                     }
                     self.status = FileStatus::SavedPath(path);
@@ -1904,9 +2166,28 @@ impl Manager {
                 Event::Finished { id } => {
                     if self.editor.saving == Some(id) {
                         self.editor.saving = None;
+                        self.editor.owner_tab = None;
                     }
                     if self.follow_request == Some(id) {
                         self.follow_request = None;
+                    }
+                    if let Some((epoch, ids)) = self.panels.pending_remote_cut_clear.as_mut() {
+                        if let Some(pos) = ids.iter().position(|&job_id| job_id == id) {
+                            ids.swap_remove(pos);
+                            if ids.is_empty() {
+                                let epoch = *epoch;
+                                self.panels.pending_remote_cut_clear = None;
+                                if self
+                                    .panels
+                                    .clipboard
+                                    .as_ref()
+                                    .is_some_and(|clip| clip.epoch == epoch)
+                                {
+                                    self.panels.clipboard = None;
+                                    self.panels.cleared_clipboard_epoch = Some(epoch);
+                                }
+                            }
+                        }
                     }
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == id) {
                         job.finished = true;
@@ -1934,6 +2215,7 @@ impl Manager {
                     let waiting_for_account = self.editor.saving == Some(id) && self.editor.admin;
                     if self.editor.opening == Some(id) {
                         self.editor.opening = None;
+                        self.editor.owner_tab = None;
                     }
                     if let Some(requested) = self.tree_requests.remove(&id) {
                         self.tree_loading.remove(&requested);
@@ -1941,6 +2223,17 @@ impl Manager {
                     }
                     if self.editor.saving == Some(id) {
                         self.editor.saving = None;
+                        self.editor.owner_tab = None;
+                        self.editor.pending_saved_text = None;
+                        if waiting_for_account && self.editor.admin_attempt_sent {
+                            self.editor.admin_error = message.clone();
+                        }
+                        self.editor.admin_attempt_sent = false;
+                    }
+                    if let Some((_, ids)) = self.panels.pending_remote_cut_clear.as_ref() {
+                        if ids.contains(&id) {
+                            self.panels.pending_remote_cut_clear = None;
+                        }
                     }
                     if self.follow_request == Some(id) {
                         self.follow_request = None;

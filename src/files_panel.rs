@@ -627,6 +627,7 @@ pub(super) struct State {
     dialog_owner: Option<egui::ViewportId>,
     pub(super) clipboard: Option<FileClipboard>,
     pending_cut_clear: Option<(u64, Arc<AtomicBool>)>,
+    pub(super) pending_remote_cut_clear: Option<(u64, Vec<u64>)>,
     pub(super) cleared_clipboard_epoch: Option<u64>,
     search: Option<Search>,
     work: Option<mpsc::Receiver<Result<()>>>,
@@ -2132,7 +2133,9 @@ impl Manager {
                         self.panels.picker_entries = Some((owner, request, receive));
                         ctx.request_repaint_after(std::time::Duration::from_millis(100));
                     }
-                    Err(mpsc::TryRecvError::Disconnected) => {}
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.set_file_error_phrase("msg.095fce619e13b91d");
+                    }
                 }
             }
         }
@@ -3082,6 +3085,7 @@ impl Manager {
                 true,
             );
             if let Some(id) = self.editor.opening {
+                self.editor.owner_tab = self.active_terminal;
                 self.track_remote_create(id, path);
             }
         } else {
@@ -3304,7 +3308,7 @@ impl Manager {
                 if !clip.cut {
                     self.copy_items(clip.side, clip.items, side, root, &clip.endpoint);
                 } else if side == Side::Remote {
-                    let mut moved_any = false;
+                    let mut rename_ids = Vec::new();
                     for entry in clip.items {
                         let destination = match child(side, root, &entry.name) {
                             Ok(path) => path,
@@ -3325,19 +3329,19 @@ impl Manager {
                         {
                             continue;
                         }
-                        self.queue(
+                        if let Some(id) = self.queue(
                             Operation::Rename {
                                 from: entry.path,
                                 to: destination,
                             },
                             crate::i18n::text("msg.194306e20807e8a7").into(),
                             true,
-                        );
-                        moved_any = true;
+                        ) {
+                            rename_ids.push(id);
+                        }
                     }
-                    if moved_any {
-                        self.panels.clipboard = None;
-                        self.panels.cleared_clipboard_epoch = Some(clip.epoch);
+                    if !rename_ids.is_empty() {
+                        self.panels.pending_remote_cut_clear = Some((clip.epoch, rename_ids));
                     }
                 } else {
                     let mut moves = Vec::new();
@@ -3451,6 +3455,7 @@ impl Manager {
         let batch_id = self.panels.next_copy_batch;
         for entry in entries {
             if !entry.regular && !entry.directory {
+                self.set_file_error_phrase("msg.af6f902e0515b407");
                 continue;
             }
             let expected_bytes = entry.size.filter(|_| !entry.directory).unwrap_or(0);

@@ -12,6 +12,19 @@ fn access_error() -> anyhow::Error {
     anyhow::anyhow!(crate::i18n::text("msg.bf04d7db77104996"))
 }
 
+fn map_keyring_error(error: Error) -> anyhow::Error {
+    let base = crate::i18n::text("msg.bf04d7db77104996");
+    match error {
+        Error::TooLong(_, limit) => {
+            anyhow::anyhow!("{base} (limit {limit} bytes)")
+        }
+        Error::NoStorageAccess(_) => {
+            anyhow::anyhow!("{base} (storage access unavailable)")
+        }
+        _ => access_error(),
+    }
+}
+
 fn vault_id(path: &Path) -> Result<String> {
     let canonical = match path.canonicalize() {
         Ok(canonical) => canonical,
@@ -40,7 +53,7 @@ pub(super) fn entry() -> Result<Entry> {
     let id = vault_id(&storage::path(FILE).map_err(|_| access_error())?)?;
     
     #[cfg(all(not(test), any(windows, target_os = "linux")))]
-    return Entry::new(SERVICE, &id).map_err(|_| access_error());
+    return Entry::new(SERVICE, &id).map_err(map_keyring_error);
     #[cfg(not(any(test, windows, target_os = "linux")))]
     Err(access_error())
 }
@@ -63,7 +76,7 @@ pub(super) fn exists(entry: &Entry) -> Result<bool> {
         Ok(_) => Ok(true),
         Err(Error::NoEntry) => Ok(false),
         Err(Error::Ambiguous(_)) => Ok(true),
-        Err(_) => Err(access_error()),
+        Err(error) => Err(map_keyring_error(error)),
     }
 }
 
@@ -81,7 +94,7 @@ pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
             delete(entry)?;
             Ok(None)
         }
-        Err(_) => Err(access_error()),
+        Err(error) => Err(map_keyring_error(error)),
     }
 }
 
@@ -91,9 +104,9 @@ pub(super) fn save(entry: &Entry, password: &str) -> Result<()> {
         #[cfg(target_os = "linux")]
         Err(Error::Ambiguous(_)) => {
             clear_ambiguous(entry)?;
-            entry.set_password(password).map_err(|_| access_error())
+            entry.set_password(password).map_err(map_keyring_error)
         }
-        Err(_) => Err(access_error()),
+        Err(error) => Err(map_keyring_error(error)),
     }
 }
 
@@ -102,6 +115,8 @@ pub(super) fn delete(entry: &Entry) -> Result<()> {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         #[cfg(target_os = "linux")]
         Err(Error::Ambiguous(_)) => clear_ambiguous(entry),
-        Err(_) => Err(access_error()),
+        Err(error) => Err(map_keyring_error(error)),
     }
 }
+
+

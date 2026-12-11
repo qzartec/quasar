@@ -12,6 +12,7 @@ pub(crate) struct LocationTab {
     fields: [String; 3],
     delivery: Option<LocationDelivery>,
     status: Option<&'static str>,
+    status_detail: Option<String>,
 }
 
 fn coordinates(fields: [&str; 3]) -> Option<(f64, f64, i32)> {
@@ -44,6 +45,7 @@ impl LocationTab {
             delivery.cancel();
         }
         self.status = None;
+        self.status_detail = None;
     }
 
     pub(crate) fn revoke(&mut self) {
@@ -68,17 +70,32 @@ impl LocationTab {
         if let Some(delivery) = self.delivery.as_ref() {
             if let Some(result) = delivery.try_result() {
                 self.delivery = None;
-                self.status = Some(if matches!(result, Ok(Ok(()))) {
-                    "msg.0cbc4881ca16ee05"
-                } else {
-                    "msg.bd5994fb1644f4e4"
-                });
+                match result {
+                    Ok(Ok(())) => {
+                        self.status = Some("msg.0cbc4881ca16ee05");
+                        self.status_detail = None;
+                    }
+                    Ok(Err(err)) => {
+                        tracing::warn!(error = ?err, "RDP location delivery rejected");
+                        self.status = Some("msg.bd5994fb1644f4e4");
+                        self.status_detail = Some(format!("{err:?}"));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = ?err, "RDP location delivery channel failed");
+                        self.status = Some("msg.bd5994fb1644f4e4");
+                        self.status_detail = Some(format!("{err:?}"));
+                    }
+                }
             } else {
                 ui.ctx().request_repaint_after(Duration::from_millis(50));
             }
         }
         if let Some(status) = self.status {
-            ui.small(text(status));
+            if let Some(detail) = &self.status_detail {
+                ui.small(format!("{} ({detail})", text(status)));
+            } else {
+                ui.small(text(status));
+            }
         }
         if ui
             .add_enabled(
@@ -89,6 +106,7 @@ impl LocationTab {
         {
             self.dialog = true;
             self.status = None;
+            self.status_detail = None;
         }
         if !self.dialog {
             return;
@@ -145,7 +163,11 @@ impl LocationTab {
                     self.delivery = Some(delivery);
                     ui.ctx().request_repaint_after(Duration::from_millis(50));
                 }
-                Err(_) => self.status = Some("msg.bd5994fb1644f4e4"),
+                Err(err) => {
+                    tracing::warn!(error = ?err, "RDP send_location failed");
+                    self.status = Some("msg.bd5994fb1644f4e4");
+                    self.status_detail = Some(format!("{err:?}"));
+                }
             }
         }
     }

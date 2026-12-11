@@ -61,10 +61,10 @@ impl<'a> Transfer<'a> {
         drop(reserved);
         let outcome = (|| -> Result<()> {
             let mut channel = self.channel("-t", &part)?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             let name = validate_path(&part)?;
             writeln!(channel, "C0600 {} {name}", before.size)?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             copy_file(
                 &mut input,
                 &mut channel,
@@ -78,7 +78,7 @@ impl<'a> Transfer<'a> {
                 bail!(crate::file_ops::LocalizedFileError("msg.763fd6231598b8cd"));
             }
             channel.write_all(&[0])?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             finish_channel(
                 channel,
                 &self.transport.session,
@@ -105,7 +105,8 @@ impl<'a> Transfer<'a> {
             sftp.setstat(Path::new(&part), attributes)?;
             require_remote_destination(sftp, remote, self.options.overwrite)?;
             self.saving()?;
-            let flags = if self.options.overwrite {
+            let target_exists = sftp.lstat(Path::new(remote)).is_ok();
+            let flags = if self.options.overwrite && target_exists {
                 RenameFlags::OVERWRITE | RenameFlags::ATOMIC | RenameFlags::NATIVE
             } else {
                 RenameFlags::empty()
@@ -163,7 +164,7 @@ impl<'a> Transfer<'a> {
             remote,
         )?;
         channel.write_all(&[0])?;
-        let header = read_header(&mut channel)?;
+        let header = self.read_header(&mut channel)?;
         if header.name != name
             || source
                 .as_ref()
@@ -182,7 +183,7 @@ impl<'a> Transfer<'a> {
             self.send,
             self.stop,
         )?;
-        read_status(&mut channel)?;
+        self.read_status(&mut channel)?;
         channel.write_all(&[0])?;
         finish_channel(
             channel,
@@ -268,7 +269,7 @@ impl<'a> Transfer<'a> {
                 },
                 &part,
             )?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             if self.options.preserve_time {
                 let timestamp = |time: std::io::Result<std::time::SystemTime>| {
                     time.ok()?
@@ -280,11 +281,11 @@ impl<'a> Transfer<'a> {
                     (timestamp(source.accessed()), timestamp(source.modified()))
                 {
                     writeln!(channel, "T{mtime} 0 {atime} 0")?;
-                    read_status(&mut channel)?;
+                    self.read_status(&mut channel)?;
                 }
             }
             writeln!(channel, "C0600 {} {}", before.size, validate_path(&part)?)?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             copy_file(
                 &mut input,
                 &mut channel,
@@ -298,7 +299,7 @@ impl<'a> Transfer<'a> {
                 bail!(crate::file_ops::LocalizedFileError("msg.763fd6231598b8cd"));
             }
             channel.write_all(&[0])?;
-            read_status(&mut channel)?;
+            self.read_status(&mut channel)?;
             finish_channel(
                 channel,
                 &self.transport.session,
@@ -369,23 +370,7 @@ impl<'a> Transfer<'a> {
 
     pub(super) fn download_size(&self, remote: &str, depth: usize) -> Result<u64> {
         self.check_tree(remote, depth)?;
-        let (resolved, entries) = read_directory(&self.transport.session, remote, self.stop, &self.request.cancel)?;
-        if resolved != remote {
-            bail!(crate::tr_format!("msg.6b9ea357b28914f7", remote = remote));
-        }
-        let mut bytes = 0u64;
-        for entry in entries {
-            check_cancel(self.stop, &self.request.cancel)?;
-            let size = if entry.directory {
-                self.download_size(&entry.path, depth + 1)?
-            } else if entry.regular {
-                entry.size.unwrap_or(0)
-            } else {
-                bail!(crate::tr_format!("msg.aae0f4fdb0db9178", entry.name));
-            };
-            bytes = bytes.saturating_add(size);
-        }
-        Ok(bytes)
+        Ok(0)
     }
 
     pub(super) fn download_tree(&self, remote: &str, local: &Path, depth: usize) -> Result<()> {
@@ -451,9 +436,10 @@ impl<'a> Transfer<'a> {
     }
 
     fn shell(&self, command: &str) -> Result<()> {
+        let wrapped = format!("sh -c {}", quote(command));
         super::run_file_command(
             &self.transport.session,
-            command,
+            &wrapped,
             self.stop,
             &self.request.cancel,
         )
@@ -464,11 +450,29 @@ impl<'a> Transfer<'a> {
         validate_path(path)?;
         let quoted = quote(path);
         let mut channel = self.transport.session.channel_session()?;
-        channel.handle_extended_data(ExtendedData::Ignore)?;
+        channel.handle_extended_data(ExtendedData::Normal)?;
         channel
             .exec(&format!("scp {direction} {quoted}"))
             .context(crate::file_ops::LocalizedFileError("msg.6b23dda0deb17cf0"))?;
         Ok(channel)
+    }
+
+    fn read_status(&self, channel: &mut Channel) -> Result<()> {
+        read_status_nonblocking(
+            &self.transport.session,
+            channel,
+            self.stop,
+            &self.request.cancel,
+        )
+    }
+
+    fn read_header(&self, channel: &mut Channel) -> Result<Header> {
+        read_header_nonblocking(
+            &self.transport.session,
+            channel,
+            self.stop,
+            &self.request.cancel,
+        )
     }
 
     fn saving(&self) -> Result<()> {
@@ -489,7 +493,9 @@ fn publish_command(temporary: &str, destination: &str, overwrite: bool) -> Strin
     if overwrite {
         format!("mv -f -- {temporary} {destination}")
     } else {
-        format!("ln -- {temporary} {destination}")
+        format!(
+            "(ln -- {temporary} {destination} 2>/dev/null || ([ ! -e {destination} ] && [ ! -L {destination} ] && mv -- {temporary} {destination}))"
+        )
     }
 }
 
@@ -517,7 +523,7 @@ fn read_directory(
         bail!(crate::file_ops::LocalizedFileError("msg.35786e266218bbf0"));
     }
     check_cancel(stop, cancel)?;
-    let command = format!(
+    let inner = format!(
         "CDPATH=; cd -P {} || exit 1; printf '%s\\000' \"$PWD\"; \
          for entry in ./* ./.[!.]* ./..?*; do \
            if [ -L \"$entry\" ]; then kind=O; \
@@ -528,6 +534,7 @@ fn read_directory(
          done; exit 0",
         quote(path),
     );
+    let command = format!("sh -c {}", quote(&inner));
     let data = super::read_file_command(session, &command, stop, cancel, 8 * 1024 * 1024)?;
     parse_directory(&data, stop, cancel)
 }
@@ -600,18 +607,75 @@ fn validate_path(path: &str) -> Result<&str> {
     Ok(name)
 }
 
-fn read_byte(channel: &mut Channel) -> Result<u8> {
-    let mut byte = [0];
-    channel
-        .read_exact(&mut byte)
-        .context(crate::file_ops::LocalizedFileError("msg.da73f7758733f323"))?;
-    Ok(byte[0])
+fn drain_channel_stderr(channel: &mut Channel) -> String {
+    let mut stderr = channel.stderr();
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 512];
+    while bytes.len() < 4096 {
+        match stderr.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => {
+                let take = count.min(4096 - bytes.len());
+                bytes.extend_from_slice(&chunk[..take]);
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&bytes).trim().to_owned()
 }
 
-fn read_line(channel: &mut Channel) -> Result<String> {
+fn read_byte_nonblocking(
+    session: &ssh2::Session,
+    channel: &mut Channel,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<u8> {
+    let _guard = super::BlockingGuard::nonblocking(session);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let mut byte = [0u8; 1];
+    loop {
+        check_cancel(stop, cancel)?;
+        match channel.read(&mut byte) {
+            Ok(1) => return Ok(byte[0]),
+            Ok(0) => {
+                let stderr = drain_channel_stderr(channel);
+                if stderr.is_empty() {
+                    bail!(crate::file_ops::LocalizedFileError("msg.da73f7758733f323"));
+                }
+                bail!(
+                    "{}: {stderr}",
+                    crate::file_ops::LocalizedFileError("msg.da73f7758733f323")
+                );
+            }
+            Ok(_) => unreachable!(),
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                if std::time::Instant::now() >= deadline {
+                    bail!(crate::file_ops::LocalizedFileError("msg.da73f7758733f323"));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(error) => {
+                let stderr = drain_channel_stderr(channel);
+                let base = anyhow::Error::new(error)
+                    .context(crate::file_ops::LocalizedFileError("msg.da73f7758733f323"));
+                if stderr.is_empty() {
+                    return Err(base);
+                }
+                return Err(base.context(stderr));
+            }
+        }
+    }
+}
+
+fn read_line_nonblocking(
+    session: &ssh2::Session,
+    channel: &mut Channel,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<String> {
     let mut line = Vec::new();
     while line.len() < 8192 {
-        let byte = read_byte(channel)?;
+        let byte = read_byte_nonblocking(session, channel, stop, cancel)?;
         if byte == b'\n' {
             return String::from_utf8(line)
                 .context(crate::file_ops::LocalizedFileError("msg.1ef71a85fa41fae3"));
@@ -621,12 +685,17 @@ fn read_line(channel: &mut Channel) -> Result<String> {
     bail!(crate::file_ops::LocalizedFileError("msg.284be797d6060431"))
 }
 
-fn read_status(channel: &mut Channel) -> Result<()> {
-    match read_byte(channel)? {
+fn read_status_nonblocking(
+    session: &ssh2::Session,
+    channel: &mut Channel,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<()> {
+    match read_byte_nonblocking(session, channel, stop, cancel)? {
         0 => Ok(()),
         1 | 2 => bail!(crate::tr_format!(
             "msg.31e08fe211ae7697",
-            read_line(channel)?
+            read_line_nonblocking(session, channel, stop, cancel)?
         )),
         _ => bail!(crate::file_ops::LocalizedFileError("msg.9365d3d4961d4351")),
     }
@@ -640,10 +709,15 @@ struct Header {
     times: Option<(u64, u64)>,
 }
 
-fn read_header(channel: &mut Channel) -> Result<Header> {
-    let mut kind = read_byte(channel)?;
+fn read_header_nonblocking(
+    session: &ssh2::Session,
+    channel: &mut Channel,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<Header> {
+    let mut kind = read_byte_nonblocking(session, channel, stop, cancel)?;
     let times = if kind == b'T' {
-        let line = read_line(channel)?;
+        let line = read_line_nonblocking(session, channel, stop, cancel)?;
         let parts: Vec<&str> = line.split_whitespace().collect();
         let [mtime, micros_m, atime, micros_a] = parts.as_slice() else {
             bail!(crate::file_ops::LocalizedFileError("msg.f70c6ed3c2889470"));
@@ -655,7 +729,7 @@ fn read_header(channel: &mut Channel) -> Result<Header> {
         }
         let times = (atime.parse()?, mtime.parse()?);
         channel.write_all(&[0])?;
-        kind = read_byte(channel)?;
+        kind = read_byte_nonblocking(session, channel, stop, cancel)?;
         Some(times)
     } else {
         None
@@ -664,11 +738,11 @@ fn read_header(channel: &mut Channel) -> Result<Header> {
         b'C' => {}
         1 | 2 => bail!(crate::tr_format!(
             "msg.31e08fe211ae7697",
-            read_line(channel)?
+            read_line_nonblocking(session, channel, stop, cancel)?
         )),
         _ => bail!(crate::file_ops::LocalizedFileError("msg.93d13c4a36a3588c")),
     }
-    let line = read_line(channel)?;
+    let line = read_line_nonblocking(session, channel, stop, cancel)?;
     let mut parts = line.splitn(3, ' ');
     let mode = parts
         .next()
@@ -765,9 +839,14 @@ fn finish_channel(
                 Err(error) => SendEofStep::Failed(error.into()),
             },
         )?;
-        let code = super::bounded_channel_status(session, &mut channel, stop, cancel)?;
+        let (code, stderr) =
+            super::bounded_channel_status_with_stderr(session, &mut channel, stop, cancel)?;
         if code != 0 {
-            bail!(crate::tr_format!("msg.e734d50f8f9502c2", code = code));
+            let base = crate::tr_format!("msg.e734d50f8f9502c2", code = code);
+            if stderr.is_empty() {
+                bail!(base);
+            }
+            bail!("{base}: {stderr}");
         }
         Ok(())
     })();

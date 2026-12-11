@@ -107,7 +107,7 @@ impl Manager {
             )
             .clicked()
             {
-                self.playback = None;
+                self.clear_playback();
             }
             self.recording_start_controls(ui, terminal, remote);
         });

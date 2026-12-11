@@ -835,8 +835,13 @@ impl Destination {
     /// Intended for front-ends that have already resolved the host and port from their own
     /// configuration sources (CLI flags, `.rdp` files, IPC schemas).
     pub fn from_parts(name: impl Into<String>, port: u16) -> Self {
+        let raw = name.into();
+        let normalized = match raw.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            Some(inner) if inner.parse::<core::net::Ipv6Addr>().is_ok() => inner.to_owned(),
+            _ => raw,
+        };
         Self {
-            name: name.into(),
+            name: normalized,
             port: Some(port),
         }
     }
@@ -4049,5 +4054,15 @@ mod tests {
         let builder = ConfigBuilder::from_property_set(&properties).expect("valid WebAuthn property");
         assert!(!builder.channels.webauthn);
         assert!(!builder.properties.redirect_webauthn().unwrap());
+    }
+
+    #[test]
+    fn destination_from_parts_strips_ipv6_brackets() {
+        let dest = Destination::from_parts("[::1]", 3389);
+        assert_eq!(dest.name(), "::1");
+        assert_eq!(dest.to_string(), "[::1]:3389");
+        let dest2 = Destination::from_parts("[2001:db8::1]", 3390);
+        assert_eq!(dest2.name(), "2001:db8::1");
+        assert_eq!(dest2.to_string(), "[2001:db8::1]:3390");
     }
 }

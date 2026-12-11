@@ -11,15 +11,39 @@ impl Backend for RuntimeUsbControl {
     type Device = RuntimeUsbDevice;
 
     fn inventory(&self) -> Option<Vec<Self::Device>> {
-        self.local_inventory().ok()
+        match self.local_inventory() {
+            Ok(devices) => Some(devices),
+            Err(err) => {
+                tracing::warn!(error = %err, "RDP USB local_inventory failed");
+                None
+            }
+        }
     }
 
     fn offer(&self, device: &Self::Device) -> bool {
-        self.offer_local(device)
+        let ok = self.offer_local(device);
+        if !ok {
+            let local = device.local();
+            tracing::warn!(
+                vid = format_args!("{:04X}", local.identity.vendor_id),
+                pid = format_args!("{:04X}", local.identity.product_id),
+                "RDP USB offer_local failed"
+            );
+        }
+        ok
     }
 
     fn revoke(&self, device: &Self::Device) -> bool {
-        self.revoke_local(device)
+        let ok = self.revoke_local(device);
+        if !ok {
+            let local = device.local();
+            tracing::warn!(
+                vid = format_args!("{:04X}", local.identity.vendor_id),
+                pid = format_args!("{:04X}", local.identity.product_id),
+                "RDP USB revoke_local failed"
+            );
+        }
+        ok
     }
 }
 

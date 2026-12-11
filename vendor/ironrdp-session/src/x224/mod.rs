@@ -26,7 +26,7 @@ use ironrdp_svc::{
     ChannelFlags, StaticChannelSet, StaticVirtualChannel, SvcMessage, SvcProcessor,
     SvcProcessorMessages, client_encode_svc_messages_with_max_chunk_len,
 };
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::autodetect::AutoDetectResponder;
 use crate::{SessionError, SessionErrorExt as _, SessionResult, reason_err};
@@ -286,15 +286,36 @@ impl Processor {
             self.record_bandwidth_bytes(frame.len());
             let maximum_chunk_size = self.static_channels.maximum_chunk_size();
             if let Some(svc) = self.static_channels.get_by_channel_id_mut(channel_id) {
-                let response_pdus = svc.process(data_ctx.user_data).map_err(SessionError::pdu)?;
-                process_svc_messages(
+                let response_pdus = match svc.process(data_ctx.user_data) {
+                    Ok(pdus) => pdus,
+                    Err(error) => {
+                        warn!(
+                            channel_id,
+                            channel = ?svc.channel_name(),
+                            %error,
+                            "Static virtual channel failed to process incoming PDU; isolating error to preserve RDP session"
+                        );
+                        return Ok(Vec::new());
+                    }
+                };
+                match process_svc_messages(
                     response_pdus,
                     channel_id,
                     data_ctx.initiator_id,
                     maximum_chunk_size,
                     Some(&*svc),
-                )
-                .map(|data| vec![ProcessorOutput::ResponseFrame(data)])
+                ) {
+                    Ok(data) => Ok(vec![ProcessorOutput::ResponseFrame(data)]),
+                    Err(error) => {
+                        warn!(
+                            channel_id,
+                            channel = ?svc.channel_name(),
+                            %error,
+                            "Static virtual channel failed to encode response PDU; isolating error to preserve RDP session"
+                        );
+                        Ok(Vec::new())
+                    }
+                }
             } else {
                 Err(reason_err!(
                     "X224",

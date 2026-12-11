@@ -60,7 +60,12 @@ pub(crate) fn resolve(
                 | CERT_STORE_OPEN_EXISTING_FLAG,
             w!("MY").cast(),
         )
-    }).ok_or(RdpText("msg.2c7a88d4d5261d5f"))?;
+    })
+    .ok_or_else(|| {
+        let os_err = std::io::Error::last_os_error();
+        tracing::warn!(os_error = ?os_err, "RDP smart card CertOpenStore(MY) failed");
+        RdpText("msg.2c7a88d4d5261d5f")
+    })?;
     let mut context = ptr::null_mut();
     let mut selected = None;
     loop {
@@ -276,14 +281,18 @@ fn classify_card_key_algorithm(
 
 fn card_reader(container: &str) -> CardReaderLookup {
     let mut provider = KeyHandle(0);
-    if unsafe { NCryptOpenStorageProvider(&mut provider.0, MS_SMART_CARD_KEY_STORAGE_PROVIDER, 0) }
-        != 0
-    {
+    let provider_status =
+        unsafe { NCryptOpenStorageProvider(&mut provider.0, MS_SMART_CARD_KEY_STORAGE_PROVIDER, 0) };
+    if provider_status != 0 {
+        tracing::warn!(
+            status = format_args!("0x{:08X}", provider_status as u32),
+            "RDP smart card NCryptOpenStorageProvider failed"
+        );
         return CardReaderLookup::Unavailable;
     }
     let container: Vec<_> = container.encode_utf16().chain([0]).collect();
     let mut key = KeyHandle(0);
-    if unsafe {
+    let key_status = unsafe {
         NCryptOpenKey(
             provider.0,
             &mut key.0,
@@ -291,8 +300,12 @@ fn card_reader(container: &str) -> CardReaderLookup {
             0,
             NCRYPT_SILENT_FLAG,
         )
-    } != 0
-    {
+    };
+    if key_status != 0 {
+        tracing::warn!(
+            status = format_args!("0x{:08X}", key_status as u32),
+            "RDP smart card NCryptOpenKey failed"
+        );
         return CardReaderLookup::Unavailable;
     }
     let algorithm = key_property(key.0, NCRYPT_ALGORITHM_PROPERTY);

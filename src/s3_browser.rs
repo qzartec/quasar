@@ -183,6 +183,7 @@ pub struct Browser {
     direct_bucket: String,
     connection: Option<Connection>,
     loading: bool,
+    last_requested: Option<Location>,
     pending: Option<Request>,
     location: Option<Location>,
     rows: Vec<Row>,
@@ -577,6 +578,7 @@ impl Browser {
             token: token.clone(),
         })) {
             Ok(()) => {
+                self.last_requested = Some(location.clone());
                 self.pending = Some(Request { location, token });
                 self.loading = true;
                 self.error.clear();
@@ -668,6 +670,7 @@ impl Browser {
         }
         self.connection = None;
         self.loading = false;
+        self.last_requested = None;
         self.pending = None;
         self.location = None;
         self.rows.clear();
@@ -1056,6 +1059,18 @@ impl Browser {
         broker: &mut Option<&mut crate::file_picker_broker::Broker>,
     ) {
         let Some(location) = self.location.clone() else {
+            if self.connection.is_some() {
+                if let Some(retry_location) = self.last_requested.clone() {
+                    ui.add_enabled_ui(!self.loading && self.picker.is_none(), |ui| {
+                        if ui
+                            .button(crate::i18n::text("msg.603e460bf59cac0f"))
+                            .clicked()
+                        {
+                            self.request(retry_location, None);
+                        }
+                    });
+                }
+            }
             return;
         };
         let mut navigate = None;
@@ -1246,6 +1261,7 @@ async fn download(
         .await
         .context(upload::UploadPhrase("msg.879901509e2cf4d7"))?
         .context(upload::UploadPhrase("msg.e1038d0e42fbb898"))?;
+        let etag = response.e_tag().map(str::to_owned);
         let expected = response
             .content_length()
             .and_then(|size| u64::try_from(size).ok());
@@ -1253,24 +1269,77 @@ async fn download(
             progress.total.store(size, Ordering::Relaxed);
         }
         let mut bytes = 0_u64;
-        while let Some(chunk) =
-            tokio::time::timeout(Duration::from_secs(25), response.body.try_next())
-                .await
-                .context(upload::UploadPhrase("msg.82d3f30722f6c86b"))?
-                .context(upload::UploadPhrase("msg.05559968bf9c2976"))?
-        {
-            if progress.cancel.load(Ordering::Relaxed) {
-                return Ok(None);
+        let mut range_retries = 0usize;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(25), response.body.try_next()).await {
+                Ok(Ok(Some(chunk))) => {
+                    if progress.cancel.load(Ordering::Relaxed) {
+                        return Ok(None);
+                    }
+                    temporary.write_all(&chunk)?;
+                    bytes += chunk.len() as u64;
+                    progress.bytes.store(bytes, Ordering::Relaxed);
+                }
+                Ok(Ok(None)) => break,
+                Ok(Err(stream_err)) => {
+                    if range_retries < 3
+                        && bytes > 0
+                        && etag.is_some()
+                        && expected.is_some_and(|size| bytes < size)
+                    {
+                        range_retries += 1;
+                        tokio::time::sleep(Duration::from_millis(250 * range_retries as u64)).await;
+                        response = tokio::time::timeout(
+                            Duration::from_secs(25),
+                            client
+                                .get_object()
+                                .bucket(bucket)
+                                .key(key)
+                                .range(format!("bytes={bytes}-"))
+                                .if_match(etag.as_deref().unwrap_or_default())
+                                .send(),
+                        )
+                        .await
+                        .context(upload::UploadPhrase("msg.879901509e2cf4d7"))?
+                        .context(upload::UploadPhrase("msg.e1038d0e42fbb898"))?;
+                        continue;
+                    }
+                    return Err(stream_err).context(upload::UploadPhrase("msg.05559968bf9c2976"));
+                }
+                Err(timeout_err) => {
+                    if range_retries < 3
+                        && bytes > 0
+                        && etag.is_some()
+                        && expected.is_some_and(|size| bytes < size)
+                    {
+                        range_retries += 1;
+                        response = tokio::time::timeout(
+                            Duration::from_secs(25),
+                            client
+                                .get_object()
+                                .bucket(bucket)
+                                .key(key)
+                                .range(format!("bytes={bytes}-"))
+                                .if_match(etag.as_deref().unwrap_or_default())
+                                .send(),
+                        )
+                        .await
+                        .context(upload::UploadPhrase("msg.879901509e2cf4d7"))?
+                        .context(upload::UploadPhrase("msg.e1038d0e42fbb898"))?;
+                        continue;
+                    }
+                    return Err(timeout_err).context(upload::UploadPhrase("msg.82d3f30722f6c86b"));
+                }
             }
-            temporary.write_all(&chunk)?;
-            bytes += chunk.len() as u64;
-            progress.bytes.store(bytes, Ordering::Relaxed);
         }
         anyhow::ensure!(
             expected.is_none_or(|size| size == bytes),
             upload::UploadPhrase("msg.1177e9d23236cfcb")
         );
-        temporary.as_file().sync_all()?;
+        let sync_handle = temporary.as_file().try_clone()?;
+        tokio::task::spawn_blocking(move || sync_handle.sync_all())
+            .await
+            .map_err(|err| anyhow::anyhow!("{err}"))??;
         if progress.cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -1323,23 +1392,39 @@ async fn page(client: &Client, request: Request) -> Result<Page> {
             })
         }
         Location::Objects { bucket, prefix, .. } => {
-            let result = client
+            let result = match client
                 .list_objects_v2()
-                .bucket(bucket)
-                .prefix(prefix)
+                .bucket(&bucket)
+                .prefix(&prefix)
                 .delimiter("/")
                 .max_keys(200)
                 .set_continuation_token(request.token)
                 .send()
                 .await
-                .context(upload::UploadPhrase("msg.446735b44ef67b82"))?;
+            {
+                Ok(result) => result,
+                Err(error) => {
+                    if let Some(actual_region) = extract_bucket_region(&error) {
+                        return Err(anyhow::anyhow!(
+                            "x-amz-bucket-region={actual_region}: {}",
+                            aws_sdk_s3::error::DisplayErrorContext(&error)
+                        ))
+                        .context(upload::UploadPhrase("msg.446735b44ef67b82"));
+                    }
+                    return Err(error).context(upload::UploadPhrase("msg.446735b44ef67b82"));
+                }
+            };
             let rows = result
                 .common_prefixes()
                 .iter()
                 .filter_map(|entry| entry.prefix().map(|prefix| Row::Prefix(prefix.into())))
                 .chain(result.contents().iter().filter_map(|object| {
+                    let key = object.key()?;
+                    if is_folder_placeholder(key, &prefix, object.size()) {
+                        return None;
+                    }
                     Some(Row::Object {
-                        key: object.key()?.to_owned(),
+                        key: key.to_owned(),
                         size: object.size(),
                     })
                 }))
@@ -1350,6 +1435,23 @@ async fn page(client: &Client, request: Request) -> Result<Page> {
             })
         }
     }
+}
+
+fn is_folder_placeholder(key: &str, prefix: &str, size: Option<i64>) -> bool {
+    !prefix.is_empty() && key == prefix && size.unwrap_or(0) == 0
+}
+
+fn extract_bucket_region<E>(error: &aws_sdk_s3::error::SdkError<E>) -> Option<String> {
+    let raw = match error {
+        aws_sdk_s3::error::SdkError::ServiceError(service) => service.raw(),
+        aws_sdk_s3::error::SdkError::ResponseError(response) => response.raw(),
+        _ => return None,
+    };
+    raw.headers()
+        .get("x-amz-bucket-region")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
 }
 
 

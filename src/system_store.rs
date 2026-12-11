@@ -40,7 +40,11 @@ fn remove_marker() {
 
 pub fn store(payload: &[u8]) -> Result<()> {
     imp::store(payload)?;
-    write_marker()
+    if let Err(error) = write_marker() {
+        let _ = imp::forget();
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub fn load() -> Result<Option<Vec<u8>>> {
@@ -50,12 +54,13 @@ pub fn load() -> Result<Option<Vec<u8>>> {
     imp::load()
 }
 
-fn forget_with(is_temporary: bool, backend_forget: impl FnOnce()) {
+fn forget_with(is_temporary: bool, backend_forget: impl FnOnce() -> Result<()>) {
     if is_temporary || !exists() {
         return;
     }
-    backend_forget();
-    remove_marker();
+    if backend_forget().is_ok() {
+        remove_marker();
+    }
 }
 
 pub fn forget() {
@@ -113,10 +118,15 @@ mod imp {
         Ok(Some(std::mem::take(&mut *decrypted)))
     }
 
-    pub fn forget() {
+    pub fn forget() -> Result<()> {
         if let Ok(path) = path() {
-            let _ = std::fs::remove_file(path);
+            match std::fs::remove_file(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
         }
+        Ok(())
     }
 }
 
@@ -285,21 +295,22 @@ mod secret_service {
             Ok(Some(decoded))
         }
 
-        pub(super) fn forget(&self) {
+        pub(super) fn forget(&self) -> Result<()> {
             if !self.available() {
-                return;
+                return Ok(());
             }
-            for scoped in [true, false] {
-                if let Ok(child) = self
-                    .command_with_scope("clear", scoped)
-                    .stdin(Stdio::null())
-                    .stdout(Stdio::null())
-                    .stderr(Stdio::null())
-                    .spawn()
-                {
-                    let _ = finish(child, self.timeout);
-                }
+            let child = self
+                .command_with_scope("clear", true)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+                .context(crate::i18n::text("msg.7f3922fcf2ed86e5"))?;
+            let status = finish(child, self.timeout)?;
+            if !status.success() {
+                bail!(crate::i18n::text("msg.fa5bf270122d8f18"));
             }
+            Ok(())
         }
     }
 
@@ -337,8 +348,8 @@ mod secret_service {
         PLATFORM.load()
     }
 
-    pub(super) fn forget() {
-        PLATFORM.forget();
+    pub(super) fn forget() -> Result<()> {
+        PLATFORM.forget()
     }
 
 }
@@ -361,7 +372,9 @@ mod imp {
     pub fn load() -> Result<Option<Vec<u8>>> {
         Ok(None)
     }
-    pub fn forget() {}
+    pub fn forget() -> Result<()> {
+        Ok(())
+    }
 }
 
 

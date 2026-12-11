@@ -381,33 +381,94 @@ fn state_name(state: &str) -> &str {
     }
 }
 
+fn run_command_with_timeout(
+    command: &mut Command,
+    timeout: std::time::Duration,
+    windows: bool,
+) -> Result<std::process::Output> {
+    use std::io::Read;
+    let mut child = command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let out_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout {
+            let _ = s.take(8 * 1024 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let err_t = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr {
+            let _ = s.take(4096).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + timeout;
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            timed_out = true;
+            let _ = child.kill();
+            break child.wait()?;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    };
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
+    if timed_out {
+        bail!(SocketCommandFailure {
+            windows,
+            stderr: "timeout".into(),
+        });
+    }
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 #[cfg(windows)]
 fn read_sockets() -> Result<Vec<Row>> {
     use std::os::windows::process::CommandExt;
     let script = r#"
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false)
+$tcpErr = @()
+$udpErr = @()
 $rows = @(
-  Get-NetTCPConnection -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-NetTCPConnection -ErrorAction SilentlyContinue -ErrorVariable tcpErr | ForEach-Object {
     [pscustomobject]@{
       protocol = 'TCP'; local = ('[{0}]:{1}' -f $_.LocalAddress,$_.LocalPort)
       remote = ('[{0}]:{1}' -f $_.RemoteAddress,$_.RemotePort)
       state = [string]$_.State; pid = $_.OwningProcess
     }
   }
-  Get-NetUDPEndpoint -ErrorAction SilentlyContinue | ForEach-Object {
+  Get-NetUDPEndpoint -ErrorAction SilentlyContinue -ErrorVariable udpErr | ForEach-Object {
     [pscustomobject]@{
       protocol = 'UDP'; local = ('[{0}]:{1}' -f $_.LocalAddress,$_.LocalPort)
       remote = '—'; state = 'Bound'; pid = $_.OwningProcess
     }
   }
 )
+if ($rows.Count -eq 0 -and $tcpErr.Count -gt 0 -and $udpErr.Count -gt 0) {
+  [Console]::Error.WriteLine(($tcpErr + $udpErr | ForEach-Object { $_.ToString() }) -join '; ')
+  exit 1
+}
 ConvertTo-Json -InputObject $rows -Compress
 "#;
-    let output = Command::new(crate::network_diagnostics::windows_powershell_path())
-        .args(["-NoProfile", "-NonInteractive", "-Command", script])
-        .creation_flags(0x0800_0000)
-        .output()
+    let mut cmd = Command::new(crate::network_diagnostics::windows_powershell_path());
+    cmd.args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .creation_flags(0x0800_0000);
+    let output = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15), true)
         .context(crate::network_diagnostics::NetworkError(
             "msg.b400ce29ca654bcf",
         ))?;
@@ -424,10 +485,10 @@ ConvertTo-Json -InputObject $rows -Compress
 
 #[cfg(target_os = "linux")]
 fn read_sockets() -> Result<Vec<Row>> {
-    let output = Command::new("ss")
-        .args(["-H", "-n", "-t", "-u", "-a", "-p"])
-        .env("LC_ALL", "C")
-        .output()
+    let mut cmd = Command::new("ss");
+    cmd.args(["-H", "-n", "-t", "-u", "-a", "-p"])
+        .env("LC_ALL", "C");
+    let output = run_command_with_timeout(&mut cmd, std::time::Duration::from_secs(15), false)
         .context(crate::network_diagnostics::NetworkError(
             "msg.33397d5b8e5e65b5",
         ))?;

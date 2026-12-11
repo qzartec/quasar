@@ -10,7 +10,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::{
     cell::RefCell,
-    io::Write,
+    io::{Read, Seek, SeekFrom, Write},
     process::{Command, Stdio},
     rc::Rc,
     sync::{
@@ -338,13 +338,57 @@ enum DiscoverOutcome {
     NotModified,
 }
 
+#[derive(Debug)]
+struct HttpStatusError {
+    message: String,
+    retry_after: Option<Duration>,
+}
+
+impl std::fmt::Display for HttpStatusError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HttpStatusError {}
+
+fn parse_rate_limit_delay(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    if let Some(raw) = headers
+        .get(reqwest::header::RETRY_AFTER)
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(secs) = raw.trim().parse::<u64>() {
+            return Some(Duration::from_secs(secs.clamp(1, 3600)));
+        }
+    }
+    if let Some(raw) = headers
+        .get("x-ratelimit-reset")
+        .and_then(|v| v.to_str().ok())
+    {
+        if let Ok(reset_epoch) = raw.trim().parse::<u64>() {
+            let now_epoch = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            if reset_epoch > now_epoch {
+                let delta = (reset_epoch - now_epoch).clamp(1, 3600);
+                return Some(Duration::from_secs(delta));
+            }
+        }
+    }
+    None
+}
+
 enum CheckResult {
     Found {
         release: Option<Release>,
         etag: Option<String>,
     },
     NotModified,
-    Failed,
+    Failed {
+        detail: Option<String>,
+        retry_after: Option<Duration>,
+    },
 }
 
 async fn discover_from(
@@ -374,7 +418,6 @@ async fn discover_from(
     let mut latest = None;
     let mut collected_notes = Vec::new();
     let mut page1_etag = None;
-    let mut single_page = false;
     for page in 1..=10 {
         let mut request = client
             .get(releases_url)
@@ -390,12 +433,17 @@ async fn discover_from(
         if page == 1 && response.status() == reqwest::StatusCode::NOT_MODIFIED {
             return Ok(DiscoverOutcome::NotModified);
         }
-        ensure!(
-            response.status().is_success(),
-            "{} (HTTP {})",
-            crate::i18n::text("msg.a3a3f339cb45fe61"),
-            response.status()
-        );
+        if !response.status().is_success() {
+            let retry_after = parse_rate_limit_delay(response.headers());
+            return Err(anyhow::Error::new(HttpStatusError {
+                message: format!(
+                    "{} (HTTP {})",
+                    crate::i18n::text("msg.a3a3f339cb45fe61"),
+                    response.status()
+                ),
+                retry_after,
+            }));
+        }
         if page == 1 {
             page1_etag = response
                 .headers()
@@ -424,7 +472,6 @@ async fn discover_from(
             }
         }
         if last {
-            single_page = page == 1;
             break;
         }
     }
@@ -437,7 +484,7 @@ async fn discover_from(
     });
     Ok(DiscoverOutcome::Found {
         release,
-        etag: if single_page { page1_etag } else { None },
+        etag: page1_etag,
     })
 }
 
@@ -459,10 +506,19 @@ fn check_latest_update(etag: Option<String>) -> CheckResult {
         };
     };
     let Some(number) = platform.number(env!("QUASAR_RELEASE_VERSION")) else {
-        return CheckResult::Failed;
+        return CheckResult::Failed {
+            detail: Some(crate::i18n::text("msg.4fe6b93ac20a1f0e").to_owned()),
+            retry_after: None,
+        };
     };
-    let Ok(rt) = runtime() else {
-        return CheckResult::Failed;
+    let rt = match runtime() {
+        Ok(rt) => rt,
+        Err(err) => {
+            return CheckResult::Failed {
+                detail: Some(err.to_string()),
+                retry_after: None,
+            };
+        }
     };
     match rt.block_on(async {
         tokio::time::timeout(
@@ -478,7 +534,19 @@ fn check_latest_update(etag: Option<String>) -> CheckResult {
     }) {
         Ok(Ok(DiscoverOutcome::Found { release, etag })) => CheckResult::Found { release, etag },
         Ok(Ok(DiscoverOutcome::NotModified)) => CheckResult::NotModified,
-        Ok(Err(_)) | Err(_) => CheckResult::Failed,
+        Ok(Err(err)) => {
+            let retry_after = err
+                .downcast_ref::<HttpStatusError>()
+                .and_then(|e| e.retry_after);
+            CheckResult::Failed {
+                detail: Some(err.to_string()),
+                retry_after,
+            }
+        }
+        Err(_) => CheckResult::Failed {
+            detail: Some("timeout".into()),
+            retry_after: None,
+        },
     }
 }
 
@@ -533,37 +601,102 @@ async fn download(
                 }
             })),
     )?;
-    let mut response = client.get(&release.url).send().await?;
-    ensure!(
-        !cancel.load(Ordering::Relaxed),
-        crate::i18n::text(UPDATE_CANCELLED)
-    );
-    ensure!(
-        response.status().is_success(),
-        "{} (HTTP {})",
-        crate::i18n::text("msg.fcfd897173c7ee76"),
-        response.status()
-    );
-    let mut received = 0;
+    let mut received: u64 = 0;
     let mut hash = Sha256::new();
     let mut percent = 0;
-    while let Some(chunk) = response.chunk().await? {
+    let mut last_error: Option<anyhow::Error> = None;
+    for attempt in 0..4u32 {
         ensure!(
             !cancel.load(Ordering::Relaxed),
             crate::i18n::text(UPDATE_CANCELLED)
         );
-        received += chunk.len() as u64;
-        ensure!(
-            received <= release.size,
-            crate::i18n::text("msg.21eaf039d9bb045b")
-        );
-        file.write_all(&chunk)?;
-        hash.update(&chunk);
-        let next = 100 * received / release.size;
-        if next != percent {
-            percent = next;
-            progress(received as f32 / release.size as f32);
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
+            ensure!(
+                !cancel.load(Ordering::Relaxed),
+                crate::i18n::text(UPDATE_CANCELLED)
+            );
         }
+        let mut req = client.get(&release.url);
+        if received > 0 {
+            req = req.header(reqwest::header::RANGE, format!("bytes={received}-"));
+        }
+        let mut response = match req.send().await {
+            Ok(resp) => resp,
+            Err(err) => {
+                last_error = Some(err.into());
+                continue;
+            }
+        };
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            crate::i18n::text(UPDATE_CANCELLED)
+        );
+        let status = response.status();
+        if !status.is_success() {
+            let err = anyhow::anyhow!(
+                "{} (HTTP {})",
+                crate::i18n::text("msg.fcfd897173c7ee76"),
+                status
+            );
+            if status.is_server_error() || status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+                last_error = Some(err);
+                continue;
+            }
+            return Err(err);
+        }
+        if received > 0 && status == reqwest::StatusCode::OK {
+            file.seek(SeekFrom::Start(0))?;
+            file.set_len(0)?;
+            received = 0;
+            hash = Sha256::new();
+            percent = 0;
+        }
+        let mut stream_err: Option<anyhow::Error> = None;
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    ensure!(
+                        !cancel.load(Ordering::Relaxed),
+                        crate::i18n::text(UPDATE_CANCELLED)
+                    );
+                    received += chunk.len() as u64;
+                    ensure!(
+                        received <= release.size,
+                        crate::i18n::text("msg.21eaf039d9bb045b")
+                    );
+                    file.write_all(&chunk)?;
+                    hash.update(&chunk);
+                    let next = 100 * received / release.size.max(1);
+                    if next != percent {
+                        percent = next;
+                        progress(received as f32 / release.size.max(1) as f32);
+                    }
+                }
+                Ok(None) => break,
+                Err(err) => {
+                    stream_err = Some(err.into());
+                    break;
+                }
+            }
+        }
+        if let Some(err) = stream_err {
+            last_error = Some(err);
+            continue;
+        }
+        if received == release.size {
+            last_error = None;
+            break;
+        }
+        last_error = Some(anyhow::anyhow!(
+            "{} (size mismatch: received {} of {} bytes)",
+            crate::i18n::text("msg.990e7529fcf7b0ea"),
+            received,
+            release.size
+        ));
+    }
+    if let Some(err) = last_error {
+        return Err(err);
     }
     ensure!(
         !cancel.load(Ordering::Relaxed),
@@ -751,14 +884,45 @@ fn prepare_windows(
         "title": crate::i18n::text(UPDATE_TITLE),
     });
     std::fs::write(dir.join("plan.json"), serde_json::to_vec(&base_plan)?)?;
-    let prepare_output = prepared
+    let mut child = prepared
         .command("Prepare")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .output()?;
-    if !prepare_output.status.success() {
-        let stderr = String::from_utf8_lossy(&prepare_output.stderr).trim().to_owned();
-        let stdout = String::from_utf8_lossy(&prepare_output.stdout).trim().to_owned();
+        .spawn()?;
+    let child_stdout = child.stdout.take();
+    let child_stderr = child.stderr.take();
+    let stdout_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = child_stdout {
+            let _ = s.take(65536).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(s) = child_stderr {
+            let _ = s.take(65536).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let status = loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_reader.join();
+            let _ = stderr_reader.join();
+            bail!(crate::i18n::text(UPDATE_CANCELLED));
+        }
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    let stdout_bytes = stdout_reader.join().unwrap_or_default();
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
         let detail = if !stderr.is_empty() { stderr } else { stdout };
         if detail.is_empty() {
             bail!("{}", crate::i18n::text("msg.6c719bd1ea288c39"));
@@ -942,6 +1106,42 @@ impl InstallOnExit {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ManualNotice {
+    Checking,
+    UpToDate,
+    Failed(Option<String>),
+}
+
+fn cleanup_stale_update_dirs() {
+    let max_age = Duration::from_secs(24 * 60 * 60);
+    let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+        return;
+    };
+    let now = std::time::SystemTime::now();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with("QUASAR-update-") {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_dir() {
+                let stale = meta
+                    .modified()
+                    .ok()
+                    .and_then(|m| now.duration_since(m).ok())
+                    .is_some_and(|age| age >= max_age);
+                if stale {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Update {
     worker: Option<Receiver<Event>>,
@@ -952,6 +1152,8 @@ pub(crate) struct Update {
     consecutive_failures: u32,
     proxy_state: Option<(bool, String)>,
     confirm: bool,
+    manual_check: bool,
+    manual_notice: Option<ManualNotice>,
     progress: Option<f32>,
     extracting: bool,
     failed: bool,
@@ -1013,6 +1215,9 @@ impl Update {
         self.portable = portable;
         self.exit = exit;
         self.preferences = Self::load_preferences();
+        let _ = std::thread::Builder::new()
+            .name("quasar-update-cleanup".into())
+            .spawn(cleanup_stale_update_dirs);
         #[cfg(target_os = "linux")]
         {
             self.failed = std::env::var_os("QUASAR_UPDATE_FAILED").is_some();
@@ -1054,6 +1259,42 @@ impl Update {
         }
     }
 
+    pub(crate) fn check_now(&mut self, ctx: &egui::Context) {
+        if self.progress.is_some() || self.extracting || self.ready.is_some() || self.closing {
+            return;
+        }
+        if self.release.is_some() {
+            self.manual_check = false;
+            self.manual_notice = None;
+            self.confirm = true;
+            ctx.request_repaint();
+            return;
+        }
+        self.manual_check = true;
+        self.manual_notice = Some(ManualNotice::Checking);
+        self.etag = None;
+        if self.worker.is_none() {
+            let now = Instant::now();
+            self.next_check = Some(now + CHECK_INTERVAL);
+            ctx.request_repaint_after(CHECK_INTERVAL);
+            let worker_ctx = ctx.clone();
+            let (tx, rx) = mpsc::channel();
+            match std::thread::Builder::new()
+                .name("batat-release-check".into())
+                .spawn(move || {
+                    let result = check_latest_update(None);
+                    publish(&worker_ctx, &tx, Event::Checked(result));
+                }) {
+                Ok(_) => self.worker = Some(rx),
+                Err(err) => {
+                    self.manual_check = false;
+                    self.manual_notice = Some(ManualNotice::Failed(Some(err.to_string())));
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
     pub(crate) fn poll(&mut self, ctx: &egui::Context, active_connections: bool) -> bool {
         let proxy_state = (
             crate::network_proxy::credentials_ready(),
@@ -1092,24 +1333,48 @@ impl Update {
         while let Some(worker) = &self.worker {
             match worker.try_recv() {
                 Ok(Event::Checked(result)) => {
+                    let manual = std::mem::take(&mut self.manual_check);
                     match result {
                         CheckResult::Found { release, etag } => {
                             self.consecutive_failures = 0;
                             self.etag = etag;
                             if release.is_some() {
                                 self.release = release;
+                                if manual {
+                                    self.confirm = true;
+                                    self.manual_notice = None;
+                                }
+                            } else if manual {
+                                self.manual_notice = Some(ManualNotice::UpToDate);
                             }
                             self.next_check = Some(Instant::now() + CHECK_INTERVAL);
                             ctx.request_repaint_after(CHECK_INTERVAL);
                         }
                         CheckResult::NotModified => {
                             self.consecutive_failures = 0;
+                            if manual {
+                                if self.release.is_some() {
+                                    self.confirm = true;
+                                    self.manual_notice = None;
+                                } else {
+                                    self.manual_notice = Some(ManualNotice::UpToDate);
+                                }
+                            }
                             self.next_check = Some(Instant::now() + CHECK_INTERVAL);
                             ctx.request_repaint_after(CHECK_INTERVAL);
                         }
-                        CheckResult::Failed => {
+                        CheckResult::Failed {
+                            detail,
+                            retry_after,
+                        } => {
                             self.consecutive_failures = self.consecutive_failures.saturating_add(1);
-                            let delay = retry_delay(self.consecutive_failures);
+                            if manual {
+                                self.manual_notice = Some(ManualNotice::Failed(detail));
+                            }
+                            let base_delay = retry_delay(self.consecutive_failures);
+                            let delay = retry_after
+                                .map(|d| d.max(base_delay))
+                                .unwrap_or(base_delay);
                             self.next_check = Some(Instant::now() + delay);
                             ctx.request_repaint_after(delay);
                         }
@@ -1153,6 +1418,9 @@ impl Update {
                     self.extracting = false;
                     if !was_preparing {
                         self.consecutive_failures = self.consecutive_failures.saturating_add(1);
+                        if std::mem::take(&mut self.manual_check) {
+                            self.manual_notice = Some(ManualNotice::Failed(None));
+                        }
                         let delay = retry_delay(self.consecutive_failures);
                         self.next_check = Some(Instant::now() + delay);
                         ctx.request_repaint_after(delay);
@@ -1577,7 +1845,7 @@ impl Update {
                 self.waiting_disconnect = false;
             }
         }
-        if self.failed || self.cancelled {
+        if self.failed || self.cancelled || self.manual_notice.is_some() {
             let screen = ctx.screen_rect();
             egui::Area::new(egui::Id::new("quasar-update-notice-backdrop"))
                 .order(egui::Order::Foreground)
@@ -1671,10 +1939,30 @@ impl Update {
                                                 });
                                         });
                                 }
-                            } else {
+                            } else if self.cancelled {
                                 ui.add(
                                     egui::Label::new(crate::i18n::text(UPDATE_CANCELLED)).wrap(),
                                 );
+                            } else if let Some(notice) = &self.manual_notice {
+                                let text = match notice {
+                                    ManualNotice::Checking => {
+                                        crate::i18n::text("msg.1049118a1425336e").to_owned()
+                                    }
+                                    ManualNotice::UpToDate => crate::tr_format!(
+                                        "msg.6af13e5d3d654a0d",
+                                        version = env!("QUASAR_RELEASE_VERSION")
+                                    ),
+                                    ManualNotice::Failed(detail) => {
+                                        let base = crate::i18n::text("msg.1a5ebdb20fded0b8");
+                                        match detail {
+                                            Some(reason) if !reason.trim().is_empty() => {
+                                                format!("{base}\n{reason}")
+                                            }
+                                            _ => base.to_owned(),
+                                        }
+                                    }
+                                };
+                                ui.add(egui::Label::new(text).wrap());
                             }
                             ui.add_space(8.0);
                             crate::ui_widgets::dialog_actions(ui, |ui| {
@@ -1694,6 +1982,8 @@ impl Update {
                 self.failure_detail = None;
                 self.cancelled = false;
                 self.recovery = None;
+                self.manual_notice = None;
+                self.manual_check = false;
             }
         }
     }

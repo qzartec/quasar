@@ -38,6 +38,9 @@ impl FormatError {
 }
 
 pub fn json(text: &str) -> Result<String, FormatError> {
+    if text.len() > MAX_BYTES {
+        return Err(FormatError::phrase("msg.da56d978da51e262"));
+    }
     let _: serde_json::Value = serde_json::from_str(text)
         .map_err(|error| FormatError::contextual("msg.68e982eec06eaf6f", error))?;
     let mut output = String::new();
@@ -48,6 +51,9 @@ pub fn json(text: &str) -> Result<String, FormatError> {
     for (index, &ch) in tokens.iter().enumerate() {
         if quoted {
             output.push(ch);
+            if output.len() + 1 > MAX_BYTES {
+                return Err(FormatError::phrase("msg.da56d978da51e262"));
+            }
             if escaped {
                 escaped = false;
             } else if ch == '\\' {
@@ -102,6 +108,9 @@ pub fn json(text: &str) -> Result<String, FormatError> {
 }
 
 pub fn xml(text: &str) -> Result<String, FormatError> {
+    if text.len() > MAX_BYTES {
+        return Err(FormatError::phrase("msg.da56d978da51e262"));
+    }
     let mut reader = Reader::from_str(text);
     reader.config_mut().check_end_names = true;
     let mut events = Vec::new();

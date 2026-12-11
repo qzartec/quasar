@@ -403,6 +403,7 @@ impl Grid {
     pub fn restore_cursor(&mut self) {
         self.pos = self.saved_pos;
         self.origin_mode = self.saved_origin_mode;
+        self.saved_cursor_valid = false;
     }
 
     pub fn visible_rows(&self) -> impl Iterator<Item = &crate::row::Row> {
@@ -932,6 +933,14 @@ impl Grid {
         // Finally, rotate the rows so the "removed" ones (which have now been
         // reset to empty) are at the bottom.
         between.rotate_left(num_removed);
+
+        if self.saved_cursor_valid
+            && self.saved_pos.row >= self.scroll_top
+            && self.saved_pos.row <= self.scroll_bottom
+            && usize::from(self.saved_pos.row - self.scroll_top) < num_removed
+        {
+            self.saved_cursor_valid = false;
+        }
     }
 
     pub fn scroll_down(&mut self, count: u16) {

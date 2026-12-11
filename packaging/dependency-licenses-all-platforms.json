@@ -1,7 +1,7 @@
 ﻿{
     "schema_version":  1,
-    "audit_date":  "2026-12-09",
-    "cargo_lock_sha256":  "e8f049c1de3bd30fc71060c04995e9a9803fbde3efa7939fbba606fd17459011",
+    "audit_date":  "2026-12-11",
+    "cargo_lock_sha256":  "d052e069860d58756a3658435349238223afbcda9646b90a369fd69d94757524",
     "scope":  "All Cargo.lock packages, all platforms; metadata and license-branch inventory, not a Linux/macOS native binary distribution audit",
     "application_license":  "Apache-2.0 (see LICENSE and NOTICE)",
     "third_party_packages":  1003,

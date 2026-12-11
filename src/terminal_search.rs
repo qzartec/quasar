@@ -285,9 +285,9 @@ fn scan(
             });
         }
         wrapped = continues;
-        let mut remove = text.len().saturating_sub(needle.len());
-        while remove > 0 && !text.is_char_boundary(remove) {
-            remove -= 1;
+        let mut remove = text.len().saturating_sub(needle.len().saturating_sub(1));
+        while remove < text.len() && !text.is_char_boundary(remove) {
+            remove += 1;
         }
         if remove > 0 {
             text.drain(..remove);

@@ -373,7 +373,7 @@ impl Server {
 fn public_hop(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => {
-            let [a, b, _, _] = ip.octets();
+            let [a, b, c, _] = ip.octets();
             !ip.is_private()
                 && !ip.is_loopback()
                 && !ip.is_link_local()
@@ -385,9 +385,12 @@ fn public_hop(ip: IpAddr) -> bool {
                 && a < 224
                 && !(a == 100 && (64..=127).contains(&b))
                 && !(a == 198 && (18..=19).contains(&b))
-                && !(a == 192 && b == 0)
+                && !(a == 192 && b == 0 && c == 0)
         }
         IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return public_hop(IpAddr::V4(v4));
+            }
             let seg = ip.segments();
             let is_ula = (seg[0] & 0xfe00) == 0xfc00;
             let is_link_local = (seg[0] & 0xffc0) == 0xfe80;
@@ -400,6 +403,44 @@ fn public_hop(ip: IpAddr) -> bool {
                 && !is_doc
         }
     }
+}
+
+pub(crate) fn build_connection_http_client(
+    builder: reqwest::ClientBuilder,
+) -> Result<reqwest::Client> {
+    let active = crate::network_proxy::connection_proxy_active()?;
+    if !active {
+        return Ok(builder.no_proxy().build()?);
+    }
+    let (route, password) = crate::network_proxy::connection_snapshot();
+    if !route.enabled {
+        return Ok(builder.no_proxy().build()?);
+    }
+    ensure!(
+        route.user.is_empty() || !password.is_empty(),
+        crate::i18n::text("msg.c02ee1f80acd485a")
+    );
+    let scheme = match (route.kind, route.remote_dns) {
+        (crate::network_proxy::Kind::Http, _) => "http",
+        (crate::network_proxy::Kind::Socks4, false) => "socks4",
+        (crate::network_proxy::Kind::Socks4, true) => "socks4a",
+        (crate::network_proxy::Kind::Socks5, false) => "socks5",
+        (crate::network_proxy::Kind::Socks5, true) => "socks5h",
+    };
+    let host = if route.host.contains(':') && !route.host.starts_with('[') {
+        format!("[{}]", route.host)
+    } else {
+        route.host.clone()
+    };
+    let url = format!("{scheme}://{host}:{}", route.port);
+    let mut proxy = reqwest::Proxy::all(&url)?;
+    if !route.user.is_empty() {
+        proxy = proxy.basic_auth(&route.user, &password);
+    }
+    if !route.bypass.trim().is_empty() {
+        proxy = proxy.no_proxy(reqwest::NoProxy::from_string(&route.bypass));
+    }
+    Ok(builder.no_proxy().proxy(proxy).build()?)
 }
 
 fn responding_address(hop: &Echo) -> Option<IpAddr> {
@@ -486,18 +527,27 @@ async fn online_location(
 }
 
 pub(crate) fn locate_online(hops: &[Echo], stop: &AtomicBool) -> Result<(String, usize)> {
+    let (points, failures, _) = locate_online_detailed(hops, stop)?;
+    Ok((points, failures))
+}
+
+pub(crate) fn locate_online_detailed(
+    hops: &[Echo],
+    stop: &AtomicBool,
+) -> Result<(String, usize, Option<String>)> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(8))
-            .user_agent("Qzartec-Terminal/0.1.0 (Trace-on-Map)")
-            .build()?;
+    let res = runtime.block_on(async {
+        let client = build_connection_http_client(
+            reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .connect_timeout(Duration::from_secs(5))
+                .timeout(Duration::from_secs(8))
+                .user_agent("Qzartec-Terminal/0.1.0 (Trace-on-Map)"),
+        )?;
         let mut failures = 0usize;
+        let mut first_error: Option<String> = None;
         let mut cache = std::collections::BTreeMap::<String, Option<serde_json::Value>>::new();
         ensure!(
             !stop.load(Ordering::Relaxed),
@@ -518,10 +568,18 @@ pub(crate) fn locate_online(hops: &[Echo], stop: &AtomicBool) -> Result<(String,
             }
             if !cache.contains_key(&hop.ip) {
                 let result = online_location(&client, &hop.ip, stop).await;
-                if result.is_err() {
-                    failures += 1;
+                match result {
+                    Ok(value) => {
+                        cache.insert(hop.ip.clone(), Some(value));
+                    }
+                    Err(err) => {
+                        failures += 1;
+                        if first_error.is_none() {
+                            first_error = Some(err.to_string());
+                        }
+                        cache.insert(hop.ip.clone(), None);
+                    }
                 }
-                cache.insert(hop.ip.clone(), result.ok());
             }
         }
         ensure!(
@@ -531,8 +589,11 @@ pub(crate) fn locate_online(hops: &[Echo], stop: &AtomicBool) -> Result<(String,
         Ok((
             serde_json::to_string(&route_points(&responders, &cache))?,
             failures,
+            first_error,
         ))
-    })
+    });
+    runtime.shutdown_background();
+    res
 }
 
 

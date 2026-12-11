@@ -234,6 +234,7 @@ struct Playback {
     target: Target,
     actions: VecDeque<Action>,
     due: Instant,
+    wait_hotkey_release_until: Option<Instant>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -266,11 +267,7 @@ pub struct Manager {
 
 impl Drop for Manager {
     fn drop(&mut self) {
-        if let Some(playback) = &self.playback {
-            if matches!(playback.target, Target::Desktop | Target::Window(_)) {
-                crate::input_inject::release_all();
-            }
-        }
+        self.clear_playback();
     }
 }
 
@@ -426,7 +423,7 @@ impl Manager {
         }
         let mut item = self.fresh(name);
         item.global = true;
-        self.playback = None;
+        self.clear_playback();
         self.recording_bytes = 0;
         self.recording = Some((item, Instant::now(), kind));
     }
@@ -542,6 +539,26 @@ impl Manager {
         self.error = reason;
     }
 
+    pub fn take_surface_error(&mut self) -> Option<String> {
+        if self.visible || self.sidebar.has_editor() || self.error.is_empty() {
+            return None;
+        }
+        Some(std::mem::take(&mut self.error))
+    }
+
+    pub fn discard_pending_recording(&mut self) {
+        self.pending_recording = None;
+        self.error.clear();
+    }
+
+    pub(super) fn clear_playback(&mut self) {
+        if let Some(playback) = self.playback.take() {
+            if matches!(playback.target, Target::Desktop | Target::Window(_)) {
+                crate::input_inject::release_all();
+            }
+        }
+    }
+
     pub(crate) fn take_recording_terminal_focus(&mut self) -> Option<u64> {
         self.recording_terminal_focus.take()
     }
@@ -622,6 +639,12 @@ impl Manager {
                 ) {
                     self.recording = self.pending_recording.take();
                     self.finish_recording();
+                }
+                if ui
+                    .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                    .clicked()
+                {
+                    self.discard_pending_recording();
                 }
             });
         }
@@ -757,6 +780,7 @@ impl Manager {
             target,
             actions,
             due: Instant::now(),
+            wait_hotkey_release_until: None,
         });
         Ok(())
     }
@@ -780,6 +804,7 @@ impl Manager {
             target: Target::Terminal(target),
             actions,
             due: Instant::now(),
+            wait_hotkey_release_until: None,
         });
         Ok(())
     }
@@ -857,6 +882,12 @@ impl Manager {
                 .target_for(id, terminal, remote)
                 .context(MacroPhrase("msg.a090424072b7bae5"))?;
             self.start(id, Some(target))?;
+            if matches!(target, Target::Desktop | Target::Window(_)) {
+                if let Some(playback) = self.playback.as_mut() {
+                    playback.wait_hotkey_release_until =
+                        Some(Instant::now() + Duration::from_millis(1800));
+                }
+            }
         }
         Ok(())
     }
@@ -946,7 +977,7 @@ impl Manager {
     }
 
     pub fn cancel(&mut self, reason: String) {
-        self.playback = None;
+        self.clear_playback();
         self.error = reason;
     }
     pub fn validate_target(&mut self, allowed: bool) {
@@ -969,13 +1000,19 @@ impl Manager {
         let now = Instant::now();
         let (target, action) = {
             let playback = self.playback.as_mut()?;
+            if let Some(deadline) = playback.wait_hotkey_release_until {
+                if now < deadline && crate::input_inject::any_modifier_physically_held() {
+                    return None;
+                }
+                playback.wait_hotkey_release_until = None;
+            }
             if now < playback.due {
                 return None;
             }
             (playback.target, playback.actions.pop_front())
         };
         let Some(action) = action else {
-            self.playback = None;
+            self.clear_playback();
             return None;
         };
         match action {
@@ -1036,7 +1073,7 @@ impl Manager {
     }
 
     fn stop(&mut self, reason: &str) {
-        self.playback = None;
+        self.clear_playback();
         self.error = reason.to_owned();
     }
 
@@ -1209,6 +1246,12 @@ impl Manager {
                 .any(|a| matches!(a, Action::Call(_)))
             {
                 bail!(MacroPhrase("msg.27c0d5355920451e"));
+            }
+            if incoming.actions.iter().any(|a| match a {
+                Action::Input(t) | Action::Text(t) => t.contains('\0'),
+                _ => false,
+            }) {
+                bail!(MacroPhrase("msg.ecafe85de7863931"));
             }
             incoming.hotkey = None;
         }

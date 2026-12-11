@@ -193,8 +193,9 @@ impl OpenSsh {
             return None;
         }
         let file = std::fs::File::open(self.directory.path().join("transport.log")).ok()?;
-        let mut log = String::new();
-        file.take(256 * 1024).read_to_string(&mut log).ok()?;
+        let mut bytes = Vec::new();
+        file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+        let log = String::from_utf8_lossy(&bytes);
         let info = Self::parse(&self.profile, &log)?;
         self.done = true;
         Some(info)
@@ -204,21 +205,31 @@ impl OpenSsh {
             return None;
         }
         let file = std::fs::File::open(self.directory.path().join("transport.log")).ok()?;
-        let mut log = String::new();
-        file.take(256 * 1024).read_to_string(&mut log).ok()?;
-        log.lines()
+        let mut bytes = Vec::new();
+        file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+        let log = String::from_utf8_lossy(&bytes);
+        let mut lines: Vec<String> = log
+            .lines()
             .rev()
-            .find(|line| {
-                !line.is_empty()
-                    && !line.starts_with("debug")
-                    && !line.starts_with("Authenticated ")
+            .filter(|line| {
+                let trimmed = line.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("debug")
+                    && !trimmed.starts_with("Authenticated ")
             })
+            .take(6)
             .map(|line| {
                 line.chars()
                     .filter(|ch| !ch.is_control())
-                    .take(512)
+                    .take(256)
                     .collect()
             })
+            .collect();
+        if lines.is_empty() {
+            return None;
+        }
+        lines.reverse();
+        Some(lines.join("\n").chars().take(512).collect())
     }
     fn parse(profile: &Session, log: &str) -> Option<Info> {
         let line = log

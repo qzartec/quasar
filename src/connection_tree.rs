@@ -1,6 +1,7 @@
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::HashSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Bookmark {
@@ -199,9 +200,11 @@ impl Group {
         selection: &mut Selection,
         mut card: impl FnMut(&mut egui::Ui, Entry, bool) -> egui::Response,
     ) -> Actions {
+        let mut existing = HashSet::new();
+        self.all_keys(&mut existing);
+        selection.keys.retain(|key| existing.contains(key));
         let mut keys = Vec::new();
         self.visible_keys(ui, searching, &mut keys);
-        selection.keys.retain(|key| keys.contains(key));
         let mut actions = Actions::default();
         self.show_children(
             ui,
@@ -214,6 +217,12 @@ impl Group {
             &mut card,
         );
         actions
+    }
+
+    fn all_keys(&self, keys: &mut HashSet<String>) {
+        self.visit(&mut |bookmark| {
+            keys.insert(bookmark.key.clone());
+        });
     }
 
     fn visible_keys(&self, ui: &mut egui::Ui, searching: bool, keys: &mut Vec<String>) {

@@ -548,6 +548,15 @@ impl Manager {
             browsers: Vec::new(),
         }
     }
+    pub fn take_error(&mut self) -> Option<String> {
+        let text = self.error.display();
+        if text.is_empty() {
+            return None;
+        }
+        self.error.clear();
+        Some(text)
+    }
+
     pub fn poll(&mut self) {
         self.browsers
             .retain_mut(|browser| match browser.finished() {

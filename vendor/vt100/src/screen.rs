@@ -907,31 +907,6 @@ impl Screen {
         wrap
     }
 
-    // if we already have a character in a cell, but adding a continuation
-    // character widened the cell off the end of the row, we need to move the
-    // base character to the beginning of the next row
-    fn wrap_widened_cell(&mut self, old_pos: crate::grid::Pos, new_pos: crate::grid::Pos) {
-        if new_pos.col == 0 {
-            let attrs = self.attrs;
-            let Some(contents) = self
-                .grid()
-                .drawing_cell(old_pos)
-                .map(|cell| cell.contents().to_string())
-            else {
-                return;
-            };
-            if let Some(cell) = self.grid_mut().drawing_cell_mut(new_pos) {
-                cell.set_contents(&contents, attrs);
-            }
-            if let Some(cell) = self.grid_mut().drawing_cell_mut(old_pos) {
-                cell.clear(attrs);
-            }
-            self.grid_mut().col_inc(2);
-        } else {
-            self.grid_mut().col_inc(1);
-        }
-    }
-
     // once we have drawn a character, clean up the wide character state of
     // nearby cells that may have been disrupted.
     fn text_cleanup(
@@ -1054,56 +1029,74 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             screen.last_char = Some(c);
             screen.grid_mut().col_inc(width);
         } else {
-            // pos.row is valid, since it comes directly from
-            // self.grid().pos() which we assume to always have a
-            // valid row value. pos.col - 1 is valid because we just
-            // returned early if pos.col == 0.
+            if pos.col == 0 {
+                return;
+            }
             base_pos = crate::grid::Pos {
                 row: pos.row,
                 col: pos.col - 1,
             };
-            if screen
-                .grid_mut()
-                .drawing_cell_mut(base_pos)
-                .unwrap()
-                .is_wide_continuation()
-            {
-                // pos.row is valid, since it comes directly from
-                // self.grid().pos() which we assume to always have a
-                // valid row value. we know pos.col - 2 is valid
-                // because the cell at pos.col - 1 is a wide
-                // continuation character, which means there must be
-                // the first half of the wide character before it.
+            let Some(is_cont) = screen
+                .grid()
+                .drawing_cell(base_pos)
+                .map(crate::Cell::is_wide_continuation)
+            else {
+                return;
+            };
+            if is_cont {
+                if pos.col < 2 {
+                    return;
+                }
                 base_pos = crate::grid::Pos {
                     row: pos.row,
                     col: pos.col - 2,
                 };
             }
-            cell_was_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+            let Some(was_wide) = screen.grid().drawing_cell(base_pos).map(crate::Cell::is_wide)
+            else {
+                return;
+            };
+            cell_was_wide = was_wide;
 
-            screen
-                .grid_mut()
-                .drawing_cell_mut(base_pos)
-                .unwrap()
-                .append(c);
-            let cell_is_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
+            let cols = screen.grid().size().cols();
+            if cols < 2 && c == '\u{FE0F}' {
+                return;
+            }
+
+            if let Some(cell) = screen.grid_mut().drawing_cell_mut(base_pos) {
+                cell.append(c);
+            } else {
+                return;
+            }
+            let cell_is_wide = screen
+                .grid()
+                .drawing_cell(base_pos)
+                .is_some_and(crate::Cell::is_wide);
             if !cell_was_wide && cell_is_wide {
-                let on_row = Self::on_row(screen, &mut self.callbacks);
-                let scrolled = screen.grid_mut().col_wrap(1, false, on_row);
-                // col_wrap always leaves self.grid().pos() on a valid cell,
-                // so .drawing_cell(new_pos) will always be valid.
-                let new_pos = screen.grid().pos();
-                if new_pos.col == 0 {
-                    if let Some(old_row) = base_pos.row.checked_sub(scrolled) {
-                        let shifted_old_pos = crate::grid::Pos {
-                            row: old_row,
-                            col: base_pos.col,
-                        };
-                        screen.wrap_widened_cell(shifted_old_pos, new_pos);
+                if cols < 2 {
+                    return;
+                }
+                if pos.col >= cols {
+                    let Some((contents, saved_attrs)) = screen
+                        .grid()
+                        .drawing_cell(base_pos)
+                        .map(|cell| (cell.contents().to_string(), *cell.attrs()))
+                    else {
+                        return;
+                    };
+                    if let Some(cell) = screen.grid_mut().drawing_cell_mut(base_pos) {
+                        cell.clear(saved_attrs);
                     }
+                    let on_row = Self::on_row(screen, &mut self.callbacks);
+                    screen.grid_mut().col_wrap(1, true, on_row);
+                    let new_pos = screen.grid().pos();
+                    if let Some(cell) = screen.grid_mut().drawing_cell_mut(new_pos) {
+                        cell.set_contents(&contents, saved_attrs);
+                    }
+                    screen.grid_mut().col_inc(2);
                     base_pos = new_pos;
                 } else {
-                    screen.wrap_widened_cell(base_pos, new_pos);
+                    screen.grid_mut().col_inc(1);
                 }
             }
         }
@@ -1244,7 +1237,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     // CSI b (REP - Repeat last printed character)
     pub(crate) fn rep(&mut self, count: u16) {
         if let Some(c) = self.screen.last_char {
-            for _ in 0..count {
+            let size = self.screen.grid().size();
+            let limit = usize::from(size.rows())
+                .saturating_mul(usize::from(size.cols()))
+                .min(4096);
+            for _ in 0..usize::from(count).min(limit) {
                 self.text(c);
             }
         }

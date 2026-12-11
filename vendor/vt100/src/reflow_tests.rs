@@ -117,6 +117,42 @@ fn saved_cursor_outside_new_viewport_refuses_projection_and_remains_usable() {
     assert!(p.screen().contents().starts_with("Zbcdefghijk"));
 }
 #[test]
+fn exit_alternate_screen_does_not_block_future_resize() {
+    let mut p = parser(10, 40, 100);
+    p.process(b"\x1b[?1049hALT\x1b[?1049l");
+    for i in 0..15 {
+        p.process(format!("line {i}\r\n").as_bytes());
+    }
+    p.set_size(n(8), n(30));
+    assert!(!p.screen().resize_status().refused);
+    assert_eq!(p.screen().size(), (n(8), n(30)));
+}
+#[test]
+fn widened_fe0f_at_right_edge_preserves_wrap_attrs_and_narrow_grid_safety() {
+    let mut p = parser(4, 6, 20);
+    p.process("12345\x1b[31m\u{2764}\x1b[32m\u{FE0F}".as_bytes());
+    assert!(p.screen().row_wrapped(0));
+    let cell = p.screen().cell(1, 0).unwrap();
+    assert_eq!(cell.fgcolor(), Color::Idx(1));
+    assert!(cell.is_wide());
+
+    let mut one_col = parser(3, 1, 20);
+    one_col.process("\x1b[2;1H\u{2764}\u{FE0F}\u{200D}\u{1F525}".as_bytes());
+
+    let mut one_row = parser(1, 4, 20);
+    one_row.process("123\u{2764}\u{FE0F}".as_bytes());
+    one_row.set_size(n(2), n(6));
+    assert!(!one_row.screen().resize_status().refused);
+}
+#[test]
+fn rep_is_bounded_against_csi_65535_b_dos() {
+    let mut p = parser(24, 80, 100);
+    let payload = b"a\x1b[65535b".repeat(100);
+    let started = std::time::Instant::now();
+    p.process(&payload);
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+}
+#[test]
 fn styled_explicit_blank_is_not_implicit_wrap_padding() {
     let mut p = parser(6, 6, 20);
     p.process("\x1b[44m \x1b[0ma界".as_bytes());

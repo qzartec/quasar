@@ -3,11 +3,15 @@ use anyhow::Result;
 use eframe::egui;
 use ironrdp_client::rdp::{SystemCommand, WindowUpdate};
 use ironrdp_pdu::window::{ShowState, WindowOrderBody, WindowingOrder};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    time::{Duration, Instant},
+};
 
 const MAX_WINDOWS: usize = 64;
 const MAX_WINDOW_PIXELS: usize = 8 * 1024 * 1024;
 const MAX_TOTAL_PIXELS: usize = 16 * 1024 * 1024;
+const AWAITING_NATIVE_TIMEOUT: Duration = Duration::from_millis(750);
 
 pub(crate) struct RemoteWindow {
     pub title: String,
@@ -30,7 +34,7 @@ enum PresentationMode {
 #[derive(Default)]
 struct Presentation {
     requested: Option<PresentationMode>,
-    awaiting_native: Option<PresentationMode>,
+    awaiting_native: Option<(PresentationMode, Instant)>,
     observed: Option<PresentationMode>,
 }
 
@@ -97,7 +101,7 @@ impl RemoteWindow {
                             .send_viewport_cmd(egui::ViewportCommand::Maximized(true));
                     }
                 }
-                self.presentation.awaiting_native = Some(requested);
+                self.presentation.awaiting_native = Some((requested, Instant::now()));
             } else {
                 self.presentation.awaiting_native = None;
                 self.presentation.observed = visible;
@@ -105,18 +109,26 @@ impl RemoteWindow {
             return None;
         }
         let visible = visible?;
-        self.presentation.observe(visible)
+        self.presentation.observe_at(visible, Instant::now())
     }
 }
 
 impl Presentation {
-    fn observe(&mut self, visible: PresentationMode) -> Option<SystemCommand> {
-        if let Some(expected) = self.awaiting_native {
+    
+
+    fn observe_at(&mut self, visible: PresentationMode, now: Instant) -> Option<SystemCommand> {
+        if let Some((expected, started)) = self.awaiting_native {
             if visible == expected {
                 self.awaiting_native = None;
                 self.observed = Some(visible);
+                return None;
             }
-            return None;
+            if now.saturating_duration_since(started) >= AWAITING_NATIVE_TIMEOUT {
+                self.awaiting_native = None;
+                self.observed = Some(visible);
+            } else {
+                return None;
+            }
         }
         let previous = self.observed.replace(visible)?;
         (previous != visible).then_some(match visible {

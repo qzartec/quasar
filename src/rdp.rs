@@ -482,10 +482,13 @@ impl Client {
     }
 
     fn connection_failure_key(&self, error: &ironrdp_client::rdp::ConnectorError) -> &'static str {
-        if matches!(self.connection_stage, Some(ConnectionStage::Gateway(_))) {
+        let key = crate::rdp_transport::connection_failure_label(error);
+        if key == "msg.243c5cebe7d85fa5"
+            && matches!(self.connection_stage, Some(ConnectionStage::Gateway(_)))
+        {
             return "msg.3980a929ce8c48c5";
         }
-        crate::rdp_transport::connection_failure_label(error)
+        key
     }
 
     fn transport_label(&self) -> &'static str {
@@ -533,7 +536,7 @@ impl Client {
             vault_credentials: false,
             credentials_modal_open: false,
             name: profile.name.clone(),
-            endpoint: format!("{}:{}", profile.host, profile.port),
+            endpoint: crate::rdp_transport::format_host_port(&profile.host, profile.port),
             connection: None,
             surface: Surface::new(format!("rdp-{id}")),
             details_open: false,
@@ -1074,10 +1077,14 @@ impl Client {
                     self.transport_ending = true;
                     self.connected = false;
                     self.certificate = None;
+                    self.surface = Surface::new(format!("rdp-{}", self.id));
                     self.clear_input_state();
                 }
                 if !worker_finished {
-                    ctx.request_repaint_after(Duration::from_millis(25));
+                    let slow = self
+                        .close_started
+                        .is_some_and(|started| started.elapsed() >= Duration::from_secs(3));
+                    ctx.request_repaint_after(Duration::from_millis(if slow { 300 } else { 25 }));
                     return false;
                 }
             }
@@ -1818,7 +1825,7 @@ impl Client {
         focused: bool,
         origin: (i32, i32),
         dimensions: (u16, u16),
-    ) {
+    ) -> bool {
         use crate::rdp_touch_input::{DesktopRect, NativeId, NativeSample, ToolSample, TouchInput};
         use ironrdp_rdpei::contact::TouchPhase;
         use ironrdp_rdpei::pdu::RdpeiPdu;
@@ -1840,17 +1847,25 @@ impl Client {
                         .unwrap_or(0);
                     touch.cancel_all(ts);
                     while let Some(packet) = touch.next().cloned() {
-                        if let RdpeiPdu::Touch(ev) = packet {
-                            let _ = self
+                        let sent = match packet {
+                            RdpeiPdu::Touch(ev) => self
                                 .connection
                                 .as_ref()
-                                .is_some_and(|c| c.send(RdpInputEvent::Touch(ev)));
+                                .is_some_and(|c| c.send(RdpInputEvent::Touch(ev))),
+                            RdpeiPdu::Pen(ev) => self
+                                .connection
+                                .as_ref()
+                                .is_some_and(|c| c.send(RdpInputEvent::Pen(ev))),
+                            _ => true,
+                        };
+                        if !sent {
+                            break;
                         }
                         touch.sent();
                     }
                 }
             }
-            return;
+            return false;
         }
         let touch_events: Vec<(egui::TouchDeviceId, egui::TouchId, egui::TouchPhase, egui::Pos2, Option<f32>)> =
             ctx.input(|i| {
@@ -1869,7 +1884,10 @@ impl Client {
                     .collect()
             });
         if touch_events.is_empty() {
-            return;
+            return self
+                .linux_touch
+                .as_ref()
+                .is_some_and(TouchInput::has_active_contact);
         }
         let epoch = *self.linux_touch_epoch.get_or_insert_with(Instant::now);
         let touch = self.linux_touch.get_or_insert_with(|| {
@@ -1914,7 +1932,12 @@ impl Client {
                 pressure: force.map(f64::from),
                 timestamp_us: ts,
             };
-            let _ = touch.push(sample, rect);
+            if matches!(
+                touch.push(sample, rect),
+                crate::rdp_touch_input::Routed::Backpressure
+            ) {
+                touch.cancel_all(ts);
+            }
         }
         while let Some(packet) = touch.next().cloned() {
             let sent = match packet {
@@ -1933,6 +1956,7 @@ impl Client {
             }
             touch.sent();
         }
+        true
     }
 
 
@@ -2112,14 +2136,36 @@ impl Client {
         egui_winit::set_rdp_keyboard_capture(ctx, focused.then_some(self.id));
         let mut native_keyboard = egui_winit::take_rdp_keyboard_batch(ctx);
         let relative = self.relative_pointer(ctx, response, focused, &mut native_keyboard);
+        let digitizer_origin = if self.profile.remote_app.is_some() {
+            origin
+        } else {
+            self.connection
+                .as_ref()
+                .map(Connection::virtual_desktop_origin)
+                .unwrap_or(origin)
+        };
         #[cfg(windows)]
-        self.digitizer_input(ctx, response, focused, origin, dimensions, &mut native_keyboard);
+        self.digitizer_input(
+            ctx,
+            response,
+            focused,
+            digitizer_origin,
+            dimensions,
+            &mut native_keyboard,
+        );
         #[cfg(target_os = "linux")]
-        self.linux_digitizer_input(ctx, response, focused, origin, dimensions);
+        let linux_touch_active =
+            self.linux_digitizer_input(ctx, response, focused, digitizer_origin, dimensions);
+        #[cfg(not(target_os = "linux"))]
+        let linux_touch_active = false;
         if relative {
             ctx.input_mut(|i| i.smooth_scroll_delta = egui::Vec2::ZERO);
             ui.output_mut(|o| o.cursor_icon = egui::CursorIcon::None);
-        } else if self.connected && !view_only && (response.hovered() || response.dragged()) {
+        } else if !linux_touch_active
+            && self.connected
+            && !view_only
+            && (response.hovered() || response.dragged())
+        {
             if let Some(position) = response
                 .interact_pointer_pos()
                 .or_else(|| ctx.input(|i| i.pointer.hover_pos()))
@@ -2376,12 +2422,29 @@ impl Client {
         if self.error.is_empty() {
             return None;
         }
-        if let Some((_, stage, _)) = self
+        if let Some((_, stage, detail)) = self
             .connection_error
             .as_ref()
             .filter(|(original, _, _)| original == &self.error)
         {
-            return Some(crate::i18n::text(stage).into());
+            let heading = crate::i18n::text(stage);
+            let sanitized_detail: String = detail
+                .lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(240)
+                .collect();
+            let described = if sanitized_detail.is_empty() {
+                String::new()
+            } else {
+                crate::connection_errors::describe("RDP", &sanitized_detail)
+            };
+            if !described.is_empty() && described != heading {
+                return Some(format!("{heading}\n{described}"));
+            }
+            return Some(heading.into());
         }
         let shown_error = self
             .logon_error
@@ -2431,6 +2494,9 @@ impl Client {
         let mut open = true;
         let mut cancel = false;
         let mut submit = false;
+        let gw_pin_id = egui::Id::new(("rdp-cred-gw-pin", self.id));
+        let main_secret_id = egui::Id::new(("rdp-cred-secret", self.id));
+        let gw_pass_id = egui::Id::new(("rdp-cred-gw-pass", self.id));
         crate::ui_dialogs::Window::new(Manager::WINDOW_TITLE)
             .id(egui::Id::new(("rdp-credentials-modal", self.id)))
             .modal(true)
@@ -2438,8 +2504,10 @@ impl Client {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(format!(
-                    "{} · {}@{}:{}",
-                    self.profile.name, self.profile.username, self.profile.host, self.profile.port
+                    "{} · {}@{}",
+                    self.profile.name,
+                    self.profile.username,
+                    crate::rdp_transport::format_host_port(&self.profile.host, self.profile.port)
                 ));
                 ui.add_space(6.);
                 if self.profile.uses_gateway_smartcard() {
@@ -2448,12 +2516,14 @@ impl Client {
                         crate::i18n::text("msg.638d4ac69032c6c8"),
                         false,
                         |ui| {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut *self.gateway_smartcard_pin)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let mut edit = egui::TextEdit::singleline(&mut *self.gateway_smartcard_pin)
+                                .id(gw_pin_id)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            edit.state.clear_undoer();
+                            edit.state.store(ui.ctx(), edit.response.id);
+                            if edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit = true;
                             }
                         },
@@ -2470,12 +2540,14 @@ impl Client {
                         crate::i18n::text(label),
                         false,
                         |ui| {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(entry)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let mut edit = egui::TextEdit::singleline(entry)
+                                .id(main_secret_id)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            edit.state.clear_undoer();
+                            edit.state.store(ui.ctx(), edit.response.id);
+                            if edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit = true;
                             }
                         },
@@ -2490,12 +2562,14 @@ impl Client {
                         crate::i18n::text("msg.9c2fe1d8b6ec618d"),
                         false,
                         |ui| {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.credentials.gateway_password)
-                                    .password(true)
-                                    .desired_width(f32::INFINITY),
-                            );
-                            if response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            let mut edit = egui::TextEdit::singleline(&mut self.credentials.gateway_password)
+                                .id(gw_pass_id)
+                                .password(true)
+                                .desired_width(f32::INFINITY)
+                                .show(ui);
+                            edit.state.clear_undoer();
+                            edit.state.store(ui.ctx(), edit.response.id);
+                            if edit.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 submit = true;
                             }
                         },
@@ -2524,17 +2598,28 @@ impl Client {
                     }
                 });
             });
+        let clear_secret_states = |ctx: &egui::Context| {
+            for id in [gw_pin_id, main_secret_id, gw_pass_id] {
+                let mut state = egui::text_edit::TextEditState::default();
+                state.clear_undoer();
+                state.store(ctx, id);
+            }
+        };
         if submit {
             #[cfg(windows)]
             {
                 self.webauthn_parent_hwnd = webauthn_parent_window(ctx);
             }
             match self.connect() {
-                Ok(()) => self.credentials_modal_open = false,
+                Ok(()) => {
+                    self.credentials_modal_open = false;
+                    clear_secret_states(ctx);
+                }
                 Err(error) => self.set_error_detail(error),
             }
         } else if !open || cancel {
             self.cancel_credentials_modal();
+            clear_secret_states(ctx);
         }
     }
 
@@ -2685,8 +2770,10 @@ impl Client {
         } else if self.connection.is_none() {
             ui.horizontal_wrapped(|ui| {
                 ui.small(format!(
-                    "{} · {}@{}:{}",
-                    self.profile.name, self.profile.username, self.profile.host, self.profile.port
+                    "{} · {}@{}",
+                    self.profile.name,
+                    self.profile.username,
+                    crate::rdp_transport::format_host_port(&self.profile.host, self.profile.port)
                 ));
                 crate::ui_widgets::right_actions(ui, |ui| {
                     if crate::ui_widgets::primary_action(
@@ -3672,7 +3759,7 @@ impl Manager {
                 Protocol::Rdp,
                 0,
                 &self.draft.name,
-                &format!("{}:{}", self.draft.host, self.draft.port),
+                &crate::rdp_transport::format_host_port(&self.draft.host, self.draft.port),
                 &self.error,
             );
         }
@@ -3694,7 +3781,7 @@ impl Manager {
         if self.connect_saved_requested && !self.draft.host.is_empty() {
             active.push(RdpCheckpoint {
                 profile: self.draft.name.clone(),
-                endpoint: format!("{}:{}", self.draft.host, self.draft.port),
+                endpoint: crate::rdp_transport::format_host_port(&self.draft.host, self.draft.port),
                 details: diagnostic_state(
                     &self.draft,
                     crate::i18n::text("msg.3f3f82055db641aa"),
@@ -3719,12 +3806,40 @@ impl Manager {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        self.closing_clients.retain_mut(|(client, _)| {
+        const CLOSING_SLOW_POLL_AFTER: Duration = Duration::from_secs(3);
+        const CLOSING_HARD_DEADLINE: Duration = Duration::from_secs(15);
+
+        let mut closing_repaint: Option<Duration> = None;
+        self.closing_clients.retain_mut(|(client, started)| {
             client.poll(ctx, false);
-            client.connection.is_some() || !client.error.is_empty()
+            let elapsed = started.elapsed();
+            if client.connection.is_some() && elapsed >= CLOSING_HARD_DEADLINE {
+                tracing::error!(
+                    id = client.id,
+                    endpoint = %client.endpoint,
+                    "RDP worker did not exit within 15s; detaching stuck worker and releasing resources"
+                );
+                client.surface = Surface::new(format!("rdp-{}", client.id));
+                client.remote_windows = Default::default();
+                client.connection = None;
+                client.transport_ending = false;
+                client.connected = false;
+                client.close_started = None;
+                return false;
+            }
+            let keep = client.connection.is_some() || !client.error.is_empty();
+            if keep && client.connection.is_some() {
+                let interval = if elapsed >= CLOSING_SLOW_POLL_AFTER {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_millis(50)
+                };
+                closing_repaint = Some(closing_repaint.map_or(interval, |cur| cur.min(interval)));
+            }
+            keep
         });
-        if !self.closing_clients.is_empty() {
-            ctx.request_repaint_after(Duration::from_millis(50));
+        if let Some(delay) = closing_repaint {
+            ctx.request_repaint_after(delay);
         }
         let mut select = None;
         for (index, client) in self.clients.iter_mut().enumerate() {
@@ -6390,33 +6505,56 @@ fn keyboard_toggle_state() -> Option<SynchronizeFlags> {
 #[cfg(target_os = "linux")]
 fn keyboard_toggle_state() -> Option<SynchronizeFlags> {
     use std::ffi::{c_char, c_int, c_uint, c_void};
+    use std::sync::OnceLock;
     type Display = c_void;
     type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
     type XCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
     type XkbGetIndicatorState = unsafe extern "C" fn(*mut Display, c_uint, *mut c_uint) -> c_int;
 
+    struct X11Fns {
+        open_display: XOpenDisplay,
+        close_display: XCloseDisplay,
+        get_state: XkbGetIndicatorState,
+    }
+    // SAFETY: Function pointers loaded from libX11.so.6 are immutable process-wide code addresses.
+    unsafe impl Send for X11Fns {}
+    unsafe impl Sync for X11Fns {}
+
+    if std::env::var_os("DISPLAY").map_or(true, |v| v.is_empty()) {
+        return None;
+    }
+
+    static X11: OnceLock<Option<X11Fns>> = OnceLock::new();
+    let fns = X11
+        .get_or_init(|| unsafe {
+            let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+            if x11.is_null() {
+                return None;
+            }
+            let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
+            let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
+            let xkb_sym = libc::dlsym(x11, b"XkbGetIndicatorState\0".as_ptr().cast());
+            if open_sym.is_null() || close_sym.is_null() || xkb_sym.is_null() {
+                libc::dlclose(x11);
+                return None;
+            }
+            Some(X11Fns {
+                open_display: std::mem::transmute(open_sym),
+                close_display: std::mem::transmute(close_sym),
+                get_state: std::mem::transmute(xkb_sym),
+            })
+        })
+        .as_ref()?;
+
     unsafe {
-        let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
-        if x11.is_null() {
-            return None;
-        }
-        let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
-        let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
-        let xkb_sym = libc::dlsym(x11, b"XkbGetIndicatorState\0".as_ptr().cast());
-        if open_sym.is_null() || close_sym.is_null() || xkb_sym.is_null() {
-            return None;
-        }
-        let open_display: XOpenDisplay = std::mem::transmute(open_sym);
-        let close_display: XCloseDisplay = std::mem::transmute(close_sym);
-        let get_state: XkbGetIndicatorState = std::mem::transmute(xkb_sym);
-        let display = open_display(std::ptr::null());
+        let display = (fns.open_display)(std::ptr::null());
         if display.is_null() {
             return None;
         }
         let mut state: c_uint = 0;
         // 0x0100 = XkbUseCoreKbd
-        let ok = get_state(display, 0x0100, &mut state);
-        close_display(display);
+        let ok = (fns.get_state)(display, 0x0100, &mut state);
+        (fns.close_display)(display);
         if ok == 0 {
             return None;
         }
@@ -6517,6 +6655,8 @@ crate::saved_profile_manager!(
     },
     profile
 );
+
+
 
 
 

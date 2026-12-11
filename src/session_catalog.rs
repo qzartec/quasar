@@ -275,8 +275,12 @@ impl Manager {
                         .show(ui, |ui| {
                             for profile in additions.iter().take(100) {
                                 ui.label(format!(
-                                    "{} · {}:{}",
-                                    profile.name, profile.host, profile.port
+                                    "{} · {}",
+                                    profile.name,
+                                    crate::terminal_directory::format_host_port(
+                                        &profile.host,
+                                        profile.port
+                                    )
                                 ));
                             }
                             if added > 100 {

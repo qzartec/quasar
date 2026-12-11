@@ -434,6 +434,10 @@ fn form_request(endpoint: &Url, form: &str) -> crate::ai_transport::HttpRequest 
         reqwest::header::CONTENT_TYPE,
         reqwest::header::HeaderValue::from_static("application/x-www-form-urlencoded"),
     );
+    headers.insert(
+        reqwest::header::ACCEPT,
+        reqwest::header::HeaderValue::from_static("application/json"),
+    );
     crate::ai_transport::HttpRequest {
         method: reqwest::Method::POST,
         url: endpoint.clone(),
@@ -684,6 +688,9 @@ impl LoopbackCallback {
                     let _ = socket.write_all(response.as_bytes());
                     if parsed.is_ok() {
                         lease.check()?;
+                        return parsed;
+                    }
+                    if flow.consumed {
                         return parsed;
                     }
                 }

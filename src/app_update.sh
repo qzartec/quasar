@@ -45,7 +45,7 @@ relaunch_after_cancel() {
 }
 
 installed() {
-    /usr/bin/rpm -q --queryformat '%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}' quasar-terminal 2>/dev/null
+    /usr/bin/rpm -q --queryformat '%{NAME} %{EPOCHNUM} %{VERSION}-%{RELEASE} %{ARCH}\n' quasar-terminal 2>/dev/null
 }
 
 valid() {
@@ -142,6 +142,12 @@ if ! valid "$old"; then
             "quasar-terminal 0 $old x86_64") dnf reinstall "$stage/recovery.rpm" ;;
             "quasar-terminal 0 $new x86_64") dnf downgrade "$stage/recovery.rpm" ;;
             "") dnf install "$stage/recovery.rpm" ;;
+            *)
+                dnf remove --duplicates || true
+                if ! valid "$old"; then
+                    dnf reinstall "$stage/recovery.rpm" || dnf downgrade "$stage/recovery.rpm" || dnf install "$stage/recovery.rpm"
+                fi
+                ;;
         esac
     fi
     if ! valid "$old"; then

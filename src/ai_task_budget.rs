@@ -10,6 +10,39 @@ pub(crate) const MAX_TASK_BUDGET: u32 = 1_048_576;
 pub(crate) const DEFAULT_TASK_BUDGET: u32 = 131_072;
 pub(crate) const BUDGET_ERROR: &str = "msg.b5527ae0feb500a3";
 const UNKNOWN_WINDOW: u64 = 131_072;
+const MAX_WIRE_MESSAGE_BYTES: usize = 64 * 1024;
+const MAX_WIRE_INPUT_BYTES: usize = 128 * 1024;
+
+fn fits_byte_limits(messages: &[Message]) -> bool {
+    if messages.is_empty() || messages.len() > 64 {
+        return false;
+    }
+    let mut total = SYSTEM_POLICY.len();
+    let mut consecutive_user_bytes = 0usize;
+    let mut in_user_run = false;
+    for message in messages {
+        let len = message.content.len();
+        if len > MAX_WIRE_MESSAGE_BYTES {
+            return false;
+        }
+        total = total.saturating_add(len);
+        if message.role == "user" {
+            if in_user_run {
+                consecutive_user_bytes = consecutive_user_bytes.saturating_add(2);
+                total = total.saturating_add(2);
+            }
+            consecutive_user_bytes = consecutive_user_bytes.saturating_add(len);
+            if consecutive_user_bytes > MAX_WIRE_MESSAGE_BYTES {
+                return false;
+            }
+            in_user_run = true;
+        } else {
+            consecutive_user_bytes = 0;
+            in_user_run = false;
+        }
+    }
+    total <= MAX_WIRE_INPUT_BYTES
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Limits {
@@ -127,6 +160,10 @@ impl TaskBudget {
             .is_some()
     }
 
+    fn fits_messages(&self, messages: &[Message], limits: Limits) -> bool {
+        self.fits(estimated_input(messages), limits) && fits_byte_limits(messages)
+    }
+
     pub(crate) fn fit_with_completion(
         &self,
         messages: &mut Vec<Message>,
@@ -138,7 +175,7 @@ impl TaskBudget {
         if let Some(text) = snapshot {
             messages.push(observation_with_completion(text, command_completion));
         }
-        while !self.fits(estimated_input(messages), limits) {
+        while !self.fits_messages(messages, limits) {
             let latest_user_request = messages
                 .iter()
                 .rposition(|message| event_name(message).as_deref() == Some("user_request"));
@@ -171,6 +208,10 @@ impl TaskBudget {
                     messages.drain(first..second);
                     continue;
                 }
+                if snapshot.is_some() && messages.len() > 2 && first_assistant.is_none() {
+                    messages.remove(1);
+                    continue;
+                }
             }
             let Some(text) = snapshot else {
                 return None;
@@ -184,7 +225,7 @@ impl TaskBudget {
                 let slice = &text[from..];
                 *messages.last_mut().expect("observation was appended") =
                     observation_with_completion(slice, command_completion);
-                if from < text.len() && self.fits(estimated_input(messages), limits) {
+                if from < text.len() && self.fits_messages(messages, limits) {
                     sent_snapshot = Some(slice.to_owned());
                     return Some(sent_snapshot);
                 }

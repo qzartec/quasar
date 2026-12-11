@@ -335,7 +335,7 @@ fn finalize(
                         }
                     }
                 }
-                if let Some(reason) = c.get("finishReason") {
+                if let Some(reason) = c.get("finishReason").filter(|v| !v.is_null()) {
                     ensure!(reason == "STOP", ProtocolPhrase("msg.5ec5182f693195f2"));
                     stopped = true;
                 }
@@ -588,6 +588,10 @@ fn bedrock_events(bytes: &[u8]) -> Result<Vec<(String, Value)>> {
                 );
             }
             cursor += size;
+        }
+        if headers.get(":message-type").is_some_and(|v| v == "exception") {
+            InferenceFailure::check_reason(headers.get(":exception-type").map(String::as_str))?;
+            bail!(ProtocolPhrase("msg.de15aa5908fb6397"));
         }
         ensure!(
             headers.get(":message-type").is_some_and(|v| v == "event"),

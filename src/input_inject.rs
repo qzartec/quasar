@@ -281,6 +281,7 @@ mod imp {
 
     type Display = c_void;
     type XOpenDisplay = unsafe extern "C" fn(*const c_char) -> *mut Display;
+    type XCloseDisplay = unsafe extern "C" fn(*mut Display) -> c_int;
     type XFlush = unsafe extern "C" fn(*mut Display) -> c_int;
     type XKeysymToKeycode = unsafe extern "C" fn(*mut Display, c_ulong) -> u8;
     type XTestFakeKeyEvent = unsafe extern "C" fn(*mut Display, c_uint, c_int, c_ulong) -> c_int;
@@ -289,8 +290,30 @@ mod imp {
     type XTestFakeMotionEvent =
         unsafe extern "C" fn(*mut Display, c_int, c_int, c_int, c_ulong) -> c_int;
 
+    struct DlHandle(*mut c_void);
+    unsafe impl Send for DlHandle {}
+    impl Drop for DlHandle {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    libc::dlclose(self.0);
+                }
+            }
+        }
+    }
+
+    unsafe fn load_sym<T: Copy>(handle: *mut c_void, name: &[u8]) -> Option<T> {
+        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        let ptr = libc::dlsym(handle, name.as_ptr().cast());
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::mem::transmute_copy(&ptr))
+    }
+
     struct X11Inject {
         display: *mut Display,
+        close_display: XCloseDisplay,
         flush: XFlush,
         keysym_to_keycode: XKeysymToKeycode,
         fake_key: XTestFakeKeyEvent,
@@ -298,40 +321,53 @@ mod imp {
         fake_motion: XTestFakeMotionEvent,
         held_keys: HashSet<c_uint>,
         buttons: u8,
+        _xtst: DlHandle,
+        _x11: DlHandle,
     }
 
     unsafe impl Send for X11Inject {}
 
+    impl Drop for X11Inject {
+        fn drop(&mut self) {
+            if !self.display.is_null() {
+                unsafe {
+                    (self.close_display)(self.display);
+                }
+                self.display = std::ptr::null_mut();
+            }
+        }
+    }
+
     impl X11Inject {
         fn open() -> Option<Self> {
             unsafe {
-                let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
-                let xtst = libc::dlopen(b"libXtst.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
-                if x11.is_null() || xtst.is_null() {
+                let x11_raw = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+                if x11_raw.is_null() {
                     return None;
                 }
-                let open_display: XOpenDisplay =
-                    std::mem::transmute(libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast()));
-                let flush: XFlush =
-                    std::mem::transmute(libc::dlsym(x11, b"XFlush\0".as_ptr().cast()));
+                let x11 = DlHandle(x11_raw);
+                let xtst_raw = libc::dlopen(b"libXtst.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+                if xtst_raw.is_null() {
+                    return None;
+                }
+                let xtst = DlHandle(xtst_raw);
+                let open_display: XOpenDisplay = load_sym(x11.0, b"XOpenDisplay\0")?;
+                let close_display: XCloseDisplay = load_sym(x11.0, b"XCloseDisplay\0")?;
+                let flush: XFlush = load_sym(x11.0, b"XFlush\0")?;
                 let keysym_to_keycode: XKeysymToKeycode =
-                    std::mem::transmute(libc::dlsym(x11, b"XKeysymToKeycode\0".as_ptr().cast()));
-                let fake_key: XTestFakeKeyEvent =
-                    std::mem::transmute(libc::dlsym(xtst, b"XTestFakeKeyEvent\0".as_ptr().cast()));
-                let fake_button: XTestFakeButtonEvent = std::mem::transmute(libc::dlsym(
-                    xtst,
-                    b"XTestFakeButtonEvent\0".as_ptr().cast(),
-                ));
-                let fake_motion: XTestFakeMotionEvent = std::mem::transmute(libc::dlsym(
-                    xtst,
-                    b"XTestFakeMotionEvent\0".as_ptr().cast(),
-                ));
+                    load_sym(x11.0, b"XKeysymToKeycode\0")?;
+                let fake_key: XTestFakeKeyEvent = load_sym(xtst.0, b"XTestFakeKeyEvent\0")?;
+                let fake_button: XTestFakeButtonEvent =
+                    load_sym(xtst.0, b"XTestFakeButtonEvent\0")?;
+                let fake_motion: XTestFakeMotionEvent =
+                    load_sym(xtst.0, b"XTestFakeMotionEvent\0")?;
                 let display = open_display(std::ptr::null());
                 if display.is_null() {
                     return None;
                 }
                 Some(Self {
                     display,
+                    close_display,
                     flush,
                     keysym_to_keycode,
                     fake_key,
@@ -339,6 +375,8 @@ mod imp {
                     fake_motion,
                     held_keys: HashSet::new(),
                     buttons: 0,
+                    _xtst: xtst,
+                    _x11: x11,
                 })
             }
         }
@@ -381,21 +419,14 @@ mod imp {
             let guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
             let shift_code =
                 unsafe { (guard.keysym_to_keycode)(guard.display, 0xffe1 as c_ulong) } as c_uint;
-            for ch in value.chars() {
-                let (sym, need_shift) = match ch {
-                    '\n' | '\r' => (0xff0du64, false),
-                    '\t' => (0xff09u64, false),
-                    'A'..='Z' => (ch as u64, true),
-                    ' '..='~' => {
-                        let shifted = "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
-                        (ch as u64, shifted)
-                    }
-                    c => (0x0100_0000u64 | (c as u64), false),
-                };
+            for (sym, need_shift) in super::x11_text_keysyms(value) {
                 let code =
                     unsafe { (guard.keysym_to_keycode)(guard.display, sym as c_ulong) } as c_uint;
                 if code == 0 {
-                    continue;
+                    unsafe {
+                        (guard.flush)(guard.display);
+                    }
+                    return false;
                 }
                 unsafe {
                     if need_shift && shift_code != 0 {
@@ -433,18 +464,18 @@ mod imp {
         let prev = guard.buttons;
         unsafe {
             (guard.fake_motion)(guard.display, -1, x, y, 0);
-            for (bit, btn) in [(1u8, 1u32), (2u8, 2u32), (4u8, 3u32)] {
+            for (bit, btn) in super::X11_BUTTON_MAP {
                 let was = (prev & bit) != 0;
                 let now = (buttons & bit) != 0;
                 if was != now {
                     (guard.fake_button)(guard.display, btn, if now { 1 } else { 0 }, 0);
                 }
             }
-            if (buttons & 8) != 0 {
+            if (buttons & 0x40) != 0 {
                 (guard.fake_button)(guard.display, 4, 1, 0);
                 (guard.fake_button)(guard.display, 4, 0, 0);
             }
-            if (buttons & 16) != 0 {
+            if (buttons & 0x80) != 0 {
                 (guard.fake_button)(guard.display, 5, 1, 0);
                 (guard.fake_button)(guard.display, 5, 0, 0);
             }
@@ -466,7 +497,7 @@ mod imp {
             for code in keys {
                 (guard.fake_key)(guard.display, code, 0, 0);
             }
-            for (bit, btn) in [(1u8, 1u32), (2u8, 2u32), (4u8, 3u32)] {
+            for (bit, btn) in super::X11_BUTTON_MAP {
                 if (prev & bit) != 0 {
                     (guard.fake_button)(guard.display, btn, 0, 0);
                 }
@@ -495,6 +526,57 @@ mod imp {
 
 
 pub use imp::{key, pointer, release_all, screen_pointer, text};
+
+#[allow(dead_code)]
+const X11_BUTTON_MAP: [(u8, u32); 3] = [(1, 1), (2, 3), (4, 2)];
+
+#[allow(dead_code)]
+fn x11_text_keysyms(value: &str) -> Vec<(u64, bool)> {
+    let mut out = Vec::new();
+    let mut chars = value.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' && chars.peek() == Some(&'\n') {
+            chars.next();
+            out.push((0xff0du64, false));
+            continue;
+        }
+        let pair = match ch {
+            '\n' | '\r' => (0xff0du64, false),
+            '\t' => (0xff09u64, false),
+            'A'..='Z' => (ch as u64, true),
+            ' '..='~' => {
+                let shifted = "~!@#$%^&*()_+{}|:\"<>?".contains(ch);
+                (ch as u64, shifted)
+            }
+            c => (0x0100_0000u64 | (c as u64), false),
+        };
+        out.push(pair);
+    }
+    out
+}
+
+
+
+
+
+pub fn any_modifier_physically_held() -> bool {
+    
+    #[cfg(windows)]
+    {
+        const VKS: &[i32] = &[
+            0x10, 0x11, 0x12, // Shift, Ctrl, Alt
+            0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, // L/R Shift, Ctrl, Alt
+            0x70, 0x71, 0x72, 0x73, 0x74, 0x75, 0x76, 0x77, 0x78, 0x79, 0x7A, 0x7B, // F1..F12
+        ];
+        VKS.iter().any(|&vk| unsafe {
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(vk) < 0
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
 
 fn normalize_coordinate(value: i32, origin: i32, size: i32) -> i32 {
     ((i64::from(value) - i64::from(origin)) * 65535 / i64::from((size - 1).max(1))).clamp(0, 65535)

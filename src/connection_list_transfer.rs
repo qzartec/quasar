@@ -8,7 +8,20 @@ use std::{
 };
 
 const MAX_DOCUMENT: usize = 16 * 1024 * 1024;
+const MAX_PROFILES: usize = 10_000;
 const FORMAT: &str = "batat-saved-connections";
+
+fn validate_text_field(value: &str, max_len: usize, field: &str) -> Result<()> {
+    ensure!(
+        value.len() <= max_len,
+        "{field} exceeds maximum length ({max_len})"
+    );
+    ensure!(
+        !value.chars().any(char::is_control),
+        "{field} contains control characters"
+    );
+    Ok(())
+}
 
 type Identity = (String, String, String);
 
@@ -69,11 +82,21 @@ impl TransferProfile for crate::ftp_ui::Profile {
     }
 
     fn validate_import(&self) -> Result<()> {
-        ensure!(!self.user.is_empty() && !self.host.is_empty() && self.port != 0);
-        ensure!(!self
-            .host
-            .chars()
-            .any(|ch| ch.is_whitespace() || ch.is_control()));
+        validate_text_field(&self.name, 256, "name")?;
+        validate_text_field(&self.group, 256, "group")?;
+        validate_text_field(&self.host, 512, "host")?;
+        validate_text_field(&self.user, 256, "user")?;
+        ensure!(
+            !self.user.is_empty() && !self.host.is_empty() && self.port != 0,
+            "FTP profile requires non-empty user, host, and non-zero port"
+        );
+        ensure!(
+            !self
+                .host
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control()),
+            "FTP host contains whitespace or control characters"
+        );
         crate::ftp::validate_arg(&self.user)?;
         if self.protocol == crate::ftp_ui::Protocol::Sftp {
             self.ssh_profile().validate_endpoint()?;
@@ -165,11 +188,18 @@ impl TransferProfile for crate::s3_browser::Profile {
     }
 
     fn validate_import(&self) -> Result<()> {
-        ensure!(!self.region.is_empty());
-        ensure!(self
-            .region
-            .bytes()
-            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-'));
+        validate_text_field(&self.name, 256, "name")?;
+        validate_text_field(&self.group, 256, "group")?;
+        validate_text_field(&self.bucket, 512, "bucket")?;
+        ensure!(!self.region.is_empty(), "S3 region must not be empty");
+        ensure!(
+            self.region.len() <= 64
+                && self
+                    .region
+                    .bytes()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-'),
+            "S3 region contains invalid characters"
+        );
         Ok(())
     }
 }
@@ -301,13 +331,16 @@ pub(super) struct ImportOutcome {
 
 pub(super) fn export(path: &Path, mut profiles: Profiles, groups: &BTreeSet<String>) -> Result<()> {
     profiles.retain_groups(groups);
-    ensure!(profiles.len() != 0);
+    ensure!(profiles.len() != 0, "no profiles selected for export");
     let bytes = serde_json::to_vec_pretty(&Document {
         format: FORMAT.into(),
         version: 1,
         profiles,
     })?;
-    ensure!(bytes.len() <= MAX_DOCUMENT);
+    ensure!(
+        bytes.len() <= MAX_DOCUMENT,
+        "export document exceeds maximum size ({MAX_DOCUMENT} bytes)"
+    );
     let directory = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -327,9 +360,30 @@ pub(super) fn import(path: &Path, existing: &Profiles) -> Result<ImportOutcome> 
         )
     })?;
     let bytes = zeroize::Zeroizing::new(raw);
-    ensure!(bytes.len() <= MAX_DOCUMENT);
-    let mut document: Document = serde_json::from_slice(&bytes)?;
-    ensure!(document.format == FORMAT && document.version == 1 && document.profiles.len() != 0);
+    ensure!(
+        bytes.len() <= MAX_DOCUMENT,
+        "import document exceeds maximum size ({MAX_DOCUMENT} bytes)"
+    );
+    let slice = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&bytes);
+    let mut document: Document = serde_json::from_slice(slice)?;
+    ensure!(
+        document.format == FORMAT,
+        "unsupported connection list format: {}",
+        document.format
+    );
+    ensure!(
+        document.version == 1,
+        "unsupported connection list version: {}",
+        document.version
+    );
+    ensure!(
+        document.profiles.len() != 0,
+        "connection list contains no profiles"
+    );
+    ensure!(
+        document.profiles.len() <= MAX_PROFILES,
+        "connection list exceeds maximum profile count ({MAX_PROFILES})"
+    );
     let duplicates = document.profiles.retain_new(existing)?;
     Ok(document.profiles.commit(existing, duplicates))
 }

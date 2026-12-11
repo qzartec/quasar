@@ -262,7 +262,7 @@ impl Server {
                 command.args(["-listen", "tcp", "-ac"]);
             }
             (false, AccessMode::OnDemand) => {
-                command.args(["-listen", "tcp", "-auth"]).arg(&authority);
+                command.args(["-nolisten", "tcp", "-auth"]).arg(&authority);
             }
             (false, AccessMode::Disabled) => {
                 command.args(["-nolisten", "tcp", "-auth"]).arg(&authority);
@@ -276,12 +276,6 @@ impl Server {
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
-            unsafe {
-                command.pre_exec(|| {
-                    libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL);
-                    Ok(())
-                });
-            }
         }
         let child = command
             .stdin(Stdio::null())
@@ -511,7 +505,7 @@ fn prepare_authority(path: &Path, display: &str, cancelled: &AtomicBool) -> Resu
         .args(["source", "-"])
         .stdin(Stdio::piped())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context(crate::i18n::text("msg.b23e92f9c5df730a"))?;
     let mut input = xauth
@@ -539,11 +533,19 @@ fn prepare_authority(path: &Path, display: &str, cancelled: &AtomicBool) -> Resu
         let _ = xauth.kill();
         let _ = xauth.wait();
     }
+    let mut stderr_bytes = Vec::new();
+    if let Some(stderr) = xauth.stderr.take() {
+        let _ = stderr.take(4096).read_to_end(&mut stderr_bytes);
+    }
     let status = status?;
-    ensure!(
-        status.success() && path.is_file(),
-        crate::i18n::text("msg.696d57b002135a75")
-    );
+    if !status.success() || !path.is_file() {
+        let detail = String::from_utf8_lossy(&stderr_bytes);
+        let detail = detail.trim();
+        if detail.is_empty() {
+            bail!(crate::i18n::text("msg.696d57b002135a75"));
+        }
+        bail!("{}: {detail}", crate::i18n::text("msg.696d57b002135a75"));
+    }
     Ok(())
 }
 

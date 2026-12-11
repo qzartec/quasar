@@ -7,8 +7,9 @@ use std::sync::mpsc;
 pub(crate) struct CameraPicker {
     devices: Vec<CameraDeviceInfo>,
     selected: Option<usize>,
-    pending: Option<mpsc::Receiver<Option<Vec<CameraDeviceInfo>>>>,
+    pending: Option<mpsc::Receiver<Result<Vec<CameraDeviceInfo>, String>>>,
     failed: bool,
+    last_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -46,6 +47,11 @@ impl CameraPicker {
         self.failed
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn error_detail(&self) -> Option<&str> {
+        self.last_error.as_deref()
+    }
+
     pub(crate) fn refresh(&mut self, ctx: &egui::Context) {
         if self.pending.is_some() {
             return;
@@ -53,17 +59,24 @@ impl CameraPicker {
         self.devices.clear();
         self.selected = None;
         self.failed = false;
+        self.last_error = None;
         let (sender, receiver) = mpsc::sync_channel(1);
         let viewport = ctx.viewport_id();
         let ctx = ctx.clone();
         let worker = std::thread::Builder::new().name("rdp-camera-list".into()).spawn(move || {
-            let _ = sender.send(enumerate_cameras().ok());
+            let result = enumerate_cameras().map_err(|err| {
+                let msg = err.to_string();
+                tracing::warn!(error = %msg, "RDP camera enumeration failed");
+                msg
+            });
+            let _ = sender.send(result);
             ctx.request_repaint_of(viewport);
         });
         if worker.is_ok() {
             self.pending = Some(receiver);
         } else {
             self.failed = true;
+            self.last_error = Some("camera enumeration worker spawn failed".to_owned());
         }
     }
 
@@ -73,12 +86,22 @@ impl CameraPicker {
         };
         let result = match pending.try_recv() {
             Ok(result) => result,
-            Err(mpsc::TryRecvError::Disconnected) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Err("camera enumeration worker disconnected".to_owned()),
             Err(mpsc::TryRecvError::Empty) => return,
         };
         self.pending = None;
-        self.failed = result.is_none();
-        self.devices = result.unwrap_or_default();
+        match result {
+            Ok(devices) => {
+                self.failed = false;
+                self.last_error = None;
+                self.devices = devices;
+            }
+            Err(err) => {
+                self.failed = true;
+                self.last_error = Some(err);
+                self.devices.clear();
+            }
+        }
         let mut identities = std::collections::HashSet::new();
         self.devices.retain(|device| {
             !device.symbolic_link.is_empty()

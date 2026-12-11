@@ -46,9 +46,15 @@ impl WinCliprdrBackend {
     }
 
     fn send_event(&self, event: BackendEvent) {
-        if self.backend_event_tx.send(event).is_err() {
-            // Channel is closed, backend is dead
-            return;
+        match self.backend_event_tx.try_send(event) {
+            Ok(()) => {}
+            Err(mpsc_sync::TrySendError::Full(_)) => {
+                tracing::warn!("Windows clipboard backend event queue is full; dropping event to avoid blocking RDP loop");
+            }
+            Err(mpsc_sync::TrySendError::Disconnected(_)) => {
+                // Channel is closed, backend is dead
+                return;
+            }
         }
         // Wake up subproc event loop; Dont wait for result
         //

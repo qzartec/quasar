@@ -1,6 +1,7 @@
 use crate::transfer_stage::{self as stage, Checkpoint, Slot, Stamp};
 use anyhow::{bail, Context, Result};
 use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
@@ -91,33 +92,68 @@ pub enum Event {
     Closed,
 }
 
+fn sanitize_reply_text(line: &str) -> String {
+    let cleaned: String = line
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.len() <= 256 {
+        trimmed.to_owned()
+    } else {
+        let mut end = 256;
+        while !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        trimmed[..end].to_owned()
+    }
+}
+
+fn append_reply_text(mut base: String, text: &str) -> String {
+    if !text.is_empty() {
+        base.push_str(": ");
+        base.push_str(text);
+    }
+    base
+}
+
 #[derive(Debug)]
 enum FtpDetail {
-    Reply(u16),
-    Passive(u16),
-    Active(u16),
+    Reply(u16, String),
+    Passive(u16, String),
+    Active(u16, String),
     UnsupportedLocal(String),
     UnsupportedRemote(String),
     UnknownType(String),
     Redirected(String),
-    Size(u16),
-    Modified(u16),
+    Size(u16, String),
+    Modified(u16, String),
     Upload(String),
 }
 impl std::fmt::Display for FtpDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::Reply(code) => crate::tr_format!("msg.c01b42ce3a6524f6", code),
-            Self::Passive(code) => crate::tr_format!("msg.ecabf375256a4c8c", code),
-            Self::Active(code) => crate::tr_format!("msg.2087236fd5ef5c6f", code = code),
+            Self::Reply(code, text) => {
+                append_reply_text(crate::tr_format!("msg.c01b42ce3a6524f6", code), text)
+            }
+            Self::Passive(code, text) => {
+                append_reply_text(crate::tr_format!("msg.ecabf375256a4c8c", code), text)
+            }
+            Self::Active(code, text) => {
+                append_reply_text(crate::tr_format!("msg.2087236fd5ef5c6f", code = code), text)
+            }
             Self::UnsupportedLocal(path) => crate::tr_format!("msg.aae0f4fdb0db9178", path),
             Self::UnsupportedRemote(name) => crate::tr_format!("msg.11daf88f3015422d", name),
             Self::UnknownType(name) => crate::tr_format!("msg.d647356c4b792d87", name),
             Self::Redirected(expected) => {
                 crate::tr_format!("msg.4ace8364817ed005", expected = expected)
             }
-            Self::Size(code) => crate::tr_format!("msg.27fce6a40d328657", code = code),
-            Self::Modified(code) => crate::tr_format!("msg.5c00957474422807", code = code),
+            Self::Size(code, text) => {
+                append_reply_text(crate::tr_format!("msg.27fce6a40d328657", code = code), text)
+            }
+            Self::Modified(code, text) => {
+                append_reply_text(crate::tr_format!("msg.5c00957474422807", code = code), text)
+            }
             Self::Upload(name) => crate::tr_format!("msg.31dcc3dafbd1cd9d", name = name),
         };
         f.write_str(&message)
@@ -129,6 +165,7 @@ pub struct Connection {
     pub requests: SyncSender<Action>,
     pub events: Receiver<Event>,
     stop: Arc<AtomicBool>,
+    closed: Arc<AtomicBool>,
     cancel: Arc<AtomicBool>,
     sockets: Arc<Mutex<Sockets>>,
     worker: Option<thread::JoinHandle<()>>,
@@ -149,14 +186,33 @@ impl Connection {
         security: Security,
         active: bool,
     ) -> Self {
+        Self::start_with_keepalive(host, port, user, password, security, active, 60)
+    }
+
+    pub fn start_with_keepalive(
+        host: String,
+        port: u16,
+        user: String,
+        password: Zeroizing<String>,
+        security: Security,
+        active: bool,
+        keepalive_secs: u16,
+    ) -> Self {
         let (requests, receive) = mpsc::sync_channel(1);
         let (send, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
+        let closed = Arc::new(AtomicBool::new(false));
         let cancel = Arc::new(AtomicBool::new(false));
         let sockets = Arc::new(Mutex::new(Sockets::default()));
         let worker_stop = stop.clone();
+        let worker_closed = closed.clone();
         let worker_cancel = cancel.clone();
         let worker_sockets = sockets.clone();
+        let keepalive = if keepalive_secs > 0 {
+            Some(Duration::from_secs(keepalive_secs as u64))
+        } else {
+            None
+        };
         let worker = thread::spawn(move || {
             let run = || -> Result<()> {
                 let mut ftp = Client::connect(
@@ -183,16 +239,28 @@ impl Connection {
                         )))?;
                     }
                 }
+                let mut last_activity = Instant::now();
                 while !worker_stop.load(Ordering::Relaxed) {
                     if ftp.unsynchronized {
                         break;
                     }
                     let action = match receive.recv_timeout(Duration::from_millis(200)) {
                         Ok(action) => action,
-                        Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {
+                            if let Some(interval) = keepalive {
+                                if last_activity.elapsed() >= interval {
+                                    if ftp.noop().is_err() || ftp.unsynchronized {
+                                        break;
+                                    }
+                                    last_activity = Instant::now();
+                                }
+                            }
+                            continue;
+                        }
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     let result = ftp.execute(action, &send);
+                    last_activity = Instant::now();
                     worker_cancel.store(false, Ordering::Release);
                     let event = match result {
                         Ok(()) => Event::Finished,
@@ -222,12 +290,14 @@ impl Connection {
                     )));
                 }
             }
+            worker_closed.store(true, Ordering::Release);
             let _ = send.send(Event::Closed);
         });
         Self {
             requests,
             events,
             stop,
+            closed,
             cancel,
             sockets,
             worker: Some(worker),
@@ -258,7 +328,7 @@ impl Connection {
     }
 
     pub(crate) fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::Acquire)
+        self.stop.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire)
     }
 
     pub(crate) fn shutdown_and_wait(mut self) {
@@ -288,6 +358,7 @@ impl Drop for Connection {
 struct Reply {
     code: u16,
     line: String,
+    lines: Vec<String>,
 }
 
 impl Reply {
@@ -295,7 +366,7 @@ impl Reply {
         if codes.contains(&self.code) {
             Ok(self)
         } else {
-            bail!(FtpDetail::Reply(self.code));
+            bail!(FtpDetail::Reply(self.code, sanitize_reply_text(&self.line)));
         }
     }
 }
@@ -353,8 +424,22 @@ impl Stream {
         if let Self::Encrypted(tls) = self {
             tls.conn.send_close_notify();
             tls.flush()?;
+            let _ = tls.sock.shutdown(Shutdown::Write);
+            // Drain incoming peer close_notify and TLS 1.3 NewSessionTicket messages
+            // so subsequent data transfers can reuse the TLS session cleanly.
+            let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(500)));
+            let mut drain = [0u8; 256];
+            loop {
+                match tls.read(&mut drain) {
+                    Ok(0) => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+            Ok(())
+        } else {
+            self.socket().shutdown(Shutdown::Write)
         }
-        self.socket().shutdown(Shutdown::Write)
     }
 }
 
@@ -393,6 +478,9 @@ struct Client<'a> {
     endpoint: String,
     active: bool,
     host: String,
+    supports_rest: bool,
+    supports_hash_sha256: bool,
+    supports_xsha256: bool,
 }
 
 enum DataConnection {
@@ -456,6 +544,9 @@ impl<'a> Client<'a> {
             endpoint,
             active,
             host: host.to_owned(),
+            supports_rest: false,
+            supports_hash_sha256: false,
+            supports_xsha256: false,
         };
         let mut greeting = ftp.reply()?;
         if greeting.code == 120 {
@@ -489,8 +580,43 @@ impl<'a> Client<'a> {
                 .require(&[200])
                 .context(crate::file_ops::LocalizedFileError("msg.a722e68192d2cba4"))?;
         }
+        // Negotiate UTF-8 and probe FEAT capabilities (best-effort; ignore 500/501/502/504).
+        if let Ok(reply) = ftp.command("OPTS", Some("UTF8 ON")) {
+            if reply.code == 421 {
+                bail!(FtpDetail::Reply(reply.code, sanitize_reply_text(&reply.line)));
+            }
+        }
+        ftp.probe_features()?;
         ftp.command("TYPE", Some("I"))?.require(&[200])?;
         Ok(ftp)
+    }
+
+    fn probe_features(&mut self) -> Result<()> {
+        let reply = self.command("FEAT", None)?;
+        if reply.code == 421 {
+            bail!(FtpDetail::Reply(reply.code, sanitize_reply_text(&reply.line)));
+        }
+        if reply.code == 211 {
+            for raw in &reply.lines {
+                let feat = raw.trim().to_ascii_uppercase();
+                if feat == "REST STREAM" {
+                    self.supports_rest = true;
+                } else if feat == "XSHA256" || feat.starts_with("XSHA256 ") {
+                    self.supports_xsha256 = true;
+                } else if feat.starts_with("HASH ") && feat.contains("SHA-256") {
+                    self.supports_hash_sha256 = true;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn noop(&mut self) -> Result<()> {
+        let reply = self.command("NOOP", None)?;
+        if reply.code == 421 {
+            bail!(FtpDetail::Reply(reply.code, sanitize_reply_text(&reply.line)));
+        }
+        Ok(())
     }
 
     fn reply(&mut self) -> Result<Reply> {
@@ -509,19 +635,23 @@ impl<'a> Client<'a> {
             return Ok(Reply {
                 code,
                 line: String::from_utf8_lossy(&first[4..]).into_owned(),
+                lines: Vec::new(),
             });
         }
         if separator != b'-' {
             bail!(crate::file_ops::LocalizedFileError("msg.a109f9775b10d3db"));
         }
+        let mut lines = Vec::new();
         for _ in 0..256 {
             let line = read_control_line(&mut self.control)?;
             if line.get(..3) == first.get(..3) && line.get(3) == Some(&b' ') {
                 return Ok(Reply {
                     code,
                     line: String::from_utf8_lossy(&line[4..]).into_owned(),
+                    lines,
                 });
             }
+            lines.push(String::from_utf8_lossy(&line).into_owned());
         }
         bail!(crate::file_ops::LocalizedFileError("msg.f04ccf46cddf2a07"))
     }
@@ -553,7 +683,10 @@ impl<'a> Client<'a> {
             let reply = self.command("PASV", None)?.require(&[227])?;
             pasv_port(&reply.line)?
         } else {
-            bail!(FtpDetail::Passive(reply.code));
+            bail!(FtpDetail::Passive(
+                reply.code,
+                sanitize_reply_text(&reply.line)
+            ));
         };
         if port == 0 {
             bail!(crate::file_ops::LocalizedFileError("msg.e3ef2c498b1cd4f0"));
@@ -591,7 +724,7 @@ impl<'a> Client<'a> {
                 self.command("PORT", Some(&format!("{a},{b},{c},{d},{high},{low}")))?
                     .require(&[200])?;
             }
-            (code, _) => bail!(FtpDetail::Active(code)),
+            (code, _) => bail!(FtpDetail::Active(code, sanitize_reply_text(&reply.line))),
         }
         Ok(DataConnection::Active { listener, peer })
     }
@@ -602,13 +735,23 @@ impl<'a> Client<'a> {
         path: Option<&str>,
         work: impl FnOnce(&mut Stream) -> Result<T>,
     ) -> Result<Option<T>> {
+        self.transfer_with_rest(verb, path, None, work)
+    }
+
+    fn transfer_with_rest<T>(
+        &mut self,
+        verb: &str,
+        path: Option<&str>,
+        rest_offset: Option<u64>,
+        work: impl FnOnce(&mut Stream) -> Result<T>,
+    ) -> Result<Option<T>> {
         let connection = if self.active && !crate::network_proxy::connection_uses_proxy(&self.host)
         {
             self.active_listener()?
         } else {
             DataConnection::Passive(self.passive()?)
         };
-        let result = self.transfer_on(connection, verb, path, work);
+        let result = self.transfer_on(connection, verb, path, rest_offset, work);
         if let Ok(mut sockets) = self.sockets.lock() {
             sockets.data = None;
         }
@@ -678,10 +821,15 @@ impl<'a> Client<'a> {
         connection: DataConnection,
         verb: &str,
         path: Option<&str>,
+        rest_offset: Option<u64>,
         work: impl FnOnce(&mut Stream) -> Result<T>,
     ) -> Result<Option<T>> {
+        if let Some(offset) = rest_offset {
+            let offset_arg = offset.to_string();
+            self.command("REST", Some(&offset_arg))?.require(&[350])?;
+        }
         let reply = self.command(verb, path)?;
-        if matches!(reply.code, 500 | 501 | 502 | 504) {
+        if matches!(verb, "MLSD" | "LIST" | "NLST") && matches!(reply.code, 500 | 501 | 502 | 504) {
             return Ok(None);
         }
         reply.require(&[125, 150])?;
@@ -689,7 +837,15 @@ impl<'a> Client<'a> {
         let socket = match connection {
             DataConnection::Passive(socket) => socket,
             DataConnection::Active { listener, peer } => {
-                accept_data(listener, peer, self.stop, self.cancel)?
+                match accept_data(listener, peer, self.stop, self.cancel) {
+                    Ok(socket) => socket,
+                    Err(error) => {
+                        if !self.stop.load(Ordering::Relaxed) {
+                            self.abort_transfer();
+                        }
+                        return Err(error);
+                    }
+                }
             }
         };
         {
@@ -1062,7 +1218,7 @@ impl<'a> Client<'a> {
         let stop = self.stop;
         let cancel = self.cancel;
         self.transfer("RETR", Some(remote), |data| {
-            verify_prefix(data, &mut file, stamp.size, stop, cancel)?;
+            verify_prefix(data, &mut file, stamp.size, None, stop, cancel)?;
             if data.read(&mut [0])? != 0 {
                 bail!(crate::file_ops::LocalizedFileError("msg.49928268c284483a"));
             }
@@ -1097,34 +1253,41 @@ impl<'a> Client<'a> {
         let stamp = stage::local_stamp(&source.metadata()?);
         let local = fs::canonicalize(local)?;
         let slot = self.transfer_slot("ftp-upload", remote, &local)?;
-        let previous = slot.load()?;
-        let (part, offset) = if let Some(previous) = previous.filter(|_| resume) {
-            previous.verify_source(stamp)?;
-            let part = upload_part(&previous);
-            let offset = self.remote_size(&part)?.unwrap_or(0);
-            if offset > stamp.size {
-                bail!(crate::file_ops::LocalizedFileError("msg.94d3335c1eaf933b"));
-            }
-            (part, offset)
+        let previous = if resume {
+            slot.load()?
         } else {
-            if let Some(previous) = slot.load()? {
+            slot.load_or_clear_corrupt()?
+        };
+        let (part, offset) = match (resume, previous) {
+            (true, Some(previous)) => {
+                previous.verify_source(stamp)?;
                 let part = upload_part(&previous);
-                self.command("DELE", Some(&part))?.require(&[250, 550])?;
-                slot.clear()?;
+                let offset = self.remote_size(&part)?.unwrap_or(0);
+                if offset > stamp.size {
+                    bail!(crate::file_ops::LocalizedFileError("msg.94d3335c1eaf933b"));
+                }
+                (part, offset)
             }
-            let checkpoint = Checkpoint::new(stamp)?;
-            let part = upload_part(&checkpoint);
-            if resume {
-                slot.save(&checkpoint)?;
+            (_, existing) => {
+                if let Some(previous) = existing {
+                    let part = upload_part(&previous);
+                    self.command("DELE", Some(&part))?.require(&[250, 550])?;
+                    slot.clear()?;
+                }
+                let checkpoint = Checkpoint::new(stamp)?;
+                let part = upload_part(&checkpoint);
+                if resume {
+                    slot.save(&checkpoint)?;
+                }
+                (part, 0)
             }
-            (part, 0)
         };
         let stop = self.stop;
         let cancel = self.cancel;
         let result = (|| -> Result<()> {
             if offset > 0 {
                 self.transfer("RETR", Some(&part), |data| {
-                    verify_prefix(data, &mut source, offset, stop, cancel)?;
+                    verify_prefix(data, &mut source, offset, Some(send), stop, cancel)?;
                     if data.read(&mut [0])? != 0 {
                         bail!(crate::file_ops::LocalizedFileError("msg.ca82f0521cc8db97"));
                     }
@@ -1163,7 +1326,31 @@ impl<'a> Client<'a> {
             if self.is_cancelled() {
                 bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
             }
-            self.rename(&part, remote)
+            match self.rename(&part, remote) {
+                Ok(()) => Ok(()),
+                Err(rename_err)
+                    if overwrite
+                        && matches!(
+                            rename_err.downcast_ref::<FtpDetail>(),
+                            Some(FtpDetail::Reply(550 | 553, _))
+                        ) =>
+                {
+                    // Safe backup swap for no-replace RNTO servers (e.g., Windows IIS FTP)
+                    // without ever deleting the original remote file before replacement.
+                    let backup_cp = Checkpoint::new(stamp)?;
+                    let backup = format!("{}.bak", upload_part(&backup_cp));
+                    if self.rename(remote, &backup).is_err() {
+                        return Err(rename_err);
+                    }
+                    if let Err(publish_err) = self.rename(&part, remote) {
+                        let _ = self.rename(&backup, remote);
+                        return Err(publish_err);
+                    }
+                    let _ = self.command("DELE", Some(&backup));
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
         })();
         if result.is_err() && !resume && !self.unsynchronized {
             let _ = self.command("DELE", Some(&part));
@@ -1211,12 +1398,30 @@ impl<'a> Client<'a> {
         }
         let stop = self.stop;
         let cancel = self.cancel;
-        self.transfer("RETR", Some(remote), |data| {
-            verify_prefix(data, &mut output, offset, stop, cancel)?;
-            output.seek(SeekFrom::Start(offset))?;
-            copy_from(data, &mut output, offset, Some(size), send, stop, cancel)
-        })?
-        .context(crate::file_ops::LocalizedFileError("msg.47b6c75e94bf30a8"))?;
+        let mut fast_resumed = false;
+        if offset > 0 && self.supports_rest && (self.supports_xsha256 || self.supports_hash_sha256) {
+            if let Ok(Some(remote_hex)) = self.remote_prefix_sha256(remote, offset) {
+                let local_hex = sha256_prefix(&mut output, offset, send, stop, cancel)?;
+                if !remote_hex.eq_ignore_ascii_case(&local_hex) {
+                    bail!(crate::file_ops::LocalizedFileError("msg.b36b176f75f7ef4d"));
+                }
+                output.seek(SeekFrom::Start(offset))?;
+                self.transfer_with_rest("RETR", Some(remote), Some(offset), |data| {
+                    copy_from(data, &mut output, offset, Some(size), send, stop, cancel)
+                })?
+                .context(crate::file_ops::LocalizedFileError("msg.47b6c75e94bf30a8"))?;
+                fast_resumed = true;
+            }
+        }
+        if !fast_resumed {
+            output.seek(SeekFrom::Start(0))?;
+            self.transfer("RETR", Some(remote), |data| {
+                verify_prefix(data, &mut output, offset, Some(send), stop, cancel)?;
+                output.seek(SeekFrom::Start(offset))?;
+                copy_from(data, &mut output, offset, Some(size), send, stop, cancel)
+            })?
+            .context(crate::file_ops::LocalizedFileError("msg.47b6c75e94bf30a8"))?;
+        }
         if self.remote_size(remote)? != Some(size) || self.remote_modified(remote)? != before {
             bail!(crate::file_ops::LocalizedFileError("msg.966464da2bb4c253"));
         }
@@ -1256,6 +1461,30 @@ impl<'a> Client<'a> {
         Slot::open(direction, &self.endpoint, &key, local)
     }
 
+    fn remote_prefix_sha256(&mut self, remote: &str, length: u64) -> Result<Option<String>> {
+        if self.supports_xsha256 {
+            let arg = format!("{remote} 0 {length}");
+            let reply = self.command("XSHA256", Some(&arg))?;
+            if reply.code == 250 || reply.code == 213 {
+                if let Some(hex) = extract_sha256_hex(&reply.line) {
+                    return Ok(Some(hex));
+                }
+            }
+        }
+        if self.supports_hash_sha256 {
+            let _ = self.command("OPTS", Some("HASH SHA-256"));
+            let _ = self.command("RANG", Some(&format!("0 {}", length.saturating_sub(1))));
+            let reply = self.command("HASH", Some(remote))?;
+            let _ = self.command("RANG", Some("1 0"));
+            if reply.code == 213 {
+                if let Some(hex) = extract_sha256_hex(&reply.line) {
+                    return Ok(Some(hex));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     fn remote_size(&mut self, remote: &str) -> Result<Option<u64>> {
         let reply = self.command("SIZE", Some(remote))?;
         match reply.code {
@@ -1263,7 +1492,7 @@ impl<'a> Client<'a> {
                 crate::file_ops::LocalizedFileError("msg.e36530d9178a6388"),
             )?)),
             500 | 501 | 502 | 504 | 550 => Ok(None),
-            code => bail!(FtpDetail::Size(code)),
+            code => bail!(FtpDetail::Size(code, sanitize_reply_text(&reply.line))),
         }
     }
 
@@ -1272,7 +1501,7 @@ impl<'a> Client<'a> {
         match reply.code {
             213 => Ok(Some(reply.line)),
             500 | 501 | 502 | 504 | 550 => Ok(None),
-            code => bail!(FtpDetail::Modified(code)),
+            code => bail!(FtpDetail::Modified(code, sanitize_reply_text(&reply.line))),
         }
     }
 }
@@ -1289,6 +1518,35 @@ fn configure_socket(socket: TcpStream) -> io::Result<TcpStream> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.set_write_timeout(Some(Duration::from_secs(15)))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::io::AsRawFd;
+        let enable: libc::c_int = 1;
+        let _ = unsafe {
+            libc::setsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_KEEPALIVE,
+                (&enable as *const libc::c_int).cast(),
+                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+            )
+        };
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawSocket;
+        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_KEEPALIVE};
+        let enable: i32 = 1;
+        let _ = unsafe {
+            setsockopt(
+                socket.as_raw_socket() as usize,
+                SOL_SOCKET as i32,
+                SO_KEEPALIVE as i32,
+                (&enable as *const i32).cast(),
+                std::mem::size_of::<i32>() as i32,
+            )
+        };
+    }
     Ok(socket)
 }
 
@@ -1462,6 +1720,9 @@ fn parse_mlsd_checked(data: &[u8]) -> Result<Vec<Entry>> {
     {
         let line = std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw))
             .context(crate::file_ops::LocalizedFileError("msg.c85df52b2241becd"))?;
+        if line.is_empty() {
+            continue;
+        }
         let (facts, name) = line
             .split_once(' ')
             .context(crate::file_ops::LocalizedFileError("msg.c28604c028296d63"))?;
@@ -1543,11 +1804,20 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     }
     let mut rest = line;
     let mut fields = [""; 8];
-    for slot in &mut fields {
+    for idx in 0..8 {
         rest = rest.trim_start_matches([' ', '\t']);
         let end = rest.find([' ', '\t'])?;
-        *slot = &rest[..end];
+        fields[idx] = &rest[..end];
         rest = &rest[end..];
+        // Support 7-field ISO date format: `YYYY-MM-DD HH:MM filename`
+        if idx == 6
+            && fields[5].len() == 10
+            && fields[5].as_bytes()[4] == b'-'
+            && fields[5].as_bytes()[7] == b'-'
+            && fields[6].contains(':')
+        {
+            break;
+        }
     }
     let size = if matches!(kind, b'b' | b'c') && fields[4].ends_with(',') {
         let major = fields[4].strip_suffix(',')?;
@@ -1645,6 +1915,9 @@ fn parse_list(data: &[u8]) -> Result<Vec<Entry>> {
     {
         let line = std::str::from_utf8(raw.strip_suffix(b"\r").unwrap_or(raw))
             .context(crate::file_ops::LocalizedFileError("msg.c85df52b2241becd"))?;
+        if line.is_empty() {
+            continue;
+        }
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1730,15 +2003,54 @@ fn copy_from(
     Ok(())
 }
 
+fn extract_sha256_hex(line: &str) -> Option<String> {
+    line.split_whitespace()
+        .find(|tok| tok.len() == 64 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+        .map(|s| s.to_ascii_lowercase())
+}
+
+fn sha256_prefix(
+    saved: &mut File,
+    mut remaining: u64,
+    send: &Sender<Event>,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<String> {
+    saved.seek(SeekFrom::Start(0))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 32 * 1024];
+    let mut done = 0u64;
+    let mut report = Instant::now();
+    while remaining > 0 {
+        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire) {
+            bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
+        }
+        let len = remaining.min(buf.len() as u64) as usize;
+        saved.read_exact(&mut buf[..len])?;
+        hasher.update(&buf[..len]);
+        remaining -= len as u64;
+        done += len as u64;
+        if report.elapsed() >= Duration::from_millis(100) {
+            let _ = send.send(Event::Progress(done));
+            report = Instant::now();
+        }
+    }
+    let _ = send.send(Event::Progress(done));
+    Ok(format!("{:x}", hasher.finalize()))
+}
+
 fn verify_prefix(
     input: &mut impl Read,
     saved: &mut impl Read,
     mut remaining: u64,
+    send: Option<&Sender<Event>>,
     stop: &AtomicBool,
     cancel: &AtomicBool,
 ) -> Result<()> {
     let mut remote = [0; 32 * 1024];
     let mut local = [0; 32 * 1024];
+    let mut done = 0u64;
+    let mut report = Instant::now();
     while remaining > 0 {
         if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire) {
             bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
@@ -1750,6 +2062,18 @@ fn verify_prefix(
             bail!(crate::file_ops::LocalizedFileError("msg.b36b176f75f7ef4d"));
         }
         remaining -= len as u64;
+        done += len as u64;
+        if let Some(send) = send {
+            if report.elapsed() >= Duration::from_millis(100) {
+                let _ = send.send(Event::Progress(done));
+                report = Instant::now();
+            }
+        }
+    }
+    if done > 0 {
+        if let Some(send) = send {
+            let _ = send.send(Event::Progress(done));
+        }
     }
     Ok(())
 }

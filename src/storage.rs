@@ -533,6 +533,7 @@ pub fn activate_external(destination: &Path, retained_source: Option<&Path>) -> 
     location.custom = destination;
     if let Some(source) = retained_source {
         let source = resolved_path(source)?;
+        crate::dpapi::migrate_profile_key(&source, &location.custom);
         if !location
             .acknowledged_legacy
             .iter()
@@ -876,7 +877,33 @@ pub(crate) fn write_atomic(
     if exclusive {
         temporary.persist_noclobber(destination).map_err(|e| e.error)?;
     } else {
-        temporary.persist(destination).map_err(|e| e.error)?;
+        #[cfg(windows)]
+        {
+            const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
+            let mut file = temporary;
+            let mut attempt = 0;
+            loop {
+                match file.persist(destination) {
+                    Ok(_) => break,
+                    Err(err) => {
+                        let raw = err.error.raw_os_error();
+                        if matches!(raw, Some(5) | Some(32)) && attempt < RETRY_DELAYS_MS.len() {
+                            std::thread::sleep(std::time::Duration::from_millis(
+                                RETRY_DELAYS_MS[attempt],
+                            ));
+                            attempt += 1;
+                            file = err.file;
+                        } else {
+                            return Err(err.error.into());
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            temporary.persist(destination).map_err(|e| e.error)?;
+        }
     }
     Ok(())
 }

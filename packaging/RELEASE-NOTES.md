@@ -1,5 +1,82 @@
 # QUASAR Terminal — Release Notes
 
+## 6.35.0.1
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 0.5-Second Hold)**: Holding `Shift` for 0.5 seconds in a focused SSH terminal opens the **Passwords** quick submenu with enlarged circular `1`–`9` badges for instant `Shift+1`–`Shift+9` insertion (`Up`/`Down` + `Enter` also supported). Holding `Alt` for 0.5 seconds opens the **Command History** quick submenu with top-to-bottom `1`–`9` badges for `Alt+1`–`Alt+9`. Releasing `Shift` or `Alt` immediately dismisses the submenu and returns focus to the terminal, and smart placement keeps a one-row bottom margin by flipping upward from the cursor when needed.
+- **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write (`posix-rename@openssh.com` with SFTP v3 fallback), SFTP in-place write for group-writable/ACL/read-only-dir/bind-mount files, direct `uid == 0` shell write, `sudo -n`, one-shot `sudo -k -S` session password reuse, and `doas`/`su -s /bin/sh` with non-blocking channel I/O, sanitized `stderr` reporting, symlink target resolution, CRLF/UTF-8 BOM preservation, `Enter` submission in the privilege dialog, and privileged `0600 root:root` reading.
+- **Unified Native 3D Network Topology & Scan Defaults**: Switched Network Topology results on Windows to the same built-in interactive 3D graph, host table, search, node actions (Scan, Ping, Trace), and XLSX export used on Linux, and updated default scan parameters to 50 worker threads and TCP ports 10–500.
+- **Manual Update Check, Window State & Appearance Setup**: Added **Check for updates** to the Settings menu and command palette (all 6 languages), fixed main window maximized/fullscreen state restoration on reopen without losing normal geometry, and updated Settings → **Appearance** to open the language and theme setup wizard.
+- **Cross-Module Stability, Connection Resilience & Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and RealVNC/macOS RFB negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, AWS S3 multipart retry/abort diagnostics, AI Assistant GitHub Copilot Device Flow/Refresh and context limits, and Windows auto-updater rollback retries.
+- Synchronized with Fedora `6.35.0-1.fc45` from the same source tree.
+
+## 6.35.0-1.fc45
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 0.5-Second Hold)**: Holding `Shift` for 0.5 seconds in a focused SSH terminal opens the **Passwords** quick submenu with enlarged circular `1`–`9` badges for instant `Shift+1`–`Shift+9` insertion (`Up`/`Down` + `Enter` also supported). Holding `Alt` for 0.5 seconds opens the **Command History** quick submenu with top-to-bottom `1`–`9` badges for `Alt+1`–`Alt+9`. Releasing `Shift` or `Alt` immediately dismisses the submenu and returns focus to the terminal, with smart bottom-margin upward placement near screen edges.
+- **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write, in-place fallback for bind-mounts and group-writable/ACL files, direct `uid == 0` write, `sudo -n`, `sudo -k -S` session password reuse, `doas`/`su -s /bin/sh`, non-blocking I/O, sanitized `stderr` diagnostics, CRLF/BOM preservation, and `0600 root:root` reading.
+- **Manual Update Check, Window State & Unified 3D Topology**: Added **Check for updates** to the Settings menu and command palette (all 6 languages), hardened maximized/fullscreen startup state preservation under Wayland compositors, updated Settings → **Appearance** to open the language and theme setup wizard, and unified Network Topology defaults (50 worker threads, TCP ports 10–500).
+- **Linux/Wayland, Connection Resilience & Diagnostics**: Fixed Linux local directory cross-device move (`rewinddir`), `Xephyr` `PR_SET_PDEATHSIG` lifecycle, Wayland tray hide handling and `pipe2(O_CLOEXEC)` DnD/clipboard races, Linux `glow` modal error reporting, X11 `dlsym` null checks and input/focus handling, Linux `BrowserRuntime` process-group cleanup, `vt100` resize after fullscreen apps, Linux Traceroute hop TTLs, SMB/NFS `gio`/`pkexec` handling, RDP/VNC/FTP/S3/AI Assistant resilience, and Fedora `app_update.sh` duplicate RPM rollback handling.
+- Synchronized with Windows `6.35.0.1` from the same source tree.
+
+## 6.34.5.1
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 0.5-Second Hold)**: Reduced the hold activation threshold for `Shift` (**Passwords**) and `Alt` (**Command History**) quick submenus from 1.0 second to 0.5 seconds for faster access.
+- Synchronized with Fedora `6.34.5-1.fc45` from the same source tree.
+
+## 6.34.5-1.fc45
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 0.5-Second Hold)**: Reduced the hold activation threshold for `Shift` (**Passwords**) and `Alt` (**Command History**) quick submenus from 1.0 second to 0.5 seconds for faster access.
+- Synchronized with Windows `6.34.5.1` from the same source tree.
+
+## 6.34.4.1
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 1-Second Hold Polish)**: Reduced the hold activation threshold for `Shift` (**Passwords**) and `Alt` (**Command History**) quick submenus from 2 seconds to 1 second, enlarged the circular `1`–`9` shortcut badges for readability, automatically dismiss the quick submenu and return focus to the SSH terminal as soon as `Shift` or `Alt` is released, and added bottom-edge placement with a one-row margin that flips the submenu upward from the cursor whenever it does not fit below.
+- Synchronized with Fedora `6.34.4-1.fc45` from the same source tree.
+
+## 6.34.4-1.fc45
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` 1-Second Hold Polish)**: Reduced the hold activation threshold for `Shift` (**Passwords**) and `Alt` (**Command History**) quick submenus from 2 seconds to 1 second, enlarged the circular `1`–`9` shortcut badges for readability, automatically dismiss the quick submenu and return focus to the SSH terminal as soon as `Shift` or `Alt` is released, and added bottom-edge placement with a one-row margin that flips the submenu upward from the cursor whenever it does not fit below.
+- Synchronized with Windows `6.34.4.1` from the same source tree.
+
+## 6.34.3.1
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` Long-Hold)**: Holding `Shift` for more than 2 seconds in a focused SSH terminal opens the **Passwords** quick submenu with keyboard focus (`Up`/`Down` navigation, `Enter` to insert the selected password, `Esc` to cancel, and automatic focus return to the SSH terminal). While `Shift` is held, the first 9 passwords display circular `1`–`9` badges at top-left so `Shift+1`–`Shift+9` inserts the corresponding password immediately. Holding `Alt` for more than 2 seconds opens the **Command History** quick submenu with the same keyboard navigation, top-to-bottom circular `1`–`9` badges while `Alt` is held, `Alt+1`–`Alt+9` quick insertion, `Esc` cancel, and focus return.
+- **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write (`posix-rename@openssh.com` with SFTP v3 fallback), SFTP in-place write for group-writable/ACL/read-only-dir/bind-mount files, direct `uid == 0` shell write, `sudo -n`, one-shot `sudo -k -S` session password reuse, and `doas`/`su -s /bin/sh` with non-blocking channel I/O, sanitized `stderr` reporting, symlink target resolution, CRLF/UTF-8 BOM preservation, `Enter` submission in the privilege dialog, and privileged `0600 root:root` reading.
+- **Cross-Module Stability, Connection Resilience & Error Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and RealVNC/macOS RFB negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, AWS S3 multipart retry/abort diagnostics, AI Assistant GitHub Copilot Device Flow/Refresh/context byte limits/security checks, Network Topology/Map/Ping Monitor diagnostics, and Windows auto-updater rollback retries.
+- Synchronized with Fedora `6.34.3-1.fc45` from the same source tree.
+
+## 6.34.3-1.fc45
+
+- **SSH Terminal Quick Submenus (`Shift` & `Alt` Long-Hold)**: Holding `Shift` for more than 2 seconds in a focused SSH terminal opens the **Passwords** quick submenu with keyboard focus (`Up`/`Down`, `Enter`, `Esc`, and focus return) plus top-left circular `1`–`9` badges while `Shift` is held for instant `Shift+1`–`Shift+9` insertion. Holding `Alt` for more than 2 seconds opens the **Command History** quick submenu with the same keyboard navigation, top-to-bottom circular `1`–`9` badges while `Alt` is held, `Alt+1`–`Alt+9` quick insertion, `Esc` cancel, and focus return.
+- **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write, in-place fallback for bind-mounts and group-writable/ACL files, direct `uid == 0` write, `sudo -n`, `sudo -k -S` session password reuse, `doas`/`su -s /bin/sh`, non-blocking I/O, sanitized `stderr` diagnostics, CRLF/BOM preservation, and `0600 root:root` reading.
+- **Linux/Wayland, Connection Resilience & Diagnostics**: Fixed Linux local directory cross-device move (`rewinddir`), `Xephyr` `PR_SET_PDEATHSIG` lifecycle, Wayland tray hide handling and `pipe2(O_CLOEXEC)` DnD/clipboard races, Linux `glow` modal error reporting, X11 `dlsym` null checks and button/wheel/focus handling, Linux `BrowserRuntime` process-group cleanup, `vt100` resize after fullscreen apps, Linux Traceroute hop TTLs, SMB/NFS `gio`/`pkexec` handling, RDP/VNC/FTP/S3/AI Assistant resilience, and Fedora `app_update.sh` duplicate RPM rollback handling.
+- Synchronized with Windows `6.34.3.1` from the same source tree.
+
+## 6.34.2.1
+
+- **Manual Update Check in Settings Menu**: Added **Check for updates** to the Settings menu and command palette (localized in all 6 languages). If a newer release is available, it opens the same release-notes and installation modal shown when clicking the update banner; otherwise, it displays a confirmation that the latest version is already installed.
+- **Network Topology Scan Defaults**: Updated default Network Topology scan parameters to 50 worker threads and TCP port range 10–500.
+- Synchronized with Fedora `6.34.2-1.fc45` from the same source tree.
+
+## 6.34.2-1.fc45
+
+- **Manual Update Check in Settings Menu**: Added **Check for updates** to the Settings menu and command palette (localized in all 6 languages). If a newer release is available, it opens the same release-notes and installation modal shown when clicking the update banner; otherwise, it displays a confirmation that the latest version is already installed.
+- **Network Topology Scan Defaults**: Updated default Network Topology scan parameters to 50 worker threads and TCP port range 10–500.
+- Synchronized with Windows `6.34.2.1` from the same source tree.
+
+## 6.34.1.1
+
+- **Main Window Maximized State Persistence**: Fixed window size and maximized state restoration on reopen. Previously, closing QUASAR while maximized reopened the window at its prior normal or mouse-resized dimensions because post-creation size and position application cleared the maximized flag. Maximized and fullscreen startup states are now preserved while keeping the saved normal geometry for unmaximizing.
+- **Native 3D Network Topology on Windows**: Switched Network Topology results on Windows to the same built-in interactive 3D graph, table, search, host actions (Scan, Ping, Trace), and XLSX export view used on Linux, replacing the embedded WebView2 topology page.
+- **Appearance Menu Setup Wizard**: Updated the **Appearance** settings menu item and command palette entry to open the same language and theme setup wizard shown when launching QUASAR with `-setup`.
+- Synchronized with Fedora `6.34.1-1.fc45` from the same source tree.
+
+## 6.34.1-1.fc45
+
+- **Main Window Maximized State Persistence**: Hardened maximized and fullscreen startup state preservation so reopening QUASAR after closing while maximized consistently restores the maximized window without overwriting the saved mode during initial compositor configure frames.
+- **Unified Native 3D Network Topology**: Unified the Network Topology results window across Linux and Windows on the built-in interactive 3D topology view.
+- **Appearance Menu Setup Wizard**: Updated the **Appearance** settings menu item and command palette entry to open the same language and theme setup wizard shown when launching QUASAR with `-setup`.
+- Synchronized with Windows `6.34.1.1` from the same source tree.
+
 ## 6.34.0.1
 
 - **Adaptive SSH Connection Routing & VPN Fallback**: Added automatic multi-method SSH connection probing when direct routing fails under an active VPN/TUN adapter — trying direct routing, physical-NIC VPN bypass (`IP_UNICAST_IF` + physical IPv4 source + direct uplink DNS for FakeIP), OS system proxy (HTTP CONNECT / SOCKS5), IPv4-only routing, VPN/MTU compatibility handshake, and system OpenSSH. Once authenticated, QUASAR remembers the working method in the server card (**Connection method**) and tries it first on future launches.

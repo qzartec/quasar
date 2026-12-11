@@ -237,7 +237,31 @@ impl Session {
     pub fn validate_command(&self) -> Result<()> {
         let mut profile = self.clone();
         profile.vault_certificate = None;
-        profile.command().map(|_| ())
+        let _ = profile.remote_exec_command()?;
+        let mut options = Vec::new();
+        let bare_host = profile
+            .host
+            .strip_prefix('[')
+            .and_then(|host| host.strip_suffix(']'))
+            .unwrap_or(&profile.host);
+        if profile.terminal_proxy {
+            let proxy = profile
+                .file_proxy
+                .as_ref()
+                .context(crate::i18n::text("msg.569b6f3de8884745"))?;
+            proxy.validate_command_option(bare_host, profile.port, &profile.jump)?;
+            options.extend([
+                "-o".into(),
+                format!("HostName={bare_host}"),
+                "-o".into(),
+                "ProxyUseFdpass=no".into(),
+            ]);
+        } else {
+            crate::network_proxy::validate_ssh_option(bare_host, profile.port, &profile.jump)?;
+        }
+        profile
+            .command_base(&options, !profile.terminal_proxy)
+            .map(|_| ())
     }
     pub fn command_with_terminal_options(&self, extra: &[String]) -> Result<CommandBuilder> {
         let remote = self.remote_exec_command()?;
@@ -368,6 +392,12 @@ impl Session {
                         command.args(["-b", &local_ip.to_string()]);
                     }
                 }
+                #[cfg(target_os = "linux")]
+                if !has_flag("-B") {
+                    if let Some(iface) = crate::ssh_connect::primary_physical_interface() {
+                        command.args(["-B", &iface]);
+                    }
+                }
             }
             crate::ssh_options::ConnectMethod::DirectIpv4 => {
                 if !has_flag("-4") {
@@ -402,7 +432,9 @@ impl Session {
         }
         let has_option = |prefix: &str| {
             options.iter().any(|arg| {
-                arg.len() >= prefix.len() && arg[..prefix.len()].eq_ignore_ascii_case(prefix)
+                arg.as_bytes()
+                    .get(..prefix.len())
+                    .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
             })
         };
         let keepalive = self.effective_keepalive_seconds();

@@ -97,7 +97,7 @@ impl Writer {
                         language: Some(language),
                     },
                 ) {
-                    let _ = errors_tx.send(error.to_string());
+                    let _ = errors_tx.send(format!("{error:#}"));
                 }
             }
         });
@@ -191,6 +191,16 @@ pub fn shutdown() {
             writer.finish();
         }
     }
+}
+
+pub fn take_error() -> Option<String> {
+    let writer = WRITER.get()?;
+    let writer = writer.lock().ok()?;
+    writer
+        .errors
+        .try_recv()
+        .ok()
+        .map(|error| phrase("msg.d85271aeb6b9c392", &[("error", error)]))
 }
 
 type Catalog = BTreeMap<String, String>;
@@ -335,17 +345,12 @@ pub fn selector(ui: &mut egui::Ui) {
             ui.ctx().request_repaint();
         }
     });
-    if let Some(writer) = WRITER.get() {
-        if let Ok(writer) = writer.lock() {
-            while let Ok(error) = writer.errors.try_recv() {
-                let message = phrase("msg.d85271aeb6b9c392", &[("error", error)]);
-                crate::ui_widgets::notify(
-                    ui.ctx(),
-                    egui::Id::new("language-preference-save"),
-                    &message,
-                );
-            }
-        }
+    while let Some(message) = take_error() {
+        crate::ui_widgets::notify(
+            ui.ctx(),
+            egui::Id::new("language-preference-save"),
+            &message,
+        );
     }
 }
 

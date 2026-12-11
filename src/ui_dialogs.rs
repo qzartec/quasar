@@ -46,7 +46,121 @@ enum PlacementCommand {
 
 struct PlacementStore {
     cache: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, PlacementEntry>>>,
-    sender: std::sync::mpsc::Sender<PlacementCommand>,
+    sender: std::sync::Mutex<Option<std::sync::mpsc::Sender<PlacementCommand>>>,
+}
+
+fn spawn_placement_worker(
+    shared: std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, PlacementEntry>>>,
+) -> Option<std::sync::mpsc::Sender<PlacementCommand>> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name("window-placement-io".into())
+        .spawn(move || {
+            let mut pending = std::collections::BTreeMap::new();
+            loop {
+                let mut flush = false;
+                let mut completed = None;
+                match receiver.recv_timeout(std::time::Duration::from_millis(150)) {
+                    Ok(PlacementCommand::Load(key, ctx)) => {
+                        let saved = crate::storage::load::<Option<SavedPlacement>>(&format!(
+                            "window-placement-{key}.json"
+                        ))
+                        .ok()
+                        .flatten();
+                        let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let entry = map.entry(key).or_default();
+                        if !entry.loaded {
+                            entry.loaded = true;
+                            entry.saved = saved;
+                        }
+                        drop(map);
+                        if let Some(ctx) = ctx {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(PlacementCommand::Reload(key)) => {
+                        if pending.contains_key(&key) {
+                            continue;
+                        }
+                        if let Ok(saved) = crate::storage::load::<Option<SavedPlacement>>(
+                            &format!("window-placement-{key}.json"),
+                        ) {
+                            let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            let entry = map.entry(key).or_default();
+                            entry.loaded = true;
+                            entry.saved = saved;
+                        }
+                    }
+                    Ok(PlacementCommand::Save(key, placement)) => {
+                        pending.insert(key, placement);
+                    }
+                    Ok(PlacementCommand::Flush(answer)) => {
+                        flush = true;
+                        completed = Some(answer);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => flush = true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if flush {
+                    for (key, placement) in std::mem::take(&mut pending) {
+                        let _ = crate::storage::save(
+                            &format!("window-placement-{key}.json"),
+                            &placement,
+                        );
+                    }
+                }
+                if let Some(answer) = completed {
+                    let _ = answer.send(());
+                }
+            }
+        })
+        .ok()
+        .map(|_| sender)
+}
+
+impl PlacementStore {
+    fn send_command(&self, cmd: PlacementCommand) -> bool {
+        let mut slot = self.sender.lock().unwrap_or_else(|e| e.into_inner());
+        let retry_cmd = match slot.as_ref() {
+            Some(sender) => match sender.send(cmd) {
+                Ok(()) => return true,
+                Err(std::sync::mpsc::SendError(unsent)) => {
+                    *slot = None;
+                    unsent
+                }
+            },
+            None => cmd,
+        };
+        if let Some(sender) = spawn_placement_worker(self.cache.clone()) {
+            let ok = sender.send(retry_cmd).is_ok();
+            if ok {
+                *slot = Some(sender);
+            }
+            ok
+        } else {
+            false
+        }
+    }
+
+    fn load_async_with_sender(
+        &self,
+        ctx: &Context,
+        key: &str,
+        send: impl FnOnce(&Self, PlacementCommand) -> bool,
+    ) -> Option<SavedPlacement> {
+        let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(key) {
+            return entry.saved;
+        }
+        cache.insert(key.into(), PlacementEntry::default());
+        drop(cache);
+        if !send(self, PlacementCommand::Load(key.into(), Some(ctx.clone()))) {
+            let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
+            let entry = cache.entry(key.into()).or_default();
+            entry.loaded = true;
+        }
+        None
+    }
 }
 
 static PLACEMENT_STORE: std::sync::OnceLock<PlacementStore> = std::sync::OnceLock::new();
@@ -56,83 +170,24 @@ fn placement_store() -> &'static PlacementStore {
         let cache: std::sync::Arc<
             std::sync::Mutex<std::collections::BTreeMap<String, PlacementEntry>>,
         > = Default::default();
-        let shared = cache.clone();
-        let (sender, receiver) = std::sync::mpsc::channel();
-        let _ = std::thread::Builder::new()
-            .name("window-placement-io".into())
-            .spawn(move || {
-                let mut pending = std::collections::BTreeMap::new();
-                loop {
-                    let mut flush = false;
-                    let mut completed = None;
-                    match receiver.recv_timeout(std::time::Duration::from_millis(150)) {
-                        Ok(PlacementCommand::Load(key, ctx)) => {
-                            let saved = crate::storage::load::<Option<SavedPlacement>>(&format!(
-                                "window-placement-{key}.json"
-                            ))
-                            .ok()
-                            .flatten();
-                            let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
-                            let entry = map.entry(key).or_default();
-                            if !entry.loaded {
-                                entry.loaded = true;
-                                entry.saved = saved;
-                            }
-                            drop(map);
-                            if let Some(ctx) = ctx {
-                                ctx.request_repaint();
-                            }
-                        }
-                        Ok(PlacementCommand::Reload(key)) => {
-                            if pending.contains_key(&key) {
-                                continue;
-                            }
-                            if let Ok(saved) = crate::storage::load::<Option<SavedPlacement>>(
-                                &format!("window-placement-{key}.json"),
-                            ) {
-                                let mut map = shared.lock().unwrap_or_else(|e| e.into_inner());
-                                let entry = map.entry(key).or_default();
-                                entry.loaded = true;
-                                entry.saved = saved;
-                            }
-                        }
-                        Ok(PlacementCommand::Save(key, placement)) => {
-                            pending.insert(key, placement);
-                        }
-                        Ok(PlacementCommand::Flush(answer)) => {
-                            flush = true;
-                            completed = Some(answer);
-                        }
-                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => flush = true,
-                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-                    }
-                    if flush {
-                        for (key, placement) in std::mem::take(&mut pending) {
-                            let _ = crate::storage::save(
-                                &format!("window-placement-{key}.json"),
-                                &placement,
-                            );
-                        }
-                    }
-                    if let Some(answer) = completed {
-                        let _ = answer.send(());
-                    }
-                }
-            });
-        PlacementStore { cache, sender }
+        let sender = spawn_placement_worker(cache.clone());
+        PlacementStore {
+            cache,
+            sender: std::sync::Mutex::new(sender),
+        }
     })
 }
 
 pub(crate) fn reload_window_placement(key: &str) {
     if let Some(store) = PLACEMENT_STORE.get() {
-        let _ = store.sender.send(PlacementCommand::Reload(key.into()));
+        let _ = store.send_command(PlacementCommand::Reload(key.into()));
     }
 }
 
 pub(crate) fn flush_window_placements() {
     if let Some(store) = PLACEMENT_STORE.get() {
         let (send, receive) = std::sync::mpsc::channel();
-        if store.sender.send(PlacementCommand::Flush(send)).is_ok() {
+        if store.send_command(PlacementCommand::Flush(send)) {
             let _ = receive.recv_timeout(std::time::Duration::from_secs(3));
         }
     }
@@ -140,16 +195,7 @@ pub(crate) fn flush_window_placements() {
 
 pub(crate) fn load_placement_async(ctx: &Context, key: &str) -> Option<SavedPlacement> {
     let store = placement_store();
-    let mut cache = store.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(entry) = cache.get(key) {
-        return entry.saved;
-    }
-    cache.insert(key.into(), PlacementEntry::default());
-    drop(cache);
-    let _ = store
-        .sender
-        .send(PlacementCommand::Load(key.into(), Some(ctx.clone())));
-    None
+    store.load_async_with_sender(ctx, key, PlacementStore::send_command)
 }
 
 #[allow(dead_code)]
@@ -173,9 +219,7 @@ fn save_placement(key: &str, placement: SavedPlacement) {
         },
     );
     drop(cache);
-    let _ = store
-        .sender
-        .send(PlacementCommand::Save(key.into(), placement));
+    let _ = store.send_command(PlacementCommand::Save(key.into(), placement));
 }
 
 fn placement_loaded(key: &str) -> bool {
@@ -204,25 +248,92 @@ fn parse_x11_workarea(output: &str) -> Option<egui::Rect> {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Default)]
+struct X11WorkAreaCache {
+    value: Option<egui::Rect>,
+    updated_at: Option<std::time::Instant>,
+    refreshing: bool,
+}
+
+#[cfg(target_os = "linux")]
+fn query_x11_workarea_with_timeout(timeout: std::time::Duration) -> Option<egui::Rect> {
+    use std::io::Read;
+    let mut child = std::process::Command::new("xprop")
+        .env("LC_ALL", "C")
+        .args(["-root", "_NET_WORKAREA"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_string(&mut stdout);
+                }
+                return parse_x11_workarea(&stdout);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
 pub(crate) fn native_work_area(point: egui::Pos2) -> Option<egui::Rect> {
     #[cfg(windows)]
     return native_work_area_with_scale(point).map(|(area, _)| area);
     #[cfg(target_os = "linux")]
     {
+        const X11_WORKAREA_TTL: std::time::Duration = std::time::Duration::from_secs(2);
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<X11WorkAreaCache>> =
+            std::sync::OnceLock::new();
         let _ = point;
         if std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_none() {
             return None;
         }
-        let output = std::process::Command::new("xprop")
-            .env("LC_ALL", "C")
-            .args(["-root", "_NET_WORKAREA"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !output.status.success() {
-            return None;
+        let cache = CACHE.get_or_init(|| std::sync::Mutex::new(X11WorkAreaCache::default()));
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let fresh = guard
+            .updated_at
+            .is_some_and(|at| at.elapsed() < X11_WORKAREA_TTL);
+        let current = guard.value;
+        if !fresh && !guard.refreshing {
+            guard.refreshing = true;
+            drop(guard);
+            let spawn_res = std::thread::Builder::new()
+                .name("quasar-x11-workarea".into())
+                .spawn(move || {
+                    let next = query_x11_workarea_with_timeout(std::time::Duration::from_millis(500));
+                    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.value = next;
+                    guard.updated_at = Some(std::time::Instant::now());
+                    guard.refreshing = false;
+                });
+            if spawn_res.is_err() {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                guard.updated_at = Some(std::time::Instant::now());
+                guard.refreshing = false;
+            }
         }
-        parse_x11_workarea(&String::from_utf8_lossy(&output.stdout))
+        current
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {

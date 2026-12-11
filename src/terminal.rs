@@ -227,6 +227,7 @@ pub struct Terminal {
     pub serial_lines: Option<(bool, bool)>,
     pub rts_managed: bool,
     pub ended: bool,
+    io_finished: bool,
     exit_line: zeroize::Zeroizing<Vec<u8>>,
     exit_line_exact: bool,
     exit_after_cr: bool,
@@ -236,6 +237,8 @@ pub struct Terminal {
     reboot_requested: Option<std::time::Instant>,
     pub reboot_reconnecting: bool,
     pub reboot_next_attempt: Option<std::time::Instant>,
+    pub reboot_deadline: Option<std::time::Instant>,
+    pub reboot_attempts: u32,
     pub awaiting_reboot_restore: bool,
     pub reconnected_attention: bool,
     ssh_shell_ended: bool,
@@ -346,6 +349,7 @@ impl Terminal {
             serial_lines,
             rts_managed: false,
             ended: false,
+            io_finished: false,
             exit_line: zeroize::Zeroizing::new(Vec::new()),
             exit_line_exact: true,
             exit_after_cr: false,
@@ -354,6 +358,8 @@ impl Terminal {
             reboot_requested: None,
             reboot_reconnecting: false,
             reboot_next_attempt: None,
+            reboot_deadline: None,
+            reboot_attempts: 0,
             awaiting_reboot_restore: false,
             reconnected_attention: false,
             ssh_shell_ended: false,
@@ -381,8 +387,9 @@ impl Terminal {
         self.startup = profile.startup_macro;
         if self.ssh_connect_log.is_empty() {
             self.ssh_connect_log.push(format!(
-                "Connecting to {}@{}:{}...",
-                profile.user, profile.host, profile.port
+                "Connecting to {}@{}...",
+                profile.user,
+                crate::terminal_directory::format_host_port(&profile.host, profile.port)
             ));
         }
         self.ssh_directory = Some(crate::terminal_directory::Directory::new(profile));
@@ -665,6 +672,9 @@ impl Terminal {
                     let line = self.exit_line.as_slice();
                     if !line.is_empty() || !self.exit_line_exact {
                         self.exit_requested = self.exit_line_exact && is_exit_command(line);
+                        if self.exit_requested {
+                            self.reboot_requested = None;
+                        }
                     }
                     if self.exit_line_exact && is_reboot_command(line) {
                         self.reboot_requested = Some(std::time::Instant::now());
@@ -757,28 +767,75 @@ impl Terminal {
             || self.awaiting_reboot_restore
     }
 
+    pub fn cancel_reboot_reconnect(&mut self) {
+        self.reboot_reconnecting = false;
+        self.reboot_next_attempt = None;
+        self.reboot_deadline = None;
+        self.reboot_attempts = 0;
+        self.awaiting_reboot_restore = false;
+        self.reboot_requested = None;
+    }
+
+    pub fn schedule_next_reboot_attempt(&mut self) -> bool {
+        let now = std::time::Instant::now();
+        let deadline = *self
+            .reboot_deadline
+            .get_or_insert_with(|| now + std::time::Duration::from_secs(240));
+        if now >= deadline {
+            self.cancel_reboot_reconnect();
+            return false;
+        }
+        self.reboot_attempts = self.reboot_attempts.saturating_add(1);
+        let delay_secs = match self.reboot_attempts {
+            0 | 1 => 5,
+            2 => 10,
+            _ => 15,
+        };
+        self.reboot_reconnecting = true;
+        self.reboot_next_attempt = Some(now + std::time::Duration::from_secs(delay_secs));
+        true
+    }
+
     fn update_quiet_close(&mut self) {
         if !self.ended {
             return;
         }
         if self.reboot_reconnecting {
-            self.quiet_close = false;
-            return;
+            if self
+                .reboot_deadline
+                .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+            {
+                self.cancel_reboot_reconnect();
+            } else {
+                self.quiet_close = false;
+                return;
+            }
         }
         let reboot_active = self
             .reboot_requested
             .is_some_and(|started| started.elapsed().as_secs() < 180)
             || self.awaiting_reboot_restore;
         if reboot_active && self.ssh_directory.is_some() {
-            self.quiet_close = false;
-            self.exit_requested = false;
-            self.reboot_requested = None;
-            self.ssh_shell_ended = false;
-            self.awaiting_reboot_restore = false;
-            self.reboot_reconnecting = true;
-            self.reboot_next_attempt =
-                Some(std::time::Instant::now() + std::time::Duration::from_secs(5));
-            return;
+            let now = std::time::Instant::now();
+            if self.reboot_deadline.is_some_and(|deadline| now >= deadline) {
+                self.cancel_reboot_reconnect();
+            } else {
+                self.quiet_close = false;
+                self.exit_requested = false;
+                self.reboot_requested = None;
+                self.ssh_shell_ended = false;
+                self.awaiting_reboot_restore = false;
+                self.reboot_reconnecting = true;
+                self.reboot_deadline
+                    .get_or_insert_with(|| now + std::time::Duration::from_secs(240));
+                let delay_secs = match self.reboot_attempts {
+                    0 => 5,
+                    1 => 10,
+                    _ => 15,
+                };
+                self.reboot_next_attempt = Some(now + std::time::Duration::from_secs(delay_secs));
+                return;
+            }
         }
         if self.exit_pending() || self.ssh_shell_ended {
             self.quiet_close = true;
@@ -992,7 +1049,10 @@ impl Terminal {
                 }
                 Err(std::sync::mpsc::TryRecvError::Empty) => break,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    self.finish_output();
+                    if !self.io_finished {
+                        self.io_finished = true;
+                        self.finish_output();
+                    }
                     break;
                 }
             }
@@ -1418,13 +1478,18 @@ impl Terminal {
             self.resize_cache = Some(((rows, cols), self.revision));
             return Ok(());
         }
-        let before = self.parser.screen().clone();
+        let old_size = self.size;
         self.parser.set_size(screen_rows, screen_cols);
         let actual = self.actual_size();
-        if actual != self.size {
+        if actual != old_size {
             if !self.ended {
                 if let Err(error) = self.io.control(Control::Resize(actual.0, actual.1)) {
-                    *self.parser.screen_mut() = before;
+                    if let (Ok(old_rows), Ok(old_cols)) = (
+                        std::num::NonZeroU16::try_from(old_size.0),
+                        std::num::NonZeroU16::try_from(old_size.1),
+                    ) {
+                        self.parser.set_size(old_rows, old_cols);
+                    }
                     self.resize_cache = None;
                     return Err(error);
                 }

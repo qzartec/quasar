@@ -1,6 +1,6 @@
 use anyhow::{bail, ensure, Context, Result};
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 use std::{
     io::{self, Read, Write},
     net::{IpAddr, Ipv4Addr, TcpStream, ToSocketAddrs},
@@ -273,7 +273,7 @@ impl Proxy {
         Ok(command)
     }
 
-    pub fn command_option(&self, host: &str, port: u16, jump: &str) -> Result<String> {
+    pub fn validate_command_option(&self, host: &str, port: u16, jump: &str) -> Result<()> {
         let hops = crate::sftp::jump::parse(jump)?
             .into_iter()
             .map(|profile| Hop {
@@ -287,9 +287,67 @@ impl Proxy {
             host: host.into(),
             port,
             hops,
+            global_proxy: None,
+        };
+        route.validate()?;
+        let executable = std::env::current_exe()?;
+        let executable = executable
+            .to_str()
+            .context(ProxyFailure::Phrase("msg.cc53cf0e3942ef40"))?;
+        let _ = crate::network_proxy::quote_proxy_command_arg(executable)?;
+        let encoded = Zeroizing::new(serde_json::to_vec(&route)?);
+        ensure!(
+            encoded.len() <= 64 * 1024,
+            ProxyFailure::Phrase("msg.a0052d785f95f248")
+        );
+        Ok(())
+    }
+
+    pub fn command_option(&self, host: &str, port: u16, jump: &str) -> Result<String> {
+        let hops = crate::sftp::jump::parse(jump)?
+            .into_iter()
+            .map(|profile| Hop {
+                host: profile.host,
+                port: profile.port,
+                user: profile.user,
+            })
+            .collect();
+        let global_proxy = if !self.kind.uses_stdio() {
+            let gateway_host = self.host.trim().trim_matches(['[', ']']);
+            crate::network_proxy::current_connection_route()?.and_then(|(route, password)| {
+                if route.bypasses(gateway_host) {
+                    None
+                } else {
+                    Some(GlobalProxy {
+                        route,
+                        password: password.as_str().to_owned(),
+                    })
+                }
+            })
+        } else {
+            None
+        };
+        let route = Route {
+            proxy: self.clone(),
+            host: host.into(),
+            port,
+            hops,
+            global_proxy,
         };
         route.validate()?;
         route.command_option()
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct GlobalProxy {
+    route: crate::network_proxy::Route,
+    password: String,
+}
+
+impl Drop for GlobalProxy {
+    fn drop(&mut self) {
+        self.password.zeroize();
     }
 }
 
@@ -306,6 +364,8 @@ struct Route {
     host: String,
     port: u16,
     hops: Vec<Hop>,
+    #[serde(default)]
+    global_proxy: Option<GlobalProxy>,
 }
 
 impl Route {
@@ -428,7 +488,11 @@ pub fn run_stdio(token: &str) -> Result<()> {
         return route.forward_hop(hop);
     }
     let Route {
-        proxy, host, port, ..
+        proxy,
+        host,
+        port,
+        global_proxy,
+        ..
     } = route;
     if proxy.kind.uses_stdio() {
         use std::process::Stdio;
@@ -453,8 +517,17 @@ pub fn run_stdio(token: &str) -> Result<()> {
         }
     }
     let proxy_host = validate_host(&proxy.host)?;
-    let mut stream =
-        crate::network_proxy::connect_gateway(proxy_host, proxy.port, Duration::from_secs(8))?;
+    let mut stream = if let Some(global) = global_proxy.as_ref() {
+        crate::network_proxy::connect_route(
+            &global.route,
+            &global.password,
+            proxy_host,
+            proxy.port,
+            Duration::from_secs(8),
+        )?
+    } else {
+        crate::network_proxy::connect_gateway(proxy_host, proxy.port, Duration::from_secs(8))?
+    };
     proxy.negotiate(&mut stream, &host, port)?;
     let _ = crate::sftp::enable_tcp_keepalive(&stream, crate::session::DEFAULT_KEEPALIVE_SECONDS);
     crate::network_proxy::relay_stdio(stream)

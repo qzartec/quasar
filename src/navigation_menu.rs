@@ -15,6 +15,7 @@ pub(crate) enum Setting {
     Ai,
     Log,
     Notices,
+    CheckUpdates,
     ResetClosePrompt,
 }
 
@@ -33,6 +34,7 @@ impl Setting {
             Self::Ai => "msg.7ca420dc40caac69",
             Self::Log => "msg.7a388eee87a7e5ed",
             Self::Notices => "msg.ac5ce9b5b8447f44",
+            Self::CheckUpdates => "msg.3ac5a5671b397025",
             Self::ResetClosePrompt => "msg.5573d604a2fc5382",
         }
     }
@@ -62,7 +64,7 @@ pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Se
                 ),
                 (
                     "msg.bd38d43cf415886c",
-                    &[Ai, Log, Notices, ResetClosePrompt][..],
+                    &[Ai, Log, Notices, CheckUpdates, ResetClosePrompt][..],
                 ),
             ]
             {

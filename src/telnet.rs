@@ -296,9 +296,7 @@ impl Decoder {
                     mut bytes,
                     mut escaped,
                 } => {
-                    if option.is_none() {
-                        option = Some(byte);
-                    } else if escaped {
+                    if escaped {
                         if byte == 240 {
                             self.subnegotiation(option, &bytes, &mut response);
                             continue;
@@ -306,10 +304,16 @@ impl Decoder {
                         if byte != IAC {
                             bail!(crate::i18n::text("msg.2600ecf6406d48f0"));
                         }
-                        bytes.push(IAC);
+                        if option.is_none() {
+                            option = Some(IAC);
+                        } else {
+                            bytes.push(IAC);
+                        }
                         escaped = false;
                     } else if byte == IAC {
                         escaped = true;
+                    } else if option.is_none() {
+                        option = Some(byte);
                     } else {
                         bytes.push(byte);
                     }

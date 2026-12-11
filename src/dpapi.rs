@@ -221,33 +221,88 @@ fn open_with_key(
 mod imp {
     use super::{open_with_key, seal_with_key};
     use anyhow::{bail, Result};
+    use std::path::Path;
+    use std::sync::{Mutex, OnceLock};
 
     const ENTROPY: &[u8] = b"CodeBase/vault/auto-unlock/v1";
     const KEYRING_SERVICE: &str = "CodeBase-dpapi-wrap";
 
-    fn profile_account() -> Result<String> {
+    fn profile_account_for_dir(dir: &Path) -> String {
         use sha2::{Digest, Sha256};
-        let marker = crate::storage::path("profile-scope")?;
-        let dir = marker.parent().unwrap_or(marker.as_path());
         let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
         let mut hex = String::with_capacity(24);
         for byte in &digest[..12] {
             use std::fmt::Write;
             let _ = write!(&mut hex, "{byte:02x}");
         }
-        Ok(format!("profile-{hex}"))
+        format!("profile-{hex}")
+    }
+
+    fn profile_account() -> Result<String> {
+        let marker = crate::storage::path("profile-scope")?;
+        let dir = marker.parent().unwrap_or(marker.as_path());
+        Ok(profile_account_for_dir(dir))
     }
 
     
 
+    
+
+    #[cfg(not(test))]
+    fn map_keyring_error(error: keyring::Error) -> anyhow::Error {
+        let base = crate::i18n::text("msg.ea198ea8c24edb99");
+        match error {
+            keyring::Error::NoStorageAccess(_) => {
+                anyhow::anyhow!("{base} (keyring storage access unavailable)")
+            }
+            keyring::Error::Ambiguous(_) => {
+                anyhow::anyhow!("{base} (ambiguous keyring entry)")
+            }
+            _ => anyhow::anyhow!("{base}"),
+        }
+    }
+
     #[cfg(not(test))]
     fn master_key(create: bool) -> Result<zeroize::Zeroizing<[u8; 32]>> {
         use base64::Engine;
+        static MASTER_KEY_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        let _guard = MASTER_KEY_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+
+        let _file_lock = if create {
+            if let Ok(lock_path) = crate::storage::path("dpapi-master.lock") {
+                if let Some(parent) = lock_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                if let Ok(file) = std::fs::OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&lock_path)
+                {
+                    let _ = crate::storage::lock_exclusive_with_timeout(
+                        &file,
+                        std::time::Duration::from_secs(5),
+                    );
+                    Some(file)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let account = profile_account()?;
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &account)
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+        let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(map_keyring_error)?;
         match entry.get_password() {
-            Ok(encoded) => {
+            Ok(raw) => {
+                let encoded = zeroize::Zeroizing::new(raw);
                 let decoded = zeroize::Zeroizing::new(
                     base64::engine::general_purpose::STANDARD
                         .decode(encoded.trim())
@@ -266,12 +321,35 @@ mod imp {
                 rand_core::OsRng.fill_bytes(&mut *key);
                 let encoded =
                     zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*key));
-                entry
-                    .set_password(&encoded)
-                    .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+                entry.set_password(&encoded).map_err(map_keyring_error)?;
                 Ok(key)
             }
-            Err(_) => bail!(crate::i18n::text("msg.ea198ea8c24edb99")),
+            Err(error) => Err(map_keyring_error(error)),
+        }
+    }
+
+    pub(crate) fn migrate_profile_key(old_dir: &Path, new_dir: &Path) {
+        let old_account = profile_account_for_dir(old_dir);
+        let new_account = profile_account_for_dir(new_dir);
+        if old_account == new_account {
+            return;
+        }
+        
+        #[cfg(not(test))]
+        {
+            let Ok(old_entry) = keyring::Entry::new(KEYRING_SERVICE, &old_account) else {
+                return;
+            };
+            let Ok(raw) = old_entry.get_password() else {
+                return;
+            };
+            let encoded = zeroize::Zeroizing::new(raw);
+            let Ok(new_entry) = keyring::Entry::new(KEYRING_SERVICE, &new_account) else {
+                return;
+            };
+            if matches!(new_entry.get_password(), Err(keyring::Error::NoEntry)) {
+                let _ = new_entry.set_password(&encoded);
+            }
         }
     }
 
@@ -293,6 +371,12 @@ mod imp {
         open_with_key(&key, data, purpose)
     }
 }
+
+#[cfg(windows)]
+pub(crate) fn migrate_profile_key(_old_dir: &std::path::Path, _new_dir: &std::path::Path) {}
+
+#[cfg(not(windows))]
+pub(crate) use imp::migrate_profile_key;
 
 pub use imp::{protect, protect_for, unprotect, unprotect_for};
 

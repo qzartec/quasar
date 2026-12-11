@@ -177,10 +177,14 @@ impl EntraAuthorization {
         let expires_at = tokio::time::Instant::now()
             .checked_add(expires_in)
             .context("Entra token lifetime is out of range")?;
+        let expires_at_wall = std::time::SystemTime::now()
+            .checked_add(expires_in)
+            .context("Entra token wall-clock lifetime is out of range")?;
 
         Ok(EntraAuthSession {
             access_token: Zeroizing::new(token.access_token.clone()),
             expires_at,
+            expires_at_wall,
             http: self.http,
             key: self.key,
             resource_uri: self.resource_uri,
@@ -197,6 +201,7 @@ impl EntraAuthorization {
 pub struct EntraAuthSession {
     access_token: Zeroizing<String>,
     expires_at: tokio::time::Instant,
+    expires_at_wall: std::time::SystemTime,
     http: reqwest::Client,
     key: EntraPopKey,
     resource_uri: String,
@@ -246,9 +251,13 @@ impl EntraAuthSession {
         let expires_at = tokio::time::Instant::now()
             .checked_add(expires_in)
             .context("Entra token lifetime is out of range")?;
+        let expires_at_wall = std::time::SystemTime::now()
+            .checked_add(expires_in)
+            .context("Entra token wall-clock lifetime is out of range")?;
         Ok(Self {
             access_token: Zeroizing::new(access_token),
             expires_at,
+            expires_at_wall,
             http,
             key,
             resource_uri,
@@ -264,6 +273,7 @@ impl EntraAuthSession {
     /// Whether the PoP access token has reached its expiration timestamp.
     pub fn is_expired(&self) -> bool {
         self.expires_at <= tokio::time::Instant::now()
+            || std::time::SystemTime::now() >= self.expires_at_wall
     }
 
     fn ensure_not_expired(&self) -> anyhow::Result<()> {
@@ -493,12 +503,39 @@ struct NonceResponse {
     nonce: String,
 }
 
+#[derive(Deserialize)]
+struct AuthorityErrorBody {
+    error: Option<String>,
+    error_codes: Option<Vec<u64>>,
+}
+
+fn format_authority_error_detail(body: &[u8]) -> Option<String> {
+    let parsed: AuthorityErrorBody = serde_json::from_slice(body).ok()?;
+    let mut parts = Vec::new();
+    if let Some(error) = parsed.error {
+        let safe: String = error
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+            .take(64)
+            .collect();
+        if !safe.is_empty() {
+            parts.push(safe);
+        }
+    }
+    if let Some(codes) = parsed.error_codes {
+        for code in codes.into_iter().take(3) {
+            parts.push(format!("AADSTS{code}"));
+        }
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
 async fn authority_response_body(response: reqwest::Response) -> anyhow::Result<Zeroizing<Vec<u8>>> {
-    ensure!(
-        response.status().is_success(),
-        "Entra authority returned HTTP status {}",
-        response.status()
-    );
+    let status = response.status();
     if let Some(length) = response.content_length() {
         ensure!(
             usize::try_from(length).is_ok_and(|length| length <= MAX_AUTHORITY_RESPONSE_SIZE),
@@ -515,5 +552,42 @@ async fn authority_response_body(response: reqwest::Response) -> anyhow::Result<
         );
         body.extend_from_slice(&chunk);
     }
+    if !status.is_success() {
+        if let Some(detail) = format_authority_error_detail(&body) {
+            anyhow::bail!("Entra authority returned HTTP status {status} ({detail})");
+        }
+        anyhow::bail!("Entra authority returned HTTP status {status}");
+    }
     Ok(body)
+}
+
+#[cfg(test)]
+mod entra_audit_tests {
+    use super::*;
+
+    #[test]
+    fn authority_error_detail_extracts_aadsts_codes_without_pii() {
+        let json = br#"{"error":"invalid_grant","error_description":"AADSTS50076: user@example.com secret","error_codes":[50076]}"#;
+        let detail = format_authority_error_detail(json).expect("should parse error codes");
+        assert!(detail.contains("invalid_grant"), "detail={detail}");
+        assert!(detail.contains("AADSTS50076"), "detail={detail}");
+        assert!(!detail.contains("user@example.com"), "must not leak PII: {detail}");
+        assert!(!detail.contains("secret"), "must not leak description: {detail}");
+    }
+
+    #[test]
+    fn wall_clock_expiry_marks_session_expired() {
+        let key = EntraPopKey::generate().expect("generate key");
+        let mut session = EntraAuthSession::from_pop_token(
+            "tok".to_owned(),
+            Duration::from_secs(3600),
+            key,
+            "ms-device-service://termsrv.rdp".to_owned(),
+            None,
+        )
+        .expect("build session");
+        assert!(!session.is_expired());
+        session.expires_at_wall = std::time::SystemTime::UNIX_EPOCH;
+        assert!(session.is_expired());
+    }
 }

@@ -4,6 +4,8 @@ pub(super) const MAGIC: &[u8; 8] = b"BATATHW1";
 const FILE_ERROR: &str = "msg.57e01695163fe00f";
 const KEY_POLICY_ERROR: &str = "msg.21321c79e3e18dd0";
 const HARDWARE_ERROR: &str = "msg.f004bc1a7612d6bb";
+const TIMEOUT_ERROR: &str = "msg.87fac3cf2998037d";
+const MAX_HARDWARE_OUTPUT_BYTES: usize = 4096;
 
 #[cfg(windows)]
 #[path = "vault_hardware_process.rs"]
@@ -31,7 +33,49 @@ fn suitable_key<T>(hardware_binding: bool, export_policy: std::result::Result<u3
 }
 
 fn valid_key_name(key: &str) -> bool {
-    !key.is_empty() && key.len() <= 256 && !key.contains('\0')
+    !key.is_empty() && key.len() <= 256 && !key.starts_with('-') && !key.contains('\0')
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn zeroize_file_path(path: &std::path::Path) {
+    use std::io::{Seek, SeekFrom, Write};
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+        if let Ok(meta) = file.metadata() {
+            let len = meta.len().min(1024 * 1024) as usize;
+            if len > 0 {
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.write_all(&vec![0u8; len]);
+                let _ = file.sync_all();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct ZeroizeFile(std::path::PathBuf);
+
+#[cfg(any(target_os = "linux", test))]
+impl Drop for ZeroizeFile {
+    fn drop(&mut self) {
+        zeroize_file_path(&self.0);
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn read_bounded_output(path: &std::path::Path, max_bytes: usize) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
+    let file = std::fs::File::open(path)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?;
+    let mut output = Zeroizing::new(Vec::new());
+    file.take(max_bytes as u64 + 1)
+        .read_to_end(&mut output)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?;
+    anyhow::ensure!(
+        output.len() <= max_bytes,
+        crate::i18n::text(HARDWARE_ERROR)
+    );
+    Ok(output)
 }
 
 pub(super) fn wrap(
@@ -84,14 +128,22 @@ fn crypt(
     decrypt: bool,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Zeroizing<Vec<u8>>> {
+    use std::io::Read;
     use std::os::unix::fs::OpenOptionsExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     check_cancelled()?;
-    let temp = tempfile::tempdir()?;
+    let shm = std::path::Path::new("/dev/shm");
+    let temp = if shm.is_dir() {
+        tempfile::tempdir_in(shm).or_else(|_| tempfile::tempdir())?
+    } else {
+        tempfile::tempdir()?
+    };
     let in_path = temp.path().join("in.bin");
     let out_path = temp.path().join("out.bin");
+    let _in_guard = ZeroizeFile(in_path.clone());
+    let _out_guard = ZeroizeFile(out_path.clone());
     {
         use std::io::Write;
         let mut f = std::fs::OpenOptions::new()
@@ -117,31 +169,47 @@ fn crypt(
         }
         Provider::SmartCard => {
             let mut c = Command::new("pkcs11-tool");
-            c.arg(if decrypt { "--decrypt" } else { "--encrypt" })
-                .args([
-                    "--mechanism",
-                    "RSA-PKCS-OAEP",
-                    "--hash-algorithm",
-                    "sha256",
-                    "--mgf",
-                    "MGF1-SHA256",
-                    "--label",
-                    key,
-                    "--input-file",
-                ])
-                .arg(&in_path)
-                .arg("--output-file")
-                .arg(&out_path);
+            c.arg(if decrypt { "--decrypt" } else { "--encrypt" });
+            if decrypt {
+                if std::env::var_os("QUASAR_PKCS11_PIN").is_some() {
+                    c.args(["--login", "--pin", "env:QUASAR_PKCS11_PIN"]);
+                } else if std::env::var_os("PKCS11_PIN").is_some() {
+                    c.args(["--login", "--pin", "env:PKCS11_PIN"]);
+                } else {
+                    c.arg("--login");
+                }
+            }
+            c.args([
+                "--mechanism",
+                "RSA-PKCS-OAEP",
+                "--hash-algorithm",
+                "sha256",
+                "--mgf",
+                "MGF1-SHA256",
+                "--label",
+                key,
+                "--input-file",
+            ])
+            .arg(&in_path)
+            .arg("--output-file")
+            .arg(&out_path);
             c
         }
     };
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?;
+    let stderr_handle = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(4096).read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).trim().to_owned()
+        })
+    });
     let deadline = Instant::now() + Duration::from_secs(60);
     let status = loop {
         if let Err(err) = check_cancelled() {
@@ -155,17 +223,25 @@ fn crypt(
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            bail!(crate::i18n::text(HARDWARE_ERROR));
+            bail!(crate::i18n::text(TIMEOUT_ERROR));
         }
         std::thread::sleep(Duration::from_millis(25));
     };
+    let stderr_tail = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     if !status.success() {
-        bail!(crate::i18n::text(HARDWARE_ERROR));
+        let base = crate::i18n::text(HARDWARE_ERROR);
+        if stderr_tail.is_empty() {
+            bail!("{base}");
+        }
+        let first_line = stderr_tail.lines().next().unwrap_or("").trim();
+        if first_line.is_empty() {
+            bail!("{base}");
+        }
+        bail!("{base}: {first_line}");
     }
-    let output = Zeroizing::new(
-        std::fs::read(&out_path).map_err(|_| anyhow::anyhow!(crate::i18n::text(HARDWARE_ERROR)))?,
-    );
-    Ok(output)
+    read_bounded_output(&out_path, MAX_HARDWARE_OUTPUT_BYTES)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -292,3 +368,5 @@ mod platform {
         Ok(result)
     }
 }
+
+

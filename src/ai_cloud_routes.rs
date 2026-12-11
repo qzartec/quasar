@@ -180,6 +180,17 @@ pub fn inference_route(
     base: &str,
     model_id: &str,
 ) -> Result<CloudRoute> {
+    inference_route_with_streaming(provider_id, protocol, settings, base, model_id, false)
+}
+
+pub fn inference_route_with_streaming(
+    provider_id: &str,
+    protocol: &Protocol,
+    settings: &BTreeMap<String, String>,
+    base: &str,
+    model_id: &str,
+    streaming: bool,
+) -> Result<CloudRoute> {
     ensure!(
         !model_id.is_empty() && model_id.len() <= 2048 && !model_id.chars().any(char::is_control),
         crate::ai_runtime::RuntimePhrase("msg.3f41d1156c8fb12b")
@@ -225,7 +236,18 @@ pub fn inference_route(
                     service == "bedrock",
                     crate::ai_runtime::RuntimePhrase("msg.451c1089f5229d8d")
                 );
-                append(url, &["model", model_id, "converse"])?
+                append(
+                    url,
+                    &[
+                        "model",
+                        model_id,
+                        if streaming {
+                            "converse-stream"
+                        } else {
+                            "converse"
+                        },
+                    ],
+                )?
             } else {
                 operation_once(url, protocol)?
             };
@@ -278,7 +300,23 @@ pub fn inference_route(
                     {
                         url = append(url, &["models"])?;
                     }
-                    append(url, &[&format!("{model_id}:generateContent")])?
+                    let is_stream = streaming && *protocol == Protocol::GenerateContent;
+                    let mut built = append(
+                        url,
+                        &[&format!(
+                            "{model_id}:{}",
+                            if is_stream {
+                                "streamGenerateContent"
+                            } else {
+                                "generateContent"
+                            }
+                        )],
+                    )?;
+                    if is_stream {
+                        built.query_pairs_mut().append_pair("alt", "sse");
+                        built = canonical_destination(&built)?;
+                    }
+                    built
                 }
                 Protocol::Messages => {
                     ensure!(
@@ -287,13 +325,33 @@ pub fn inference_route(
                     );
                     body_policy = BodyPolicy::VertexMessages;
                     headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-                    append(url, &[&format!("{model_id}:rawPredict")])?
+                    append(
+                        url,
+                        &[&format!(
+                            "{model_id}:{}",
+                            if streaming {
+                                "streamRawPredict"
+                            } else {
+                                "rawPredict"
+                            }
+                        )],
+                    )?
                 }
                 Protocol::ChatCompletions
                     if url.path().contains("/publishers/mistralai/models") =>
                 {
                     body_policy = BodyPolicy::VertexMistral;
-                    append(url, &[&format!("{model_id}:rawPredict")])?
+                    append(
+                        url,
+                        &[&format!(
+                            "{model_id}:{}",
+                            if streaming {
+                                "streamRawPredict"
+                            } else {
+                                "rawPredict"
+                            }
+                        )],
+                    )?
                 }
                 Protocol::Images => bail!(crate::ai_runtime::RuntimePhrase("msg.21fda00b2174c4c3")),
                 _ => operation_once(url, protocol)?,
@@ -305,7 +363,26 @@ pub fn inference_route(
                 Protocol::GenerateContent | Protocol::GeminiDecisions
             ) =>
         {
-            url = append(url, &["models", &format!("{model_id}:generateContent")])?;
+            let is_stream = streaming && *protocol == Protocol::GenerateContent;
+            let mut built = append(
+                url,
+                &[
+                    "models",
+                    &format!(
+                        "{model_id}:{}",
+                        if is_stream {
+                            "streamGenerateContent"
+                        } else {
+                            "generateContent"
+                        }
+                    ),
+                ],
+            )?;
+            if is_stream {
+                built.query_pairs_mut().append_pair("alt", "sse");
+                built = canonical_destination(&built)?;
+            }
+            url = built;
         }
         "databricks" | "neon" => {
             url = operation_once(url, protocol)?;

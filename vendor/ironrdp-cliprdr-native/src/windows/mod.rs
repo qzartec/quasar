@@ -29,14 +29,14 @@ use tracing::{debug, warn};
 pub use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{CLIPBRD_E_CANT_OPEN, E_ACCESSDENIED, FALSE, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::Com::{APTTYPE, APTTYPE_MAINSTA, APTTYPE_STA, APTTYPEQUALIFIER, CoGetApartmentType};
-use windows::Win32::System::DataExchange::AddClipboardFormatListener;
+use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
 use windows::Win32::System::LibraryLoader::GetModuleHandleA;
 use windows::Win32::System::Ole::{OleInitialize, OleUninitialize};
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Shell::SetWindowSubclass;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExA, DefWindowProcA, GetClassInfoA, PostMessageW, RegisterClassA, WINDOW_EX_STYLE,
-    WM_USER, WNDCLASSA, WS_POPUP,
+    CW_USEDEFAULT, CreateWindowExA, DefWindowProcA, DestroyWindow, GetClassInfoA, PostMessageW, RegisterClassA,
+    WINDOW_EX_STYLE, WM_USER, WNDCLASSA, WS_POPUP,
 };
 use windows::core::{Error, s};
 
@@ -44,7 +44,7 @@ use self::clipboard_impl::{ClipboardWindowState, WinClipboardImpl, clipboard_sub
 use self::cliprdr_backend::WinCliprdrBackend;
 use self::shared::ClipboardShared;
 
-const BACKEND_CHANNEL_SIZE: usize = 8;
+const BACKEND_CHANNEL_SIZE: usize = 128;
 const WM_CLIPRDR_BACKEND_EVENT: u32 = WM_USER;
 /// Posted by a [`WinClipboard`] dropped on another thread than its own, with its reference to the
 /// window state as `lparam`.
@@ -273,14 +273,47 @@ impl WinClipboard {
         if window.is_invalid() {
             return Err(WinCliprdrError::from(Error::from_thread()));
         }
+
+        struct WindowInitGuard {
+            window: HWND,
+            listener_registered: bool,
+            ole_initialized: bool,
+            armed: bool,
+        }
+        impl Drop for WindowInitGuard {
+            fn drop(&mut self) {
+                if !self.armed {
+                    return;
+                }
+                if self.listener_registered {
+                    // SAFETY: Registered on this thread for `self.window`.
+                    let _ = unsafe { RemoveClipboardFormatListener(self.window) };
+                }
+                // SAFETY: Created on this thread and not yet handed off to `WinClipboard`.
+                let _ = unsafe { DestroyWindow(self.window) };
+                if self.ole_initialized {
+                    // SAFETY: Balances the successful `OleInitialize` on this thread.
+                    unsafe { OleUninitialize() };
+                }
+            }
+        }
+        let mut init_guard = WindowInitGuard {
+            window,
+            listener_registered: false,
+            ole_initialized: false,
+            armed: true,
+        };
+
         // Init clipboard processing for WinAPI event loop
         //
         // SAFETY: `window` is a valid window handle
         unsafe { AddClipboardFormatListener(window)? };
+        init_guard.listener_registered = true;
 
         let (backend_tx, backend_rx) = mpsc_sync::sync_channel(BACKEND_CHANNEL_SIZE);
 
         let ole_initialized = file_transfer && init_ole();
+        init_guard.ole_initialized = ole_initialized;
 
         let shared = Arc::new(ClipboardShared::new(Box::new(message_proxy)));
 
@@ -308,12 +341,10 @@ impl WinClipboard {
                     subclass_reference,
                 ))
             });
-            if ole_initialized {
-                // SAFETY: Balances the successful `OleInitialize` above, on the same thread.
-                unsafe { OleUninitialize() };
-            }
             return Err(WinCliprdrError::WindowSubclass);
         }
+
+        init_guard.armed = false;
 
         Ok(Self {
             window,

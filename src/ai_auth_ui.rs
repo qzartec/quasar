@@ -298,6 +298,7 @@ enum Task {
         refresh: Zeroizing<String>,
         credential_id: String,
         expected_generation: u64,
+        copilot_meta: Option<CopilotRefreshMetadata>,
     },
     OAuth {
         client: OAuthClient,
@@ -1464,14 +1465,7 @@ impl Manager {
         }
         if ui
             .add_enabled(
-                !busy
-                    && self.pending.is_none()
-                    && (if profile.provider_id == "gitlab" {
-                        profile.credential_id.is_some() && profile.auth != AuthMethod::GitLabPat
-                    } else {
-                        profile.access_credential_id.is_some()
-                    })
-                    && profile.provider_id != "poe",
+                oauth_refresh_enabled(profile, busy, self.pending.is_some()),
                 egui::Button::new(crate::i18n::text("msg.7ef114e1cda0b954")),
             )
             .clicked()
@@ -2744,7 +2738,11 @@ fn prepare_refresh(
         );
     }
     ensure!(
-        profile.provider_id != "poe",
+        profile.provider_id != "poe"
+            && !matches!(
+                profile.provider_id.as_str(),
+                "watsonx" | "sap-ai-core" | "google-vertex" | "azure" | "amazon-bedrock"
+            ),
         crate::i18n::text("msg.4a8064cb8d162f46")
     );
     let store = ai_credentials::Store::load()?;
@@ -2767,7 +2765,7 @@ fn prepare_refresh(
     );
     let mut value: Value = serde_json::from_str(&secret.secret)
         .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ceca7ba97d0ae78d")))?;
-    let result = (|| -> Result<(OAuthClient, Zeroizing<String>)> {
+    let result = (|| -> Result<(OAuthClient, Zeroizing<String>, Option<CopilotRefreshMetadata>)> {
         let client = draft
             .context(crate::i18n::text("msg.50705830472f8caf"))?
             .apply(&mut profile)?;
@@ -2780,14 +2778,19 @@ fn prepare_refresh(
                 && value["issuer"].as_str() == Some(client.issuer.as_str()),
             crate::i18n::text("msg.29b2c8271e4c8ce6")
         );
+        let copilot_meta = if profile.provider_id == "github-copilot" {
+            Some(extract_copilot_refresh_metadata(&value, &profile)?)
+        } else {
+            None
+        };
         let refresh = value["refresh_token"]
             .as_str()
             .filter(|s| !s.is_empty())
             .context(crate::i18n::text("msg.30ebc8c25efd07ab"))?;
-        Ok((client, Zeroizing::new(refresh.to_owned())))
+        Ok((client, Zeroizing::new(refresh.to_owned()), copilot_meta))
     })();
     wipe_json(&mut value);
-    let (client, refresh) = result?;
+    let (client, refresh, copilot_meta) = result?;
     let (source_generation, access_generation) = generations(&profile, &memories, &store);
     let destination = client.token.to_string();
     let expected_revision = profile.revision;
@@ -2802,6 +2805,7 @@ fn prepare_refresh(
             refresh,
             credential_id: id,
             expected_generation: secret.generation,
+            copilot_meta,
         },
         approvals: vec![Approval {
             operation: Operation::Authentication,
@@ -4288,6 +4292,7 @@ fn run_prepared(
             refresh,
             credential_id,
             expected_generation,
+            copilot_meta,
         } => {
             let lock = refresh_lock(&credential_id, lease, cancel)?;
             let reloaded = ConnectionStore::load()?
@@ -4348,6 +4353,8 @@ fn run_prepared(
                 expiry,
                 Some(&client),
             )?;
+            let payload =
+                apply_copilot_refresh_metadata(payload, &reloaded, copilot_meta.as_ref())?;
             let mut pending = PendingRefreshSave {
                 profile: prepared.profile.clone(),
                 id: credential_id.clone(),
@@ -4750,6 +4757,94 @@ fn selected_local_text(
             .into(),
     ))
 }
+fn oauth_refresh_enabled(profile: &ConnectionProfile, busy: bool, has_pending: bool) -> bool {
+    let cloud = matches!(
+        profile.provider_id.as_str(),
+        "watsonx" | "sap-ai-core" | "google-vertex" | "azure" | "amazon-bedrock"
+    ) || (profile.provider_id == "gitlab" && profile.auth == AuthMethod::GitLabPat);
+    !busy
+        && !has_pending
+        && !cloud
+        && (if profile.provider_id == "gitlab" {
+            profile.credential_id.is_some() && profile.auth != AuthMethod::GitLabPat
+        } else {
+            profile.access_credential_id.is_some()
+        })
+        && profile.provider_id != "poe"
+}
+
+#[derive(Clone)]
+struct CopilotRefreshMetadata {
+    account_id: String,
+    api_origin: String,
+}
+
+fn extract_copilot_refresh_metadata(
+    value: &Value,
+    profile: &ConnectionProfile,
+) -> Result<CopilotRefreshMetadata> {
+    let expected_origin = Url::parse(&profile.endpoint)?
+        .origin()
+        .ascii_serialization();
+    let account_id = value["copilot_account_id"]
+        .as_str()
+        .context(crate::i18n::text("msg.409417bfc48c3bc0"))?;
+    let api_origin = value["copilot_api_origin"]
+        .as_str()
+        .context(crate::i18n::text("msg.409417bfc48c3bc0"))?;
+    ensure!(
+        value["provider"].as_str() == Some("github-copilot")
+            && value["copilot_identity_verified"].as_bool() == Some(true)
+            && value["copilot_entitlement_verified"].as_bool() == Some(true)
+            && account_id.starts_with("github:")
+            && account_id[7..].parse::<u64>().is_ok_and(|id| id > 0)
+            && profile
+                .public_settings
+                .get("account")
+                .is_some_and(|expected| expected == account_id)
+            && api_origin == expected_origin,
+        crate::i18n::text("msg.409417bfc48c3bc0")
+    );
+    Ok(CopilotRefreshMetadata {
+        account_id: account_id.to_owned(),
+        api_origin: api_origin.to_owned(),
+    })
+}
+
+fn apply_copilot_refresh_metadata(
+    payload: Zeroizing<String>,
+    profile: &ConnectionProfile,
+    meta: Option<&CopilotRefreshMetadata>,
+) -> Result<Zeroizing<String>> {
+    if profile.provider_id != "github-copilot" {
+        return Ok(payload);
+    }
+    let meta = meta.context(crate::i18n::text("msg.409417bfc48c3bc0"))?;
+    let expected_origin = Url::parse(&profile.endpoint)?
+        .origin()
+        .ascii_serialization();
+    ensure!(
+        meta.account_id.starts_with("github:")
+            && meta.account_id[7..].parse::<u64>().is_ok_and(|id| id > 0)
+            && profile
+                .public_settings
+                .get("account")
+                .is_some_and(|expected| expected == &meta.account_id)
+            && meta.api_origin == expected_origin,
+        crate::i18n::text("msg.409417bfc48c3bc0")
+    );
+    let mut value: Value = serde_json::from_str(&payload)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.7bd9c660910da49d")))?;
+    value["provider"] = json!("github-copilot");
+    value["copilot_identity_verified"] = json!(true);
+    value["copilot_account_id"] = json!(meta.account_id);
+    value["copilot_entitlement_verified"] = json!(true);
+    value["copilot_api_origin"] = json!(meta.api_origin);
+    let result = Zeroizing::new(serde_json::to_string(&value)?);
+    wipe_json(&mut value);
+    Ok(result)
+}
+
 fn token_payload(
     access: &str,
     refresh: Option<&str>,
@@ -4782,7 +4877,7 @@ fn apply_discovery_credential(
     profile: &ConnectionProfile,
     credential: &MemoryCredential,
 ) -> Result<()> {
-    if profile.provider_id == "amazon-bedrock" {
+    if profile.provider_id == "amazon-bedrock" && credential.kind == CredentialKind::AwsSession {
         let credentials = ai_cloud_auth::AwsSession::from_json(&credential.secret)?;
         let region = profile
             .public_settings

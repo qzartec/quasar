@@ -36,6 +36,7 @@ const KEY_IMPORT_EMPTY: &str = "msg.c16946b66a99dec9";
 enum MonitorEvent {
     Resolved(IpAddr),
     Hostname(String),
+    TransientError(String),
     Probe(chrono::DateTime<chrono::Utc>, anyhow::Result<Echo>),
 }
 
@@ -250,6 +251,16 @@ fn next_backoff_secs(current: u64) -> u64 {
     (current.saturating_mul(2)).clamp(1, 16)
 }
 
+fn is_fatal_probe_error(err: &anyhow::Error) -> bool {
+    if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
+        return matches!(
+            io_err.kind(),
+            std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+        );
+    }
+    false
+}
+
 fn probe_outcome_to_event(
     ip: IpAddr,
     result: anyhow::Result<Echo>,
@@ -263,6 +274,9 @@ fn probe_outcome_to_event(
                 MonitorEvent::Probe(request, Ok(echo)),
                 Duration::from_secs(1),
             )
+        }
+        Err(err) if is_fatal_probe_error(&err) => {
+            (MonitorEvent::Probe(request, Err(err)), Duration::from_secs(1))
         }
         Err(_) => {
             let wait = Duration::from_secs(*backoff_secs);
@@ -467,53 +481,91 @@ impl PingPool {
                         }
                         let ip = match task.address {
                             Some(ip) => ip,
-                            None => match resolve_ip_sync(&task.target) {
-                                Ok(ip) => {
-                                    task.address = Some(ip);
-                                    if !emit(&task.send, &task.stop, MonitorEvent::Resolved(ip)) {
-                                        continue;
-                                    }
-                                    ip
-                                }
-                                Err(_) => {
-                                    let wait = Duration::from_secs(task.backoff_secs);
-                                    task.backoff_secs = next_backoff_secs(task.backoff_secs);
-                                    let ev = MonitorEvent::Probe(
-                                        chrono::Utc::now(),
-                                        Ok(Echo {
-                                            ip: String::new(),
-                                            status: 11010,
-                                            rtt_ms: None,
-                                            ttl: 0,
-                                        }),
-                                    );
-                                    let has_more = match &mut task.remaining {
-                                        Some(left) => {
-                                            *left = left.saturating_sub(1);
-                                            *left > 0
+                            None => {
+                                let queue_dns = queue.clone();
+                                let _ = thread::Builder::new()
+                                    .name("ping-dns".into())
+                                    .spawn(move || {
+                                        if task.stop.load(Ordering::Relaxed) {
+                                            return;
                                         }
-                                        None => true,
-                                    };
-                                    if emit(&task.send, &task.stop, ev)
-                                        && has_more
-                                        && !task.stop.load(Ordering::Relaxed)
-                                    {
-                                        task.next_due = Instant::now() + wait;
-                                        let (lock, cvar) = &*queue;
-                                        lock.lock().unwrap_or_else(|e| e.into_inner()).push(task);
-                                        cvar.notify_one();
-                                    }
-                                    continue;
-                                }
-                            },
+                                        match resolve_ip_sync(&task.target) {
+                                            Ok(ip) => {
+                                                task.address = Some(ip);
+                                                if !emit(
+                                                    &task.send,
+                                                    &task.stop,
+                                                    MonitorEvent::Resolved(ip),
+                                                ) {
+                                                    return;
+                                                }
+                                                task.next_due = Instant::now();
+                                                let (lock, cvar) = &*queue_dns;
+                                                lock.lock()
+                                                    .unwrap_or_else(|e| e.into_inner())
+                                                    .push(task);
+                                                cvar.notify_one();
+                                            }
+                                            Err(err) => {
+                                                let wait = Duration::from_secs(task.backoff_secs);
+                                                task.backoff_secs =
+                                                    next_backoff_secs(task.backoff_secs);
+                                                let _ = emit(
+                                                    &task.send,
+                                                    &task.stop,
+                                                    MonitorEvent::TransientError(err.to_string()),
+                                                );
+                                                let ev = MonitorEvent::Probe(
+                                                    chrono::Utc::now(),
+                                                    Ok(Echo {
+                                                        ip: String::new(),
+                                                        status: 11010,
+                                                        rtt_ms: None,
+                                                        ttl: 0,
+                                                    }),
+                                                );
+                                                let has_more = match &mut task.remaining {
+                                                    Some(left) => {
+                                                        *left = left.saturating_sub(1);
+                                                        *left > 0
+                                                    }
+                                                    None => true,
+                                                };
+                                                if emit(&task.send, &task.stop, ev)
+                                                    && has_more
+                                                    && !task.stop.load(Ordering::Relaxed)
+                                                {
+                                                    task.next_due = Instant::now() + wait;
+                                                    let (lock, cvar) = &*queue_dns;
+                                                    lock.lock()
+                                                        .unwrap_or_else(|e| e.into_inner())
+                                                        .push(task);
+                                                    cvar.notify_one();
+                                                }
+                                            }
+                                        }
+                                    });
+                                continue;
+                            }
                         };
                         if task.resolve_name && !task.name_looked_up {
                             task.name_looked_up = true;
-                            if let Some(name) = network_probe::reverse_dns(ip) {
-                                if !emit(&task.send, &task.stop, MonitorEvent::Hostname(name)) {
-                                    continue;
-                                }
-                            }
+                            let send_rdns = task.send.clone();
+                            let stop_rdns = task.stop.clone();
+                            let _ = thread::Builder::new()
+                                .name("ping-rdns".into())
+                                .spawn(move || {
+                                    if stop_rdns.load(Ordering::Relaxed) {
+                                        return;
+                                    }
+                                    if let Some(name) = network_probe::reverse_dns(ip) {
+                                        let _ = emit(
+                                            &send_rdns,
+                                            &stop_rdns,
+                                            MonitorEvent::Hostname(name),
+                                        );
+                                    }
+                                });
                         }
                         #[cfg(windows)]
                         let result = match &icmp {
@@ -522,9 +574,23 @@ impl PingPool {
                         };
                         #[cfg(not(windows))]
                         let result = network_probe::echo(ip, 64, 1000);
+                        let transient_err = match &result {
+                            Err(err) if !is_fatal_probe_error(err) => Some(err.to_string()),
+                            _ => None,
+                        };
+                        if let Some(err_text) = transient_err {
+                            if !emit(
+                                &task.send,
+                                &task.stop,
+                                MonitorEvent::TransientError(err_text),
+                            ) {
+                                continue;
+                            }
+                        }
                         let (event, wait) =
                             probe_outcome_to_event(ip, result, &mut task.backoff_secs);
-                        if !emit(&task.send, &task.stop, event) {
+                        let fatal = matches!(&event, MonitorEvent::Probe(_, Err(_)));
+                        if !emit(&task.send, &task.stop, event) || fatal {
                             continue;
                         }
                         let has_more = match &mut task.remaining {
@@ -553,19 +619,15 @@ impl PingPool {
     }
 }
 
-fn emit(send: &mpsc::SyncSender<MonitorEvent>, stop: &AtomicBool, mut event: MonitorEvent) -> bool {
-    loop {
-        if stop.load(Ordering::Relaxed) {
-            return false;
-        }
-        match send.try_send(event) {
-            Ok(()) => return true,
-            Err(mpsc::TrySendError::Disconnected(_)) => return false,
-            Err(mpsc::TrySendError::Full(value)) => {
-                event = value;
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
+fn emit(send: &mpsc::SyncSender<MonitorEvent>, stop: &AtomicBool, event: MonitorEvent) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
+    match send.try_send(event) {
+        Ok(()) => true,
+        Err(mpsc::TrySendError::Disconnected(_)) => false,
+        // Drop newest event when UI consumer is paused/minimized so the 8-thread pool never starves.
+        Err(mpsc::TrySendError::Full(_)) => true,
     }
 }
 
@@ -1101,6 +1163,7 @@ impl Monitor {
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.io_task = None;
+                    self.error = crate::i18n::text("msg.338fa715e4c37d54").into();
                 }
                 Err(mpsc::TryRecvError::Empty) => {}
             }
@@ -1111,12 +1174,20 @@ impl Monitor {
                 match event {
                     Some(Ok(MonitorEvent::Resolved(ip))) => {
                         target.address = Some(ip);
+                        target.error.clear();
                         self.view_dirty |= self.selected.len() != 1 || self.selected.contains(&index);
                     }
                     Some(Ok(MonitorEvent::Hostname(name))) => {
                         target.hostname = Some(name);
                     }
+                    Some(Ok(MonitorEvent::TransientError(error))) => {
+                        target.error = error;
+                        self.view_dirty |= self.selected.len() != 1 || self.selected.contains(&index);
+                    }
                     Some(Ok(MonitorEvent::Probe(request, Ok(echo)))) => {
+                        if echo.status == 0 {
+                            target.error.clear();
+                        }
                         self.view_dirty |= self.selected.len() != 1 || self.selected.contains(&index);
                         target.record_at(echo, request);
                         if let Some(last) = target.log.back() {
@@ -1300,6 +1371,7 @@ impl Monitor {
         let running = self.active();
         let resolve = self.resolve_names;
         let max_packets = self.limit_packets.then(|| self.packet_count.clamp(1, 10_000));
+        let total_new = new.len();
         for (target, address) in new.into_iter().take(available) {
             let mut target = Target::new(target, address);
             if running {
@@ -1309,7 +1381,16 @@ impl Monitor {
         }
         self.select_row(first, false, false);
         self.scroll_to_focus = true;
-        self.error.clear();
+        if total_new > available {
+            self.error = format!(
+                "{} ({}/{})",
+                crate::i18n::text(KEY_INPUT_ERROR),
+                available,
+                total_new
+            );
+        } else {
+            self.error.clear();
+        }
     }
 
     fn process_file_picker(
@@ -1326,7 +1407,7 @@ impl Monitor {
                         let (send, receive) = mpsc::channel();
                         if export {
                             let csv = format_results_csv(&self.targets);
-                            if thread::Builder::new()
+                            match thread::Builder::new()
                                 .name("ping-export".into())
                                 .spawn(move || {
                                     let res = write_csv_export(
@@ -1337,20 +1418,20 @@ impl Monitor {
                                     .map(|()| IoOutcome::Exported)
                                     .map_err(|e| format!("{e:#}"));
                                     let _ = send.send(res);
-                                })
-                                .is_ok()
-                            {
-                                self.io_task = Some(receive);
+                                }) {
+                                Ok(_) => self.io_task = Some(receive),
+                                Err(e) => self.error = e.to_string(),
                             }
-                        } else if thread::Builder::new()
-                            .name("ping-import".into())
-                            .spawn(move || {
-                                let res = read_import_file(&path).map(IoOutcome::Imported);
-                                let _ = send.send(res);
-                            })
-                            .is_ok()
-                        {
-                            self.io_task = Some(receive);
+                        } else {
+                            match thread::Builder::new()
+                                .name("ping-import".into())
+                                .spawn(move || {
+                                    let res = read_import_file(&path).map(IoOutcome::Imported);
+                                    let _ = send.send(res);
+                                }) {
+                                Ok(_) => self.io_task = Some(receive),
+                                Err(e) => self.error = e.to_string(),
+                            }
                         }
                     }
                 }
@@ -1364,10 +1445,12 @@ impl Monitor {
             return;
         };
         let Some(broker) = broker else {
+            self.error = crate::i18n::text("msg.bc60df712f641c95").into();
             return;
         };
         let viewport = ctx.viewport_id();
         let Some(owner) = crate::ui_dialogs::owner_identity(ctx, viewport) else {
+            self.error = crate::i18n::text("msg.bc60df712f641c95").into();
             return;
         };
         broker.activate_owner(owner);
@@ -1402,8 +1485,9 @@ impl Monitor {
                 }]
             },
         };
-        if let Ok(ticket) = broker.client().submit(request, owner) {
-            self.picker = Some((ticket, export));
+        match broker.client().submit(request, owner) {
+            Ok(ticket) => self.picker = Some((ticket, export)),
+            Err(e) => self.error = format!("{e:?}"),
         }
     }
 
@@ -1909,16 +1993,25 @@ impl Monitor {
                 let line = ui.text_style_height(&egui::TextStyle::Monospace);
                 if self.selected.len() > 1 {
                     let row_h = line + 4.0;
-                    let time_col_w = 110.0_f32;
-                    let col_w = 130.0_f32;
-                    let col_count = self.view_table.names.len();
-                    let total_w = time_col_w + col_w * col_count as f32;
                     let font_id = egui::TextStyle::Monospace.resolve(ui.style());
                     let header_font = egui::TextStyle::Body.resolve(ui.style());
                     let text_color = ui.visuals().text_color();
                     let strong_color = ui.visuals().strong_text_color();
                     let stripe_color = ui.visuals().faint_bg_color;
                     let time_header = crate::i18n::text("msg.e08bc1c8b18c165b");
+                    let sample_w = ui.fonts(|f| {
+                        f.layout_no_wrap(
+                            "2026-12-10 00:00:00 +00:00".to_owned(),
+                            font_id.clone(),
+                            text_color,
+                        )
+                        .size()
+                        .x
+                    });
+                    let time_col_w = (sample_w + 16.0).max(110.0);
+                    let col_w = 130.0_f32;
+                    let col_count = self.view_table.names.len();
+                    let total_w = time_col_w + col_w * col_count as f32;
                     egui::ScrollArea::both()
                         .id_salt("ping-log-table")
                         .auto_shrink([false, false])

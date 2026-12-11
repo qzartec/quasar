@@ -13,13 +13,12 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
     }
     let text = original.to_lowercase();
     let mut numbers = Vec::new();
-    if let Some(number) = text
-        .trim()
-        .split(|c: char| !c.is_ascii_digit())
-        .next()
-        .and_then(|s| s.parse::<u32>().ok())
-    {
-        numbers.push(number);
+    let trimmed = text.trim();
+    let leading_digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
+    if leading_digits > 0 && trimmed.as_bytes().get(leading_digits) != Some(&b'.') {
+        if let Ok(number) = trimmed[..leading_digits].parse::<u32>() {
+            numbers.push(number);
+        }
     }
     for marker in [
         "код ",
@@ -29,7 +28,8 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
         "os error ",
         "reply ",
         "status ",
-        "windows ",
+        "windows error ",
+        "win32 error ",
         "вернул ",
         "response ",
     ] {
@@ -54,9 +54,21 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             (6, crate::i18n::text("msg.12eaccb666110278")),
             (7, crate::i18n::text("msg.4c558919b6b6b3ba")),
             (8, crate::i18n::text("msg.143bc7b0650072a7")),
+            (9, crate::i18n::text("msg.57141730793b4957")),
+            (10, crate::i18n::text("msg.f13ace60e61eb169")),
             (11, crate::i18n::text("msg.57141730793b4957")),
+            (12, crate::i18n::text("msg.aff9cd22d07a7b83")),
+            (13, crate::i18n::text("msg.aff9cd22d07a7b83")),
             (14, crate::i18n::text("msg.aff9cd22d07a7b83")),
             (15, crate::i18n::text("msg.2214a5cb431a9a7b")),
+            (16, crate::i18n::text("msg.4146350008a5b577")),
+            (17, crate::i18n::text("msg.4c558919b6b6b3ba")),
+            (18, crate::i18n::text("msg.4c558919b6b6b3ba")),
+            (19, crate::i18n::text("msg.143bc7b0650072a7")),
+            (20, crate::i18n::text("msg.4146350008a5b577")),
+            (21, crate::i18n::text("msg.94ea4b91a25a6477")),
+            (22, crate::i18n::text("msg.57141730793b4957")),
+            (23, crate::i18n::text("msg.f13ace60e61eb169")),
         ] {
             if text.contains(&format!("sftp({number})")) {
                 return crate::tr_format!(
@@ -78,8 +90,12 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 protocol = protocol
             );
         }
-        if text.contains("session(-18)")
+        if text.contains("session(-16)")
+            || text.contains("session(-17)")
+            || text.contains("session(-18)")
             || text.contains("session(-19)")
+            || text.contains("session(-20)")
+            || text.contains("session(-21)")
             || text.contains("session(-48)")
         {
             return crate::tr_format!(
@@ -89,8 +105,10 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 protocol = protocol
             );
         }
-        if text.contains("session(-5)")
+        if text.contains("session(-4)")
+            || text.contains("session(-5)")
             || text.contains("session(-8)")
+            || text.contains("session(-40)")
             || text.contains("session(-51)")
         {
             return crate::tr_format!(
@@ -99,6 +117,48 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 original = original,
                 protocol = protocol
             );
+        }
+        if text.contains("session(-9)") || text.contains("session(-37)") {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.277eca5b1057d762"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-1)")
+            || text.contains("session(-7)")
+            || text.contains("session(-43)")
+        {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.f6d7d9a5ac329a7b"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("socks") {
+            let socks_hint = if text.contains("not allowed") || code(2) {
+                Some(crate::i18n::text("msg.fa87926df4f46ec5"))
+            } else if text.contains("unreachable") || code(3) || code(4) {
+                Some(crate::i18n::text("msg.67d062fb6e2ca308"))
+            } else if text.contains("refused") || code(5) {
+                Some(crate::i18n::text("msg.d3821ec49dec9aac"))
+            } else if text.contains("ttl expired") || code(6) {
+                Some(crate::i18n::text("msg.277eca5b1057d762"))
+            } else if text.contains("auth") || code(407) {
+                Some(crate::i18n::text("msg.93b26e8ce8569c2e"))
+            } else {
+                None
+            };
+            if let Some(hint) = socks_hint {
+                return crate::tr_format!(
+                    "msg.1c374a2fda904bbc",
+                    hint = hint,
+                    original = original,
+                    protocol = protocol
+                );
+            }
         }
     }
     if matches!(protocol, "SMB / NFS" | "SMB" | "NFS") {
@@ -158,8 +218,24 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 crate::i18n::text("msg.5ff63cc3dcbae6b6"),
             ),
             (
+                "errinfo_disconnected_by_otherconnection",
+                crate::i18n::text("msg.5ff63cc3dcbae6b6"),
+            ),
+            (
                 "errinfo_server_denied_connection",
                 crate::i18n::text("msg.55720a135c10b1eb"),
+            ),
+            (
+                "0x800759d8",
+                crate::i18n::text("msg.55720a135c10b1eb"),
+            ),
+            (
+                "0x800759db",
+                crate::i18n::text("msg.55720a135c10b1eb"),
+            ),
+            (
+                "errinfo_server_fresh_credentials_required",
+                crate::i18n::text("msg.9926e02a099e8504"),
             ),
         ] {
             if text.contains(marker) {
@@ -267,7 +343,9 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             );
         }
     }
-    if matches!(protocol, "Serial / Telnet / TCP" | "Serial" | "Telnet" | "TCP") {
+    if matches!(protocol, "Serial / Telnet / TCP" | "Serial")
+        && !text.contains("broken pipe")
+    {
         let serial_hint = if code(2) || code(3) {
             Some(crate::i18n::text("msg.8e08814a2d27f3e2"))
         } else if code(87) {
@@ -286,22 +364,32 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             );
         }
     }
-    let hint = if code(10061) || text.contains("connection refused") {
+    let hint = if code(10061) || code(111) || text.contains("connection refused") {
         crate::i18n::text("msg.d3821ec49dec9aac")
-    } else if code(10013) || code(10048) {
+    } else if code(10013) || code(10048) || code(98) || code(13) {
         crate::i18n::text("msg.fa87926df4f46ec5")
-    } else if code(10053) || code(10052) {
+    } else if code(10053) || code(10052) || code(103) {
         crate::i18n::text("msg.eb39ba7862bb09a0")
-    } else if code(10060) || text.contains("timed out") || text.contains("timeout") {
+    } else if code(10060) || code(110) || text.contains("timed out") || text.contains("timeout") {
         crate::i18n::text("msg.277eca5b1057d762")
     } else if code(11001)
         || text.contains("failed to lookup")
         || text.contains("name or service not known")
     {
         crate::i18n::text("msg.5954be468605e339")
-    } else if code(10054) || text.contains("connection reset") {
+    } else if code(10054)
+        || code(104)
+        || text.contains("connection reset")
+        || text.contains("broken pipe")
+    {
         crate::i18n::text("msg.f6d7d9a5ac329a7b")
-    } else if code(10051) || code(10065) || text.contains("network is unreachable") {
+    } else if code(10051)
+        || code(10065)
+        || code(101)
+        || code(113)
+        || text.contains("network is unreachable")
+        || text.contains("no route to host")
+    {
         crate::i18n::text("msg.67d062fb6e2ca308")
     } else if text.contains("certificate") || text.contains("сертификат") {
         crate::i18n::text("msg.9b58e9f297e4f227")

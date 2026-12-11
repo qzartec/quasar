@@ -1,6 +1,6 @@
 
 use ironrdp_client::rdp::{is_retryable_connection_error, SessionErrorKind};
-use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode};
+use ironrdp_pdu::rdp::server_error_info::{ErrorInfo, ProtocolIndependentCode, RdpSpecificCode};
 use std::{error::Error, io};
 
 pub(crate) fn runtime_label(
@@ -35,14 +35,26 @@ pub(crate) fn server_label(info: ErrorInfo) -> Option<&'static str> {
         ErrorInfo::ProtocolIndependentCode(
             Code::RpcInitiatedDisconnect
             | Code::RpcInitiatedLogoff
-            | Code::RpcInitiatedDisconnectByuser,
+            | Code::RpcInitiatedDisconnectByuser
+            | Code::DisconnectedByOtherconnection
+            | Code::LogoffByUser,
         ) => Some("msg.5ff63cc3dcbae6b6"),
         ErrorInfo::ProtocolIndependentCode(Code::IdleTimeout) => Some("msg.ffe1ddd3d45b28ba"),
         ErrorInfo::ProtocolIndependentCode(Code::LogonTimeout) => Some("msg.eb2d6d115621eeb4"),
         ErrorInfo::ProtocolIndependentCode(
             Code::ServerDeniedConnection | Code::ServerInsufficientPrivileges,
         ) => Some("msg.55720a135c10b1eb"),
+        ErrorInfo::ProtocolIndependentCode(Code::ServerFreshCredentialsRequired) => {
+            Some("msg.68bde03e794bfbcf")
+        }
+        ErrorInfo::ProtocolIndependentCode(
+            Code::OutOfMemory | Code::ServerShutdown | Code::ServerReboot,
+        ) => Some("msg.eb39ba7862bb09a0"),
         ErrorInfo::ProtocolIndependentLicensingCode(_) => Some("msg.a2e29eb9620d1973"),
+        ErrorInfo::ProtocolIndependentConnectionBrokerCode(_) => Some("msg.79eecf4b62d81d3b"),
+        ErrorInfo::RdpSpecificCode(
+            RdpSpecificCode::RemoteAppsNotEnabled | RdpSpecificCode::VirtualDesktopTooLarge,
+        ) => Some("msg.6ed4da1ff2f47a5f"),
         _ => None,
     }
 }

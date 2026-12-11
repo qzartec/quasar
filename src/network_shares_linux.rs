@@ -1,10 +1,12 @@
 use super::*;
 use std::{
-    io::Write,
+    io::{Read, Write},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
+
+const MAX_PIPE_CAPTURE: usize = 64 * 1024;
 
 #[derive(Clone)]
 enum MountKind {
@@ -29,23 +31,117 @@ fn next_lease_id() -> u64 {
     NEXT_ID.fetch_add(1, Ordering::Relaxed)
 }
 
-fn run_with_timeout(mut command: Command, budget: Duration) -> Result<std::process::Output> {
+fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = n.min(limit - out.len());
+                    out.extend_from_slice(&chunk[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn kill_and_bounded_reap(child: &mut std::process::Child) {
+    match child.kill() {
+        Ok(()) => {
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Instant::now() < deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            // setuid helper (e.g. pkexec) cannot be signalled by an unprivileged caller;
+            // do not call blocking wait() which would deadlock forever.
+        }
+        Err(_) => {}
+    }
+}
+
+fn run_with_timeout(
+    mut command: Command,
+    budget: Duration,
+    cancel: &AtomicBool,
+) -> Result<std::process::Output> {
     let mut child = command.spawn()?;
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_PIPE_CAPTURE)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_PIPE_CAPTURE)));
+
     let started = Instant::now();
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr = stderr_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
+        }
+        if cancel.load(Ordering::Relaxed) {
+            kill_and_bounded_reap(&mut child);
+            bail!(ShareText("msg.e49ac61e5228c63d"));
         }
         if started.elapsed() >= budget {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("mount command timed out");
+            kill_and_bounded_reap(&mut child);
+            bail!(ShareText("msg.ddc88f42005876ae"));
         }
         std::thread::sleep(Duration::from_millis(25));
     }
 }
 
+fn is_mounted(mountpoint: &Path) -> bool {
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return false;
+    };
+    let target = mountpoint.to_string_lossy();
+    mountinfo.lines().any(|line| {
+        line.split_whitespace()
+            .nth(4)
+            .is_some_and(|mp| mp == target)
+    })
+}
+
+fn cleanup_mountpoint_after_failure(mountpoint: PathBuf) {
+    if is_mounted(&mountpoint) {
+        let _ = std::thread::Builder::new()
+            .name("network-share-cleanup".into())
+            .spawn(move || {
+                release_lease_record(
+                    LeaseRecord {
+                        id: 0,
+                        kind: MountKind::System { mountpoint },
+                    },
+                    Duration::from_secs(10),
+                );
+            });
+    } else {
+        let _ = std::fs::remove_dir(&mountpoint);
+    }
+}
+
 fn release_lease_record(record: LeaseRecord, budget: Duration) {
+    let never_cancel = AtomicBool::new(false);
     match record.kind {
         MountKind::Gio { uri } => {
             let mut cmd = Command::new("gio");
@@ -53,7 +149,7 @@ fn release_lease_record(record: LeaseRecord, budget: Duration) {
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::null());
-            let _ = run_with_timeout(cmd, budget);
+            let _ = run_with_timeout(cmd, budget, &never_cancel);
         }
         MountKind::System { mountpoint } => {
             if let Some((_, umount)) = nfs_tools() {
@@ -68,7 +164,7 @@ fn release_lease_record(record: LeaseRecord, budget: Duration) {
                     .stdin(Stdio::null())
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
-                let _ = run_with_timeout(cmd, budget);
+                let _ = run_with_timeout(cmd, budget, &never_cancel);
             }
             let _ = std::fs::remove_dir(&mountpoint);
         }
@@ -92,6 +188,7 @@ pub(super) fn release_all_leases_with_timeout(timeout: Duration) {
 
 pub(super) struct Lease {
     id: u64,
+    owned: bool,
 }
 
 impl Lease {
@@ -99,12 +196,19 @@ impl Lease {
         let id = next_lease_id();
         let mut guard = active_leases().lock().unwrap_or_else(|e| e.into_inner());
         guard.push(LeaseRecord { id, kind });
-        Self { id }
+        Self { id, owned: true }
+    }
+
+    fn unowned() -> Self {
+        Self { id: 0, owned: false }
     }
 }
 
 impl Drop for Lease {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         let record = {
             let mut guard = active_leases().lock().unwrap_or_else(|e| e.into_inner());
             guard
@@ -113,7 +217,11 @@ impl Drop for Lease {
                 .map(|idx| guard.remove(idx))
         };
         if let Some(record) = record {
-            release_lease_record(record, Duration::from_secs(5));
+            let _ = std::thread::Builder::new()
+                .name("network-share-release".into())
+                .spawn(move || {
+                    release_lease_record(record, Duration::from_secs(5));
+                });
         }
     }
 }
@@ -170,6 +278,43 @@ fn resolve_gvfs_path(uri: &str) -> Option<PathBuf> {
     None
 }
 
+fn percent_encode_uri_component(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
+}
+
+fn build_smb_uri(profile: &Profile) -> String {
+    let host = format_host(profile.canonical_host().unwrap_or(&profile.host));
+    let share = profile
+        .share
+        .trim_matches(['/', '\\'])
+        .replace('\\', "/")
+        .split('/')
+        .filter(|segment| !segment.is_empty())
+        .map(percent_encode_uri_component)
+        .collect::<Vec<_>>()
+        .join("/");
+    if !profile.user.is_empty() && !profile.anonymous {
+        let encoded_user = percent_encode_uri_component(&profile.user);
+        if !profile.domain.is_empty() && !profile.user.contains('@') {
+            let encoded_domain = percent_encode_uri_component(&profile.domain);
+            format!("smb://{encoded_domain};{encoded_user}@{host}/{share}")
+        } else {
+            format!("smb://{encoded_user}@{host}/{share}")
+        }
+    } else {
+        format!("smb://{host}/{share}")
+    }
+}
+
 fn try_gio_smb(
     profile: &Profile,
     password: &Zeroizing<String>,
@@ -185,16 +330,10 @@ fn try_gio_smb(
     if !gio_exists {
         return Ok(None);
     }
-    let host = format_host(profile.canonical_host().unwrap_or(&profile.host));
-    let share = profile.share.trim_matches(['/', '\\']).replace('\\', "/");
-    let uri = if !profile.user.is_empty() && !profile.anonymous {
-        format!("smb://{}@{host}/{share}", profile.user)
-    } else {
-        format!("smb://{host}/{share}")
-    };
+    let uri = build_smb_uri(profile);
 
     if let Some(existing) = resolve_gvfs_path(&uri) {
-        return Ok(Some((existing, Lease::register(MountKind::Gio { uri }))));
+        return Ok(Some((existing, Lease::unowned())));
     }
 
     let mut cmd = Command::new("gio");
@@ -208,44 +347,79 @@ fn try_gio_smb(
         .stderr(Stdio::piped());
 
     let mut child = cmd.spawn()?;
-    if let Some(mut stdin) = child.stdin.take() {
-        if !profile.anonymous {
-            if !profile.user.is_empty() {
-                let _ = writeln!(stdin, "{}", profile.user);
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_PIPE_CAPTURE)));
+    let stdout_pipe = child.stdout.take();
+    let stdin_pipe = child.stdin.take();
+    let prompt_user = profile.user.clone();
+    let prompt_domain = profile.domain.clone();
+    let prompt_password = password.clone();
+    let anonymous = profile.anonymous;
+    let prompt_thread = stdout_pipe.map(|mut stdout| {
+        std::thread::spawn(move || {
+            let mut stdin = stdin_pipe;
+            let mut pending = String::new();
+            let mut buf = [0u8; 512];
+            while let Ok(n) = stdout.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                pending.push_str(&String::from_utf8_lossy(&buf[..n]));
+                if !anonymous {
+                    if let Some(ref mut writer) = stdin {
+                        let lower = pending.to_ascii_lowercase();
+                        if lower.contains("user") && lower.contains(':') {
+                            let _ = writeln!(writer, "{prompt_user}");
+                            let _ = writer.flush();
+                            pending.clear();
+                        } else if lower.contains("domain") && lower.contains(':') {
+                            let _ = writeln!(writer, "{prompt_domain}");
+                            let _ = writer.flush();
+                            pending.clear();
+                        } else if lower.contains("password") && lower.contains(':') {
+                            let _ = writeln!(writer, "{}", prompt_password.as_str());
+                            let _ = writer.flush();
+                            pending.clear();
+                        }
+                    }
+                }
+                if pending.len() > 4096 {
+                    pending.clear();
+                }
             }
-            if !profile.domain.is_empty() {
-                let _ = writeln!(stdin, "{}", profile.domain);
-            }
-            if !password.is_empty() {
-                let _ = writeln!(stdin, "{}", password.as_str());
-            }
-        }
-    }
+            drop(stdin);
+        })
+    });
 
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_and_bounded_reap(&mut child);
             bail!(ShareText("msg.e49ac61e5228c63d"));
         }
-        if child.try_wait()?.is_some() {
-            let output = child.wait_with_output()?;
-            if output.status.success() {
+        if let Some(status) = child.try_wait()? {
+            if let Some(h) = prompt_thread {
+                let _ = h.join();
+            }
+            let stderr_bytes = stderr_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if status.success() {
                 if let Some(local) = resolve_gvfs_path(&uri) {
                     return Ok(Some((local, Lease::register(MountKind::Gio { uri }))));
                 }
             }
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
             if !stderr.is_empty() {
                 bail!("{stderr}");
             }
             return Ok(None);
         }
         if started.elapsed() >= Duration::from_secs(30) {
-            let _ = child.kill();
-            let _ = child.wait();
-            bail!("SMB mount timed out");
+            kill_and_bounded_reap(&mut child);
+            bail!(ShareText("msg.ddc88f42005876ae"));
         }
         std::thread::sleep(Duration::from_millis(50));
     }
@@ -270,7 +444,13 @@ fn mount_cifs(
     if profile.anonymous || profile.user.is_empty() {
         opts.push_str(",guest");
     } else {
+        validate_smb_password(password.as_str())?;
         let cred_path = mountpoint.with_extension("cred");
+        let cred_display = cred_path.to_string_lossy();
+        ensure!(
+            !cred_display.contains(','),
+            ShareText("msg.3225b341eaa47ea9")
+        );
         let mut file = std::fs::OpenOptions::new()
             .create_new(true)
             .write(true)
@@ -282,7 +462,7 @@ fn mount_cifs(
             writeln!(file, "domain={}", profile.domain)?;
         }
         drop(file);
-        opts.push_str(&format!(",credentials={}", cred_path.display()));
+        opts.push_str(&format!(",credentials={cred_display}"));
         cred_file = Some(cred_path);
     }
 
@@ -304,7 +484,7 @@ fn mount_cifs(
     let result = if cancel.load(Ordering::Relaxed) {
         Err(anyhow::anyhow!(ShareText("msg.e49ac61e5228c63d")))
     } else {
-        run_with_timeout(cmd, Duration::from_secs(45))
+        run_with_timeout(cmd, Duration::from_secs(45), cancel)
     };
 
     if let Some(path) = cred_file {
@@ -314,7 +494,7 @@ fn mount_cifs(
     let output = match result {
         Ok(out) => out,
         Err(err) => {
-            let _ = std::fs::remove_dir(&mountpoint);
+            cleanup_mountpoint_after_failure(mountpoint);
             return Err(err);
         }
     };
@@ -366,10 +546,10 @@ fn mount_nfs(profile: &Profile, cancel: &AtomicBool) -> Result<(PathBuf, Lease)>
         let _ = std::fs::remove_dir(&mountpoint);
         bail!(ShareText("msg.e49ac61e5228c63d"));
     } else {
-        match run_with_timeout(cmd, Duration::from_secs(45)) {
+        match run_with_timeout(cmd, Duration::from_secs(45), cancel) {
             Ok(out) => out,
             Err(err) => {
-                let _ = std::fs::remove_dir(&mountpoint);
+                cleanup_mountpoint_after_failure(mountpoint);
                 return Err(err);
             }
         }
@@ -395,6 +575,7 @@ pub(super) fn connect(
     cancel: &AtomicBool,
 ) -> Result<Connected> {
     profile.validate()?;
+    validate_smb_password(password.as_str())?;
     let host = profile
         .canonical_host()
         .context(ShareText("msg.552a7333152a4482"))?;
@@ -415,3 +596,5 @@ pub(super) fn connect(
         _lease: lease,
     })
 }
+
+

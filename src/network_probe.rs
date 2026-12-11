@@ -1204,6 +1204,15 @@ fn parse_linux_ping_output(_ip: IpAddr, stdout: &str) -> Option<Echo> {
     None
 }
 
+#[allow(dead_code)]
+fn finalize_linux_ping_echo(mut echo: Echo, ttl: u8, elapsed_ms: u32) -> Echo {
+    echo.ttl = ttl;
+    if matches!(echo.status, 11013 | 11002 | 11003) && echo.rtt_ms.is_none() {
+        echo.rtt_ms = Some(elapsed_ms);
+    }
+    echo
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
     let family = if ip.is_ipv6() { "-6" } else { "-4" };
@@ -1233,16 +1242,10 @@ pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
-    if let Some(mut echo) =
+    if let Some(echo) =
         parse_linux_ping_output(ip, &stdout).or_else(|| parse_linux_ping_output(ip, &stderr))
     {
-        if echo.status == 11013 {
-            echo.ttl = ttl;
-            if echo.rtt_ms.is_none() {
-                echo.rtt_ms = Some(elapsed_ms);
-            }
-        }
-        return Ok(echo);
+        return Ok(finalize_linux_ping_echo(echo, ttl, elapsed_ms));
     }
     if output.status.success()
         && (stdout.contains("1 received") || stdout.contains("1 packets received"))
@@ -1525,4 +1528,6 @@ pub(crate) fn link_address(ip: Ipv4Addr) -> Option<String> {
         None
     }
 }
+
+
 

@@ -77,8 +77,11 @@ const WELCOME_MOTION_FILE: &str = "welcome-motion-paused.json";
 pub struct Appearance {
     pub visible: bool,
     wizard_step: Option<SetupStep>,
+    wizard_initial_theme: Option<String>,
     welcome_paused: Option<bool>,
     preferences: Preferences,
+    snapshot: storage::JsonSnapshot,
+    corrupt_on_disk: bool,
     error: String,
     color_file: colors::FileState,
     matrix: crate::matrix_servers::Scene,
@@ -103,16 +106,21 @@ fn sanitize_preferences(preferences: &mut Preferences) {
 
 impl Appearance {
     pub fn new(ctx: &egui::Context) -> Self {
-        let (mut preferences, error) = match storage::load::<Preferences>("appearance.json") {
+        let (snapshot, loaded) = storage::JsonSnapshot::load::<Preferences>("appearance.json");
+        let corrupt_on_disk = loaded.is_err();
+        let (mut preferences, error) = match loaded {
             Ok(preferences) => (preferences, String::new()),
-            Err(e) => (Preferences::default(), e.to_string()),
+            Err(e) => (Preferences::default(), format!("{e:#}")),
         };
         sanitize_preferences(&mut preferences);
         let appearance = Self {
             visible: false,
             wizard_step: None,
+            wizard_initial_theme: None,
             welcome_paused: storage::load(WELCOME_MOTION_FILE).unwrap_or_default(),
             preferences,
+            snapshot,
+            corrupt_on_disk,
             error,
             color_file: colors::FileState::default(),
             matrix: Default::default(),
@@ -130,9 +138,12 @@ impl Appearance {
         if self.pending_save {
             return false;
         }
-        if let Ok(mut preferences) = storage::load::<Preferences>("appearance.json") {
+        let (snapshot, loaded) = storage::JsonSnapshot::load::<Preferences>("appearance.json");
+        if let Ok(mut preferences) = loaded {
             sanitize_preferences(&mut preferences);
             self.preferences = preferences;
+            self.snapshot = snapshot;
+            self.corrupt_on_disk = false;
             self.error.clear();
         }
         if let Ok(paused) = storage::load::<Option<bool>>(WELCOME_MOTION_FILE) {
@@ -149,15 +160,25 @@ impl Appearance {
             && self.preferences.color_theme == defaults.color_theme
             && self.preferences.palette == defaults.palette
             && self.preferences.custom_themes.is_empty()).then_some(SetupStep::Language);
+        if self.wizard_step.is_some() {
+            self.wizard_initial_theme = Some(self.preferences.color_theme.clone());
+        }
     }
 
     pub fn open_setup(&mut self) {
         if self.wizard_step.is_none() {
+            self.wizard_initial_theme = Some(self.preferences.color_theme.clone());
             self.wizard_step = Some(SetupStep::Language);
         }
     }
 
-    #[allow(dead_code)]
+    pub fn close_setup(&mut self) {
+        if let Some(previous) = self.wizard_initial_theme.take() {
+            self.preferences.color_theme = previous;
+        }
+        self.wizard_step = None;
+    }
+
     pub fn setup_open(&self) -> bool {
         self.wizard_step.is_some()
     }
@@ -212,9 +233,18 @@ impl Appearance {
         self.save_preferences();
     }
     fn save_preferences(&mut self) {
-        match storage::save("appearance.json", &self.preferences) {
+        let result = if self.corrupt_on_disk {
+            self.snapshot
+                .replace_with_backup("appearance.json", &self.preferences)
+                .map(|_| {
+                    self.corrupt_on_disk = false;
+                })
+        } else {
+            self.snapshot.save("appearance.json", &self.preferences)
+        };
+        match result {
             Ok(()) => self.error.clear(),
-            Err(e) => self.error = e.to_string(),
+            Err(e) => self.error = format!("{e:#}"),
         }
     }
 
@@ -329,13 +359,20 @@ impl Appearance {
                                 self.preferences.colors_configured = true;
                                 self.save_preferences();
                                 if self.error.is_empty() {
+                                    self.wizard_initial_theme = None;
                                     self.wizard_step = None;
                                 }
                             }
                         }
                     }
                 });
-            if !open { self.wizard_step = None; }
+            if !open {
+                if let Some(previous) = self.wizard_initial_theme.take() {
+                    self.preferences.color_theme = previous;
+                    self.apply(ctx);
+                }
+                self.wizard_step = None;
+            }
             if self.wizard_step != Some(step) {
                 ctx.request_repaint();
             }

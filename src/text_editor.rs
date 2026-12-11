@@ -132,6 +132,7 @@ pub struct Editor {
     document: Document,
     confirmation: Option<Replace>,
     pending: Option<Receiver<Result<Outcome>>>,
+    queued_open: Option<PathBuf>,
     saving: bool,
     just_saved: bool,
     saved_at: Option<f64>,
@@ -183,7 +184,7 @@ impl Editor {
                                 self.just_saved = false;
                                 self.background(move || {
                                     let expected = if overwrite {
-                                        Some(Sha256::digest(read_file(&path)?.0).into())
+                                        Some(hash_file_streaming(&path)?.0)
                                     } else {
                                         None
                                     };
@@ -303,7 +304,11 @@ impl Editor {
         self.picker = None;
         self.picker_request = None;
         self.visible = true;
-        self.replace(Replace::Path(path));
+        if self.pending.is_some() {
+            self.queued_open = Some(path);
+        } else {
+            self.replace(Replace::Path(path));
+        }
     }
 
     pub fn poll(&mut self) {
@@ -340,10 +345,14 @@ impl Editor {
             Ok(Outcome::Cancelled) => {}
             Err(error) => self.error = EditorError::Document(error),
         }
+        if let Some(next_path) = self.queued_open.take() {
+            self.replace(Replace::Path(next_path));
+        }
     }
 
     fn background(&mut self, work: impl FnOnce() -> Result<Outcome> + Send + 'static) {
         if self.pending.is_some() {
+            self.saving = false;
             return;
         }
         self.error = EditorError::Empty;
@@ -355,7 +364,10 @@ impl Editor {
                 let _ = send.send(work());
             }) {
             Ok(_) => self.pending = Some(receive),
-            Err(error) => self.error = EditorError::Spawn(error.to_string()),
+            Err(error) => {
+                self.saving = false;
+                self.error = EditorError::Spawn(error.to_string());
+            }
         }
     }
 
@@ -804,6 +816,54 @@ fn open_document(path: &Path) -> Result<Document> {
     })
 }
 
+fn hash_file_streaming(path: &Path) -> Result<([u8; 32], fs::Permissions)> {
+    let mut file = open_regular_file(path)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || crate::sftp::local_link(&metadata) {
+        return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
+    }
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok((hasher.finalize().into(), metadata.permissions()))
+}
+
+fn open_regular_file(path: &Path) -> Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    match options.open(path) {
+        Ok(file) => Ok(file),
+        Err(error) => {
+            #[cfg(unix)]
+            if error.raw_os_error() == Some(libc::ELOOP) {
+                return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
+            }
+            if fs::symlink_metadata(path)
+                .is_ok_and(|metadata| !metadata.is_file() || crate::sftp::local_link(&metadata))
+            {
+                return Err(DocumentError::Phrase("msg.2fdbce7f4fe0b3c2"));
+            }
+            Err(error.into())
+        }
+    }
+}
+
 fn save_document(
     path: &Path,
     text: &str,
@@ -824,21 +884,36 @@ fn save_document(
     if (body.len() + bom.len()) as u64 > MAX_BYTES {
         return Err(DocumentError::Phrase("msg.4b0676849d7bfcb2"));
     }
+    let existing_permissions = if let Some(expected) = expected {
+        let (current, permissions) =
+            hash_file_streaming(&path).map_err(|error| error.context("msg.b68aed6dbc3b5ad0"))?;
+        if current != expected {
+            return Err(DocumentError::Phrase("msg.5c3a7d35c494a29b"));
+        }
+        #[cfg(windows)]
+        if permissions.readonly() {
+            return Err(DocumentError::External(
+                std::io::Error::new(std::io::ErrorKind::PermissionDenied, "file is read-only")
+                    .into(),
+            )
+            .context("msg.029610b97f902181"));
+        }
+        Some(permissions)
+    } else {
+        None
+    };
     let mut temporary = tempfile::NamedTempFile::new_in(
         path.parent()
             .ok_or(DocumentError::Phrase("msg.08764e56e36ec9aa"))?,
     )?;
     temporary.write_all(bom)?;
     temporary.write_all(body.as_bytes())?;
-    if let Some(expected) = expected {
-        let (current, permissions) =
-            read_file(&path).map_err(|error| error.context("msg.b68aed6dbc3b5ad0"))?;
-        let current: [u8; 32] = Sha256::digest(&current).into();
-        if current != expected {
-            return Err(DocumentError::Phrase("msg.5c3a7d35c494a29b"));
-        }
+    #[cfg(not(windows))]
+    if let Some(permissions) = existing_permissions {
         temporary.as_file().set_permissions(permissions)?;
     }
+    #[cfg(windows)]
+    let _ = existing_permissions;
     temporary.as_file().sync_all()?;
     let saved = if expected.is_some() {
         temporary.persist(&path)

@@ -91,6 +91,90 @@ fn send_failure(send: &mpsc::SyncSender<Event>, error: anyhow::Error) {
     });
     let _ = send.send(Event::Error(original));
 }
+
+pub(crate) fn is_nonfatal_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<RfbFailure>()
+            .is_some_and(|failure| matches!(failure, RfbFailure::Clipboard(_)))
+            || cause
+                .downcast_ref::<RfbText>()
+                .is_some_and(|text| text.0 == "msg.2b080663c66f4176")
+    })
+}
+
+#[derive(Default)]
+struct FrameSlot {
+    in_channel: bool,
+    pending: Option<(u16, u16, Vec<u8>)>,
+    recycle: Option<Vec<u8>>,
+}
+
+fn copy_pixels_fallible(pixels: &[u8], reuse: Option<Vec<u8>>) -> Result<Vec<u8>> {
+    if let Some(mut buf) = reuse {
+        if buf.capacity() >= pixels.len() {
+            buf.clear();
+            buf.extend_from_slice(pixels);
+            return Ok(buf);
+        }
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(pixels.len())
+        .context(RfbText("msg.6d6bc46683b051c9"))?;
+    buf.extend_from_slice(pixels);
+    Ok(buf)
+}
+
+fn publish_frame(
+    frame: &Framebuffer,
+    send: &SyncSender<Event>,
+    frame_slot: &Mutex<FrameSlot>,
+) -> Result<bool> {
+    let reuse = match frame_slot.lock() {
+        Ok(mut slot) => {
+            if slot.in_channel {
+                slot.pending
+                    .take()
+                    .map(|(_, _, pixels)| pixels)
+                    .or_else(|| slot.recycle.take())
+            } else {
+                slot.recycle.take()
+            }
+        }
+        Err(_) => None,
+    };
+    let rgba = copy_pixels_fallible(&frame.pixels, reuse)?;
+    let mut slot = frame_slot
+        .lock()
+        .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))?;
+    if !slot.in_channel {
+        match send.try_send(Event::Frame {
+            width: frame.width,
+            height: frame.height,
+            rgba,
+        }) {
+            Ok(()) => {
+                slot.in_channel = true;
+            }
+            Err(mpsc::TrySendError::Full(Event::Frame {
+                width,
+                height,
+                rgba,
+            })) => {
+                slot.pending = Some((width, height, rgba));
+            }
+            Err(mpsc::TrySendError::Full(_)) => {}
+            Err(mpsc::TrySendError::Disconnected(_)) => return Ok(false),
+        }
+    } else {
+        if let Some((_, _, old)) = slot.pending.replace((frame.width, frame.height, rgba)) {
+            if old.capacity() == frame.pixels.len() {
+                slot.recycle = Some(old);
+            }
+        }
+    }
+    Ok(true)
+}
 const AUTH_VNC_LABEL: &str = "VNC Authentication";
 const AUTH_TLS_VNC_LABEL: &str = "VeNCrypt X.509 · VNC Authentication";
 const AUTH_TLS_NONE_LABEL: &str = "VeNCrypt X.509 · без пароля";
@@ -170,13 +254,31 @@ pub struct Connection {
     socket: Arc<Mutex<Option<TcpStream>>>,
     clipboard_utf8: Arc<AtomicBool>,
     clipboard_pending: Arc<AtomicBool>,
+    frame_slot: Arc<Mutex<FrameSlot>>,
 }
 
 impl Connection {
     
 
+    pub(crate) fn take_latest_frame(
+        &self,
+        saw_channel_frame: bool,
+    ) -> Option<(u16, u16, Vec<u8>)> {
+        let mut slot = self.frame_slot.lock().ok()?;
+        if saw_channel_frame {
+            slot.in_channel = false;
+        }
+        slot.pending.take()
+    }
+
+    pub(crate) fn recycle_frame(&self, pixels: Vec<u8>) {
+        if let Ok(mut slot) = self.frame_slot.lock() {
+            slot.recycle = Some(pixels);
+        }
+    }
+
     pub fn start(options: Options, password: Zeroizing<String>) -> Self {
-        let (send, events) = mpsc::sync_channel(2);
+        let (send, events) = mpsc::sync_channel(16);
         let (certificate_sender, certificates) = mpsc::sync_channel(4);
         let (outbound, receive) = mpsc::sync_channel::<OutboundMessage>(256);
         let stop = Arc::new(AtomicBool::new(false));
@@ -185,6 +287,8 @@ impl Connection {
         let thread_clipboard = clipboard_utf8.clone();
         let clipboard_pending = Arc::new(AtomicBool::new(false));
         let thread_clipboard_pending = clipboard_pending.clone();
+        let frame_slot = Arc::new(Mutex::new(FrameSlot::default()));
+        let thread_frame_slot = frame_slot.clone();
         let thread_stop = stop.clone();
         let thread_socket = socket.clone();
         let thread_out = outbound.clone();
@@ -235,6 +339,7 @@ impl Connection {
                     bail!(RfbText("msg.efdfb28539c04e04"));
                 }
                 transport.set_nodelay(true)?;
+                let _ = crate::sftp::enable_tcp_keepalive(&transport, 30);
                 transport.set_read_timeout(Some(Duration::from_secs(15)))?;
                 transport.set_write_timeout(Some(Duration::from_secs(15)))?;
                 let negotiated =
@@ -337,14 +442,16 @@ impl Connection {
                     &thread_out,
                     &thread_stop,
                     options.jpeg_quality.is_some(),
+                    &thread_frame_slot,
                 )
             })();
+            let stopped_by_caller = thread_stop.swap(true, Ordering::AcqRel);
             if let Ok(socket) = thread_socket.lock() {
                 if let Some(socket) = socket.as_ref() {
                     let _ = socket.shutdown(Shutdown::Both);
                 }
             }
-            if !thread_stop.load(Ordering::Relaxed) {
+            if !stopped_by_caller {
                 if let Err(error) = result {
                     send_failure(&send, error);
                 }
@@ -359,6 +466,7 @@ impl Connection {
             socket,
             clipboard_utf8,
             clipboard_pending,
+            frame_slot,
         }
     }
 
@@ -481,6 +589,35 @@ struct Negotiated {
     tls: Option<vnc_tls::Setup>,
 }
 
+fn parse_rfb_version(version: &[u8; 12]) -> Result<u8> {
+    if &version[..4] != b"RFB " || version[7] != b'.' || version[11] != b'\n' {
+        bail!(RfbText("msg.37fa5abc3bb70076"));
+    }
+    if !version[4..7].iter().all(|b| b.is_ascii_digit())
+        || !version[8..11].iter().all(|b| b.is_ascii_digit())
+    {
+        bail!(RfbText("msg.37fa5abc3bb70076"));
+    }
+    let major: u16 = std::str::from_utf8(&version[4..7])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .context(RfbText("msg.37fa5abc3bb70076"))?;
+    let minor: u16 = std::str::from_utf8(&version[8..11])
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .context(RfbText("msg.37fa5abc3bb70076"))?;
+    if major < 3 || (major == 3 && minor < 3) {
+        bail!(RfbText("msg.37fa5abc3bb70076"));
+    }
+    Ok(if major > 3 || minor >= 8 {
+        8
+    } else if minor == 7 {
+        7
+    } else {
+        3
+    })
+}
+
 fn negotiate(
     stream: &mut TcpStream,
     options: &Options,
@@ -488,18 +625,7 @@ fn negotiate(
     stop: &AtomicBool,
 ) -> Result<Negotiated> {
     let version = read::<12>(stream)?;
-    if &version[..4] != b"RFB "
-        || &version[4..7] != b"003"
-        || version[7] != b'.'
-        || version[11] != b'\n'
-    {
-        bail!(RfbText("msg.37fa5abc3bb70076"));
-    }
-    let minor = match &version[8..11] {
-        b"008" => 8,
-        b"007" => 7,
-        _ => 3,
-    };
+    let minor = parse_rfb_version(&version)?;
     stream.write_all(match minor {
         8 => b"RFB 003.008\n",
         7 => b"RFB 003.007\n",
@@ -1178,12 +1304,13 @@ fn zrle(
 }
 
 fn read_messages(
-    stream: &mut TcpStream,
+    stream: &mut impl Read,
     mut frame: Framebuffer,
     send: &SyncSender<Event>,
     outbound: &Outbound,
     stop: &AtomicBool,
     allow_jpeg: bool,
+    frame_slot: &Mutex<FrameSlot>,
 ) -> Result<()> {
     let mut zrle_decoder = Decompress::new(true);
     let mut tight_decoder = tight::Decoder::new(allow_jpeg);
@@ -1232,11 +1359,9 @@ fn read_messages(
                     }
                 }
                 if dirty {
-                    send.send(Event::Frame {
-                        width: frame.width,
-                        height: frame.height,
-                        rgba: frame.pixels.clone(),
-                    })?;
+                    if !publish_frame(&frame, send, frame_slot)? {
+                        return Ok(());
+                    }
                 }
                 outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
                     frame.width,

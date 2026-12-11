@@ -21,6 +21,7 @@ const PROVIDE: u32 = 1 << 28;
 const FORMATS: u32 = 0xffff;
 const ACTIONS: u32 = 0xff00_0000;
 const MAX_WIRE: usize = MAX_TEXT + 64 * 1024;
+const MAX_DRAIN: usize = 32 * 1024 * 1024;
 
 pub(super) enum Control {
     Caps { flags: u32, limit: u32 },
@@ -254,40 +255,32 @@ fn next_u32(bytes: &[u8], position: &mut usize) -> Result<u32> {
     Ok(value)
 }
 
-pub(super) fn receive(
-    input: &mut impl Read,
-    events: &SyncSender<Event>,
-    outbound: &Outbound,
-) -> Result<()> {
-    let length = i32::from_be_bytes(read(input)?);
-    if length >= 0 {
-        ensure!(
-            length as usize <= MAX_TEXT,
-            super::RfbText("msg.b7cdc754c893ab6a")
-        );
-        let mut data = Zeroizing::new(vec![0; length as usize]);
-        input.read_exact(&mut data)?;
-        return Ok(events.send(Event::Clipboard(
-            data.iter().copied().map(char::from).collect(),
-        ))?);
-    }
-    let length = length
-        .checked_abs()
-        .context(super::RfbText("msg.9dcf1e8366ae076a"))? as usize;
+enum ExtendedOutcome {
+    Text(Option<String>),
+    Control(Control),
+    Notify(Control),
+    Ignore,
+}
+
+fn drain_exact(input: &mut impl Read, len: usize) -> Result<()> {
+    let mut taken = input.take(len as u64);
+    let copied = std::io::copy(&mut taken, &mut std::io::sink())?;
     ensure!(
-        (4..=MAX_WIRE).contains(&length),
-        super::RfbText("msg.80f3855d8c0b4101")
+        copied as usize == len,
+        std::io::Error::from(std::io::ErrorKind::UnexpectedEof)
     );
-    let mut payload = Zeroizing::new(vec![0; length]);
-    input.read_exact(&mut payload)?;
+    Ok(())
+}
+
+fn parse_extended(payload: &[u8]) -> Result<ExtendedOutcome> {
     let mut position = 0;
-    let flags = next_u32(&payload, &mut position)?;
+    let flags = next_u32(payload, &mut position)?;
     let formats = flags & FORMATS;
-    let control = if flags & CAPS != 0 {
+    if flags & CAPS != 0 {
         let mut limit = 0;
         for bit in 0..16 {
             if formats & (1 << bit) != 0 {
-                let size = next_u32(&payload, &mut position)?;
+                let size = next_u32(payload, &mut position)?;
                 if bit == 0 {
                     limit = size;
                 }
@@ -297,66 +290,120 @@ pub(super) fn receive(
             position == payload.len(),
             super::RfbText("msg.947a85723895d215")
         );
-        Control::Caps { flags, limit }
-    } else {
-        let action = flags & ACTIONS;
-        ensure!(
-            action.count_ones() == 1,
-            super::RfbText("msg.6594774135c51d05")
+        return Ok(ExtendedOutcome::Control(Control::Caps { flags, limit }));
+    }
+    let action = flags & ACTIONS;
+    ensure!(
+        action.count_ones() == 1,
+        super::RfbText("msg.6594774135c51d05")
+    );
+    match action {
+        PROVIDE => {
+            let decoded = inflate(&payload[position..])?;
+            let mut offset = 0;
+            let mut text = None;
+            for bit in 0..16 {
+                if formats & (1 << bit) != 0 {
+                    let size = next_u32(&decoded, &mut offset)? as usize;
+                    let end = offset
+                        .checked_add(size)
+                        .context(super::RfbText("msg.ddae77722c382da5"))?;
+                    let data = decoded
+                        .get(offset..end)
+                        .context(super::RfbText("msg.3ea1df1195ab7f12"))?;
+                    if bit == 0 {
+                        ensure!(size <= MAX_TEXT, super::RfbText("msg.d714a7765b4528fd"));
+                        let data = data
+                            .strip_suffix(&[0])
+                            .context(super::RfbText("msg.776ae080c1f1c07b"))?;
+                        ensure!(!data.contains(&0), super::RfbText("msg.dcd64d89739f8a39"));
+                        text = Some(
+                            std::str::from_utf8(data)
+                                .context(super::RfbText("msg.2ea8810673b3872e"))?
+                                .replace("\r\n", "\n"),
+                        );
+                    }
+                    offset = end;
+                }
+            }
+            ensure!(
+                offset == decoded.len(),
+                super::RfbText("msg.f2c2682d1471ea9c")
+            );
+            Ok(ExtendedOutcome::Text(text))
+        }
+        REQUEST | PEEK | NOTIFY => {
+            ensure!(payload.len() == 4, super::RfbText("msg.2d1a0772bb8cfbe1"));
+            match action {
+                REQUEST => Ok(ExtendedOutcome::Control(Control::Request(formats))),
+                PEEK => Ok(ExtendedOutcome::Control(Control::Peek)),
+                _ => Ok(ExtendedOutcome::Notify(Control::Notify(formats))),
+            }
+        }
+        _ => Ok(ExtendedOutcome::Ignore),
+    }
+}
+
+pub(super) fn receive(
+    input: &mut impl Read,
+    events: &SyncSender<Event>,
+    outbound: &Outbound,
+) -> Result<()> {
+    let length = i32::from_be_bytes(read(input)?);
+    if length >= 0 {
+        let len = length as usize;
+        if len > MAX_TEXT {
+            ensure!(len <= MAX_DRAIN, super::RfbText("msg.b7cdc754c893ab6a"));
+            drain_exact(input, len)?;
+            super::send_failure(
+                events,
+                super::RfbFailure::Clipboard(super::RfbText("msg.b7cdc754c893ab6a").into()).into(),
+            );
+            return Ok(());
+        }
+        let mut data = Zeroizing::new(vec![0; len]);
+        input.read_exact(&mut data)?;
+        return Ok(events.send(Event::Clipboard(
+            data.iter().copied().map(char::from).collect(),
+        ))?);
+    }
+    let length = length
+        .checked_abs()
+        .context(super::RfbText("msg.9dcf1e8366ae076a"))? as usize;
+    if length > MAX_WIRE && length <= MAX_DRAIN {
+        drain_exact(input, length)?;
+        super::send_failure(
+            events,
+            super::RfbFailure::Clipboard(super::RfbText("msg.80f3855d8c0b4101").into()).into(),
         );
-        match action {
-            PROVIDE => {
-                let decoded = inflate(&payload[position..])?;
-                let mut offset = 0;
-                let mut text = None;
-                for bit in 0..16 {
-                    if formats & (1 << bit) != 0 {
-                        let size = next_u32(&decoded, &mut offset)? as usize;
-                        let end = offset
-                            .checked_add(size)
-                            .context(super::RfbText("msg.ddae77722c382da5"))?;
-                        let data = decoded
-                            .get(offset..end)
-                            .context(super::RfbText("msg.3ea1df1195ab7f12"))?;
-                        if bit == 0 {
-                            ensure!(size <= MAX_TEXT, super::RfbText("msg.d714a7765b4528fd"));
-                            let data = data
-                                .strip_suffix(&[0])
-                                .context(super::RfbText("msg.776ae080c1f1c07b"))?;
-                            ensure!(!data.contains(&0), super::RfbText("msg.dcd64d89739f8a39"));
-                            text = Some(
-                                std::str::from_utf8(data)
-                                    .context(super::RfbText("msg.2ea8810673b3872e"))?
-                                    .replace("\r\n", "\n"),
-                            );
-                        }
-                        offset = end;
-                    }
-                }
-                ensure!(
-                    offset == decoded.len(),
-                    super::RfbText("msg.f2c2682d1471ea9c")
-                );
-                if let Some(text) = text {
-                    events.send(Event::Clipboard(text))?;
-                }
-                return Ok(());
-            }
-            REQUEST | PEEK | NOTIFY => {
-                ensure!(payload.len() == 4, super::RfbText("msg.2d1a0772bb8cfbe1"));
-                match action {
-                    REQUEST => Control::Request(formats),
-                    PEEK => Control::Peek,
-                    _ => {
-                        events.send(Event::Clipboard(String::new()))?;
-                        Control::Notify(formats)
-                    }
-                }
-            }
-            _ => return Ok(()),
+        return Ok(());
+    }
+    ensure!(
+        (4..=MAX_WIRE).contains(&length),
+        super::RfbText("msg.80f3855d8c0b4101")
+    );
+    let mut payload = Zeroizing::new(vec![0; length]);
+    input.read_exact(&mut payload)?;
+    let outcome = match parse_extended(&payload) {
+        Ok(outcome) => outcome,
+        Err(error) => {
+            super::send_failure(events, super::RfbFailure::Clipboard(error).into());
+            return Ok(());
         }
     };
-    outbound.send(OutboundMessage::ClipboardControl(control))?;
+    match outcome {
+        ExtendedOutcome::Text(Some(text)) => {
+            events.send(Event::Clipboard(text))?;
+        }
+        ExtendedOutcome::Text(None) | ExtendedOutcome::Ignore => {}
+        ExtendedOutcome::Control(control) => {
+            outbound.send(OutboundMessage::ClipboardControl(control))?;
+        }
+        ExtendedOutcome::Notify(control) => {
+            events.send(Event::Clipboard(String::new()))?;
+            outbound.send(OutboundMessage::ClipboardControl(control))?;
+        }
+    }
     Ok(())
 }
 

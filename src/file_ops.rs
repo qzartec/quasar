@@ -185,18 +185,16 @@ pub(crate) fn copy_local_with_progress(
     if destination.exists() && destination.canonicalize()? == source {
         bail!(LocalizedFileError("msg.50675c6dc6af8d45"));
     }
-    let parent = destination
-        .parent()
-        .context(LocalizedFileError("msg.19d11a1a74494250"))?
-        .canonicalize()?;
+    let raw_parent = match destination.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        Some(_) => Path::new("."),
+        None => bail!(LocalizedFileError("msg.19d11a1a74494250")),
+    };
+    let parent = raw_parent.canonicalize()?;
     if parent.starts_with(&source) {
         bail!(LocalizedFileError("msg.a4158a9a7f9da8fc"));
     }
-    let _guards = guard_destination(
-        destination
-            .parent()
-            .context(LocalizedFileError("msg.19d11a1a74494250"))?,
-    )?;
+    let _guards = guard_destination(raw_parent)?;
     if let Some(progress) = progress {
         let total = local_copy_size(&source, &|| cancel.load(Ordering::Relaxed), 0)?;
         progress.total.store(total, Ordering::Relaxed);
@@ -325,18 +323,39 @@ fn reject_link(path: &Path) -> Result<()> {
     }
 }
 pub(crate) fn guard_destination(path: &Path) -> Result<Vec<fs::File>> {
+    let target = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(path)
+    };
     let mut guards = Vec::new();
-    let ancestors: Vec<_> = path.ancestors().collect();
+    let ancestors: Vec<_> = target.ancestors().collect();
     for ancestor in ancestors.into_iter().rev() {
+        if ancestor.as_os_str().is_empty() {
+            continue;
+        }
         reject_link(ancestor)?;
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
-            let handle = fs::OpenOptions::new()
-                .read(true)
+            const FILE_LIST_DIRECTORY: u32 = 0x0001;
+            const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+            let handle = match fs::OpenOptions::new()
+                .access_mode(FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES)
                 .share_mode(3)
-                .custom_flags(0x02000000 | 0x00200000)
-                .open(ancestor)?;
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                .open(ancestor)
+            {
+                Ok(handle) => handle,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => fs::OpenOptions::new()
+                    .access_mode(FILE_READ_ATTRIBUTES)
+                    .share_mode(3)
+                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(ancestor)?,
+                Err(err) => return Err(err.into()),
+            };
             if crate::sftp::local_link(&handle.metadata()?) {
                 bail!(LocalizedFileError("msg.8d4377bd56c697fd"));
             }
@@ -484,11 +503,8 @@ fn validate_tar_archive(tar: &Path, archive: &Path) -> Result<()> {
             String::from_utf8_lossy(&modes_output.stderr)
         ));
     }
-    let modes_text = std::str::from_utf8(&modes_output.stdout)
-        .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
-    for raw_line in modes_text.lines() {
-        let line = raw_line.trim_end_matches('\r');
-        let bytes = line.as_bytes();
+    for raw_line in modes_output.stdout.split(|&b| b == b'\n') {
+        let bytes = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
         if bytes.len() >= 10
             && matches!(bytes[0], b'l' | b'h' | b'c' | b'b' | b'p')
             && bytes[1..10]
@@ -531,6 +547,8 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
     let mut cd = vec![0u8; cd_size];
     file.read_exact(&mut cd)?;
 
+    const MAX_ZIP_TOTAL_UNCOMPRESSED: u64 = 16 * 1024 * 1024 * 1024;
+    let mut total_uncompressed = 0u64;
     let mut cursor = 0usize;
     for _ in 0..entry_count {
         if cursor + 46 > cd.len() || cd[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
@@ -539,6 +557,12 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
         let version_made_by = u16::from_le_bytes([cd[cursor + 4], cd[cursor + 5]]);
         let flags = u16::from_le_bytes([cd[cursor + 8], cd[cursor + 9]]);
         let method = u16::from_le_bytes([cd[cursor + 10], cd[cursor + 11]]);
+        let expected_crc32 = u32::from_le_bytes([
+            cd[cursor + 16],
+            cd[cursor + 17],
+            cd[cursor + 18],
+            cd[cursor + 19],
+        ]);
         let compressed_size = u32::from_le_bytes([
             cd[cursor + 20],
             cd[cursor + 21],
@@ -633,24 +657,57 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
         }
         file.seek(SeekFrom::Start(data_offset))?;
 
+        total_uncompressed = total_uncompressed
+            .checked_add(uncompressed_size)
+            .filter(|&sum| sum <= MAX_ZIP_TOTAL_UNCOMPRESSED)
+            .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
+
         let mut output = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&out_path)?;
-        let written = match method {
+        let copy_and_verify = |reader: &mut dyn Read, output: &mut fs::File| -> Result<()> {
+            let mut crc = flate2::Crc::new();
+            let mut written = 0u64;
+            let mut buf = [0u8; 65536];
+            loop {
+                let n = reader.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                written = written.saturating_add(n as u64);
+                if written > uncompressed_size {
+                    bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+                }
+                crc.update(&buf[..n]);
+                output.write_all(&buf[..n])?;
+            }
+            if written != uncompressed_size || crc.sum() != expected_crc32 {
+                bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+            }
+            Ok(())
+        };
+        let extract_res = match method {
             0 => {
-                let mut reader = (&mut file).take(compressed_size);
-                io::copy(&mut reader, &mut output)?
+                if compressed_size != uncompressed_size {
+                    Err(anyhow::anyhow!(LocalizedFileError("msg.2138aa322edc18d3")))
+                } else {
+                    let mut reader = (&mut file).take(uncompressed_size);
+                    copy_and_verify(&mut reader, &mut output)
+                }
             }
             8 => {
                 let limited = (&mut file).take(compressed_size);
-                let mut decoder = flate2::read::DeflateDecoder::new(limited);
-                io::copy(&mut decoder, &mut output)?
+                let mut decoder =
+                    flate2::read::DeflateDecoder::new(limited).take(uncompressed_size.saturating_add(1));
+                copy_and_verify(&mut decoder, &mut output)
             }
-            _ => bail!(LocalizedFileError("msg.2138aa322edc18d3")),
+            _ => Err(anyhow::anyhow!(LocalizedFileError("msg.2138aa322edc18d3"))),
         };
-        if written != uncompressed_size {
-            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        if let Err(err) = extract_res {
+            drop(output);
+            let _ = fs::remove_file(&out_path);
+            return Err(err);
         }
         #[cfg(unix)]
         if let Some(mode) = unix_mode {
@@ -1067,15 +1124,35 @@ pub(crate) fn remove_verified_local(
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
 
+    fn clear_errno() {
+        #[cfg(target_os = "linux")]
+        unsafe {
+            *libc::__errno_location() = 0;
+        }
+        #[cfg(any(target_os = "macos", target_os = "freebsd"))]
+        unsafe {
+            *libc::__error() = 0;
+        }
+    }
+
     fn read_dir_names_fd(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
-        let dup_fd = unsafe { libc::fcntl(dir_fd, libc::F_DUPFD_CLOEXEC, 0) };
-        if dup_fd < 0 {
+        // Open an independent open file description via openat(dir_fd, ".") so we
+        // never share f_pos with dir_fd across repeated scans.
+        let dot = b".\0";
+        let fresh_fd = unsafe {
+            libc::openat(
+                dir_fd,
+                dot.as_ptr().cast::<libc::c_char>(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            )
+        };
+        if fresh_fd < 0 {
             return Err(io::Error::last_os_error());
         }
-        let dirp = unsafe { libc::fdopendir(dup_fd) };
+        let dirp = unsafe { libc::fdopendir(fresh_fd) };
         if dirp.is_null() {
             let err = io::Error::last_os_error();
-            unsafe { libc::close(dup_fd) };
+            unsafe { libc::close(fresh_fd) };
             return Err(err);
         }
         struct DirGuard(*mut libc::DIR);
@@ -1085,10 +1162,16 @@ pub(crate) fn remove_verified_local(
             }
         }
         let guard = DirGuard(dirp);
+        unsafe { libc::rewinddir(guard.0) };
         let mut names = Vec::new();
         loop {
+            clear_errno();
             let entry = unsafe { libc::readdir(guard.0) };
             if entry.is_null() {
+                let err = io::Error::last_os_error();
+                if err.raw_os_error().unwrap_or(0) != 0 {
+                    return Err(err);
+                }
                 break;
             }
             let c_name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };

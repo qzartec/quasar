@@ -617,16 +617,36 @@ pub(crate) fn flush_history() {
     }
 }
 
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    let bare = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() || bare.contains(':') {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
 fn profile_history_key(profile: &Session) -> Option<String> {
     let host = profile.host.trim();
     if host.is_empty() {
         return None;
     }
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(host);
+    let normalized = bare
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| bare.to_ascii_lowercase());
     Some(format!(
-        "{}@{}:{}",
+        "{}@{}",
         profile.user.trim(),
-        host.to_ascii_lowercase(),
-        profile.port
+        format_host_port(&normalized, profile.port)
     ))
 }
 

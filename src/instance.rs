@@ -251,8 +251,15 @@ pub struct PeerSync {
     thread: Option<thread::JoinHandle<()>>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct WatchedStamp {
+    len: u64,
+    modified: SystemTime,
+    quick_hash: Option<u64>,
+}
+
 struct PeerSyncState {
-    stamps: HashMap<String, (u64, SystemTime)>,
+    stamps: HashMap<String, WatchedStamp>,
     had_peer: bool,
 }
 
@@ -289,7 +296,8 @@ fn write_peer_activity(instance_dir: &Path, my_pid: u32) {
         .unwrap_or_default()
         .as_nanos();
     let token = format!("{my_pid}:{nanos}");
-    let _ = fs::write(instance_dir.join(PEER_ACTIVITY_FILE), token);
+    let path = instance_dir.join(PEER_ACTIVITY_FILE);
+    let _ = crate::storage::write_atomic(&path, token.as_bytes(), false, || Ok(()));
 }
 
 fn check_peer_activity(
@@ -365,6 +373,7 @@ impl PeerSync {
         let my_pid = std::process::id();
         let (peer_lock_path, peer_lock) = acquire_peer_lock(&instance_dir, my_pid)?;
         write_peer_activity(&instance_dir, my_pid);
+        let mut last_activity = fs::read_to_string(instance_dir.join(PEER_ACTIVITY_FILE)).ok();
 
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop);
@@ -374,10 +383,6 @@ impl PeerSync {
             .name("quasar-peer-sync".into())
             .spawn(move || {
                 let mut sync_state = PeerSyncState::new(&profile_dir);
-                let mut last_activity = fs::read_to_string(
-                    worker_instance_dir.join(PEER_ACTIVITY_FILE),
-                )
-                .ok();
                 let (lock, cvar) = &*worker_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*stopped {
@@ -555,7 +560,17 @@ fn has_live_same_profile_peer(instance_dir: &Path, my_pid: u32) -> bool {
     found_live
 }
 
-fn scan_watched_stamps(profile_dir: &Path) -> HashMap<String, (u64, SystemTime)> {
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &byte in bytes {
+        hash ^= byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
+}
+
+fn scan_watched_stamps(profile_dir: &Path) -> HashMap<String, WatchedStamp> {
+    const SMALL_HASH_LIMIT: u64 = 4096;
     let mut stamps = HashMap::new();
     let Ok(entries) = fs::read_dir(profile_dir) else {
         return stamps;
@@ -569,7 +584,20 @@ fn scan_watched_stamps(profile_dir: &Path) -> HashMap<String, (u64, SystemTime)>
         if let Ok(meta) = entry.metadata() {
             if meta.is_file() {
                 if let Ok(modified) = meta.modified() {
-                    stamps.insert(name.into_owned(), (meta.len(), modified));
+                    let len = meta.len();
+                    let quick_hash = if len <= SMALL_HASH_LIMIT {
+                        fs::read(entry.path()).ok().map(|bytes| fnv1a64(&bytes))
+                    } else {
+                        None
+                    };
+                    stamps.insert(
+                        name.into_owned(),
+                        WatchedStamp {
+                            len,
+                            modified,
+                            quick_hash,
+                        },
+                    );
                 }
             }
         }
@@ -579,7 +607,7 @@ fn scan_watched_stamps(profile_dir: &Path) -> HashMap<String, (u64, SystemTime)>
 
 fn diff_watched_stamps(
     profile_dir: &Path,
-    stamps: &mut HashMap<String, (u64, SystemTime)>,
+    stamps: &mut HashMap<String, WatchedStamp>,
 ) -> Vec<PeerEvent> {
     let current = scan_watched_stamps(profile_dir);
     let mut events = Vec::new();
@@ -656,11 +684,20 @@ fn has_peer_process_in_os() -> bool {
     found
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn normalize_linux_exe_name(path: &Path) -> Option<String> {
+    let raw = path.to_string_lossy();
+    let clean = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
+    Path::new(clean)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn has_peer_process_in_os() -> bool {
     let Some(exe_name) = std::env::current_exe()
         .ok()
-        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .and_then(|p| normalize_linux_exe_name(&p))
     else {
         return false;
     };
@@ -678,13 +715,8 @@ fn has_peer_process_in_os() -> bool {
         let proc_dir = entry.path();
         let name_matches = fs::read_link(proc_dir.join("exe"))
             .ok()
-            .and_then(|target| {
-                let raw = target.to_string_lossy();
-                let clean = raw.strip_suffix(" (deleted)").unwrap_or(&raw);
-                Path::new(clean)
-                    .file_name()
-                    .map(|n| n.to_string_lossy() == exe_name)
-            })
+            .and_then(|target| normalize_linux_exe_name(&target))
+            .map(|name| name == exe_name)
             .unwrap_or_else(|| {
                 fs::read_to_string(proc_dir.join("comm"))
                     .ok()

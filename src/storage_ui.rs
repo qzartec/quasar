@@ -31,11 +31,21 @@ enum JobKind {
     Load,
     SaveLocation,
     SaveHome,
+    ResetHome,
+}
+
+enum JobOutcome {
+    Loaded {
+        location: Result<Location, String>,
+        home: Result<ShellHome, String>,
+    },
+    SavedLocation(Result<Location, String>),
+    SavedHome(Result<ShellHome, String>),
+    ResetHome(Result<(ShellHome, Option<std::path::PathBuf>), String>),
 }
 
 struct JobResult {
-    kind: JobKind,
-    outcome: Result<(Location, ShellHome), String>,
+    outcome: JobOutcome,
 }
 
 #[derive(Default)]
@@ -48,6 +58,7 @@ pub struct Settings {
     error: StorageMessage,
     home_saved: ShellHome,
     home_draft: ShellHome,
+    home_corrupt: bool,
     home_message: StorageMessage,
     home_error: StorageMessage,
     migration: MigrationPanel,
@@ -66,41 +77,65 @@ impl Settings {
             Ok(result) => {
                 self.loading = None;
                 match result.outcome {
-                    Ok((location, home)) => match result.kind {
-                        JobKind::Load => {
-                            self.draft = location.clone();
-                            self.saved = Some(location);
-                            self.home_draft = home.clone();
-                            self.home_saved = home;
-                            self.error.clear();
-                            self.home_error.clear();
+                    JobOutcome::Loaded { location, home } => {
+                        match location {
+                            Ok(location) => {
+                                self.draft = location.clone();
+                                self.saved = Some(location);
+                                self.error.clear();
+                            }
+                            Err(error) => {
+                                self.error = StorageMessage::External(error);
+                            }
                         }
-                        JobKind::SaveLocation => {
-                            self.draft = location.clone();
-                            self.saved = Some(location);
-                            self.error.clear();
-                            self.message = StorageMessage::Phrase("msg.0e90164585c8d696");
+                        match home {
+                            Ok(home) => {
+                                self.home_draft = home.clone();
+                                self.home_saved = home;
+                                self.home_corrupt = false;
+                                self.home_error.clear();
+                            }
+                            Err(error) => {
+                                self.home_corrupt = true;
+                                self.home_error = StorageMessage::External(error);
+                            }
                         }
-                        JobKind::SaveHome => {
-                            self.home_draft = home.clone();
-                            self.home_saved = home;
-                            self.home_error.clear();
-                            self.home_message = StorageMessage::Phrase("msg.26b61c9cb337a406");
-                        }
-                    },
-                    Err(error) => match result.kind {
-                        JobKind::Load => {
-                            self.error = StorageMessage::External(error);
-                        }
-                        JobKind::SaveLocation => {
-                            self.message.clear();
-                            self.error = StorageMessage::External(error);
-                        }
-                        JobKind::SaveHome => {
-                            self.home_message.clear();
-                            self.home_error = StorageMessage::External(error);
-                        }
-                    },
+                    }
+                    JobOutcome::SavedLocation(Ok(location)) => {
+                        self.draft = location.clone();
+                        self.saved = Some(location);
+                        self.error.clear();
+                        self.message = StorageMessage::Phrase("msg.0e90164585c8d696");
+                    }
+                    JobOutcome::SavedLocation(Err(error)) => {
+                        self.message.clear();
+                        self.error = StorageMessage::External(error);
+                    }
+                    JobOutcome::SavedHome(Ok(home)) => {
+                        self.home_draft = home.clone();
+                        self.home_saved = home;
+                        self.home_corrupt = false;
+                        self.home_error.clear();
+                        self.home_message = StorageMessage::Phrase("msg.26b61c9cb337a406");
+                    }
+                    JobOutcome::SavedHome(Err(error)) => {
+                        self.home_message.clear();
+                        self.home_error = StorageMessage::External(error);
+                    }
+                    JobOutcome::ResetHome(Ok((home, backup))) => {
+                        self.home_draft = home.clone();
+                        self.home_saved = home;
+                        self.home_corrupt = false;
+                        self.home_error.clear();
+                        self.home_message = match backup {
+                            Some(path) => StorageMessage::Backup(path),
+                            None => StorageMessage::Phrase("msg.26b61c9cb337a406"),
+                        };
+                    }
+                    JobOutcome::ResetHome(Err(error)) => {
+                        self.home_message.clear();
+                        self.home_error = StorageMessage::External(error);
+                    }
                 }
             }
             Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -113,7 +148,7 @@ impl Settings {
                         self.message.clear();
                         self.error = StorageMessage::Phrase("msg.26e03e16c5d56366");
                     }
-                    JobKind::SaveHome => {
+                    JobKind::SaveHome | JobKind::ResetHome => {
                         self.home_message.clear();
                         self.home_error = StorageMessage::Phrase("msg.26e03e16c5d56366");
                     }
@@ -140,16 +175,15 @@ impl Settings {
             self.saved = None;
             self.error.clear();
             self.home_error.clear();
+            self.home_corrupt = false;
             self.attempted = true;
             let (sender, receiver) = std::sync::mpsc::sync_channel(1);
             self.loading = Some((JobKind::Load, receiver));
             std::thread::spawn(move || {
-                let outcome =
-                    (|| -> anyhow::Result<_> { Ok((Location::load()?, ShellHome::load()?)) })()
-                        .map_err(|error| format!("{error:#}"));
+                let location = Location::load().map_err(|error| format!("{error:#}"));
+                let home = ShellHome::load().map_err(|error| format!("{error:#}"));
                 let _ = sender.send(JobResult {
-                    kind: JobKind::Load,
-                    outcome,
+                    outcome: JobOutcome::Loaded { location, home },
                 });
             });
         }
@@ -176,70 +210,70 @@ impl Settings {
                         self.attempted = false;
                     }
                 }
-                ui.add_enabled_ui(self.loading.is_none() && self.saved.is_some(), |ui| {
+                ui.add_enabled_ui(self.loading.is_none(), |ui| {
                     crate::ui_widgets::resizable_columns(
                         ui,
                         "storage-settings",
                         columns,
                         |panels| {
                             let ui = &mut panels[0];
-                            ui.heading(crate::i18n::text("msg.36556cc2f0280cb2"));
-                            for (mode, label) in [
-                                (
-                                    LocationMode::Profile,
-                                    crate::i18n::text("msg.24b833397acea7db"),
-                                ),
-                                (
-                                    LocationMode::Custom,
-                                    crate::i18n::text("msg.edecb6dca9c722c1"),
-                                ),
-                            ] {
-                                ui.radio_value(&mut self.draft.mode, mode, label);
-                            }
-                            if self.draft.mode == LocationMode::Custom {
-                                let mut text = self.draft.custom.to_string_lossy().into_owned();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut text)
-                                            .hint_text(crate::i18n::text("msg.b7bdbd70ed2ec045"))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
-                                    self.draft.custom = text.into();
+                            ui.add_enabled_ui(self.saved.is_some(), |ui| {
+                                ui.heading(crate::i18n::text("msg.36556cc2f0280cb2"));
+                                for (mode, label) in [
+                                    (
+                                        LocationMode::Profile,
+                                        crate::i18n::text("msg.24b833397acea7db"),
+                                    ),
+                                    (
+                                        LocationMode::Custom,
+                                        crate::i18n::text("msg.edecb6dca9c722c1"),
+                                    ),
+                                ] {
+                                    ui.radio_value(&mut self.draft.mode, mode, label);
                                 }
-                            }
-                            ui.small(crate::i18n::text("msg.7d85bfa0a5d51653"));
-                            let dirty = self.saved.as_ref() != Some(&self.draft);
-                            if storage_save_action(
-                                ui,
-                                (dirty || !self.error.is_empty())
-                                    && self.loading.is_none()
-                                    && self.saved.is_some(),
-                                "msg.b21da02044b6c4ca",
-                                "save-data-location",
-                            ) {
-                                self.message.clear();
-                                self.error.clear();
-                                let location = self.draft.clone();
-                                let home = self.home_saved.clone();
-                                let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                                self.loading = Some((JobKind::SaveLocation, receiver));
-                                std::thread::spawn(move || {
-                                    let outcome = location
-                                        .save()
-                                        .map(|()| (location, home))
-                                        .map_err(|error| format!("{error:#}"));
-                                    let _ = sender.send(JobResult {
-                                        kind: JobKind::SaveLocation,
-                                        outcome,
+                                if self.draft.mode == LocationMode::Custom {
+                                    let mut text = self.draft.custom.to_string_lossy().into_owned();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut text)
+                                                .hint_text(crate::i18n::text("msg.b7bdbd70ed2ec045"))
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .changed()
+                                    {
+                                        self.draft.custom = text.into();
+                                    }
+                                }
+                                ui.small(crate::i18n::text("msg.7d85bfa0a5d51653"));
+                                let dirty = self.saved.as_ref() != Some(&self.draft);
+                                if storage_save_action(
+                                    ui,
+                                    (dirty || !self.error.is_empty())
+                                        && self.loading.is_none()
+                                        && self.saved.is_some(),
+                                    "msg.b21da02044b6c4ca",
+                                    "save-data-location",
+                                ) {
+                                    self.message.clear();
+                                    self.error.clear();
+                                    let location = self.draft.clone();
+                                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                                    self.loading = Some((JobKind::SaveLocation, receiver));
+                                    std::thread::spawn(move || {
+                                        let outcome = location
+                                            .save()
+                                            .map(|()| location)
+                                            .map_err(|error| format!("{error:#}"));
+                                        let _ = sender.send(JobResult {
+                                            outcome: JobOutcome::SavedLocation(outcome),
+                                        });
                                     });
-                                });
-                            }
-                            if !self.message.is_empty() {
-                                ui.label(self.message.display());
-                            }
-                            crate::ui_widgets::error_notification(ui, self.error.display());
+                                }
+                                if !self.message.is_empty() {
+                                    ui.label(self.message.display());
+                                }
+                                crate::ui_widgets::error_notification(ui, self.error.display());
+                            });
                             ui.separator();
                             let ui = if columns == 2 {
                                 &mut panels[1]
@@ -247,53 +281,75 @@ impl Settings {
                                 &mut panels[0]
                             };
                             ui.heading(crate::i18n::text("msg.e957125364c44302"));
-                            for (mode, label) in [
-                                (HomeMode::System, crate::i18n::text("msg.bb86915009ae3156")),
-                                (
-                                    HomeMode::DataDirectory,
-                                    crate::i18n::text("msg.35ca657801208b2a"),
-                                ),
-                                (HomeMode::Custom, crate::i18n::text("msg.de41dda0c768f3fc")),
-                            ] {
-                                ui.radio_value(&mut self.home_draft.mode, mode, label);
-                            }
-                            if self.home_draft.mode == HomeMode::Custom {
-                                let mut text =
-                                    self.home_draft.custom.to_string_lossy().into_owned();
-                                if ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut text)
-                                            .hint_text(crate::i18n::text("msg.9ec0912f56bb1105"))
-                                            .desired_width(f32::INFINITY),
-                                    )
-                                    .changed()
-                                {
-                                    self.home_draft.custom = text.into();
+                            ui.add_enabled_ui(!self.home_corrupt, |ui| {
+                                for (mode, label) in [
+                                    (HomeMode::System, crate::i18n::text("msg.bb86915009ae3156")),
+                                    (
+                                        HomeMode::DataDirectory,
+                                        crate::i18n::text("msg.35ca657801208b2a"),
+                                    ),
+                                    (HomeMode::Custom, crate::i18n::text("msg.de41dda0c768f3fc")),
+                                ] {
+                                    ui.radio_value(&mut self.home_draft.mode, mode, label);
                                 }
-                            }
-                            let dirty = self.home_saved != self.home_draft;
-                            if storage_save_action(
-                                ui,
-                                (dirty || !self.home_error.is_empty())
-                                    && self.loading.is_none()
-                                    && self.saved.is_some(),
-                                "msg.70fd8abf16d04d45",
-                                "save-shell-home",
-                            ) {
+                                if self.home_draft.mode == HomeMode::Custom {
+                                    let mut text =
+                                        self.home_draft.custom.to_string_lossy().into_owned();
+                                    if ui
+                                        .add(
+                                            egui::TextEdit::singleline(&mut text)
+                                                .hint_text(crate::i18n::text("msg.9ec0912f56bb1105"))
+                                                .desired_width(f32::INFINITY),
+                                        )
+                                        .changed()
+                                    {
+                                        self.home_draft.custom = text.into();
+                                    }
+                                }
+                                let dirty = self.home_saved != self.home_draft;
+                                if storage_save_action(
+                                    ui,
+                                    (dirty || !self.home_error.is_empty())
+                                        && self.loading.is_none()
+                                        && !self.home_corrupt,
+                                    "msg.70fd8abf16d04d45",
+                                    "save-shell-home",
+                                ) {
+                                    self.home_message.clear();
+                                    self.home_error.clear();
+                                    let home = self.home_draft.clone();
+                                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+                                    self.loading = Some((JobKind::SaveHome, receiver));
+                                    std::thread::spawn(move || {
+                                        let outcome = home
+                                            .save()
+                                            .map(|()| home)
+                                            .map_err(|error| format!("{error:#}"));
+                                        let _ = sender.send(JobResult {
+                                            outcome: JobOutcome::SavedHome(outcome),
+                                        });
+                                    });
+                                }
+                            });
+                            if self.home_corrupt
+                                && storage_action(ui, self.loading.is_none(), "msg.407f871778d31070")
+                            {
                                 self.home_message.clear();
                                 self.home_error.clear();
-                                let home = self.home_draft.clone();
-                                let location = self.saved.clone().unwrap_or_default();
                                 let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                                self.loading = Some((JobKind::SaveHome, receiver));
+                                self.loading = Some((JobKind::ResetHome, receiver));
                                 std::thread::spawn(move || {
-                                    let outcome = home
-                                        .save()
-                                        .map(|()| (location, home))
-                                        .map_err(|error| format!("{error:#}"));
+                                    let outcome = (|| -> anyhow::Result<_> {
+                                        let (mut snap, _) =
+                                            storage::JsonSnapshot::load::<ShellHome>("shell-home.json");
+                                        let reset = ShellHome::default();
+                                        let backup =
+                                            snap.replace_with_backup("shell-home.json", &reset)?;
+                                        Ok((reset, backup))
+                                    })()
+                                    .map_err(|error| format!("{error:#}"));
                                     let _ = sender.send(JobResult {
-                                        kind: JobKind::SaveHome,
-                                        outcome,
+                                        outcome: JobOutcome::ResetHome(outcome),
                                     });
                                 });
                             }
@@ -541,6 +597,7 @@ pub fn recovery(error: anyhow::Error) -> eframe::Result<()> {
         crate::i18n::text("msg.2c0d0a88711047a3"),
         options,
         Box::new(move |cc| {
+            crate::ui_fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
             cc.egui_ctx.style_mut(crate::theme::style_scrollbars);
             Ok(Box::new(app))

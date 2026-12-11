@@ -21,9 +21,12 @@ impl GlobalMemoryBuffer {
         let handle = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, data.len().max(1))? };
 
         // SAFETY: We created the handle and ensured it wasn’t null just above.
-        // Note that we don’t check for failure because we own the handle and
-        // know that the specified memory block can’t be discarded at this point.
         let dst = unsafe { GlobalLock(handle) };
+        if dst.is_null() {
+            // SAFETY: We own `handle` and `GlobalLock` failed, so we must free it.
+            let _ = unsafe { GlobalFree(Some(handle)) };
+            return Err(crate::windows::WinCliprdrError::Alloc);
+        }
 
         // SAFETY:
         // - `data` is valid for reads of `data.len()` bytes.
@@ -76,13 +79,29 @@ pub(crate) unsafe fn render_format(format: ClipboardFormatId, data: &[u8]) -> Wi
 
     // SAFETY: If described above safety requirements of `render_format` call are met, then
     // `SetClipboardData` is safe to call.
-    let _ = unsafe { SetClipboardData(format.value(), Some(handle)) };
+    if let Err(error) = unsafe { SetClipboardData(format.value(), Some(handle)) } {
+        error!(%error, format = format.value(), "SetClipboardData failed");
+        return Err(crate::windows::WinCliprdrError::SetClipboardData);
+    }
 
     // We successfully transferred ownership of the data to the clipboard, we don't need to
     // call drop on handle
     let _ = global_data.into_raw();
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_format_returns_error_when_clipboard_is_not_open() {
+        // Without OpenClipboard, SetClipboardData must fail and return SetClipboardData
+        // without leaking the HGLOBAL (dropped by GlobalMemoryBuffer::drop).
+        let res = unsafe { render_format(ClipboardFormatId::CF_UNICODETEXT, &[0u8, 0u8]) };
+        assert!(matches!(res, Err(crate::windows::WinCliprdrError::SetClipboardData)));
+    }
 }
 
 /// Return last WinAPI error code.

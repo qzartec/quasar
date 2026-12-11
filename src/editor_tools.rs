@@ -112,6 +112,21 @@ impl ToolStatus {
             Self::External(value) => value.clone(),
         }
     }
+
+    fn is_error(&self) -> bool {
+        match self {
+            Self::Format(_) | Self::External(_) => true,
+            Self::Phrase(key) => !matches!(
+                *key,
+                "msg.c840af59d1e5084b" | "msg.0b997a1bf646be80"
+            ),
+            Self::Empty | Self::Matches(_) | Self::Replacements(_) => false,
+        }
+    }
+
+    fn show_banner(&self) -> bool {
+        matches!(self, Self::Format(_) | Self::External(_) | Self::Phrase(_))
+    }
 }
 
 struct SearchCache {
@@ -252,18 +267,27 @@ impl TextTools {
         }
         true
     }
-    fn history(&mut self, text: &mut String, redo: bool) {
-        if redo {
+    fn history(&mut self, text: &mut String, redo: bool) -> bool {
+        let changed = if redo {
             if let Some(previous) = self.redo.pop() {
                 self.undo.push(std::mem::replace(text, previous));
+                true
+            } else {
+                false
             }
         } else if let Some(previous) = self.undo.pop() {
             self.redo.push(std::mem::replace(text, previous));
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.last = Some(text.clone());
+            self.text_revision = self.text_revision.wrapping_add(1);
+            self.selection = 0..0;
+            self.pending_selection = Some(0..0);
         }
-        self.last = Some(text.clone());
-        self.text_revision = self.text_revision.wrapping_add(1);
-        self.selection = 0..0;
-        self.pending_selection = Some(0..0);
+        changed
     }
     fn expression(&self) -> Result<regex::Regex, regex::Error> {
         let pattern = if self.whole_word {
@@ -800,6 +824,7 @@ pub(super) fn show_text_with_actions(
     tools: &mut TextTools,
     mut document_actions: impl FnMut(&mut egui::Ui),
 ) -> egui::Response {
+    let initial_revision = tools.text_revision;
     let content_width = ui.available_width().min(ui.clip_rect().width()).max(40.0);
     let search_label_width = [
         crate::i18n::text("msg.d8e089117c701780"),
@@ -1505,6 +1530,35 @@ pub(super) fn show_text_with_actions(
             crate::theme::rgb(colors.selection),
         );
     }
+    if tools.status.show_banner() {
+        let status_text = tools.status.display();
+        if !status_text.is_empty() {
+            let is_error = tools.status.is_error();
+            let mut dismiss = false;
+            ui.horizontal(|ui| {
+                let color = if is_error {
+                    egui::Color32::LIGHT_RED
+                } else {
+                    egui::Color32::from_rgb(139, 232, 182)
+                };
+                ui.add(egui::Label::new(egui::RichText::new(&status_text).color(color)).wrap());
+                if crate::ui_widgets::icon_button(
+                    ui,
+                    crate::ui_widgets::Icon::Close,
+                    crate::i18n::text("msg.9c3cae5b8eebb90b"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    dismiss = true;
+                }
+            });
+            if dismiss {
+                tools.status = ToolStatus::Empty;
+            }
+        }
+    }
     let before = text.clone();
     let editor_height =
         (ui.available_height() - footer_reserve - ui.spacing().item_spacing.y).max(32.);
@@ -1682,6 +1736,12 @@ pub(super) fn show_text_with_actions(
         .inner;
     ui.ctx()
         .data_mut(|data| data.insert_temp(id.with("editor-viewport"), editor_scroll.inner_rect));
+    if let Some(cursor) = editor_scroll.inner.cursor_range {
+        let range = cursor.as_ccursor_range();
+        let start = range.primary.index.min(range.secondary.index);
+        let end = range.primary.index.max(range.secondary.index);
+        tools.selection = byte_at(text, start)..byte_at(text, end);
+    }
     if tools.search_open {
         let viewport = editor_scroll.inner_rect;
         let max_bubble_w = (viewport.width() - 16.0).clamp(240.0, 620.0);
@@ -2059,8 +2119,9 @@ pub(super) fn show_text_with_actions(
                                                 .max(tools.selection.start as isize)
                                                 as usize;
                                             tools.change(text, value);
-                                            tools.selection.end =
-                                                floor_char_boundary(text, new_end);
+                                            let end = floor_char_boundary(text, new_end);
+                                            tools.selection = end..end;
+                                            tools.pending_selection = Some(end..end);
                                             tools.replace_done =
                                                 tools.replace_done.saturating_add(count);
                                             if tools.replace_done > tools.replace_total {
@@ -2097,6 +2158,7 @@ pub(super) fn show_text_with_actions(
                                     Ok((value, count)) => {
                                         tools.change(text, value);
                                         tools.selection = 0..0;
+                                        tools.pending_selection = Some(0..0);
                                         tools.replace_done =
                                             tools.replace_done.saturating_add(count);
                                         tools.replace_total = tools.replace_done;
@@ -2174,26 +2236,19 @@ pub(super) fn show_text_with_actions(
             tools.search_open || find_or_goto_focused_after || goto_focus_requested,
         )
     });
-    let output = editor_scroll.inner;
+    let mut response = editor_scroll.inner.response;
     if refocus_editor {
-        output.response.request_focus();
+        response.request_focus();
     }
-    if output.response.changed() {
+    if response.changed() {
         tools.remember(&before);
         tools.last = Some(text.clone());
         tools.text_revision = tools.text_revision.wrapping_add(1);
+        tools.status = ToolStatus::Empty;
+    } else if tools.text_revision != initial_revision {
+        response.mark_changed();
     }
-    if let Some(cursor) = output.cursor_range {
-        let range = cursor.as_ccursor_range();
-        let start = range.primary.index.min(range.secondary.index);
-        let end = range.primary.index.max(range.secondary.index);
-        tools.selection = byte_at(text, start)..byte_at(text, end);
-    }
-    let status = tools.status.display();
-    if !status.is_empty() {
-        output.response.clone().on_hover_text(status);
-    }
-    output.response
+    response
 }
 
 

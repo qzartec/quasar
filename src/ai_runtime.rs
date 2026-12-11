@@ -838,12 +838,13 @@ fn prepare_kind(
             | "watsonx"
     );
     let (url, mut auth_style, extra_headers, upstream_disclosure, signing) = if cloud {
-        let mut cloud = crate::ai_cloud_routes::inference_route(
+        let mut cloud = crate::ai_cloud_routes::inference_route_with_streaming(
             &selection.profile.provider_id,
             &route.protocol,
             &selection.profile.public_settings,
             &route.base_url,
             &selection.binding.wire_model_id,
+            encoded.streaming,
         )?;
         if kind == SelectionOperation::Image && selection.profile.provider_id == "azure" {
             cloud.select_image_operation(&selection.profile.provider_id, &encoded.relative_path)?;
@@ -889,6 +890,12 @@ fn prepare_kind(
             &selection.profile.public_settings,
             &mut encoded,
         )?;
+        if encoded.streaming
+            && route.protocol == Protocol::GenerateContent
+            && resolved.url.path().ends_with(":streamGenerateContent")
+        {
+            resolved.url.query_pairs_mut().append_pair("alt", "sse");
+        }
         if selection.profile.provider_id == "gitlab" {
             resolved.url = crate::ai_gitlab::inference_route(
                 selection
@@ -1156,7 +1163,7 @@ fn resolved_credential(
         let current = store.generation(source);
         ensure!(
             current == selection.credential_generation
-                || (current == 0 && override_secret.is_some()),
+                || (!store.is_persisted(source) && override_secret.is_some()),
             RuntimePhrase("msg.c7af600100be0e8d")
         );
     }

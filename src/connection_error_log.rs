@@ -287,10 +287,23 @@ fn stopped_process(_: u32) -> bool {
     false
 }
 
-fn stored(changes: &[Change]) -> anyhow::Result<History> {
+fn stored(changes: &[Change]) -> anyhow::Result<(History, Option<String>)> {
     for _ in 0..8 {
         let (mut snapshot, loaded) = crate::storage::JsonSnapshot::load::<History>(FILE);
-        let mut history = loaded?;
+        let (mut history, mut recovery_notice) = match loaded {
+            Ok(history) => (history, None),
+            Err(error) if error.downcast_ref::<serde_json::Error>().is_some() => {
+                let mut history = History::default();
+                history.apply(changes);
+                let backup = snapshot.replace_with_backup(FILE, &history)?;
+                let notice = match backup {
+                    Some(path) => format!("{error:#} (backup: {})", path.display()),
+                    None => format!("{error:#}"),
+                };
+                return Ok((history, Some(notice)));
+            }
+            Err(error) => return Err(error),
+        };
         let recovered = changes
             .iter()
             .any(|change| matches!(change, Change::Refresh))
@@ -301,10 +314,10 @@ fn stored(changes: &[Change]) -> anyhow::Result<History> {
                 .iter()
                 .all(|change| matches!(change, Change::Refresh))
         {
-            return Ok(history);
+            return Ok((history, recovery_notice.take()));
         }
         match snapshot.save(FILE, &history) {
-            Ok(()) => return Ok(history),
+            Ok(()) => return Ok((history, recovery_notice.take())),
             Err(error) => {
                 if !snapshot.is_blocked()
                     && !error.downcast_ref::<std::io::Error>().is_some_and(|e| {
@@ -357,8 +370,8 @@ pub(crate) struct Journal {
     history: History,
     send: Option<mpsc::SyncSender<Change>>,
     exit: mpsc::Sender<mpsc::Sender<bool>>,
-    replies: mpsc::Receiver<(History, bool)>,
-    disk_error: bool,
+    replies: mpsc::Receiver<(History, Option<String>)>,
+    disk_error: Option<String>,
     search: String,
     protocol: Option<Protocol>,
     filter: Period,
@@ -393,15 +406,19 @@ impl Journal {
                     changes.push(first);
                     changes.extend(queue.try_iter());
                     let failed = match stored(&changes) {
-                        Ok(history) => {
+                        Ok((history, notice)) => {
                             memory = history;
-                            false
+                            notice
                         }
-                        Err(_) => {
+                        Err(error) => {
                             changes[waiting..]
                                 .iter()
                                 .filter_map(|change| match change {
                                     Change::Push(entry) => Some(Change::Push(entry.clone())),
+                                    Change::Clear { from, through } => Some(Change::Clear {
+                                        from: *from,
+                                        through: *through,
+                                    }),
                                     _ => None,
                                 })
                                 .for_each(|change| memory.apply(&[change]));
@@ -410,14 +427,16 @@ impl Journal {
                                 .rposition(|change| matches!(change, Change::ActiveRdp(_)));
                             let mut index = 0;
                             changes.retain(|change| {
-                                let keep =
-                                    matches!(change, Change::Push(_)) || checkpoint == Some(index);
+                                let keep = matches!(
+                                    change,
+                                    Change::Push(_) | Change::Clear { .. }
+                                ) || checkpoint == Some(index);
                                 index += 1;
                                 keep
                             });
                             let keep = changes.len().saturating_sub(LIMIT);
                             pending = changes.split_off(keep);
-                            true
+                            Some(format!("{error:#}"))
                         }
                     };
                     if reply.send((memory.clone(), failed)).is_err() {
@@ -438,7 +457,7 @@ impl Journal {
             send: Some(send),
             exit,
             replies,
-            disk_error: worker.is_err(),
+            disk_error: worker.err().map(|error| format!("{error:#}")),
             search: String::new(),
             protocol: None,
             filter: Period::All,
@@ -456,8 +475,15 @@ impl Journal {
     }
 
     fn submit(&mut self, change: Change) {
-        if self.send.as_ref().is_none_or(|send| send.try_send(change).is_err()) {
-            self.disk_error = true;
+        match self.send.as_ref() {
+            Some(send) => {
+                if let Err(error) = send.try_send(change) {
+                    self.disk_error = Some(error.to_string());
+                }
+            }
+            None => {
+                self.disk_error = Some("connection error log worker stopped".into());
+            }
         }
     }
 
@@ -469,10 +495,14 @@ impl Journal {
             .iter()
             .map(|item| Entry::new(Protocol::Rdp, &item.profile, &item.endpoint, &item.details))
             .collect();
-        if self.send.as_ref().is_some_and(|send| send.try_send(Change::ActiveRdp(entries)).is_ok()) {
-            self.last_rdp = checkpoints;
-        } else {
-            self.disk_error = true;
+        match self.send.as_ref() {
+            Some(send) => match send.try_send(Change::ActiveRdp(entries)) {
+                Ok(()) => self.last_rdp = checkpoints,
+                Err(error) => self.disk_error = Some(error.to_string()),
+            },
+            None => {
+                self.disk_error = Some("connection error log worker stopped".into());
+            }
         }
     }
 
@@ -652,10 +682,10 @@ impl Journal {
                 self.confirm = true;
             }
         });
-        if self.disk_error {
+        if let Some(detail) = &self.disk_error {
             ui.colored_label(
                 egui::Color32::LIGHT_RED,
-                crate::i18n::text("msg.fd517834c491a5f2"),
+                format!("{}: {detail}", crate::i18n::text("msg.fd517834c491a5f2")),
             );
         }
         ui.separator();
@@ -1100,25 +1130,45 @@ fn local_time_key(at: i64) -> (u32, u32, u32, u32) {
         .unwrap_or((0, 0, 0, 0))
 }
 
-fn parse_ipv4_endpoint(endpoint: &str) -> Option<([u8; 4], u16)> {
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum EndpointKey {
+    Ipv4([u8; 4], u16),
+    Ipv6([u16; 8], u16),
+    Other(String),
+}
+
+fn parse_endpoint_key(endpoint: &str) -> EndpointKey {
     let trimmed = endpoint.trim();
     if let Ok(ip) = trimmed.parse::<std::net::Ipv4Addr>() {
-        return Some((ip.octets(), 0));
+        return EndpointKey::Ipv4(ip.octets(), 0);
     }
-    let (host, port) = trimmed.rsplit_once(':')?;
-    let ip = host.parse::<std::net::Ipv4Addr>().ok()?;
-    let port = port.parse::<u16>().ok()?;
-    Some((ip.octets(), port))
+    if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if let (Ok(ip), Ok(port)) = (host.parse::<std::net::Ipv4Addr>(), port.parse::<u16>()) {
+            return EndpointKey::Ipv4(ip.octets(), port);
+        }
+    }
+    if let Ok(ip) = trimmed.parse::<std::net::Ipv6Addr>() {
+        return EndpointKey::Ipv6(ip.segments(), 0);
+    }
+    if let Some(inner) = trimmed.strip_prefix('[') {
+        if let Some(host) = inner.strip_suffix(']') {
+            if let Ok(ip) = host.parse::<std::net::Ipv6Addr>() {
+                return EndpointKey::Ipv6(ip.segments(), 0);
+            }
+        }
+        if let Some((host, port)) = inner.rsplit_once("]:") {
+            if let (Ok(ip), Ok(port)) = (host.parse::<std::net::Ipv6Addr>(), port.parse::<u16>()) {
+                return EndpointKey::Ipv6(ip.segments(), port);
+            }
+        }
+    }
+    EndpointKey::Other(trimmed.to_lowercase())
 }
 
 fn compare_endpoint(a: &str, b: &str) -> std::cmp::Ordering {
-    match (parse_ipv4_endpoint(a), parse_ipv4_endpoint(b)) {
-        (Some(av), Some(bv)) => av.cmp(&bv),
-        _ => a
-            .to_lowercase()
-            .cmp(&b.to_lowercase())
-            .then_with(|| a.cmp(b)),
-    }
+    parse_endpoint_key(a)
+        .cmp(&parse_endpoint_key(b))
+        .then_with(|| a.cmp(b))
 }
 
 fn compare_entries(

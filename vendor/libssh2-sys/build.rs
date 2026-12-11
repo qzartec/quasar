@@ -120,6 +120,8 @@ fn main() {
 
     if target.contains("windows") {
         cfg.define("LIBSSH2_WIN32", None);
+        cfg.define("UNICODE", None);
+        cfg.define("_UNICODE", None);
 
         if env::var_os("CARGO_FEATURE_OPENSSL_ON_WIN32").is_some() {
             cfg.define("LIBSSH2_OPENSSL", None);

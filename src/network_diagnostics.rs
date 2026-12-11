@@ -97,7 +97,7 @@ fn resolve_target(target: &str, stop: &AtomicBool) -> Result<IpAddr> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    runtime.block_on(async {
+    let res = runtime.block_on(async {
         let lookup = tokio::net::lookup_host((trimmed, 0));
         tokio::pin!(lookup);
         let deadline = tokio::time::sleep(Duration::from_secs(8));
@@ -118,7 +118,9 @@ fn resolve_target(target: &str, stop: &AtomicBool) -> Result<IpAddr> {
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {}
             }
         }
-    })
+    });
+    runtime.shutdown_background();
+    res
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -938,6 +940,7 @@ fn run_topology(
                                 information,
                             );
                             let mut tripped_flood = false;
+                            let mut is_intercepted = false;
                             if port_count >= 64 {
                                 let mut stats = host_port_stats
                                     .lock()
@@ -952,6 +955,12 @@ fn run_topology(
                                         .lock()
                                         .unwrap_or_else(|e| e.into_inner())
                                         .insert(ip);
+                                    is_intercepted = true;
+                                } else {
+                                    is_intercepted = intercepted_hosts
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .contains(&ip);
                                 }
                             }
                             if tripped_flood {
@@ -963,23 +972,31 @@ fn run_topology(
                                     h.ports.clear();
                                 }
                                 let _ = send.send(Event::ClearHostPorts(ip.to_string()));
-                            } else if let Some(found_port) = probed {
-                                if let Some(h) = hosts
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .get_mut(&ip)
-                                {
-                                    if let Some((hint, stronger)) =
-                                        system_hint(std::slice::from_ref(&found_port))
+                            } else if !is_intercepted {
+                                if let Some(found_port) = probed {
+                                    if !intercepted_hosts
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .contains(&ip)
                                     {
-                                        if h.system.is_empty() || stronger {
-                                            h.system = hint.display();
-                                            h.system_hint = Some(hint);
+                                        if let Some(h) = hosts
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .get_mut(&ip)
+                                        {
+                                            if let Some((hint, stronger)) =
+                                                system_hint(std::slice::from_ref(&found_port))
+                                            {
+                                                if h.system.is_empty() || stronger {
+                                                    h.system = hint.display();
+                                                    h.system_hint = Some(hint);
+                                                }
+                                            }
+                                            let mut update = h.clone();
+                                            update.ports = vec![found_port];
+                                            let _ = send.send(Event::Host(update));
                                         }
                                     }
-                                    let mut update = h.clone();
-                                    update.ports = vec![found_port];
-                                    let _ = send.send(Event::Host(update));
                                 }
                             }
                             let n = port_done.fetch_add(1, Ordering::Relaxed) + 1;
@@ -996,10 +1013,23 @@ fn run_topology(
             crate::network_diagnostics::NetworkError("msg.bf9060c43cea4af8")
         );
         let _ = send.send(Event::Stage(2, checks, checks));
-        let intercepted_count = intercepted_hosts
+        let intercepted_list: Vec<Ipv4Addr> = intercepted_hosts
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .len();
+            .iter()
+            .copied()
+            .collect();
+        for ip in &intercepted_list {
+            if let Some(h) = hosts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get_mut(ip)
+            {
+                h.ports.clear();
+            }
+            let _ = send.send(Event::ClearHostPorts(ip.to_string()));
+        }
+        let intercepted_count = intercepted_list.len();
         if intercepted_count > 0 {
             let all_empty_mac = hosts
                 .lock()
@@ -1156,7 +1186,7 @@ enum Event {
     Progress(usize, usize),
     Finished(Result<()>),
     Echo(Result<Echo>),
-    Geo(Result<(String, usize)>),
+    Geo(Result<(String, usize, Option<String>)>),
     Stage(usize, usize, usize),
     Resolved(String),
     PingResolved(IpAddr),
@@ -1257,6 +1287,10 @@ pub(crate) struct Manager {
     ping_received: u64,
     error: String,
     error_detail: Option<(String, anyhow::Error)>,
+    trace_error: String,
+    trace_error_detail: Option<(String, anyhow::Error)>,
+    map_error: String,
+    map_error_detail: Option<(String, anyhow::Error)>,
     status: ScanStatus,
     shared: Arc<Mutex<Snapshot>>,
     web: Option<crate::network_map::Server>,
@@ -1268,9 +1302,7 @@ pub(crate) struct Manager {
     topology_done: bool,
     trace_completed: bool,
     map_ready: bool,
-    topology_view: crate::network_embedded::View,
     trace_view: crate::network_embedded::View,
-    #[cfg(target_os = "linux")]
     native_topology: crate::network_native_view::NativeTopologyView,
     #[cfg(target_os = "linux")]
     native_map: crate::network_native_view::NativeMapView,
@@ -1306,27 +1338,29 @@ impl Default for Manager {
             ping: Default::default(),
             trace_job: Default::default(),
             ping_rtt: Default::default(),
-            scan_threads: 10,
+            scan_threads: 50,
             trace: Default::default(),
             ping_log: Default::default(),
             ping_sent: Default::default(),
             ping_received: Default::default(),
             error: Default::default(),
             error_detail: None,
+            trace_error: Default::default(),
+            trace_error_detail: None,
+            map_error: Default::default(),
+            map_error_detail: None,
             status: Default::default(),
             shared: Default::default(),
             web: Default::default(),
-            port_from: 1,
-            port_to: 1000,
+            port_from: 10,
+            port_to: 500,
             results_visible: Default::default(),
             stages: Default::default(),
             active_stage: Default::default(),
             topology_done: Default::default(),
             trace_completed: Default::default(),
             map_ready: Default::default(),
-            topology_view: Default::default(),
             trace_view: Default::default(),
-            #[cfg(target_os = "linux")]
             native_topology: Default::default(),
             #[cfg(target_os = "linux")]
             native_map: Default::default(),
@@ -1437,7 +1471,7 @@ fn system_json(script: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
     let child = hidden_command(windows_powershell_path())
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
         .spawn()?;
     struct Child(std::process::Child);
     impl Drop for Child {
@@ -1454,12 +1488,20 @@ fn system_json(script: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
         .context(crate::network_diagnostics::NetworkError(
             "msg.63463398c075fd95",
         ))?;
+    let stderr = child.0.stderr.take();
     let reader = thread::spawn(move || {
         let mut bytes = Vec::new();
         stdout
             .take(1024 * 1024 + 1)
             .read_to_end(&mut bytes)
             .map(|_| bytes)
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(err) = stderr {
+            let _ = err.take(4096).read_to_end(&mut bytes);
+        }
+        bytes
     });
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let status = loop {
@@ -1477,14 +1519,22 @@ fn system_json(script: &str, stop: &AtomicBool) -> Result<Vec<u8>> {
             "msg.2e7b3737352f999a"
         ))
     })??;
+    let stderr_bytes = stderr_reader.join().unwrap_or_default();
     ensure!(
         !stop.load(Ordering::Relaxed),
         crate::network_diagnostics::NetworkError("msg.6862e8da8c9759e1")
     );
-    ensure!(
-        status.success(),
-        crate::network_diagnostics::NetworkError("msg.bf255c2d306942fd")
-    );
+    if !status.success() {
+        let base = crate::network_diagnostics::NetworkError("msg.bf255c2d306942fd").to_string();
+        let detail = String::from_utf8_lossy(&stderr_bytes);
+        let trimmed = detail.trim();
+        if trimmed.is_empty() {
+            bail!(crate::network_diagnostics::NetworkError(
+                "msg.bf255c2d306942fd"
+            ));
+        }
+        bail!("{base}: {trimmed}");
+    }
     ensure!(
         bytes.len() <= 1024 * 1024,
         crate::network_diagnostics::NetworkError("msg.952bfd45f2b6e518")
@@ -1662,40 +1712,92 @@ fn discover_subnets(stop: &AtomicBool) -> Result<Vec<Subnet>> {
     }
     #[cfg(target_os = "linux")]
     {
-        ensure!(
-            !stop.load(Ordering::Relaxed),
-            crate::network_diagnostics::NetworkError("msg.90dae2bf7bd0a56b")
-        );
-        let addr_out = std::process::Command::new("ip")
-            .env("LC_ALL", "C")
-            .args(["-4", "-o", "addr", "show", "up"])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .context(crate::network_diagnostics::NetworkError(
-                "msg.4348d1f36064e1d7",
-            ))?;
-        ensure!(
-            !stop.load(Ordering::Relaxed),
-            crate::network_diagnostics::NetworkError("msg.90dae2bf7bd0a56b")
-        );
-        let route_out = std::process::Command::new("ip")
-            .env("LC_ALL", "C")
-            .args(["-4", "route", "show", "default"])
-            .stdin(std::process::Stdio::null())
-            .output()
+        use std::io::Read;
+        let run_ip = |args: &[&str]| -> Result<(std::process::ExitStatus, Vec<u8>, Vec<u8>)> {
+            ensure!(
+                !stop.load(Ordering::Relaxed),
+                crate::network_diagnostics::NetworkError("msg.90dae2bf7bd0a56b")
+            );
+            let mut child = std::process::Command::new("ip")
+                .env("LC_ALL", "C")
+                .args(args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .context(crate::network_diagnostics::NetworkError(
+                    "msg.4348d1f36064e1d7",
+                ))?;
+            let stdout = child.stdout.take();
+            let stderr = child.stderr.take();
+            let out_t = thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(s) = stdout {
+                    let _ = s.take(1024 * 1024).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let err_t = thread::spawn(move || {
+                let mut buf = Vec::new();
+                if let Some(s) = stderr {
+                    let _ = s.take(4096).read_to_end(&mut buf);
+                }
+                buf
+            });
+            let deadline = std::time::Instant::now() + Duration::from_secs(15);
+            let mut timed_out = false;
+            let status = loop {
+                if stop.load(Ordering::Relaxed) {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_t.join();
+                    let _ = err_t.join();
+                    bail!(crate::network_diagnostics::NetworkError(
+                        "msg.90dae2bf7bd0a56b"
+                    ));
+                }
+                if std::time::Instant::now() >= deadline {
+                    timed_out = true;
+                    let _ = child.kill();
+                    break child.wait()?;
+                }
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                thread::sleep(Duration::from_millis(25));
+            };
+            let out_bytes = out_t.join().unwrap_or_default();
+            let err_bytes = err_t.join().unwrap_or_default();
+            ensure!(
+                !timed_out,
+                crate::network_diagnostics::NetworkError("msg.4348d1f36064e1d7")
+            );
+            Ok((status, out_bytes, err_bytes))
+        };
+        let (addr_status, addr_stdout, addr_stderr) = run_ip(&["-4", "-o", "addr", "show", "up"])?;
+        if !addr_status.success() {
+            let base = crate::network_diagnostics::NetworkError("msg.4348d1f36064e1d7").to_string();
+            let detail = String::from_utf8_lossy(&addr_stderr);
+            let trimmed = detail.trim();
+            if trimmed.is_empty() {
+                bail!(crate::network_diagnostics::NetworkError(
+                    "msg.4348d1f36064e1d7"
+                ));
+            }
+            bail!("{base}: {trimmed}");
+        }
+        let route_out = run_ip(&["-4", "route", "show", "default"])
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .filter(|(s, _, _)| s.success())
+            .map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned())
             .unwrap_or_default();
-        let link_out = std::process::Command::new("ip")
-            .env("LC_ALL", "C")
-            .args(["-o", "link", "show"])
-            .stdin(std::process::Stdio::null())
-            .output()
+        let link_out = run_ip(&["-o", "link", "show"])
             .ok()
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+            .filter(|(s, _, _)| s.success())
+            .map(|(_, o, _)| String::from_utf8_lossy(&o).into_owned())
             .unwrap_or_default();
         let parsed = parse_linux_ip_addr_and_routes(
-            &String::from_utf8_lossy(&addr_out.stdout),
+            &String::from_utf8_lossy(&addr_stdout),
             &route_out,
         );
         let subnets = if link_out.is_empty() {
@@ -1782,12 +1884,7 @@ impl Manager {
         self.error.clear();
         self.error_detail = None;
         self.results_visible = false;
-        self.topology_view.hide();
-        self.topology_view = Default::default();
-        #[cfg(target_os = "linux")]
-        {
-            self.native_topology = Default::default();
-        }
+        self.native_topology = Default::default();
         self.export_requested = false;
         self.export_task = None;
         self.export_feedback.busy = false;
@@ -1802,12 +1899,53 @@ impl Manager {
         self.error = error.to_string();
         self.error_detail = Some((self.error.clone(), error));
     }
+    fn set_trace_error(&mut self, error: anyhow::Error) {
+        self.trace_error = error.to_string();
+        self.trace_error_detail = Some((self.trace_error.clone(), error));
+    }
+    fn clear_trace_error(&mut self) {
+        self.trace_error.clear();
+        self.trace_error_detail = None;
+    }
+    fn set_map_error(&mut self, error: anyhow::Error) {
+        self.map_error = error.to_string();
+        self.map_error_detail = Some((self.map_error.clone(), error));
+    }
+    fn clear_map_error(&mut self) {
+        self.map_error.clear();
+        self.map_error_detail = None;
+    }
     fn display_error(&self) -> String {
         self.error_detail
             .as_ref()
             .filter(|(original, _)| *original == self.error)
             .map(|(_, error)| error.to_string())
             .unwrap_or_else(|| self.error.clone())
+    }
+    fn display_trace_error(&self) -> String {
+        self.trace_error_detail
+            .as_ref()
+            .filter(|(original, _)| *original == self.trace_error)
+            .map(|(_, error)| error.to_string())
+            .unwrap_or_else(|| self.trace_error.clone())
+    }
+    fn display_map_error(&self) -> String {
+        self.map_error_detail
+            .as_ref()
+            .filter(|(original, _)| *original == self.map_error)
+            .map(|(_, error)| error.to_string())
+            .unwrap_or_else(|| self.map_error.clone())
+    }
+    fn display_trace_or_map_error(&self) -> String {
+        let trace_msg = self.display_trace_error();
+        let map_msg = self.display_map_error();
+        if self.map_visible && !map_msg.is_empty() {
+            map_msg
+        } else if !trace_msg.is_empty() {
+            trace_msg
+        } else {
+            map_msg
+        }
     }
     
     
@@ -1908,9 +2046,13 @@ impl Manager {
         };
         let ports = self.ports;
         let information = self.information;
-        let first = self.port_from.max(1);
+        let first = if self.port_from == 0 {
+            10
+        } else {
+            self.port_from
+        };
         let last = if self.port_to == 0 {
-            1000
+            500
         } else {
             self.port_to
         };
@@ -1926,7 +2068,7 @@ impl Manager {
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         let worker_count = if self.scan_threads == 0 {
-            10
+            50
         } else {
             self.scan_threads.clamp(1, 100)
         };
@@ -1958,10 +2100,7 @@ impl Manager {
                 self.hosts.clear();
                 self.error.clear();
                 self.error_detail = None;
-                #[cfg(target_os = "linux")]
-                {
-                    self.native_topology = Default::default();
-                }
+                self.native_topology = Default::default();
                 self.status = ScanStatus::Discovering;
                 self.job = Some(Job { cancel, receive });
                 self.snapshot_dirty = true;
@@ -1997,8 +2136,8 @@ impl Manager {
                 self.map_ready = false;
                 self.trace.clear();
                 self.map_points.clear();
-                self.error.clear();
-                self.error_detail = None;
+                self.clear_trace_error();
+                self.clear_map_error();
                 self.snapshot_dirty = true;
                 if let Some(web) = &self.web {
                     web.set_points("");
@@ -2016,11 +2155,14 @@ impl Manager {
             self.ping_address.trim().to_owned()
         };
         if !valid_echo_target(&target) {
-            self.set_network_error(NetworkError("msg.cff4d5d0f201a792").into());
+            self.set_trace_error(NetworkError("msg.cff4d5d0f201a792").into());
             return;
         }
         let requested = target.clone();
-        self.error.clear();
+        self.clear_trace_error();
+        if trace {
+            self.clear_map_error();
+        }
         let hop_limit = if self.hop_limit == 0 {
             64
         } else {
@@ -2070,7 +2212,7 @@ impl Manager {
                 let _ = send.send(Event::Finished(Ok(())));
             });
         if let Err(e) = launch {
-            self.error = e.to_string();
+            self.set_trace_error(e.into());
             return;
         }
         let job = Some(Job { cancel, receive });
@@ -2230,6 +2372,7 @@ impl Manager {
                 _ => &mut self.geo,
             };
             let mut finished = false;
+            let mut disconnected_unexpected = false;
             if let Some(job) = slot.as_ref() {
                 for _ in 0..512 {
                     let event = match job.receive.try_recv() {
@@ -2237,6 +2380,9 @@ impl Manager {
                         Err(mpsc::TryRecvError::Empty) => break,
                         Err(_) => {
                             finished = true;
+                            if !job.cancel.load(Ordering::Relaxed) {
+                                disconnected_unexpected = true;
+                            }
                             break;
                         }
                     };
@@ -2328,12 +2474,26 @@ impl Manager {
                             }
                             if kind == 2 {
                                 self.trace_completed =
-                                    result.is_ok() && !cancelled && self.error.is_empty();
+                                    result.is_ok() && !cancelled && self.trace_error.is_empty();
                             }
                             if let Err(e) = result {
                                 if !cancelled {
-                                    self.error = e.to_string();
-                                    self.error_detail = Some((self.error.clone(), e));
+                                    match kind {
+                                        0 => {
+                                            self.error = e.to_string();
+                                            self.error_detail = Some((self.error.clone(), e));
+                                        }
+                                        3 => {
+                                            self.map_error = e.to_string();
+                                            self.map_error_detail =
+                                                Some((self.map_error.clone(), e));
+                                        }
+                                        _ => {
+                                            self.trace_error = e.to_string();
+                                            self.trace_error_detail =
+                                                Some((self.trace_error.clone(), e));
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -2360,27 +2520,34 @@ impl Manager {
                             }
                             Ok(echo) => self.trace.push(echo),
                             Err(e) => {
-                                self.error = e.to_string();
-                                self.error_detail = Some((self.error.clone(), e));
+                                self.trace_error = e.to_string();
+                                self.trace_error_detail = Some((self.trace_error.clone(), e));
                                 finished = true;
                             }
                         },
                         Event::Geo(result) => {
                             finished = true;
                             match result {
-                                Ok((points, failures)) => {
+                                Ok((points, failures, first_error)) => {
                                     self.map_points = points;
                                     self.map_ready = true;
                                     if failures > 0 {
-                                        self.error = crate::tr_format!(
+                                        let base = crate::tr_format!(
                                             "msg.3a191928628e9fba",
                                             count = failures
                                         );
+                                        self.map_error = match first_error {
+                                            Some(reason) if !reason.trim().is_empty() => {
+                                                format!("{base}: {reason}")
+                                            }
+                                            _ => base,
+                                        };
+                                        self.map_error_detail = None;
                                     }
                                 }
                                 Err(e) => {
-                                    self.error = e.to_string();
-                                    self.error_detail = Some((self.error.clone(), e));
+                                    self.map_error = e.to_string();
+                                    self.map_error_detail = Some((self.map_error.clone(), e));
                                 }
                             }
                         }
@@ -2389,6 +2556,17 @@ impl Manager {
             }
             if finished {
                 *slot = None;
+                if disconnected_unexpected {
+                    let err: anyhow::Error = NetworkError("msg.338fa715e4c37d54").into();
+                    match kind {
+                        0 => {
+                            self.set_network_error(err);
+                            self.status = ScanStatus::Stopped;
+                        }
+                        3 => self.set_map_error(err),
+                        _ => self.set_trace_error(err),
+                    }
+                }
                 if kind != 1 {
                     self.snapshot_dirty = true;
                 }
@@ -2398,7 +2576,7 @@ impl Manager {
             && self.trace_completed
             && self.geo.is_none()
             && !self.map_ready
-            && self.error.is_empty()
+            && self.map_error.is_empty()
         {
             self.start_geo();
         }
@@ -2443,18 +2621,15 @@ impl Manager {
                 self.snapshot_dirty = true;
             }
         }
-        if !self.results_visible {
-            self.topology_view.hide();
-        }
         if !self.trace_visible || !self.map_visible {
             self.trace_view.hide();
         }
         if self.visible {
             if self.port_from == 0 {
-                self.port_from = 1;
+                self.port_from = 10;
             }
             if self.port_to == 0 {
-                self.port_to = 1000;
+                self.port_to = 500;
             }
             if self.subnets.is_empty()
                 && self.cidr.trim().is_empty()
@@ -2517,7 +2692,7 @@ impl Manager {
                         let render_options = |this: &mut Self, ui: &mut egui::Ui| {
                             ui.strong(crate::i18n::text("msg.75160b86a8958a52"));
                             if this.scan_threads == 0 {
-                                this.scan_threads = 10;
+                                this.scan_threads = 50;
                             }
                             ui.horizontal(|ui| {
                                 crate::ui_widgets::field_label(
@@ -2684,10 +2859,7 @@ impl Manager {
             }
         }
         if self.results_visible {
-            #[cfg(not(target_os = "linux"))]
-            self.open_web();
             let mut open = true;
-            #[cfg(target_os = "linux")]
             let mut native_actions = Vec::new();
             crate::ui_dialogs::Window::new("msg.571bde60049e9756")
                 .open(&mut open)
@@ -2732,33 +2904,20 @@ impl Manager {
                             }
                         }
                     }
-                    #[cfg(target_os = "linux")]
-                    {
-                        let status_text = self.status.display();
-                        let export_msg = self.export_message.display();
-                        let export_notice = (!export_msg.is_empty())
-                            .then_some((export_msg.as_str(), self.export_feedback.error));
-                        native_actions = self.native_topology.show(
-                            ui,
-                            &self.hosts,
-                            &self.subnets,
-                            self.job.is_some(),
-                            &status_text,
-                            self.export_feedback.busy,
-                            export_notice,
-                        );
-                    }
-                    #[cfg(not(target_os = "linux"))]
-                    if let Some(web) = &self.web {
-                        let height = ui.available_height().max(1.);
-                        if let Err(error) = self.topology_view.show(ui, &web.url(false), height) {
-                            ui.put(ui.max_rect(), egui::Label::new(error.to_string()).wrap());
-                        }
-                    } else {
-                        crate::ui_widgets::error_notification(ui, &self.display_error());
-                    }
+                    let status_text = self.status.display();
+                    let export_msg = self.export_message.display();
+                    let export_notice = (!export_msg.is_empty())
+                        .then_some((export_msg.as_str(), self.export_feedback.error));
+                    native_actions = self.native_topology.show(
+                        ui,
+                        &self.hosts,
+                        &self.subnets,
+                        self.job.is_some(),
+                        &status_text,
+                        self.export_feedback.busy,
+                        export_notice,
+                    );
                 });
-            #[cfg(target_os = "linux")]
             for action in native_actions {
                 match action {
                     crate::network_native_view::TopologyAction::StopScan => {
@@ -2794,7 +2953,6 @@ impl Manager {
             }
             self.results_visible = open;
             if !open {
-                self.topology_view = Default::default();
                 self.export_task = None;
                 self.export_requested = false;
                 self.export_feedback.busy = false;
@@ -2931,7 +3089,7 @@ impl Manager {
                             self.trace_view
                                 .show(&mut map, &web.url(true), panes[1].height())
                         {
-                            self.error = e.to_string();
+                            self.set_map_error(e);
                         }
                     }
                 } else {
@@ -2943,7 +3101,7 @@ impl Manager {
                     table.set_clip_rect(area.intersect(ui.clip_rect()));
                     self.trace_rows(&mut table, area.height());
                 }
-                crate::ui_widgets::error_notification(ui, &self.display_error());
+                crate::ui_widgets::error_notification(ui, &self.display_trace_or_map_error());
             });
             if !open {
                 self.close_trace();
@@ -3022,14 +3180,15 @@ impl Manager {
         match thread::Builder::new()
             .name("trace-geolocation".into())
             .spawn(move || {
-                let result = crate::network_map::locate_online(&hops, &stop);
+                let result = crate::network_map::locate_online_detailed(&hops, &stop);
                 let _ = send.send(Event::Geo(result));
             }) {
             Ok(_) => {
+                self.clear_map_error();
                 self.geo = Some(Job { cancel, receive });
                 self.snapshot_dirty = true;
             }
-            Err(e) => self.error = e.to_string(),
+            Err(e) => self.set_map_error(e.into()),
         }
     }
 }

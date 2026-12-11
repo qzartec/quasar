@@ -843,6 +843,45 @@ pub struct LocalMonitor {
     attributes: ironrdp_pdu::gcc::ExtendedMonitorInfo,
 }
 
+pub(crate) fn normalize_host_literal(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        if inner.parse::<std::net::Ipv6Addr>().is_ok() {
+            return inner;
+        }
+    }
+    trimmed
+}
+
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let bare = normalize_host_literal(host);
+    if bare.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("[{bare}]:{port}")
+    } else {
+        format!("{bare}:{port}")
+    }
+}
+
+#[allow(dead_code)]
+fn parse_xrandr_geometry(geom: &str) -> Option<(u16, u16, i32, i32)> {
+    let (w_str, after_x) = geom.split_once('x')?;
+    let first_sign = after_x.find(['+', '-'])?;
+    let h_str = &after_x[..first_sign];
+    let xy = &after_x[first_sign..];
+    let second_rel = xy[1..].find(['+', '-'])?;
+    let second_sign = 1 + second_rel;
+    let x_str = &xy[..second_sign];
+    let y_str = &xy[second_sign..];
+    let width = w_str.parse::<u16>().ok()?;
+    let height = h_str.parse::<u16>().ok()?;
+    let left = x_str.parse::<i32>().ok()?;
+    let top = y_str.parse::<i32>().ok()?;
+    if width == 0 || height == 0 {
+        return None;
+    }
+    Some((width, height, left, top))
+}
+
 #[allow(dead_code)]
 fn parse_xrandr_monitors(output: &str) -> Vec<LocalMonitor> {
     use ironrdp_pdu::gcc::{ExtendedMonitorInfo, MonitorOrientation};
@@ -858,34 +897,15 @@ fn parse_xrandr_monitors(output: &str) -> Vec<LocalMonitor> {
         }
         let rest: Vec<&str> = tokens.collect();
         let primary = rest.first().copied() == Some("primary");
-        let geom_token = rest.iter().copied().find(|tok| {
-            tok.contains('x')
-                && tok.contains('+')
-                && tok.as_bytes().first().is_some_and(u8::is_ascii_digit)
-        });
-        let Some(geom) = geom_token else {
+        let Some((width, height, left, top)) = rest.iter().copied().find_map(|tok| {
+            if tok.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+                parse_xrandr_geometry(tok)
+            } else {
+                None
+            }
+        }) else {
             continue;
         };
-        let Some((wh, coords)) = geom.split_once('+') else {
-            continue;
-        };
-        let Some((w_str, h_str)) = wh.split_once('x') else {
-            continue;
-        };
-        let Some((x_str, y_str)) = coords.split_once('+') else {
-            continue;
-        };
-        let (Ok(width), Ok(height), Ok(left), Ok(top)) = (
-            w_str.parse::<u16>(),
-            h_str.parse::<u16>(),
-            x_str.parse::<i32>(),
-            y_str.parse::<i32>(),
-        ) else {
-            continue;
-        };
-        if width == 0 || height == 0 {
-            continue;
-        }
         // Optional physical mm at end of line: "527mm x 296mm"
         let mut phys_w = 0u32;
         let mut phys_h = 0u32;
@@ -2071,6 +2091,15 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
         ConnectorErrorKind::Negotiation(_) => return "msg.6ed4da1ff2f47a5f",
         _ => {}
     }
+    if let Some(gw_class) = ironrdp_client::rdp::classify_gateway_error(error) {
+        return match gw_class {
+            ironrdp_client::rdp::GatewayFailureClass::AuthDenied => "msg.68bde03e794bfbcf",
+            ironrdp_client::rdp::GatewayFailureClass::PolicyOrGatewayDenied => {
+                "msg.55720a135c10b1eb"
+            }
+            ironrdp_client::rdp::GatewayFailureClass::TunnelError => "msg.3980a929ce8c48c5",
+        };
+    }
     let mut cause = error.source();
     while let Some(error) = cause {
         if error.is::<rustls::Error>() {
@@ -2533,7 +2562,10 @@ impl Connection {
             CredentialGuard::Ntlm => ironrdp_client::config::RemoteGuardMode::Ntlm,
         };
         let mut builder = ConfigBuilder::new()
-            .with_destination(Destination::from_parts(&profile.host, profile.port))
+            .with_destination(Destination::from_parts(
+                normalize_host_literal(&profile.host),
+                profile.port,
+            ))
             .with_username(if profile.vmconnect.is_some() { "" } else { &profile.username })
             .with_password(if profile.smartcard_login || profile.vmconnect.is_some() { "" } else { password.as_str() })
             .with_domain(if profile.vmconnect.is_some() { "" } else { &profile.domain })
@@ -2839,6 +2871,10 @@ impl Connection {
         };
         let worker_stop = stop.clone();
         let (engine_sender, engine_events) = output_channel(64);
+        #[cfg(windows)]
+        let want_win_clipboard = matches!(config.channels().clipboard, ClipboardType::Enable);
+        #[cfg(windows)]
+        let clipboard_files = config.channels().clipboard_policy.files;
         let client = RdpClient::new(config, engine_sender).with_in_place_resize_only();
         let input = client.input_sender();
         let relay_input = input.clone();
@@ -2869,6 +2905,20 @@ impl Connection {
                     }
                     let Some(client) = configure(client, &fault_sender) else {
                         return;
+                    };
+                    #[cfg(windows)]
+                    let (client, _win_clipboard_guard) = if want_win_clipboard {
+                        match ironrdp_client::rdp::WinClipboardStaGuard::spawn(
+                            client.input_sender(),
+                            clipboard_files,
+                        ) {
+                            Some((guard, factory)) => {
+                                (client.with_cliprdr_backend_factory(factory), Some(guard))
+                            }
+                            None => (client, None),
+                        }
+                    } else {
+                        (client, None)
                     };
                     if worker_stop.load(Ordering::Acquire) {
                         return;

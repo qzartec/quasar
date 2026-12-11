@@ -156,7 +156,12 @@ impl Manager {
         let window = crate::ui_dialogs::Window::new("msg.860617d56d94edd8");
         let width = if unlocked { 960. } else { 520. };
         let available_height = ctx.screen_rect().height();
-        let body_scroll = available_height < if unlocked { 580. } else { 430. };
+        let measured_height = ctx
+            .data(|data| data.get_temp::<f32>(egui::Id::new("vault-content-height")))
+            .unwrap_or(0.0);
+        let content_overflows = unlocked && measured_height > (available_height - 56.0).max(0.0);
+        let body_scroll =
+            available_height < if unlocked { 580. } else { 430. } || content_overflows;
         let window = if body_scroll {
             window.default_size([width, available_height])
         } else {
@@ -383,6 +388,14 @@ impl Manager {
                         }
                     });
                 }
+                let content_height = ui.min_rect().height();
+                let next_overflows = unlocked && content_height > (available_height - 56.0).max(0.0);
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(egui::Id::new("vault-content-height"), content_height);
+                });
+                if next_overflows != content_overflows {
+                    ui.ctx().request_repaint();
+                }
             });
         if close_requested || embedded_cancel {
             open = false;
@@ -499,7 +512,7 @@ impl Manager {
             self.delete = None;
         }
     }
-    fn vault_activity_error(&self, ui: &mut egui::Ui) {
+    fn vault_activity_error(&mut self, ui: &mut egui::Ui) {
         if self.busy {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -509,11 +522,30 @@ impl Manager {
         if self.state.inspection_error().is_empty() {
             crate::ui_widgets::error_notification(ui, &self.error);
         }
-        for (label, error) in self.write_errors.values() {
+        let mut dismissed = Vec::new();
+        for (key, (label, error)) in &self.write_errors {
             ui.group(|ui| {
-                ui.label(label);
+                ui.horizontal(|ui| {
+                    ui.label(label);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::Close,
+                            crate::i18n::text("msg.4fd65ea80ba41d12"),
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            dismissed.push(key.clone());
+                        }
+                    });
+                });
                 crate::ui_widgets::error_notification(ui, error);
             });
+        }
+        for key in dismissed {
+            self.write_errors.remove(&key);
         }
     }
     fn vault_policy(&mut self, ui: &mut egui::Ui) {

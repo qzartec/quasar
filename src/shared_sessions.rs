@@ -65,6 +65,7 @@ pub struct Manager {
     last_refresh: Option<Instant>,
     refresh_again: bool,
     message: String,
+    persist_error: String,
     error: String,
     picker: Option<(
         crate::file_picker_broker::Ticket,
@@ -77,7 +78,7 @@ pub struct Manager {
 
 impl Manager {
     pub fn new() -> Self {
-        let (locations, error) = match crate::storage::load::<File>(FILE) {
+        let (locations, persist_error) = match crate::storage::load::<File>(FILE) {
             Ok(file) => (file.locations, String::new()),
             Err(error) => (
                 Vec::new(),
@@ -86,7 +87,7 @@ impl Manager {
         };
         let mut manager = Self {
             locations,
-            error,
+            persist_error,
             ..Self::default()
         };
         manager.refresh();
@@ -100,8 +101,10 @@ impl Manager {
                 locations: self.locations.clone(),
             },
         ) {
-            Ok(()) => {}
-            Err(error) => self.error = crate::tr_format!("msg.e2d9c6b9732651e4", error = error),
+            Ok(()) => self.persist_error.clear(),
+            Err(error) => {
+                self.persist_error = crate::tr_format!("msg.e2d9c6b9732651e4", error = error)
+            }
         }
     }
 
@@ -177,7 +180,9 @@ impl Manager {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
+                    self.last_refresh = Some(Instant::now());
                     self.error = crate::i18n::text("msg.34f415d61e850202").into();
+                    return;
                 }
             }
         }
@@ -269,6 +274,7 @@ impl Manager {
             .show(ctx, |ui| {
                 ui.small(crate::i18n::text("msg.65ae05a80e4314a2"));
                 let mut changed = false;
+                let mut label_committed = false;
                 let mut remove = None;
                 for (index, location) in self.locations.iter_mut().enumerate() {
                     ui.push_id(index, |ui| {
@@ -298,14 +304,15 @@ impl Manager {
                                 {
                                     picker_request = Some((ui.ctx().viewport_id(), Some(index)));
                                 }
-                                changed |= ui
-                                    .add(
-                                        egui::TextEdit::singleline(&mut location.label)
-                                            .hint_text(crate::i18n::text("msg.d45e66ab5535c3a6"))
-                                            .desired_width(f32::INFINITY)
-                                            .char_limit(64),
-                                    )
-                                    .changed();
+                                let label_resp = ui.add(
+                                    egui::TextEdit::singleline(&mut location.label)
+                                        .hint_text(crate::i18n::text("msg.d45e66ab5535c3a6"))
+                                        .desired_width(f32::INFINITY)
+                                        .char_limit(64),
+                                );
+                                if label_resp.lost_focus() {
+                                    label_committed = true;
+                                }
                             });
                         });
                         ui.small(location.path.display().to_string());
@@ -343,6 +350,8 @@ impl Manager {
                     self.picker = None;
                     self.persist();
                     self.refresh();
+                } else if label_committed {
+                    self.persist();
                 }
                 ui.separator();
                 ui.label(crate::tr_format!(
@@ -353,6 +362,7 @@ impl Manager {
                 if !self.message.is_empty() {
                     ui.label(&self.message);
                 }
+                crate::ui_widgets::error_notification(ui, &self.persist_error);
                 crate::ui_widgets::error_notification(ui, &self.error);
             });
         self.visible = open;

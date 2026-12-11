@@ -144,6 +144,7 @@ const COMMANDS: &[Command] = &[
     Command::Setting(Setting::X11),
     Command::Setting(Setting::Ai),
     Command::Setting(Setting::Log),
+    Command::Setting(Setting::CheckUpdates),
 ];
 
 #[derive(Default)]
@@ -422,7 +423,8 @@ impl App {
                 let window = ui_dialogs::Window::new(setting.key());
                 match setting {
                     crate::navigation_menu::Setting::Appearance => {
-                        (&mut self.appearance.visible, window)
+                        self.appearance.open_setup();
+                        return;
                     }
                     crate::navigation_menu::Setting::Vault => {
                         let id = self.vault.window_id();
@@ -452,6 +454,11 @@ impl App {
                     ),
                     crate::navigation_menu::Setting::Log => {
                         (&mut self.connection_error_log.visible, window)
+                    }
+                    crate::navigation_menu::Setting::CheckUpdates => {
+                        #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+                        self.app_update.check_now(ctx);
+                        return;
                     }
                     _ => return,
                 }

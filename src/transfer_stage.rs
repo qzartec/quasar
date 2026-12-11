@@ -182,6 +182,15 @@ impl Slot {
         }
         Ok(value)
     }
+    pub fn load_or_clear_corrupt(&self) -> Result<Option<Checkpoint>> {
+        match self.load() {
+            Ok(value) => Ok(value),
+            Err(_) => {
+                self.clear()?;
+                Ok(None)
+            }
+        }
+    }
     pub fn save(&self, checkpoint: &Checkpoint) -> Result<()> {
         storage::save(&self.name, checkpoint)
     }
@@ -245,15 +254,22 @@ pub fn prepare_download(
 }
 
 pub fn discard_download(slot: &Slot, destination: &Path) -> Result<()> {
-    let Some(previous) = slot.load()? else {
+    let Some(previous) = slot.load_or_clear_corrupt()? else {
         return Ok(());
     };
     let part = previous.local_path(destination);
-    if let Ok(file) = open_local(&part, false) {
-        if previous.verify_local(&file).is_ok() {
-            drop(file);
-            remove_local(&part)?;
+    match open_local(&part, false) {
+        Ok(file) => {
+            if previous.verify_local(&file).is_ok() {
+                drop(file);
+                remove_local(&part)?;
+            }
         }
+        Err(error)
+            if error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
+        Err(error) => return Err(error),
     }
     slot.clear()
 }

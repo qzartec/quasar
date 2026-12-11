@@ -140,7 +140,7 @@ impl Port {
         let _ = self.output.try_send(TerminalEvent::ConnectLog(line.into()));
     }
     pub(super) fn error(&self, message: String) {
-        let _ = self.output.try_send(TerminalEvent::Error(message));
+        let _ = self.output.send(TerminalEvent::Error(message));
     }
     pub(super) fn request_openssh_fallback(&self, last_error: String) {
         let _ = self.output.send(TerminalEvent::OpenSshFallback(last_error));
@@ -298,7 +298,7 @@ impl Port {
 }
 impl Drop for Port {
     fn drop(&mut self) {
-        let _ = self.output.try_send(TerminalEvent::Closed);
+        let _ = self.output.send(TerminalEvent::Closed);
     }
 }
 
@@ -506,7 +506,27 @@ impl Worker<'_> {
                 };
                 self.send.send(Event::Started(request.id))?;
                 let result = if files_available {
-                    execute(&transport, &identity, &request, self.send, self.stop)
+                    match execute(&mut transport, &identity, &request, self.send, self.stop) {
+                        Ok(()) => Ok(()),
+                        Err(error)
+                            if transport.sftp.is_some()
+                                && transient(&error)
+                                && !self.stop.load(Ordering::Relaxed)
+                                && !request.cancel.load(Ordering::Relaxed) =>
+                        {
+                            if let Ok(reopened) = transport.session.sftp() {
+                                transport.sftp = Some(reopened);
+                                if request.operation.can_retry() {
+                                    execute(&mut transport, &identity, &request, self.send, self.stop)
+                                } else {
+                                    Err(error)
+                                }
+                            } else {
+                                Err(error)
+                            }
+                        }
+                        Err(error) => Err(error),
+                    }
                 } else {
                     Err(anyhow::Error::new(crate::file_ops::LocalizedFileError(
                         "msg.407c000658e77010",

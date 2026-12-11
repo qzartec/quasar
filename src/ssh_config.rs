@@ -59,16 +59,18 @@ fn apply_file(
         if line.is_empty() {
             continue;
         }
-        let (keyword, value) =
-            match line.find(|character: char| character.is_whitespace() || character == '=') {
-                Some(index) => (
-                    &line[..index],
-                    line[index + 1..]
-                        .trim_start_matches([' ', '\t', '='])
-                        .trim(),
-                ),
-                None => (line, ""),
-            };
+        let (keyword, value) = match line
+            .char_indices()
+            .find(|&(_, character)| character.is_whitespace() || character == '=')
+        {
+            Some((index, character)) => (
+                &line[..index],
+                line[index + character.len_utf8()..]
+                    .trim_start_matches(|c: char| c.is_whitespace() || c == '=')
+                    .trim(),
+            ),
+            None => (line, ""),
+        };
         match keyword.to_ascii_lowercase().as_str() {
             "host" => active = matches_patterns(value, alias),
             "match" => active = false,

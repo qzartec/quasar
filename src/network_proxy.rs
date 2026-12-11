@@ -166,7 +166,7 @@ impl Route {
         );
         Ok(())
     }
-    fn bypasses(&self, host: &str) -> bool {
+    pub(crate) fn bypasses(&self, host: &str) -> bool {
         let host = host.trim().trim_matches(['[', ']']);
         self.bypass
             .split([',', ';', '\n'])
@@ -325,7 +325,7 @@ pub(crate) fn connect_explicit_route(
     connect_route(route, password, host, port, timeout)
 }
 
-fn connect_route(
+pub(crate) fn connect_route(
     route: &Route,
     password: &str,
     host: &str,
@@ -379,19 +379,34 @@ fn connect_route(
             }
             request.push_str("\r\n");
             socket.write_all(request.as_bytes())?;
-            let mut response = Vec::new();
-            while !response.ends_with(b"\r\n\r\n") {
-                ensure!(response.len() < 16384, ProxyText("msg.025e2d7aa49b36ec"));
-                let mut b = [0];
-                socket.read_exact(&mut b)?;
-                response.push(b[0]);
-            }
-            let mut headers = [httparse::EMPTY_HEADER; 64];
-            let mut parsed = httparse::Response::new(&mut headers);
-            parsed
-                .parse(&response)
-                .context(ProxyText("msg.9444dcbebc66c73e"))?;
-            let status = parsed.code.unwrap_or(0);
+            let status = {
+                let mut final_status = 0u16;
+                for _ in 0..5 {
+                    let mut response = Vec::new();
+                    while !response.ends_with(b"\r\n\r\n") {
+                        ensure!(response.len() < 16384, ProxyText("msg.025e2d7aa49b36ec"));
+                        let mut b = [0];
+                        socket.read_exact(&mut b)?;
+                        response.push(b[0]);
+                    }
+                    let mut headers = [httparse::EMPTY_HEADER; 64];
+                    let mut parsed = httparse::Response::new(&mut headers);
+                    let parsed_status = parsed
+                        .parse(&response)
+                        .context(ProxyText("msg.9444dcbebc66c73e"))?;
+                    ensure!(
+                        parsed_status.is_complete(),
+                        ProxyText("msg.9444dcbebc66c73e")
+                    );
+                    let code = parsed.code.unwrap_or(0);
+                    if (100..200).contains(&code) {
+                        continue;
+                    }
+                    final_status = code;
+                    break;
+                }
+                final_status
+            };
             ensure!((200..300).contains(&status), ProxyResponse::Http(status));
         }
         Kind::Socks4 => {
@@ -1065,6 +1080,126 @@ fn random_hex_token(byte_len: usize) -> Zeroizing<String> {
     hex
 }
 
+pub(crate) fn restrict_file_to_current_user(path: &std::path::Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+    }
+    #[cfg(windows)]
+    {
+        use std::{
+            ffi::c_void,
+            os::windows::{
+                ffi::OsStrExt,
+                io::{AsRawHandle, FromRawHandle, OwnedHandle},
+            },
+        };
+        use windows_sys::Win32::{
+            Foundation::LocalFree,
+            Security::{
+                Authorization::{
+                    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+                },
+                GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
+                OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY,
+                TOKEN_USER,
+            },
+            System::Threading::{GetCurrentProcess, OpenProcessToken},
+        };
+        struct LocalMemory(*mut c_void);
+        impl Drop for LocalMemory {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe {
+                        LocalFree(self.0);
+                    }
+                }
+            }
+        }
+        unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let token = OwnedHandle::from_raw_handle(token as _);
+            let mut required = 0u32;
+            GetTokenInformation(
+                token.as_raw_handle() as _,
+                TokenUser,
+                std::ptr::null_mut(),
+                0,
+                &mut required,
+            );
+            if required == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let mut storage =
+                vec![0usize; (required as usize).div_ceil(std::mem::size_of::<usize>())];
+            if GetTokenInformation(
+                token.as_raw_handle() as _,
+                TokenUser,
+                storage.as_mut_ptr() as _,
+                required,
+                &mut required,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let user = &*(storage.as_ptr() as *const TOKEN_USER);
+            let mut text = std::ptr::null_mut();
+            if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let text_mem = LocalMemory(text as _);
+            let mut len = 0usize;
+            while *text.add(len) != 0 {
+                len += 1;
+            }
+            let sid = String::from_utf16(std::slice::from_raw_parts(text, len)).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid user SID")
+            })?;
+            drop(text_mem);
+            let sddl: Vec<u16> = format!("O:{sid}D:P(A;;FA;;;{sid})")
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let wide: Vec<u16> = path
+                .as_os_str()
+                .encode_wide()
+                .chain(std::iter::once(0))
+                .collect();
+            let mut descriptor = std::ptr::null_mut();
+            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                sddl.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            let descriptor = LocalMemory(descriptor);
+            if SetFileSecurityW(
+                wide.as_ptr(),
+                DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION
+                    | OWNER_SECURITY_INFORMATION,
+                descriptor.0,
+            ) == 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = path;
+        Ok(())
+    }
+}
+
 pub(crate) fn write_one_time_secret_file(prefix: &str, payload: &[u8]) -> Result<std::path::PathBuf> {
     let token = random_hex_token(16);
     let path = std::env::temp_dir().join(format!("{prefix}-{}.tmp", token.as_str()));
@@ -1076,7 +1211,10 @@ pub(crate) fn write_one_time_secret_file(prefix: &str, payload: &[u8]) -> Result
         options.mode(0o600);
     }
     let mut file = options.open(&path)?;
-    if let Err(error) = file.write_all(payload).and_then(|()| file.flush()) {
+    if let Err(error) = restrict_file_to_current_user(&path)
+        .and_then(|()| file.write_all(payload))
+        .and_then(|()| file.flush())
+    {
         drop(file);
         let _ = std::fs::remove_file(&path);
         return Err(error.into());
@@ -1156,6 +1294,61 @@ fn format_network_proxy_command(exe: &str, payload_path: &str) -> Result<String>
         quote_proxy_command_arg(exe)?,
         quote_proxy_command_arg(payload_path)?
     ))
+}
+
+pub fn validate_ssh_option(host: &str, port: u16, jump: &str) -> Result<()> {
+    validate_ssh_option_for(&read_state(), host, port, jump)
+}
+
+fn validate_ssh_option_for(s: &Runtime, host: &str, _port: u16, jump: &str) -> Result<()> {
+    ensure!(
+        s.load_error.is_none(),
+        crate::i18n::text("msg.73cf178176201931")
+    );
+    if !s.settings.connection.enabled {
+        return Ok(());
+    }
+    let hops = crate::sftp::jump::parse(jump)?;
+    let target_host = host.trim().trim_matches(['[', ']']);
+    let effective_host = hops
+        .first()
+        .map(|h| h.host.as_str())
+        .unwrap_or(target_host);
+    if s.settings.connection.bypasses(effective_host) {
+        return Ok(());
+    }
+    s.settings.connection.validate()?;
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_str()
+        .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
+    let _ = format_network_proxy_command(exe, "validate")?;
+    Ok(())
+}
+
+pub(crate) fn current_connection_route() -> Result<Option<(Route, Zeroizing<String>)>> {
+    let s = read_state();
+    ensure!(
+        s.load_error.is_none(),
+        crate::i18n::text("msg.73cf178176201931")
+    );
+    if !s.settings.connection.enabled {
+        return Ok(None);
+    }
+    s.settings.connection.validate()?;
+    Ok(Some((
+        s.settings.connection.clone(),
+        s.passwords[0].clone(),
+    )))
+}
+
+pub fn connection_proxy_active() -> Result<bool> {
+    let s = read_state();
+    ensure!(
+        s.load_error.is_none(),
+        ProxyText("msg.73cf178176201931")
+    );
+    Ok(s.settings.connection.enabled)
 }
 
 fn ssh_option_for(
@@ -1309,27 +1502,17 @@ pub fn run_from_args() -> Result<()> {
 }
 pub(crate) fn relay_stdio(mut socket: TcpStream) -> Result<()> {
     let _ = crate::sftp::enable_tcp_keepalive(&socket, crate::session::DEFAULT_KEEPALIVE_SECONDS);
-    use std::sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    };
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
-    let closed = Arc::new(AtomicBool::new(false));
-    let input_closed = closed.clone();
     let mut upstream = socket.try_clone()?;
-    std::thread::Builder::new()
+    let stdin_worker = std::thread::Builder::new()
         .name("proxy-stdin".into())
         .spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut upstream);
-            input_closed.store(true, Ordering::Release);
-            let _ = upstream.shutdown(std::net::Shutdown::Both);
+            let _ = upstream.shutdown(std::net::Shutdown::Write);
         })?;
     let mut out = std::io::stdout().lock();
     let mut bytes = [0; 32768];
     let result = loop {
-        if closed.load(Ordering::Acquire) {
-            break Ok(());
-        }
         match socket.read(&mut bytes) {
             Ok(0) => break Ok(()),
             Ok(n) => {
@@ -1344,11 +1527,11 @@ pub(crate) fn relay_stdio(mut socket: TcpStream) -> Result<()> {
             {
                 continue
             }
-            Err(_) if closed.load(Ordering::Acquire) => break Ok(()),
             Err(e) => break Err(e.into()),
         }
     };
     let _ = socket.shutdown(std::net::Shutdown::Both);
+    drop(stdin_worker);
     result
 }
 
@@ -1376,11 +1559,19 @@ impl HttpBridge {
             snapshot.load_error.is_none(),
             ProxyText("msg.73cf178176201931")
         );
-        Self::start_route(snapshot.settings.connection, snapshot.passwords[0].clone())
+        Self::start_inner(None)
     }
     fn start_route(route: Route, password: Zeroizing<String>) -> Result<Self> {
         if route.enabled {
             route.validate()?;
+        }
+        Self::start_inner(Some((route, password)))
+    }
+    fn start_inner(fixed: Option<(Route, Zeroizing<String>)>) -> Result<Self> {
+        if let Some((route, _)) = &fixed {
+            if route.enabled {
+                route.validate()?;
+            }
         }
         use base64::Engine;
         use std::sync::{
@@ -1410,12 +1601,26 @@ impl HttpBridge {
                         if !peer.ip().is_loopback() || active.load(Ordering::Acquire)>=32{continue}
                         next=next.wrapping_add(1);let id=next;
                         let sockets=listener_sockets.clone();let stop=listener_stop.clone();let count=active.clone();
-                        let route=route.clone();let password=password.clone();let auth=listener_auth.clone();
+                        let resolved = match &fixed {
+                            Some((route, password)) => Ok((route.clone(), password.clone())),
+                            None => {
+                                let state = read_state();
+                                if state.load_error.is_some() {
+                                    Err(anyhow::Error::new(ProxyText("msg.73cf178176201931")))
+                                } else {
+                                    Ok((state.settings.connection.clone(), state.passwords[0].clone()))
+                                }
+                            }
+                        };
+                        let auth=listener_auth.clone();
                         count.fetch_add(1,Ordering::AcqRel);
                         if let Ok(copy)=incoming.try_clone(){sockets.lock().unwrap_or_else(std::sync::PoisonError::into_inner).insert(id,vec![copy]);}
                         std::thread::spawn(move||{
-                            if let Err(error)=bridge_connection(&mut incoming,id,&sockets,&stop,&route,&password,auth.as_str()){
-                                let response = if matches!(error.downcast_ref::<ProxyResponse>(),Some(ProxyResponse::Http(407) | ProxyResponse::Socks(1))) {
+                            let outcome = resolved.and_then(|(route, password)| {
+                                bridge_connection(&mut incoming,id,&sockets,&stop,&route,&password,auth.as_str())
+                            });
+                            if let Err(error)=outcome{
+                                let response = if matches!(error.downcast_ref::<ProxyResponse>(),Some(ProxyResponse::Http(407))) {
                                     b"HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"QUASAR\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice()
                                 } else { b"HTTP/1.1 502 Proxy connection failed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".as_slice() };
                                 let _=incoming.write_all(response);
@@ -1439,6 +1644,9 @@ impl HttpBridge {
     }
     pub fn port(&self) -> u16 {
         self.port
+    }
+    pub fn token(&self) -> &str {
+        self.token.as_str()
     }
     pub fn auth_header(&self) -> String {
         self.expected_auth.as_str().to_owned()

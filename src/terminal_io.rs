@@ -6,7 +6,7 @@ use std::{
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver, SyncSender},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::Duration,
@@ -153,28 +153,52 @@ impl Connection {
         let child = Arc::new(Mutex::new(child));
         connection.child = Some(child.clone());
         let wait_output = output.clone();
-        thread::spawn(move || loop {
-            let result = child
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .try_wait();
-            match result {
-                Ok(Some(status)) => {
-                    let _ = wait_output.send(Event::StatusExit(status.exit_code()));
-                    break;
+        let wait_stop = connection.stop.clone();
+        let wait_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let wait_done_bg = wait_done.clone();
+        let wait_handle = thread::spawn(move || {
+            loop {
+                let result = child
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .try_wait();
+                match result {
+                    Ok(Some(status)) => {
+                        let _ = wait_output.send(Event::StatusExit(status.exit_code()));
+                        break;
+                    }
+                    Ok(None) => {
+                        if wait_stop.load(Ordering::Relaxed) {
+                            thread::park_timeout(Duration::from_millis(20));
+                            if let Ok(Some(status)) = child
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .try_wait()
+                            {
+                                let _ = wait_output.send(Event::StatusExit(status.exit_code()));
+                            }
+                            break;
+                        }
+                        thread::park_timeout(Duration::from_millis(50));
+                    }
+                    Err(error) => {
+                        let _ = wait_output.send(Event::Error(crate::tr_format!(
+                            "msg.bc44174512dbcdaa",
+                            error = error
+                        )));
+                        break;
+                    }
                 }
-                Ok(None) => thread::park_timeout(Duration::from_millis(50)),
-                Err(error) => {
-                    let _ = wait_output.send(Event::Error(crate::tr_format!(
-                        "msg.bc44174512dbcdaa",
-                        error = error
-                    )));
-                    break;
-                }
+            }
+            let (lock, cvar) = &*wait_done_bg;
+            if let Ok(mut done) = lock.lock() {
+                *done = true;
+                cvar.notify_all();
             }
         });
         let read_stop = connection.stop.clone();
         let read_output = output.clone();
+        let wait_thread = wait_handle.thread().clone();
         thread::spawn(move || {
             let mut buffer = [0; 16384];
             while !read_stop.load(Ordering::Relaxed) {
@@ -197,7 +221,7 @@ impl Connection {
                                 error.kind(),
                                 std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
                             )
-                            && error.raw_os_error() != Some(5)
+                            && !is_unix_pty_eio(&error)
                         {
                             let _ = read_output.send(Event::Error(crate::tr_format!(
                                 "msg.575ba0c97c796c3d",
@@ -215,6 +239,11 @@ impl Connection {
                 let _ = read_output.send(Event::Error(error));
             }
             read_stop.store(true, Ordering::Relaxed);
+            wait_thread.unpark();
+            let (lock, cvar) = &*wait_done;
+            if let Ok(guard) = lock.lock() {
+                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(250), |done| !*done);
+            }
             let _ = read_output.send(Event::Closed);
         });
         let write_stop = connection.stop.clone();
@@ -331,6 +360,16 @@ impl Drop for Connection {
             }
         }
     }
+}
+
+#[cfg(unix)]
+fn is_unix_pty_eio(error: &std::io::Error) -> bool {
+    error.raw_os_error() == Some(5)
+}
+
+#[cfg(not(unix))]
+fn is_unix_pty_eio(_error: &std::io::Error) -> bool {
+    false
 }
 
 

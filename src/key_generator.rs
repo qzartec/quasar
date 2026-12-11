@@ -31,18 +31,33 @@ struct KeygenDraft {
     key_type: KeyType,
 }
 
-fn write_selected(path: &Path, bytes: &[u8], overwrite_confirmed: bool) -> Result<()> {
+fn write_selected(
+    path: &Path,
+    bytes: &[u8],
+    overwrite_confirmed: bool,
+    restrict_owner: bool,
+) -> Result<()> {
     crate::export_file::validate(path)?;
     if overwrite_confirmed {
-        return crate::export_file::write_silent(path, bytes);
+        crate::export_file::write_silent(path, bytes)?;
+        if restrict_owner {
+            crate::network_proxy::restrict_file_to_current_user(path)?;
+        }
+        return Ok(());
     }
     let mut file = tempfile::NamedTempFile::new_in(
         path.parent()
             .context(crate::i18n::text("msg.08764e56e36ec9aa"))?,
     )?;
+    if restrict_owner {
+        crate::network_proxy::restrict_file_to_current_user(file.path())?;
+    }
     file.write_all(bytes)?;
     file.as_file().sync_all()?;
     file.persist_noclobber(path).map_err(|error| error.error)?;
+    if restrict_owner {
+        crate::network_proxy::restrict_file_to_current_user(path)?;
+    }
     Ok(())
 }
 
@@ -303,15 +318,18 @@ impl Manager {
                     if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
                         return Ok(None);
                     }
-                    write_selected(&public_path, &public, public_overwrite)?;
-                    let private_result = if worker_cancel.load(std::sync::atomic::Ordering::Acquire)
+                    if worker_cancel.load(std::sync::atomic::Ordering::Acquire) {
+                        return Ok(None);
+                    }
+                    write_selected(&path, &secret, private_overwrite, true)?;
+                    let public_result = if worker_cancel.load(std::sync::atomic::Ordering::Acquire)
                     {
                         Err(anyhow::anyhow!(crate::i18n::text("msg.00cbde2e74dd1cfc")))
                     } else {
-                        write_selected(&path, &secret, private_overwrite)
+                        write_selected(&public_path, &public, public_overwrite, false)
                     };
-                    private_result.with_context(|| {
-                        crate::tr_format!("msg.2494341c0b58e664", public_path.display())
+                    public_result.with_context(|| {
+                        crate::tr_format!("msg.2494341c0b58e664", path.display())
                     })?;
                     crate::export_file::success();
                     generated.private_path = path;
@@ -640,25 +658,20 @@ fn generate(
         .context(crate::i18n::text("msg.d0fb5e3cc0f00865"))?;
     let mut private = tempfile::NamedTempFile::new_in(parent)?;
     let mut public = tempfile::NamedTempFile::new_in(parent)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        private
-            .as_file()
-            .set_permissions(std::fs::Permissions::from_mode(0o600))?;
-    }
+    crate::network_proxy::restrict_file_to_current_user(private.path())?;
     private.write_all(pem.as_bytes())?;
     writeln!(public, "{public_key}")?;
     private.as_file().sync_all()?;
     public.as_file().sync_all()?;
+    private
+        .persist_noclobber(&private_path)
+        .map_err(|error| error.error)
+        .with_context(|| crate::tr_format!("msg.2494341c0b58e664", private_path.display()))?;
+    crate::network_proxy::restrict_file_to_current_user(&private_path)?;
     public
         .persist_noclobber(&public_path)
         .map_err(|error| error.error)
         .context(crate::i18n::text("msg.a84c72b2a7751dd0"))?;
-    private
-        .persist_noclobber(&private_path)
-        .map_err(|error| error.error)
-        .with_context(|| crate::tr_format!("msg.2494341c0b58e664", public_path.display()))?;
     Ok(Generated {
         algorithm: key_type,
         private_path,

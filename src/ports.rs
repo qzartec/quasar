@@ -120,7 +120,10 @@ impl Default for Profile {
     }
 }
 fn has_named_pipe_prefix_ci(device: &str) -> bool {
-    device.len() >= 9 && device[..9].eq_ignore_ascii_case(r"\\.\pipe\")
+    device
+        .as_bytes()
+        .get(..9)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\.\pipe\"))
 }
 
 fn validated_named_pipe_name(device: &str) -> Option<&str> {
@@ -145,18 +148,25 @@ fn validated_named_pipe_name(device: &str) -> Option<&str> {
 }
 
 fn is_valid_windows_com_device(device: &str) -> bool {
-    let rest = if device.len() >= 4 && device[..4].eq_ignore_ascii_case(r"\\.\") {
-        &device[4..]
+    let rest = if device
+        .as_bytes()
+        .get(..4)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"\\.\"))
+    {
+        &device.as_bytes()[4..]
     } else {
-        device
+        device.as_bytes()
     };
-    if rest.len() < 4 || !rest[..3].eq_ignore_ascii_case("COM") {
+    if rest.len() < 4 || !rest[..3].eq_ignore_ascii_case(b"COM") {
         return false;
     }
     let digits = &rest[3..];
     !digits.is_empty()
-        && digits.bytes().all(|b| b.is_ascii_digit())
-        && digits.parse::<u32>().is_ok_and(|n| n > 0)
+        && digits.iter().all(u8::is_ascii_digit)
+        && std::str::from_utf8(digits)
+            .ok()
+            .and_then(|s| s.parse::<u32>().ok())
+            .is_some_and(|n| n > 0)
 }
 
 fn is_valid_windows_serial_device(device: &str) -> bool {
@@ -284,7 +294,7 @@ impl Profile {
                 }
                 #[cfg(unix)]
                 if validated_unix_socket_path(&self.device).is_none() {
-                    bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
+                    bail!(crate::i18n::text("msg.9421f4beccb25cc0"));
                 }
                 #[cfg(not(any(windows, unix)))]
                 {
@@ -489,6 +499,12 @@ fn network(
         return Ok(());
     }
     stream.set_nodelay(true)?;
+    let keepalive_secs = if profile.keepalive > 0 {
+        u16::try_from(profile.keepalive).unwrap_or(u16::MAX)
+    } else {
+        30
+    };
+    let _ = crate::sftp::enable_tcp_keepalive(&stream, keepalive_secs);
     stream.set_nonblocking(true)?;
     let mut decoder = if profile.protocol == Protocol::Telnet {
         Some(Decoder::new(profile.terminal_type.clone())?)
@@ -550,7 +566,6 @@ fn network(
             }
         }
         if pending.write(&mut stream)? {
-            activity = Instant::now();
             progressed = true;
         }
         for _ in 0..8 {
@@ -746,25 +761,20 @@ fn serial(
                     }
                 }
             }
-            match port.read(&mut buffer) {
-                Ok(0) => thread::park_timeout(Duration::from_millis(5)),
-                Ok(count) => output.send(Event::Data(buffer[..count].to_vec()))?,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::TimedOut
-                            | std::io::ErrorKind::WouldBlock
-                            | std::io::ErrorKind::Interrupted
-                    ) => {}
-                Err(error) => return Err(error.into()),
+            if let Some(count) = read_serial_once(&mut *port, &mut buffer)? {
+                output.send(Event::Data(buffer[..count].to_vec()))?;
             }
             if signal_read.elapsed() >= Duration::from_millis(750) {
                 let mut signals = String::new();
-                if let Ok(value) = port.read_clear_to_send() {
-                    signals.push_str(if value { " · CTS: 1" } else { " · CTS: 0" });
+                match port.read_clear_to_send() {
+                    Ok(value) => signals.push_str(if value { " · CTS: 1" } else { " · CTS: 0" }),
+                    Err(error) if is_fatal_serial_signal_error(&error) => return Err(error.into()),
+                    Err(_) => {}
                 }
-                if let Ok(value) = port.read_data_set_ready() {
-                    signals.push_str(if value { " · DSR: 1" } else { " · DSR: 0" });
+                match port.read_data_set_ready() {
+                    Ok(value) => signals.push_str(if value { " · DSR: 1" } else { " · DSR: 0" }),
+                    Err(error) if is_fatal_serial_signal_error(&error) => return Err(error.into()),
+                    Err(_) => {}
                 }
                 output.send(Event::Status(format!("{status}{signals}")))?;
                 signal_read = Instant::now();
@@ -776,6 +786,58 @@ fn serial(
         let _ = port.clear_break();
     }
     operation
+}
+
+fn read_serial_once(
+    reader: &mut (impl Read + ?Sized),
+    buffer: &mut [u8],
+) -> Result<Option<usize>> {
+    match reader.read(buffer) {
+        Ok(0) => Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "serial device disconnected",
+        )
+        .into()),
+        Ok(count) => Ok(Some(count)),
+        Err(error)
+            if matches!(
+                error.kind(),
+                std::io::ErrorKind::TimedOut
+                    | std::io::ErrorKind::WouldBlock
+                    | std::io::ErrorKind::Interrupted
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn is_fatal_serial_signal_error(error: &serialport::Error) -> bool {
+    match error.kind() {
+        serialport::ErrorKind::NoDevice => true,
+        serialport::ErrorKind::Io(kind) => matches!(
+            kind,
+            std::io::ErrorKind::NotFound
+                | std::io::ErrorKind::BrokenPipe
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::ConnectionAborted
+                | std::io::ErrorKind::UnexpectedEof
+        ),
+        serialport::ErrorKind::Unknown => {
+            let desc = error.description.to_ascii_lowercase();
+            desc.contains("device not connected")
+                || desc.contains("no such device")
+                || desc.contains("access is denied")
+                || desc.contains("i/o error")
+                || desc.contains("error 5")
+                || desc.contains("error 22")
+                || desc.contains("error 31")
+                || desc.contains("error 995")
+                || desc.contains("error 1167")
+        }
+        _ => false,
+    }
 }
 
 #[allow(dead_code)]
@@ -808,7 +870,7 @@ fn named_pipe(
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket_path = validated_unix_socket_path(&profile.device)
-        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.6b3d5ad182d324cd")))?;
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.9421f4beccb25cc0")))?;
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
@@ -1016,6 +1078,24 @@ impl Manager {
         }
     }
 
+    pub(crate) fn reconnect_choose_device(&mut self, profile: Profile, target: u64) -> Result<()> {
+        if self.port_choice.is_some() {
+            bail!(crate::i18n::text("msg.30469b21a9c168e3"));
+        }
+        let device = profile.device.clone();
+        self.port_choice = Some(PortChoice {
+            profile,
+            device,
+            error: String::new(),
+            focus_device: true,
+            replace: Some(target),
+            restore: None,
+        });
+        self.error.clear();
+        self.enumerate();
+        Ok(())
+    }
+
     pub(crate) fn pending_reconnect(&self) -> Option<u64> {
         self.port_choice.as_ref().and_then(|choice| choice.replace)
     }
@@ -1065,7 +1145,7 @@ impl Manager {
     pub fn new() -> Self {
         let (profiles, error) = match storage::load::<Vec<Profile>>("terminal-profiles.json") {
             Ok(profiles) => (profiles, String::new()),
-            Err(error) => (Vec::new(), error.to_string()),
+            Err(error) => (Vec::new(), format!("{error:#}")),
         };
         Self {
             connect_saved_requested: false,
@@ -1121,7 +1201,7 @@ impl Manager {
                 self.port_rx = None;
             }
             Some(Ok(Err(error))) => {
-                self.error = error.to_string();
+                self.error = format!("{error:#}");
                 self.enumerating = false;
                 self.port_rx = None;
             }
@@ -1379,7 +1459,7 @@ impl Manager {
                         self.draft.validate().is_ok(),
                     ) {
                         if let Err(error) = self.save_named_profile() {
-                            self.error = error.to_string();
+                            self.error = format!("{error:#}");
                         }
                     }
 
@@ -1392,7 +1472,7 @@ impl Manager {
                         || std::mem::take(&mut self.connect_saved_requested)
                     {
                         if let Err(error) = self.save_named_profile() {
-                            self.error = error.to_string();
+                            self.error = format!("{error:#}");
                         } else if self.draft.protocol == Protocol::Serial
                             && self.draft.choose_device_on_start
                         {

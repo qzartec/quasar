@@ -4,12 +4,12 @@ This roadmap outlines completed foundations and upcoming priorities for **QUASAR
 
 ---
 
-## Shipped Highlights (v6.34.x)
+## Shipped Highlights (v6.35.x)
 
 - **Unified Remote Workspace & Full Windows/Linux Parity:** SSH/SFTP/SCP, RDP (IronRDP with USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor on both Windows & Linux), VNC (RFB), FTP/FTPS, SMB, NFS, S3, WinRM, local shells, and Serial/COM in a single native Rust binary.
-- **Resilient SSH Networking:** Automatic 20-second SSH keepalive heartbeats across all open connections, plus adaptive multi-method SSH connection routing (direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility handshake, OpenSSH fallback) with per-server route memory and right-click per-connection **Passwords** quick-insert menu.
-- **Native Performance & Linux Wayland Support:** Event-driven UI wakeup (`WakeSender`) with near-zero idle CPU/GPU load, native Wayland/GNOME & X11 Drag & Drop and clipboard, Linux system tray, native Linux 3D Network Topology & OpenStreetMap Traceroute views, Fedora RPM & universal AppImage packaging.
-- **Diagnostics & Workspace Polish:** Redesigned sortable Connection Error Log table with zoomable select-to-copy details, VPN catch-all guards & severity-colored nodes (orange/red) with Name + IP labels in Network Topology, 5pt red traceroute map lines, and Saved Connections collapse persistence with pinned tabs.
+- **Resilient SSH Networking & Quick Submenus:** Automatic 20-second SSH keepalive heartbeats, adaptive multi-method SSH connection routing (direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility handshake, OpenSSH fallback) with per-server route memory, 0.5s `Shift`/`Alt` hold quick submenus (**Passwords** & **Command History** with `1`–`9` shortcuts), and a multi-stage `sudo`/`doas` remote file save & `0600 root` reading pipeline.
+- **Native Performance & Linux Wayland Support:** Event-driven UI wakeup (`WakeSender`) with near-zero idle CPU/GPU load, native Wayland/GNOME & X11 Drag & Drop and clipboard, Linux system tray, unified native **3D Network Topology** across Windows & Linux, OpenStreetMap Traceroute, Fedora RPM & universal AppImage packaging.
+- **Diagnostics & Workspace Polish:** Manual **Check for updates** in Settings & command palette, reliable maximized window state persistence, Appearance setup wizard, redesigned sortable Connection Error Log table with zoomable select-to-copy details, VPN catch-all guards & severity-colored nodes (orange/red) with Name + IP labels in Network Topology, 5pt red traceroute map lines, and Saved Connections collapse persistence with pinned tabs.
 - **Security & Open-Source Governance:** Apache-2.0 + `NOTICE`, offline encrypted vault backed by OS secret storage (DPAPI / Secret Service + TPM/PIV hardware factors), opt-in SSH AI Assistant (off by default), and CycloneDX SBOM in release packages.
 
 ---

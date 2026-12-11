@@ -2071,32 +2071,37 @@ pub fn apply_viewport_builder_to_window(
 
         let pixels_per_point = pixels_per_point(egui_ctx, window);
 
-        if let Some(size) = builder.inner_size {
-            if window
-                .request_inner_size(PhysicalSize::new(
+        if builder.fullscreen != Some(true) {
+            if let Some(size) = builder.inner_size {
+                if window
+                    .request_inner_size(PhysicalSize::new(
+                        pixels_per_point * size.x,
+                        pixels_per_point * size.y,
+                    ))
+                    .is_some()
+                {
+                    log::debug!("Failed to set window size");
+                }
+            }
+            if let Some(size) = builder.min_inner_size {
+                window.set_min_inner_size(Some(PhysicalSize::new(
                     pixels_per_point * size.x,
                     pixels_per_point * size.y,
-                ))
-                .is_some()
-            {
-                log::debug!("Failed to set window size");
+                )));
             }
-        }
-        if let Some(size) = builder.min_inner_size {
-            window.set_min_inner_size(Some(PhysicalSize::new(
-                pixels_per_point * size.x,
-                pixels_per_point * size.y,
-            )));
-        }
-        if let Some(size) = builder.max_inner_size {
-            window.set_max_inner_size(Some(PhysicalSize::new(
-                pixels_per_point * size.x,
-                pixels_per_point * size.y,
-            )));
-        }
-        if let Some(pos) = builder.position {
-            let pos = PhysicalPosition::new(pixels_per_point * pos.x, pixels_per_point * pos.y);
-            window.set_outer_position(pos);
+            if let Some(size) = builder.max_inner_size {
+                window.set_max_inner_size(Some(PhysicalSize::new(
+                    pixels_per_point * size.x,
+                    pixels_per_point * size.y,
+                )));
+            }
+            if let Some(pos) = builder.position {
+                let pos = PhysicalPosition::new(pixels_per_point * pos.x, pixels_per_point * pos.y);
+                window.set_outer_position(pos);
+            }
+            if builder.maximized == Some(true) {
+                window.set_maximized(true);
+            }
         }
     }
 }

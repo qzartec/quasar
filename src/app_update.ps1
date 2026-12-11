@@ -84,7 +84,8 @@ function Assert-Destination([string]$path, [string]$destination, $installedPaths
 }
 
 function Open-ExclusiveGuard([string]$path) {
-    return [IO.FileStream]::new($path, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write,
+    Assert-PlainPath $path
+    return [IO.FileStream]::new($path, [IO.FileMode]::OpenOrCreate, [IO.FileAccess]::Write,
         [IO.FileShare]::None, 1, [IO.FileOptions]::DeleteOnClose)
 }
 
@@ -203,6 +204,20 @@ function Invoke-FileMoveWithRetry([string]$source, [string]$destination) {
     }
 }
 
+function Invoke-FileDeleteWithRetry([string]$target) {
+    for ($attempt = 1; $attempt -le 12; $attempt++) {
+        try {
+            if ([IO.File]::Exists($target)) {
+                [IO.File]::Delete($target)
+            }
+            return
+        } catch [IO.IOException], [UnauthorizedAccessException] {
+            if ($attempt -ge 12) { throw }
+            Start-Sleep -Milliseconds 250
+        }
+    }
+}
+
 function Start-Quasar {
     $start = [Diagnostics.ProcessStartInfo]::new($plan.exe)
     $start.WorkingDirectory = $install
@@ -250,7 +265,11 @@ try {
     $parent = Get-Process -Id $plan.pid -ErrorAction SilentlyContinue
     if ($parent) {
         try {
-            if (-not $parent.WaitForExit(60000)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
+            $parentPath = $null
+            try { $parentPath = $parent.Path } catch {}
+            if ([string]::IsNullOrEmpty($parentPath) -or $parentPath -ieq $plan.exe) {
+                if (-not $parent.WaitForExit(60000)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
+            }
         } finally { $parent.Dispose() }
     }
     Assert-PlainPath $install
@@ -334,12 +353,12 @@ try {
         try {
             if ($change.Existed -and [IO.File]::Exists($change.Target)) {
                 if ((Get-FileHash -LiteralPath $change.Backup).Hash -cne (Get-FileHash -LiteralPath $change.Target).Hash) {
-                    [IO.File]::Replace($change.Backup, $change.Target, [NullString]::Value, $true)
+                    Invoke-FileReplaceWithRetry $change.Backup $change.Target
                 }
             } elseif ($change.Existed) {
-                [IO.File]::Move($change.Backup, $change.Target)
+                Invoke-FileMoveWithRetry $change.Backup $change.Target
             } else {
-                [IO.File]::Delete($change.Target)
+                Invoke-FileDeleteWithRetry $change.Target
             }
         } catch { $rollbackFailed = $true }
     }

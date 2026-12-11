@@ -35,6 +35,9 @@ impl MacroErrorKey {
     }
 }
 impl State {
+    pub(super) fn has_editor(&self) -> bool {
+        self.editor.is_some()
+    }
     pub(super) fn display_error(&self, error: &str) -> String {
         if let Some((original, source)) = &self.error_object {
             if original == error {
@@ -494,18 +497,24 @@ impl Manager {
         let mut execute = None;
         crate::terminal_toolbar::command_menu(ui, crate::ui_widgets::Icon::Macros, crate::i18n::text("msg.29ae685bab4346fe"), |ui| {
             if let Some((terminal, title)) = target.filter(|_| idle) {
+                let eligible: Vec<(u64, String)> = self
+                    .library
+                    .iter()
+                    .filter(|item| self.is_terminal_startup_eligible(item))
+                    .map(|item| (item.id, item.name.clone()))
+                    .collect();
                 let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-                let desired_height = (self.library.len() as f32 * row_height).clamp(row_height, 270.);
+                let desired_height =
+                    (eligible.len().max(1) as f32 * row_height).clamp(row_height, 270.);
                 egui::ScrollArea::vertical()
                     .id_salt("terminal-toolbar-macros")
                     .auto_shrink([false, true])
                     .min_scrolled_height(desired_height)
                     .max_height(270.)
                     .show(ui, |ui| {
-                        for item in &self.library {
-                            if ui.button(&item.name).clicked() {
-                                execute =
-                                    Some((item.id, terminal, title.to_owned(), item.name.clone()));
+                        for (id, name) in eligible {
+                            if ui.button(&name).clicked() {
+                                execute = Some((id, terminal, title.to_owned()));
                                 ui.close_menu();
                             }
                         }
@@ -520,13 +529,9 @@ impl Manager {
                 ui.close_menu();
             }
         });
-        if let Some((id, target, title, name)) = execute {
-            match self.startup_actions(id).and_then(|(binding, actions)| {
-                super::check_target(Target::Terminal(target), &actions)?;
-                Ok(binding)
-            }) {
-                Ok(binding) => self.sidebar.run = Some((binding, target, title, name)),
-                Err(error) => self.sidebar.record_error(&mut self.error, error),
+        if let Some((id, target, title)) = execute {
+            if let Err(error) = self.request_run(id, Some((target, title))) {
+                self.sidebar.record_error(&mut self.error, error);
             }
         }
     }
@@ -623,11 +628,10 @@ impl Manager {
             if serde_json::to_vec(&draft.actions)?.len() > 4 * 1024 * 1024 {
                 bail!(super::MacroPhrase("msg.7d9bc7a710b9ab98"));
             }
-            if draft
-                .actions
-                .iter()
-                .any(|action| matches!(action, Action::Input(text) if text.contains('\0')))
-            {
+            if draft.actions.iter().any(|action| match action {
+                Action::Input(text) | Action::Text(text) => text.contains('\0'),
+                _ => false,
+            }) {
                 bail!(super::MacroPhrase("msg.ecafe85de7863931"));
             }
             item.actions = draft.actions.clone();

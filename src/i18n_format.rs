@@ -6398,6 +6398,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("仅 SSH：{}" $(, $($args)*)?),
         }
     };
+    ("У вас установлена самая новая версия QUASAR ({version})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.6af13e5d3d654a0d" $(, $($args)*)?)
+    };
+    ("msg.6af13e5d3d654a0d" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("You are running the latest version of QUASAR ({version})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("У вас установлена самая новая версия QUASAR ({version})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Sie verwenden bereits die neueste Version von QUASAR ({version})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tiene instalada la versión más reciente de QUASAR ({version})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Vous utilisez déjà la dernière version de QUASAR ({version})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("您已安装最新版本的 QUASAR（{version}）。" $(, $($args)*)?),
+        }
+    };
     ("Удаление после успешного перемещения · {}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.5bb26f9ca3f786f1" $(, $($args)*)?)
     };

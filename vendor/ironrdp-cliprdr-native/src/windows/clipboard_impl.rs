@@ -20,8 +20,8 @@ use windows::Win32::System::DataExchange::{
 use windows::Win32::System::Ole::{OleGetClipboard, OleSetClipboard, OleUninitialize};
 use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP,
-    WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
+    DestroyWindow, GetForegroundWindow, GetWindowThreadProcessId, KillTimer, SetTimer, WA_INACTIVE, WM_ACTIVATE,
+    WM_ACTIVATEAPP, WM_CLIPBOARDUPDATE, WM_NCDESTROY, WM_RENDERALLFORMATS, WM_RENDERFORMAT, WM_TIMER,
 };
 use windows::core::{HRESULT, Interface as _};
 
@@ -922,6 +922,11 @@ fn teardown(window: HWND, state: &ClipboardWindowState) {
     } else {
         // Already removed on `WM_NCDESTROY`, with its reference.
         debug!("Clipboard window subclass already removed");
+    }
+
+    // SAFETY: `window` was created by `WinClipboard` on this thread and its subclass is removed.
+    if let Err(error) = unsafe { DestroyWindow(window) } {
+        debug!(%error, "Failed to destroy clipboard window");
     }
 
     if ole_initialized {

@@ -2,6 +2,7 @@ use super::{wait_cancel, Transfer};
 use crate::transfer_stage::{local_stamp, Stamp};
 use anyhow::{ensure, Context, Result};
 use aws_sdk_s3::{
+    error::DisplayErrorContext,
     primitives::{ByteStream, Length},
     types::{ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart},
     Client,
@@ -55,6 +56,32 @@ impl std::fmt::Display for PublicationUnknown {
     }
 }
 impl std::error::Error for PublicationUnknown {}
+fn is_retryable_part_error<E>(error: &aws_sdk_s3::error::SdkError<E>) -> bool {
+    match error {
+        aws_sdk_s3::error::SdkError::TimeoutError(_)
+        | aws_sdk_s3::error::SdkError::DispatchFailure(_) => true,
+        aws_sdk_s3::error::SdkError::ServiceError(service) => {
+            let status = service.raw().status().as_u16();
+            status == 429 || status == 408 || status >= 500
+        }
+        aws_sdk_s3::error::SdkError::ResponseError(response) => {
+            let status = response.raw().status().as_u16();
+            status == 429 || status == 408 || status >= 500
+        }
+        _ => false,
+    }
+}
+
+fn backoff_delay(attempt: usize) -> Duration {
+    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(4));
+    let jitter = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0))
+        % 100;
+    Duration::from_millis(base_ms + jitter)
+}
+
 fn is_definite_client_rejection<E>(error: &aws_sdk_s3::error::SdkError<E>) -> bool {
     matches!(
         error,
@@ -144,6 +171,16 @@ pub(super) async fn file(
             response.version_id(),
         )));
     }
+    // Fast pre-flight existence check before initiating a potentially multi-GB multipart upload.
+    // Proceed on 404/403 (e.g. write-only credentials); CompleteMultipartUpload still enforces if_none_match("*").
+    if let Ok(Ok(_)) = tokio::time::timeout(
+        Duration::from_secs(10),
+        client.head_object().bucket(bucket).key(&key).send(),
+    )
+    .await
+    {
+        anyhow::bail!(UploadPhrase("msg.a45ee17f681f2c89"));
+    }
     let opened = tokio::time::timeout(
         Duration::from_secs(25),
         client
@@ -182,22 +219,43 @@ pub(super) async fn file(
         return outcome;
     }
 
-    let aborted = tokio::time::timeout(
-        Duration::from_secs(25),
-        client
-            .abort_multipart_upload()
-            .bucket(bucket)
-            .key(&key)
-            .upload_id(id)
-            .send(),
-    )
-    .await;
-    if !matches!(&aborted, Ok(Ok(_))) {
-        let failure = match aborted {
-            Ok(Err(error)) => error.to_string(),
-            Err(error) => error.to_string(),
-            Ok(Ok(_)) => unreachable!(),
-        };
+    let mut last_abort_error: Option<String> = None;
+    for attempt in 0..3usize {
+        let aborted = tokio::time::timeout(
+            Duration::from_secs(25),
+            client
+                .abort_multipart_upload()
+                .bucket(bucket)
+                .key(&key)
+                .upload_id(id)
+                .send(),
+        )
+        .await;
+        match aborted {
+            Ok(Ok(_)) => {
+                last_abort_error = None;
+                break;
+            }
+            Ok(Err(error)) => {
+                let retryable = is_retryable_part_error(&error);
+                last_abort_error = Some(format!(
+                    "s3://{bucket}/{key} (upload_id={id}): {}",
+                    DisplayErrorContext(&error)
+                ));
+                if !retryable || attempt == 2 {
+                    break;
+                }
+            }
+            Err(error) => {
+                last_abort_error = Some(format!("s3://{bucket}/{key} (upload_id={id}): {error}"));
+                if attempt == 2 {
+                    break;
+                }
+            }
+        }
+        tokio::time::sleep(backoff_delay(attempt)).await;
+    }
+    if let Some(failure) = last_abort_error {
         return match outcome {
             Err(error) => Err(error).context(AbortFailure(failure)),
             Ok(_) => Err(anyhow::anyhow!(AbortFailure(failure))),
@@ -235,28 +293,62 @@ async fn multipart(
         );
         let count = part_size.min(initial.size - offset);
         let number = parts.len() as i32 + 1;
-        let part_file = tokio::fs::File::from_std(source.try_clone()?);
-        let body = ByteStream::read_from()
-            .file(part_file)
-            .offset(offset)
-            .length(Length::Exact(count))
-            .build()
-            .await
-            .context(UploadPhrase("msg.85ae6a6962b0cd50"))?;
-        let request = client
-            .upload_part()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(id)
-            .part_number(number)
-            .checksum_algorithm(ChecksumAlgorithm::Sha256)
-            .body(body)
-            .send();
         let timeout = part_timeout_override.unwrap_or_else(|| part_timeout(count));
-        let response = tokio::select! {
-            biased;
-            _ = wait_cancel(progress) => return Ok(None),
-            result = tokio::time::timeout(timeout, request) => result.with_context(|| UploadPart(number))?.with_context(|| UploadPart(number))?,
+        let response = {
+            let mut attempt = 0usize;
+            loop {
+                if cancelled(progress) {
+                    return Ok(None);
+                }
+                ensure!(
+                    stamp_file(source)? == initial,
+                    UploadPhrase("msg.f0ed0aa8fd0d5074")
+                );
+                let part_file = tokio::fs::File::from_std(source.try_clone()?);
+                let body = ByteStream::read_from()
+                    .file(part_file)
+                    .offset(offset)
+                    .length(Length::Exact(count))
+                    .build()
+                    .await
+                    .context(UploadPhrase("msg.85ae6a6962b0cd50"))?;
+                let request = client
+                    .upload_part()
+                    .bucket(bucket)
+                    .key(key)
+                    .upload_id(id)
+                    .part_number(number)
+                    .checksum_algorithm(ChecksumAlgorithm::Sha256)
+                    .body(body)
+                    .send();
+                let outcome = tokio::select! {
+                    biased;
+                    _ = wait_cancel(progress) => return Ok(None),
+                    result = tokio::time::timeout(timeout, request) => result,
+                };
+                match outcome {
+                    Ok(Ok(response)) => break response,
+                    Ok(Err(error)) if attempt < 3 && is_retryable_part_error(&error) => {
+                        attempt += 1;
+                    }
+                    Err(_) if attempt < 3 => {
+                        attempt += 1;
+                    }
+                    Ok(Err(error)) => {
+                        return Err(anyhow::anyhow!("{}", DisplayErrorContext(&error)))
+                            .with_context(|| UploadPart(number));
+                    }
+                    Err(elapsed) => {
+                        return Err(anyhow::Error::from(elapsed))
+                            .with_context(|| UploadPart(number));
+                    }
+                }
+                tokio::select! {
+                    biased;
+                    _ = wait_cancel(progress) => return Ok(None),
+                    _ = tokio::time::sleep(backoff_delay(attempt - 1)) => {}
+                }
+            }
         };
         let etag = response
             .e_tag()

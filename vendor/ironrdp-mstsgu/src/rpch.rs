@@ -1034,7 +1034,7 @@ where
             let ready = head.is_none();
             let successor_cookies = tokio::select! {
                 cookies = out_response_head(head) => cookies?,
-                pdu = receiver.recv(), if ready => return pdu.unwrap_or_else(|| Err(Error::new("rpch OUT reader stopped", GwErrorKind::Connect))),
+                pdu = receiver.recv(), if ready => return pdu.unwrap_or_else(|| Err(Error::new("rpch OUT reader stopped", GwErrorKind::StreamClosed))),
                 error = in_monitor.failed() => return Err(error),
                 error = successor_in_failed(in_successor) => return Err(error),
                 cookies = successor_out_head(out_successor) => cookies?,
@@ -1656,7 +1656,7 @@ async fn out_response_head(
     };
     let result = receiver.await;
     *head = None;
-    result.unwrap_or_else(|_| Err(Error::new("rpch successor OUT reader stopped", GwErrorKind::Connect)))
+    result.unwrap_or_else(|_| Err(Error::new("rpch successor OUT reader stopped", GwErrorKind::StreamClosed)))
 }
 
 async fn write_out_successor<Out>(writer: &mut WriteHalf<Out>, pdu: &[u8]) -> Result<(), Error>
@@ -2211,7 +2211,7 @@ impl OutChannel {
     async fn read_pdu(&mut self) -> Result<Vec<u8>, Error> {
         match self.receiver.recv().await {
             Some(result) => result,
-            None => Err(Error::new("rpch OUT reader stopped", GwErrorKind::Connect)),
+            None => Err(Error::new("rpch OUT reader stopped", GwErrorKind::StreamClosed)),
         }
     }
 }

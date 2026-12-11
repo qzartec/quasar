@@ -361,6 +361,14 @@ enum ShareError {
     Detailed(anyhow::Error),
     External(String),
 }
+fn validate_smb_password(password: &str) -> Result<()> {
+    ensure!(
+        !password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')),
+        ShareText("msg.3225b341eaa47ea9")
+    );
+    Ok(())
+}
+
 impl ShareError {
     fn clear(&mut self) {
         *self = Self::Empty;
@@ -369,7 +377,7 @@ impl ShareError {
         match self {
             Self::Empty => String::new(),
             Self::Load(error) => crate::tr_format!("msg.8dd6e13256606bb2", error = error),
-            Self::Detailed(error) => error.to_string(),
+            Self::Detailed(error) => format!("{error:#}"),
             Self::External(error) => error.clone(),
         }
     }
@@ -620,6 +628,7 @@ impl Manager {
             self.password.is_empty() || !self.draft.user.is_empty(),
             ShareText("msg.979b9feb891a0902")
         );
+        validate_smb_password(&self.password)?;
         let profile = self.draft.clone();
         let password = std::mem::replace(&mut self.password, Zeroizing::new(String::new()));
         self.cancel = Arc::new(AtomicBool::new(false));
@@ -674,7 +683,13 @@ impl Manager {
     }
     pub fn opened(&mut self) {
         if let Some(Ready::New(connection)) = self.ready.take() {
-            self.connections.push(connection);
+            if !self
+                .connections
+                .iter()
+                .any(|existing| existing.profile == connection.profile)
+            {
+                self.connections.push(connection);
+            }
         }
         self.visible = false;
     }

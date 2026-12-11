@@ -1213,8 +1213,15 @@ fn images(v: &Value) -> Result<Vec<GeneratedImage>> {
                 .pointer("/image_url/url")
                 .and_then(Value::as_str)
                 .ok_or_else(|| anyhow::anyhow!(ProtocolPhrase("msg.fb848e1e65ecaaca")))?;
-            if let Some(data) = url.strip_prefix("data:image/png;base64,") {
-                out.push(image(Some(data), None, "image/png")?);
+            if let Some(uri) = url.strip_prefix("data:") {
+                let (mime, encoded) = uri
+                    .split_once(";base64,")
+                    .ok_or_else(|| anyhow::anyhow!(ProtocolPhrase("msg.3581d9fb164a77a1")))?;
+                ensure!(
+                    matches!(mime, "image/png" | "image/jpeg" | "image/webp"),
+                    ProtocolPhrase("msg.f507276fc56e8b9d")
+                );
+                out.push(image(Some(encoded), None, mime)?);
             } else {
                 out.push(image(None, Some(url), "image/png")?);
             }
@@ -1345,3 +1352,5 @@ pub(super) fn image_protocol_matches(family: ImageFamily, protocol: &Protocol) -
         _ => matches!(protocol, Protocol::Images),
     }
 }
+
+

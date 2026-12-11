@@ -254,6 +254,13 @@ impl Viewer {
         self.visible = true;
         self.stage = Stage::Full;
         self.error.clear();
+        if self
+            .picture
+            .as_ref()
+            .is_some_and(|picture| picture.path != path)
+        {
+            self.picture = None;
+        }
         self.pending_browse = path
             .parent()
             .map(|parent| (parent.to_path_buf(), Some(path.clone())));
@@ -268,7 +275,9 @@ impl Viewer {
             match Browser::new() {
                 Ok(browser) => self.browser = Some(browser),
                 Err(error) => {
-                    self.error = ImageError::Folder(error);
+                    if self.stage != Stage::Full || matches!(self.error, ImageError::Empty) {
+                        self.error = ImageError::Folder(error);
+                    }
                     return;
                 }
             }
@@ -278,10 +287,12 @@ impl Viewer {
         };
         if browser.worker.request(directory.clone()).is_none() {
             browser.loading = false;
-            self.error = ImageError::Folder(std::io::Error::new(
-                std::io::ErrorKind::WouldBlock,
-                "image browser queue is full",
-            ));
+            if self.stage != Stage::Full || matches!(self.error, ImageError::Empty) {
+                self.error = ImageError::Folder(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "image browser queue is full",
+                ));
+            }
             return;
         }
         browser.directory = directory.clone();
@@ -292,7 +303,9 @@ impl Viewer {
         browser.loading = true;
         self.address = directory.to_string_lossy().into_owned();
         self.address_invalid = false;
-        self.error.clear();
+        if self.stage != Stage::Full {
+            self.error.clear();
+        }
         ctx.request_repaint();
     }
 
@@ -359,6 +372,7 @@ impl Viewer {
             self.zoom = 100.0;
             return;
         }
+        self.picture = None;
         self.request(path, Target::Full);
     }
 
@@ -616,8 +630,9 @@ impl Viewer {
         self.decoding = None;
         let Some(result) = received else {
             if self.decode_still_wanted(target, &path) {
-                if target == Target::Preview {
-                    self.preview_failed = Some(path);
+                match target {
+                    Target::Preview => self.preview_failed = Some(path),
+                    Target::Full => self.picture = None,
                 }
                 self.error = ImageError::Interrupted;
             }
@@ -628,6 +643,7 @@ impl Viewer {
                 if !self.decode_still_wanted(target, &decoded.path) {
                     return;
                 }
+                self.error.clear();
                 let name = match target {
                     Target::Preview => "codebase-image-preview",
                     Target::Full => "codebase-image-view",
@@ -650,8 +666,9 @@ impl Viewer {
             Ok(None) => {}
             Err(error) => {
                 if self.decode_still_wanted(target, &path) {
-                    if target == Target::Preview {
-                        self.preview_failed = Some(path);
+                    match target {
+                        Target::Preview => self.preview_failed = Some(path),
+                        Target::Full => self.picture = None,
                     }
                     self.error = ImageError::Decode(error);
                 }
@@ -672,6 +689,7 @@ impl Viewer {
         self.preview = None;
         self.preview_failed = None;
         self.address_invalid = false;
+        self.error.clear();
     }
 
     pub fn show_with_broker(
@@ -936,6 +954,9 @@ impl Viewer {
                             browser.list_focus = true;
                             let already_selected =
                                 browser.selected.as_ref() == Some(&path);
+                            if !already_selected {
+                                self.error.clear();
+                            }
                             browser.selected = Some(path.clone());
                             response.request_focus();
                             if already_selected && response.double_clicked() {
@@ -977,6 +998,9 @@ impl Viewer {
                         current.map_or(0, |index| (index + 1).min(shown.len() - 1))
                     };
                     let path = browser.entries[shown[next]].path.clone();
+                    if browser.selected.as_ref() != Some(&path) {
+                        self.error.clear();
+                    }
                     browser.selected = Some(path);
                 }
                 if enter {
@@ -1374,9 +1398,14 @@ fn decode_bytes(path: PathBuf, bytes: Vec<u8>, texture_limit: u32) -> Result<Dec
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(384 * 1024 * 1024);
     reader.limits(limits);
-    let mut image = reader
-        .decode()
+    let mut decoder = reader
+        .into_decoder()
         .map_err(|error| DecodeError::Context("msg.9f99e8f2d10a4abf", error.into()))?;
+    let orientation = image::ImageDecoder::orientation(&mut decoder)
+        .unwrap_or(image::metadata::Orientation::NoTransforms);
+    let mut image = image::DynamicImage::from_decoder(decoder)
+        .map_err(|error| DecodeError::Context("msg.9f99e8f2d10a4abf", error.into()))?;
+    image.apply_orientation(orientation);
     let dimensions = [image.width(), image.height()];
     if image.width() > texture_limit || image.height() > texture_limit {
         image = image.resize(
@@ -1398,15 +1427,34 @@ fn decode_bytes(path: PathBuf, bytes: Vec<u8>, texture_limit: u32) -> Result<Dec
 }
 
 fn open_image(path: &Path) -> Result<File> {
-    let metadata = std::fs::metadata(path)
+    let sym = std::fs::symlink_metadata(path)
         .map_err(|error| DecodeError::OpenPath(path.to_owned(), error.into()))?;
-    if !metadata.is_file() {
+    if !sym.is_file() || crate::sftp::local_link(&sym) {
+        return Err(DecodeError::Phrase("msg.d1b13a485f7ecd4b"));
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let file = options
+        .open(path)
+        .map_err(|error| DecodeError::OpenPath(path.to_owned(), error.into()))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || crate::sftp::local_link(&metadata) {
         return Err(DecodeError::Phrase("msg.d1b13a485f7ecd4b"));
     }
     if metadata.len() > MAX_INPUT {
         return Err(DecodeError::Phrase("msg.b16f287ed35ada47"));
     }
-    Ok(File::open(path)?)
+    Ok(file)
 }
 
 

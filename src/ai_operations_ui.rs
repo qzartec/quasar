@@ -262,16 +262,22 @@ impl Manager {
                 selection.credential_persisted = source.is_some_and(|id| store.is_persisted(id));
                 selection.access_credential_persisted =
                     access.is_some_and(|id| store.is_persisted(id));
-                selection.credential_generation = source
-                    .map(|id| store.generation(id))
-                    .filter(|g| *g > 0)
-                    .or(source_memory.as_ref().map(|(g, _)| *g))
-                    .unwrap_or(0);
-                selection.access_credential_generation = access
-                    .map(|id| store.generation(id))
-                    .filter(|g| *g > 0)
-                    .or(access_memory.as_ref().map(|(g, _)| *g))
-                    .unwrap_or(0);
+                selection.credential_generation =
+                    source.map(|id| store.generation(id)).unwrap_or(0);
+                selection.access_credential_generation =
+                    access.map(|id| store.generation(id)).unwrap_or(0);
+                if !selection.credential_persisted {
+                    selection.credential_generation = source_memory
+                        .as_ref()
+                        .map(|(g, _)| *g)
+                        .unwrap_or(selection.credential_generation);
+                }
+                if !selection.access_credential_persisted {
+                    selection.access_credential_generation = access_memory
+                        .as_ref()
+                        .map(|(g, _)| *g)
+                        .unwrap_or(selection.access_credential_generation);
+                }
                 if selection.profile.auth == crate::ai_registry::AuthMethod::EnvReference {
                     selection.bind_environment(&ai_runtime::resolve_selected_environment(
                         &selection.profile,

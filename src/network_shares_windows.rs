@@ -1,10 +1,72 @@
 use super::*;
+use std::io::Read;
 use std::os::windows::process::CommandExt;
 use std::{
     process::{Command, Stdio},
     time::{Duration, Instant},
 };
 use windows_sys::Win32::NetworkManagement::WNet::*;
+
+const MAX_MOUNT_OUTPUT: usize = 16 * 1024;
+
+fn read_bounded(mut reader: impl Read, limit: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len() < limit {
+                    let take = n.min(limit - out.len());
+                    out.extend_from_slice(&buf[..take]);
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    out
+}
+
+fn format_wnet_error(code: u32) -> String {
+    let base = crate::tr_format!("msg.852c7d00d852727c", code = code);
+    let os_msg = std::io::Error::from_raw_os_error(code as i32).to_string();
+    let mut details = Vec::new();
+    if !os_msg.is_empty() {
+        details.push(os_msg);
+    }
+    if code == 1208 {
+        let mut ext_code: u32 = 0;
+        let mut err_buf = vec![0u16; 512];
+        let mut prov_buf = vec![0u16; 256];
+        let rc = unsafe {
+            WNetGetLastErrorW(
+                &mut ext_code,
+                err_buf.as_mut_ptr(),
+                err_buf.len() as u32,
+                prov_buf.as_mut_ptr(),
+                prov_buf.len() as u32,
+            )
+        };
+        if rc == 0 {
+            let err_end = err_buf.iter().position(|&c| c == 0).unwrap_or(err_buf.len());
+            let prov_end = prov_buf
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(prov_buf.len());
+            let err_text = String::from_utf16_lossy(&err_buf[..err_end]);
+            let prov_text = String::from_utf16_lossy(&prov_buf[..prov_end]);
+            let ext = format!("{} ({ext_code}): {}", prov_text.trim(), err_text.trim());
+            if !err_text.trim().is_empty() {
+                details.push(ext);
+            }
+        }
+    }
+    if details.is_empty() {
+        base
+    } else {
+        format!("{base} — {}", details.join(" | "))
+    }
+}
 
 fn wide(value: &str) -> Vec<u16> {
     value.encode_utf16().chain(Some(0)).collect()
@@ -204,10 +266,18 @@ fn run(program: &Path, args: &[String], cancel: &AtomicBool, budget: Duration) -
         .args(args)
         .creation_flags(0x08000000)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
         .context(crate::i18n::text("msg.4fc0802cee7a8c70"))?;
+    let stdout_thread = child
+        .stdout
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_MOUNT_OUTPUT)));
+    let stderr_thread = child
+        .stderr
+        .take()
+        .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_MOUNT_OUTPUT)));
     let tree = match crate::process_tree::ProcessTree::attach_pid(child.id()) {
         Ok(tree) => tree,
         Err(error) => {
@@ -220,10 +290,27 @@ fn run(program: &Path, args: &[String], cancel: &AtomicBool, budget: Duration) -
     loop {
         if let Some(status) = child.try_wait()? {
             drop(tree);
-            ensure!(
-                status.success(),
-                crate::tr_format!("msg.2648b2b5b04b85dd", status.code().unwrap_or(-1))
-            );
+            let stdout_bytes = stdout_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            let stderr_bytes = stderr_thread
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            if !status.success() {
+                let stderr_text = String::from_utf8_lossy(&stderr_bytes).trim().to_owned();
+                let stdout_text = String::from_utf8_lossy(&stdout_bytes).trim().to_owned();
+                let detail = if !stderr_text.is_empty() {
+                    stderr_text
+                } else {
+                    stdout_text
+                };
+                let base = crate::tr_format!("msg.2648b2b5b04b85dd", status.code().unwrap_or(-1));
+                if detail.is_empty() {
+                    bail!("{base}");
+                } else {
+                    bail!("{base}: {detail}");
+                }
+            }
             return Ok(());
         }
         if cancel.load(Ordering::Relaxed) || started.elapsed() >= budget {
@@ -241,6 +328,7 @@ pub(super) fn connect(
     cancel: &AtomicBool,
 ) -> Result<Connected> {
     profile.validate()?;
+    validate_smb_password(password.as_str())?;
     ensure!(
         !cancel.load(Ordering::Relaxed),
         crate::i18n::text("msg.efdfb28539c04e04")
@@ -282,10 +370,7 @@ pub(super) fn connect(
                 CONNECT_TEMPORARY,
             )
         };
-        ensure!(
-            code == 0,
-            crate::tr_format!("msg.852c7d00d852727c", code = code)
-        );
+        ensure!(code == 0, "{}", format_wnet_error(code));
         let lease = Lease::new(root.clone(), root, false, !existed);
         ensure!(
             !cancel.load(Ordering::Relaxed),

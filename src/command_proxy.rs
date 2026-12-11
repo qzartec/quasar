@@ -81,14 +81,35 @@ impl Bridge {
                         _ = cancelled => Ok(()),
                     }
                 };
-                let status = child.try_wait()?;
+                let mut status = child.try_wait()?;
+                if status.is_none() && !worker_flag.load(Ordering::Relaxed) {
+                    if let Ok(Ok(exited)) =
+                        tokio::time::timeout(Duration::from_millis(400), child.wait()).await
+                    {
+                        status = Some(exited);
+                    }
+                }
                 if status.is_none() {
                     let _ = tokio::time::timeout(Duration::from_secs(2), child.kill()).await;
+                    if let Ok(Ok(exited)) =
+                        tokio::time::timeout(Duration::from_millis(200), child.wait()).await
+                    {
+                        status = Some(exited);
+                    }
                 }
                 let _ = tokio::time::timeout(Duration::from_millis(200), &mut logger).await;
                 logger.abort();
                 outcome?;
-                if let Some(status) = status { if !status.success() { bail!(crate::tr_format!("msg.f592cad7a66e8ae6", status = status)); } }
+                if let Some(status) = status {
+                    if !status.success() {
+                        bail!(crate::tr_format!("msg.f592cad7a66e8ae6", status = status));
+                    }
+                } else if !worker_flag.load(Ordering::Relaxed) {
+                    let has_stderr = diagnostics.lock().map(|log| !log.is_empty()).unwrap_or(false);
+                    if has_stderr {
+                        bail!(crate::i18n::text("msg.36f51f81813f7b6c"));
+                    }
+                }
                 Ok(())
             });
             if let Err(error) = result {

@@ -265,13 +265,13 @@ pub(super) fn restore_pending_envelope() -> Result<()> {
 }
 
 pub(super) fn protect(
-    unlocked: &mut Unlocked,
+    state: &mut Option<Unlocked>,
     password: &str,
     options: Protection,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     let _lock = file_lock()?;
-    refresh_unlocked_from_disk(unlocked)?;
+    let unlocked = refresh_or_lock(state)?;
     protect_with(unlocked, password, options, check_cancelled, |envelope| {
         write_envelope(envelope, false, check_cancelled).map(|_| ())
     })?;
@@ -363,8 +363,11 @@ fn protect_with(
         Ok(())
     })();
     if let Err(error) = commit {
-        restore_pending_envelope()?;
+        let rollback_err = restore_pending_envelope().err();
         let _ = finish_cleanup(&unlocked.key);
+        if let Some(rollback) = rollback_err {
+            return Err(anyhow::anyhow!("{error:#}; {rollback:#}"));
+        }
         return Err(error);
     }
     unlocked.key = data_key;

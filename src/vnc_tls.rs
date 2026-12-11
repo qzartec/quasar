@@ -346,6 +346,32 @@ where
     Ok(Tunnel { client })
 }
 
+fn drain_tls_reader(
+    connection: &mut rustls::ClientConnection,
+    outgoing: &mut Vec<u8>,
+    progress: &mut bool,
+    tls_closed: &mut bool,
+) {
+    let mut buffer = [0u8; 64 * 1024];
+    loop {
+        match connection.reader().read(&mut buffer) {
+            Ok(0) => {
+                *tls_closed = true;
+                break;
+            }
+            Ok(count) => {
+                outgoing.extend_from_slice(&buffer[..count]);
+                *progress = true;
+            }
+            Err(error) if pending(&error) => break,
+            Err(_) => {
+                *tls_closed = true;
+                break;
+            }
+        }
+    }
+}
+
 fn pump<F: Fn(String)>(
     mut connection: rustls::ClientConnection,
     mut socket: TcpStream,
@@ -356,67 +382,74 @@ fn pump<F: Fn(String)>(
     let mut outgoing = Zeroizing::new(Vec::<u8>::new());
     let mut outgoing_position = 0usize;
     let mut incoming = Zeroizing::new(Vec::<u8>::new());
-    let mut closed = false;
-    while !stop.load(Ordering::Relaxed) && !closed {
+    let mut tls_closed = false;
+    let mut relay_closed = false;
+    while !stop.load(Ordering::Relaxed) && !tls_closed && !relay_closed {
         let mut progress = false;
+        if outgoing.is_empty() {
+            drain_tls_reader(&mut connection, &mut outgoing, &mut progress, &mut tls_closed);
+        }
         if outgoing_position < outgoing.len() {
             match relay.write(&outgoing[outgoing_position..]) {
-                Ok(0) => closed = true,
+                Ok(0) => relay_closed = true,
                 Ok(count) => {
                     outgoing_position += count;
                     progress = true;
                 }
                 Err(error) if pending(&error) => {}
-                Err(_) => closed = true,
+                Err(_) => relay_closed = true,
             }
             if outgoing_position == outgoing.len() {
                 outgoing.clear();
                 outgoing_position = 0;
             }
         }
-        if outgoing.is_empty() {
+        if outgoing.is_empty() && !tls_closed && !relay_closed {
             match connection.read_tls(&mut socket) {
-                Ok(0) => closed = true,
+                Ok(0) => tls_closed = true,
                 Ok(_) => {
                     progress = true;
                     if let Err(error) = connection.process_new_packets() {
-                        let _ = diagnostics(format!("TLS VNC: {error}"));
+                        diagnostics(format!("TLS VNC: {error}"));
+                        tls_closed = true;
                         break;
                     }
-                    let mut buffer = [0u8; 64 * 1024];
-                    loop {
-                        match connection.reader().read(&mut buffer) {
-                            Ok(0) => {
-                                closed = true;
-                                break;
-                            }
-                            Ok(count) => outgoing.extend_from_slice(&buffer[..count]),
-                            Err(error) if pending(&error) => break,
-                            Err(_) => {
-                                closed = true;
-                                break;
-                            }
-                        }
-                    }
+                    drain_tls_reader(&mut connection, &mut outgoing, &mut progress, &mut tls_closed);
                 }
                 Err(error) if pending(&error) => {}
                 Err(error) => {
                     diagnostics(format!("TLS VNC: {error}"));
+                    tls_closed = true;
                     break;
                 }
             }
+            if outgoing_position < outgoing.len() {
+                match relay.write(&outgoing[outgoing_position..]) {
+                    Ok(0) => relay_closed = true,
+                    Ok(count) => {
+                        outgoing_position += count;
+                        progress = true;
+                    }
+                    Err(error) if pending(&error) => {}
+                    Err(_) => relay_closed = true,
+                }
+                if outgoing_position == outgoing.len() {
+                    outgoing.clear();
+                    outgoing_position = 0;
+                }
+            }
         }
-        if !closed {
+        if !tls_closed && !relay_closed {
             if incoming.is_empty() {
                 let mut buffer = [0u8; 64 * 1024];
                 match relay.read(&mut buffer) {
-                    Ok(0) => closed = true,
+                    Ok(0) => relay_closed = true,
                     Ok(count) => {
                         incoming.extend_from_slice(&buffer[..count]);
                         progress = true;
                     }
                     Err(error) if pending(&error) => {}
-                    Err(_) => closed = true,
+                    Err(_) => relay_closed = true,
                 }
             }
             if !incoming.is_empty() {
@@ -427,16 +460,19 @@ fn pump<F: Fn(String)>(
                         progress = true;
                     }
                     Err(error) if pending(&error) => {}
-                    Err(_) => closed = true,
+                    Err(_) => tls_closed = true,
                 }
             }
             while connection.wants_write() {
                 match connection.write_tls(&mut socket) {
-                    Ok(0) => break,
+                    Ok(0) => {
+                        tls_closed = true;
+                        break;
+                    }
                     Ok(_) => progress = true,
                     Err(error) if pending(&error) => break,
                     Err(_) => {
-                        closed = true;
+                        tls_closed = true;
                         break;
                     }
                 }
@@ -446,10 +482,20 @@ fn pump<F: Fn(String)>(
             thread::sleep(Duration::from_millis(1));
         }
     }
-    if outgoing_position < outgoing.len() {
-        let _ = relay.write(&outgoing[outgoing_position..]);
+    let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while outgoing_position < outgoing.len()
+        && !relay_closed
+        && !stop.load(Ordering::Relaxed)
+        && std::time::Instant::now() < drain_deadline
+    {
+        match relay.write(&outgoing[outgoing_position..]) {
+            Ok(0) => break,
+            Ok(count) => outgoing_position += count,
+            Err(error) if pending(&error) => thread::sleep(Duration::from_millis(1)),
+            Err(_) => break,
+        }
     }
-    if !closed {
+    if !tls_closed {
         connection.send_close_notify();
         while connection.wants_write() {
             if connection.write_tls(&mut socket).is_err() {

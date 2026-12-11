@@ -2,13 +2,17 @@ use crate::network_diagnostics::{Host, Subnet};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    io::Write,
     path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
+
+const MAX_TILE_BYTES: usize = 1024 * 1024;
+const MAX_TILE_DIMENSION: u32 = 512;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TopologyAction {
@@ -135,7 +139,7 @@ fn project_3d(
     let rz = x * sr + z * cr;
     let ry = y * ct - rz * st;
     let depth = y * st + rz * ct;
-    let perspective = (520.0 / (520.0 + depth)).clamp(0.35, 2.8) * zoom;
+    let perspective = (520.0 / (520.0 + depth).max(80.0)).clamp(0.35, 2.8) * zoom;
     let screen = egui::pos2(center.x + rx * perspective, center.y + ry * perspective);
     (screen, depth, perspective)
 }
@@ -159,19 +163,21 @@ impl NativeTopologyView {
         self.last_signature = sig;
 
         let mut subnet_labels: Vec<String> = Vec::new();
-        for s in subnets {
-            let label = if s.interface.is_empty() {
-                format!("{}/{}", s.ip, s.prefix)
-            } else {
-                format!("{}/{} · {}", s.ip, s.prefix, s.interface)
-            };
-            if !subnet_labels.contains(&label) {
-                subnet_labels.push(label);
-            }
-        }
         for h in hosts {
             if !h.subnet.is_empty() && !subnet_labels.contains(&h.subnet) {
                 subnet_labels.push(h.subnet.clone());
+            }
+        }
+        if subnet_labels.is_empty() && hosts.is_empty() {
+            for s in subnets {
+                let label = if s.interface.is_empty() {
+                    format!("{}/{}", s.ip, s.prefix)
+                } else {
+                    format!("{}/{} · {}", s.ip, s.prefix, s.interface)
+                };
+                if !subnet_labels.contains(&label) {
+                    subnet_labels.push(label);
+                }
             }
         }
         if subnet_labels.is_empty() && !hosts.is_empty() {
@@ -463,6 +469,12 @@ impl NativeTopologyView {
                             ui.label(&host.system);
                             ui.horizontal(|ui| {
                                 if ui
+                                    .small_button(crate::i18n::text("msg.a8462b5f920646e2"))
+                                    .clicked()
+                                {
+                                    actions.push(TopologyAction::ScanHost(host.ip.clone()));
+                                }
+                                if ui
                                     .small_button(crate::i18n::text("msg.87cb1172f2cd5834"))
                                     .clicked()
                                 {
@@ -605,13 +617,32 @@ impl NativeTopologyView {
         if response.drag_stopped() {
             self.dragged_node = None;
         }
+        let active_card_rect = if self.selected_ip.is_some() {
+            let card_w = 290.0_f32.min((rect.width() - 16.0).max(0.0));
+            let card_left = (rect.right() - card_w - 8.0).max(rect.left() + 8.0);
+            let card_right = (rect.right() - 8.0).max(card_left);
+            let card_top = rect.top() + 8.0;
+            let card_bottom = (rect.bottom() - 8.0).max(card_top);
+            Some(
+                egui::Rect::from_min_max(
+                    egui::pos2(card_left, card_top),
+                    egui::pos2(card_right, card_bottom),
+                )
+                .intersect(rect),
+            )
+        } else {
+            None
+        };
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
-                let hit = projected
-                    .iter()
-                    .rev()
-                    .find(|p| p.screen.distance(pos) <= p.radius + 4.0);
-                self.selected_ip = hit.and_then(|p| p.ip.clone());
+                let inside_card = active_card_rect.is_some_and(|r| r.contains(pos));
+                if !inside_card {
+                    let hit = projected
+                        .iter()
+                        .rev()
+                        .find(|p| p.screen.distance(pos) <= p.radius + 4.0);
+                    self.selected_ip = hit.and_then(|p| p.ip.clone());
+                }
             }
         }
 
@@ -711,21 +742,18 @@ impl NativeTopologyView {
 
         if let Some(sel_ip) = self.selected_ip.clone() {
             if let Some(host) = hosts.iter().find(|h| h.ip == sel_ip) {
-                let card_w = 290.0_f32.min(rect.width() - 24.0).max(180.0);
-                let card_rect = egui::Rect::from_min_max(
-                    egui::pos2(rect.right() - card_w - 12.0, rect.top() + 12.0),
-                    egui::pos2(rect.right() - 12.0, (rect.bottom() - 12.0).max(rect.top() + 180.0)),
-                );
+                let card_rect = active_card_rect.unwrap_or(rect);
                 let mut child = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(card_rect)
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
+                child.set_clip_rect(card_rect);
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgba_unmultiplied(8, 24, 32, 238))
                     .stroke(egui::Stroke::new(1.2, egui::Color32::from_rgb(41, 104, 78)))
                     .rounding(10.0)
-                    .inner_margin(12.0)
+                    .inner_margin(10.0)
                     .show(&mut child, |ui| {
                         ui.horizontal(|ui| {
                             ui.strong(
@@ -746,77 +774,81 @@ impl NativeTopologyView {
                             );
                         });
                         ui.separator();
-                        if !host.name.is_empty() {
-                            ui.label(format!(
-                                "{}: {}",
-                                crate::i18n::text("msg.1da7e9372e2f45a2"),
-                                host.name
-                            ));
-                        }
-                        if !host.mac.is_empty() {
-                            ui.label(format!("MAC: {}", host.mac));
-                        }
-                        if !host.interface.is_empty() {
-                            ui.label(format!(
-                                "{}: {}",
-                                crate::i18n::text("msg.517c6d91fcdb0055"),
-                                host.interface
-                            ));
-                        }
-                        if let Some(ms) = host.latency_ms {
-                            ui.label(format!(
-                                "{}: {ms} ms",
-                                crate::i18n::text("msg.38e0c13192b60a70")
-                            ));
-                        }
-                        if !host.system.is_empty() {
-                            ui.label(format!(
-                                "{}: {}",
-                                crate::i18n::text("msg.33349ca745908b00"),
-                                host.system
-                            ));
-                        }
-                        if !host.ports.is_empty() {
-                            let ports = host
-                                .ports
-                                .iter()
-                                .map(|p| {
-                                    if p.service.is_empty()
-                                        || p.service.eq_ignore_ascii_case("unknown")
+                        egui::ScrollArea::vertical()
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                if !host.name.is_empty() {
+                                    ui.label(format!(
+                                        "{}: {}",
+                                        crate::i18n::text("msg.1da7e9372e2f45a2"),
+                                        host.name
+                                    ));
+                                }
+                                if !host.mac.is_empty() {
+                                    ui.label(format!("MAC: {}", host.mac));
+                                }
+                                if !host.interface.is_empty() {
+                                    ui.label(format!(
+                                        "{}: {}",
+                                        crate::i18n::text("msg.517c6d91fcdb0055"),
+                                        host.interface
+                                    ));
+                                }
+                                if let Some(ms) = host.latency_ms {
+                                    ui.label(format!(
+                                        "{}: {ms} ms",
+                                        crate::i18n::text("msg.38e0c13192b60a70")
+                                    ));
+                                }
+                                if !host.system.is_empty() {
+                                    ui.label(format!(
+                                        "{}: {}",
+                                        crate::i18n::text("msg.33349ca745908b00"),
+                                        host.system
+                                    ));
+                                }
+                                if !host.ports.is_empty() {
+                                    let ports = host
+                                        .ports
+                                        .iter()
+                                        .map(|p| {
+                                            if p.service.is_empty()
+                                                || p.service.eq_ignore_ascii_case("unknown")
+                                            {
+                                                p.port.to_string()
+                                            } else {
+                                                format!("{} ({})", p.port, p.service)
+                                            }
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ");
+                                    ui.label(format!(
+                                        "{}: {ports}",
+                                        crate::i18n::text("msg.773a69332e58c610")
+                                    ));
+                                }
+                                ui.add_space(6.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    if ui
+                                        .button(crate::i18n::text("msg.a8462b5f920646e2"))
+                                        .clicked()
                                     {
-                                        p.port.to_string()
-                                    } else {
-                                        format!("{} ({})", p.port, p.service)
+                                        actions.push(TopologyAction::ScanHost(host.ip.clone()));
                                     }
-                                })
-                                .collect::<Vec<_>>()
-                                .join(", ");
-                            ui.label(format!(
-                                "{}: {ports}",
-                                crate::i18n::text("msg.773a69332e58c610")
-                            ));
-                        }
-                        ui.add_space(6.0);
-                        ui.horizontal_wrapped(|ui| {
-                            if ui
-                                .button(crate::i18n::text("msg.a8462b5f920646e2"))
-                                .clicked()
-                            {
-                                actions.push(TopologyAction::ScanHost(host.ip.clone()));
-                            }
-                            if ui
-                                .button(crate::i18n::text("msg.87cb1172f2cd5834"))
-                                .clicked()
-                            {
-                                actions.push(TopologyAction::PingHost(host.ip.clone()));
-                            }
-                            if ui
-                                .button(crate::i18n::text("msg.2db4957c9423643a"))
-                                .clicked()
-                            {
-                                actions.push(TopologyAction::TraceHost(host.ip.clone()));
-                            }
-                        });
+                                    if ui
+                                        .button(crate::i18n::text("msg.87cb1172f2cd5834"))
+                                        .clicked()
+                                    {
+                                        actions.push(TopologyAction::PingHost(host.ip.clone()));
+                                    }
+                                    if ui
+                                        .button(crate::i18n::text("msg.2db4957c9423643a"))
+                                        .clicked()
+                                    {
+                                        actions.push(TopologyAction::TraceHost(host.ip.clone()));
+                                    }
+                                });
+                            });
                     });
             }
         }
@@ -871,6 +903,43 @@ struct TileKey {
 struct LoadedTile {
     key: TileKey,
     image: Option<egui::ColorImage>,
+    error: Option<String>,
+}
+
+struct TileRequest {
+    key: TileKey,
+    repaint_ctx: egui::Context,
+}
+
+fn decode_validated_tile_png(raw: &[u8]) -> Option<egui::ColorImage> {
+    if raw.is_empty() || raw.len() > MAX_TILE_BYTES {
+        return None;
+    }
+    let reader = image::ImageReader::with_format(
+        std::io::Cursor::new(raw),
+        image::ImageFormat::Png,
+    );
+    let (w, h) = reader.into_dimensions().ok()?;
+    if w == 0 || h == 0 || w > MAX_TILE_DIMENSION || h > MAX_TILE_DIMENSION {
+        return None;
+    }
+    let img = image::load_from_memory_with_format(raw, image::ImageFormat::Png)
+        .ok()?
+        .to_rgba8();
+    let size = [img.width() as usize, img.height() as usize];
+    Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
+}
+
+fn write_tile_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
+    let Some(parent) = path.parent() else {
+        return Ok(());
+    };
+    std::fs::create_dir_all(parent)?;
+    let mut tmp = tempfile::NamedTempFile::new_in(parent)?;
+    tmp.write_all(data)?;
+    tmp.flush()?;
+    tmp.persist(path).map_err(|e| e.error)?;
+    Ok(())
 }
 
 pub(crate) struct NativeMapView {
@@ -883,9 +952,11 @@ pub(crate) struct NativeMapView {
     textures: HashMap<TileKey, egui::TextureHandle>,
     lru: VecDeque<TileKey>,
     in_flight: HashSet<TileKey>,
-    failed: HashSet<TileKey>,
+    failed: HashMap<TileKey, (Instant, u8)>,
+    tile_error: Option<String>,
     tx: Option<mpsc::Sender<LoadedTile>>,
     rx: Option<mpsc::Receiver<LoadedTile>>,
+    work_tx: Option<mpsc::Sender<TileRequest>>,
     stop: Arc<AtomicBool>,
     cache_dir: Option<PathBuf>,
 }
@@ -904,9 +975,11 @@ impl Default for NativeMapView {
             textures: HashMap::new(),
             lru: VecDeque::new(),
             in_flight: HashSet::new(),
-            failed: HashSet::new(),
+            failed: HashMap::new(),
+            tile_error: None,
             tx: Some(tx),
             rx: Some(rx),
+            work_tx: None,
             stop: Arc::new(AtomicBool::new(false)),
             cache_dir,
         }
@@ -916,12 +989,15 @@ impl Default for NativeMapView {
 impl Drop for NativeMapView {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        self.work_tx = None;
     }
 }
 
 impl NativeMapView {
     pub(crate) fn reset_view(&mut self) {
         self.centered_for_points = false;
+        self.failed.clear();
+        self.tile_error = None;
         self.fit_to_points();
     }
 
@@ -939,16 +1015,45 @@ impl NativeMapView {
         }
         let mut min_lat = 90.0_f64;
         let mut max_lat = -90.0_f64;
-        let mut min_lon = 180.0_f64;
-        let mut max_lon = -180.0_f64;
-        for (lat, lon) in &located {
+        for (lat, _) in &located {
             min_lat = min_lat.min(*lat);
             max_lat = max_lat.max(*lat);
-            min_lon = min_lon.min(*lon);
-            max_lon = max_lon.max(*lon);
+        }
+        let mut xs: Vec<f64> = located
+            .iter()
+            .map(|(_, lon)| lon.rem_euclid(360.0))
+            .collect();
+        xs.sort_by(|a, b| a.total_cmp(b));
+        let mut gap = -1.0_f64;
+        let mut start = xs[0];
+        for i in 0..xs.len() {
+            let next = if i + 1 < xs.len() {
+                xs[i + 1]
+            } else {
+                xs[0] + 360.0
+            };
+            if next - xs[i] > gap {
+                gap = next - xs[i];
+                start = next.rem_euclid(360.0);
+            }
+        }
+        let mut min_lon = f64::INFINITY;
+        let mut max_lon = f64::NEG_INFINITY;
+        for (_, lon) in &located {
+            let mut u = lon.rem_euclid(360.0);
+            if u < start {
+                u += 360.0;
+            }
+            min_lon = min_lon.min(u);
+            max_lon = max_lon.max(u);
+        }
+        let mut mid_lon = (min_lon + max_lon) * 0.5;
+        mid_lon = mid_lon.rem_euclid(360.0);
+        if mid_lon > 180.0 {
+            mid_lon -= 360.0;
         }
         self.center_lat = (min_lat + max_lat) * 0.5;
-        self.center_lon = (min_lon + max_lon) * 0.5;
+        self.center_lon = mid_lon;
         let span = (max_lat - min_lat).abs().max((max_lon - min_lon).abs());
         self.zoom = if span < 0.2 {
             10.0
@@ -964,6 +1069,143 @@ impl NativeMapView {
         self.centered_for_points = true;
     }
 
+    fn ensure_workers(&mut self) {
+        if self.work_tx.is_some() {
+            return;
+        }
+        let Some(tx) = self.tx.clone() else {
+            return;
+        };
+        let (work_tx, work_rx) = mpsc::channel::<TileRequest>();
+        let work_rx = Arc::new(Mutex::new(work_rx));
+        self.work_tx = Some(work_tx);
+        for idx in 0..2 {
+            let rx = work_rx.clone();
+            let tx = tx.clone();
+            let stop = self.stop.clone();
+            let cache_dir = self.cache_dir.clone();
+            let _ = std::thread::Builder::new()
+                .name(format!("osm-tile-worker-{idx}"))
+                .spawn(move || {
+                    let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    else {
+                        return;
+                    };
+                    loop {
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let req = {
+                            let guard = rx.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.recv()
+                        };
+                        let Ok(TileRequest { key, repaint_ctx }) = req else {
+                            break;
+                        };
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let cache_path = cache_dir.as_ref().map(|dir| {
+                            dir.join(key.z.to_string())
+                                .join(key.x.to_string())
+                                .join(format!("{}.png", key.y))
+                        });
+                        let mut loaded_img: Option<egui::ColorImage> = None;
+                        if let Some(path) = &cache_path {
+                            if let Ok(raw) = std::fs::read(path) {
+                                if let Some(img) = decode_validated_tile_png(&raw) {
+                                    loaded_img = Some(img);
+                                } else {
+                                    let _ = std::fs::remove_file(path);
+                                }
+                            }
+                        }
+                        let mut err_msg: Option<String> = None;
+                        if loaded_img.is_none() {
+                            let url = format!(
+                                "https://tile.openstreetmap.org/{}/{}/{}.png",
+                                key.z, key.x, key.y
+                            );
+                            let client_res = crate::network_map::build_connection_http_client(
+                                reqwest::Client::builder()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .user_agent(format!(
+                                        "QUASAR-Terminal/{}",
+                                        env!("CARGO_PKG_VERSION")
+                                    ))
+                                    .connect_timeout(Duration::from_secs(6))
+                                    .timeout(Duration::from_secs(10)),
+                            );
+                            match client_res {
+                                Err(e) => {
+                                    err_msg = Some(e.to_string());
+                                }
+                                Ok(client) => {
+                                    let fetched = rt.block_on(async {
+                                        let fetch_fut = async {
+                                            let mut resp = client.get(url).send().await?;
+                                            if !resp.status().is_success() {
+                                                anyhow::bail!("HTTP {}", resp.status().as_u16());
+                                            }
+                                            if resp.content_length().unwrap_or(0)
+                                                > MAX_TILE_BYTES as u64
+                                            {
+                                                anyhow::bail!("tile too large");
+                                            }
+                                            let mut data = Vec::new();
+                                            while let Some(chunk) = resp.chunk().await? {
+                                                if data.len().saturating_add(chunk.len())
+                                                    > MAX_TILE_BYTES
+                                                {
+                                                    anyhow::bail!("tile too large");
+                                                }
+                                                data.extend_from_slice(&chunk);
+                                            }
+                                            Ok::<Vec<u8>, anyhow::Error>(data)
+                                        };
+                                        tokio::pin!(fetch_fut);
+                                        loop {
+                                            if stop.load(Ordering::Relaxed) {
+                                                anyhow::bail!("stopped");
+                                            }
+                                            tokio::select! {
+                                                r = &mut fetch_fut => return r,
+                                                _ = tokio::time::sleep(Duration::from_millis(50)) => {}
+                                            }
+                                        }
+                                    });
+                                    match fetched {
+                                        Ok(data) => {
+                                            if let Some(img) = decode_validated_tile_png(&data) {
+                                                if let Some(path) = &cache_path {
+                                                    let _ = write_tile_atomic(path, &data);
+                                                }
+                                                loaded_img = Some(img);
+                                            } else {
+                                                err_msg = Some("invalid tile PNG".into());
+                                            }
+                                        }
+                                        Err(e) => {
+                                            err_msg = Some(e.to_string());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let _ = tx.send(LoadedTile {
+                            key,
+                            image: loaded_img,
+                            error: err_msg,
+                        });
+                        repaint_ctx.request_repaint();
+                    }
+                    rt.shutdown_background();
+                });
+        }
+    }
+
     fn poll_tiles(&mut self, ctx: &egui::Context) {
         let Some(rx) = &self.rx else {
             return;
@@ -974,6 +1216,8 @@ impl NativeMapView {
                 let name = format!("osm-tile-{}-{}-{}", tile.key.z, tile.key.x, tile.key.y);
                 let handle = ctx.load_texture(name, image, egui::TextureOptions::LINEAR);
                 self.textures.insert(tile.key, handle);
+                self.failed.remove(&tile.key);
+                self.tile_error = None;
                 self.lru.push_back(tile.key);
                 while self.lru.len() > 128 {
                     if let Some(old) = self.lru.pop_front() {
@@ -981,7 +1225,24 @@ impl NativeMapView {
                     }
                 }
             } else {
-                self.failed.insert(tile.key);
+                let attempts = self
+                    .failed
+                    .get(&tile.key)
+                    .map(|(_, c)| c.saturating_add(1))
+                    .unwrap_or(1);
+                let backoff_secs = match attempts {
+                    1 => 5,
+                    2 => 15,
+                    3 => 45,
+                    _ => 120,
+                };
+                self.failed.insert(
+                    tile.key,
+                    (Instant::now() + Duration::from_secs(backoff_secs), attempts),
+                );
+                if let Some(err) = tile.error {
+                    self.tile_error = Some(err);
+                }
             }
         }
     }
@@ -989,67 +1250,23 @@ impl NativeMapView {
     fn request_tile(&mut self, key: TileKey, ctx: &egui::Context) {
         if self.textures.contains_key(&key)
             || self.in_flight.contains(&key)
-            || self.failed.contains(&key)
             || self.in_flight.len() >= 8
         {
             return;
         }
-        let Some(tx) = self.tx.clone() else {
+        if let Some((until, _)) = self.failed.get(&key) {
+            if Instant::now() < *until {
+                return;
+            }
+        }
+        self.ensure_workers();
+        let Some(work_tx) = &self.work_tx else {
             return;
         };
         self.in_flight.insert(key);
-        let cache_dir = self.cache_dir.clone();
-        let stop = self.stop.clone();
-        let repaint_ctx = ctx.clone();
-        std::thread::spawn(move || {
-            if stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let cache_path = cache_dir.map(|dir| {
-                dir.join(key.z.to_string())
-                    .join(key.x.to_string())
-                    .join(format!("{}.png", key.y))
-            });
-            let bytes = cache_path
-                .as_ref()
-                .and_then(|path| std::fs::read(path).ok())
-                .or_else(|| {
-                    let url = format!(
-                        "https://tile.openstreetmap.org/{}/{}/{}.png",
-                        key.z, key.x, key.y
-                    );
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .ok()?;
-                    let data = rt.block_on(async {
-                        let client = reqwest::Client::builder()
-                            .user_agent(format!("QUASAR-Terminal/{}", env!("CARGO_PKG_VERSION")))
-                            .connect_timeout(Duration::from_secs(6))
-                            .timeout(Duration::from_secs(10))
-                            .build()
-                            .ok()?;
-                        let resp = client.get(url).send().await.ok()?;
-                        if !resp.status().is_success() {
-                            return None;
-                        }
-                        resp.bytes().await.ok().map(|b| b.to_vec())
-                    })?;
-                    if let Some(path) = &cache_path {
-                        if let Some(parent) = path.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        let _ = std::fs::write(path, &data);
-                    }
-                    Some(data)
-                });
-            let image = bytes.and_then(|raw| {
-                let img = image::load_from_memory(&raw).ok()?.to_rgba8();
-                let size = [img.width() as usize, img.height() as usize];
-                Some(egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw()))
-            });
-            let _ = tx.send(LoadedTile { key, image });
-            repaint_ctx.request_repaint();
+        let _ = work_tx.send(TileRequest {
+            key,
+            repaint_ctx: ctx.clone(),
         });
     }
 
@@ -1086,6 +1303,9 @@ impl NativeMapView {
                 .clicked()
             {
                 self.reset_view();
+            }
+            if let Some(err) = self.tile_error.clone() {
+                ui.colored_label(egui::Color32::from_rgb(247, 186, 117), err);
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.small(crate::tr_format!(
@@ -1236,6 +1456,20 @@ impl NativeMapView {
             if hover_pos.is_some_and(|hp| hp.distance(*pos) <= 12.0) {
                 hovered_hop = Some(point);
             }
+        }
+        if located_count == 0 {
+            let key = if total_hops > 0 || !self.points.is_empty() {
+                "msg.a0fd8b165a1385f6"
+            } else {
+                "msg.44160456d205712d"
+            };
+            painter.text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                crate::i18n::text(key),
+                egui::FontId::proportional(14.0),
+                egui::Color32::from_rgb(138, 178, 158),
+            );
         }
 
         if let (Some(hp), Some(point)) = (hover_pos, hovered_hop) {

@@ -416,13 +416,13 @@ impl<T> RequestJob<T> {
         if self.finished {
             return None;
         }
-        if !active(&self.enabled, &self.cancelled)
-            || self.proxy_binding != crate::network_proxy::ai_binding()
-            || self
+        let scope_valid = active(&self.enabled, &self.cancelled)
+            && self.proxy_binding == crate::network_proxy::ai_binding()
+            && self
                 .lease
                 .as_ref()
-                .is_some_and(|lease| lease.check().is_err())
-        {
+                .is_none_or(|lease| lease.check_scope().is_ok());
+        if !scope_valid {
             self.cancel();
             self.finished = true;
             return Some(Err(anyhow::anyhow!(ProviderPhrase(CANCELLED))));
@@ -430,18 +430,28 @@ impl<T> RequestJob<T> {
         match self.receiver.try_recv() {
             Ok(result) => {
                 self.finished = true;
-                Some(if active(&self.enabled, &self.cancelled) {
+                return Some(if active(&self.enabled, &self.cancelled) {
                     result
                 } else {
                     Err(anyhow::anyhow!(ProviderPhrase(CANCELLED)))
-                })
+                });
             }
-            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Empty) => {}
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.finished = true;
-                Some(Err(anyhow::anyhow!(ProviderPhrase("msg.bd1ffbf968b543eb"))))
+                return Some(Err(anyhow::anyhow!(ProviderPhrase("msg.bd1ffbf968b543eb"))));
             }
         }
+        if self
+            .lease
+            .as_ref()
+            .is_some_and(|lease| lease.is_expired())
+        {
+            self.cancel();
+            self.finished = true;
+            return Some(Err(crate::ai_failure::InferenceFailure::TimedOut.into()));
+        }
+        None
     }
     pub fn cancel(&self) {
         self.cancelled.store(true, Ordering::SeqCst);
@@ -507,7 +517,7 @@ pub(crate) fn legacy_http_consent(
         proxy_binding: crate::network_proxy::ai_binding(),
         operation: crate::ai_transport::Operation::Inference,
         destinations: vec![config.endpoint()?.to_string()],
-        ttl: Duration::from_secs(120),
+        ttl: Duration::from_secs(125),
     })
 }
 pub fn spawn_legacy_http(

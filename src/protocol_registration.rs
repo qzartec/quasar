@@ -135,11 +135,24 @@ fn register(make_default: bool) -> Result<&'static str> {
             .args(["default", DESKTOP_ID, MIME])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null());
+            .stderr(Stdio::piped());
         let output = run_linux_with_timeout(set_cmd, std::time::Duration::from_secs(30))
             .context(crate::i18n::text("msg.7244e6e6f00b0b97"))?;
         if !output.status.success() {
-            bail!(crate::i18n::text("msg.1e32ef3c819b64a2"));
+            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+            let code = output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".into());
+            if stderr.is_empty() {
+                bail!("{} (exit code {code})", crate::i18n::text("msg.1e32ef3c819b64a2"));
+            } else {
+                bail!(
+                    "{} (exit code {code}): {stderr}",
+                    crate::i18n::text("msg.1e32ef3c819b64a2")
+                );
+            }
         }
         let mut query_cmd = Command::new("xdg-mime");
         query_cmd
@@ -164,20 +177,45 @@ fn register(make_default: bool) -> Result<&'static str> {
 }
 
 #[cfg(target_os = "linux")]
+fn drain_pipe_bounded<R: std::io::Read + Send + 'static>(
+    reader: Option<R>,
+    limit: u64,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        use std::io::Read as _;
+        let mut buf = Vec::new();
+        if let Some(r) = reader {
+            let _ = r.take(limit).read_to_end(&mut buf);
+        }
+        buf
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn run_linux_with_timeout(
     mut command: std::process::Command,
     timeout: std::time::Duration,
 ) -> Result<std::process::Output> {
     let mut child = command.spawn()?;
+    let stdout_handle = drain_pipe_bounded(child.stdout.take(), 64 * 1024);
+    let stderr_handle = drain_pipe_bounded(child.stderr.take(), 8 * 1024);
     let started = std::time::Instant::now();
     loop {
-        if child.try_wait()?.is_some() {
-            return Ok(child.wait_with_output()?);
+        if let Some(status) = child.try_wait()? {
+            let stdout = stdout_handle.join().unwrap_or_default();
+            let stderr = stderr_handle.join().unwrap_or_default();
+            return Ok(std::process::Output {
+                status,
+                stdout,
+                stderr,
+            });
         }
         if started.elapsed() >= timeout {
             let _ = child.kill();
             let _ = child.wait();
-            bail!("protocol registration command timed out");
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            bail!(crate::i18n::text("msg.f53cfd47f7d7909f"));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
@@ -201,22 +239,55 @@ fn system_powershell() -> Result<std::path::PathBuf> {
 }
 
 #[cfg(windows)]
-pub(crate) fn run_with_timeout(
+pub(crate) struct CommandOutput {
+    pub(crate) status: std::process::ExitStatus,
+    pub(crate) stderr: String,
+}
+
+#[cfg(windows)]
+pub(crate) fn format_command_failure(base_key: &str, output: &CommandOutput) -> String {
+    let base = crate::i18n::text(base_key);
+    let code = output
+        .status
+        .code()
+        .map(|c| c.to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let stderr = output.stderr.trim();
+    if stderr.is_empty() {
+        format!("{base} (exit code {code})")
+    } else {
+        format!("{base} (exit code {code}): {stderr}")
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn run_with_timeout_output(
     command: &mut std::process::Command,
     timeout: std::time::Duration,
-) -> Result<std::process::ExitStatus> {
+    timeout_key: &'static str,
+) -> Result<CommandOutput> {
+    use std::io::Read as _;
     use std::process::Stdio;
     let mut child = command
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(Stdio::piped())
         .spawn()
         .context(crate::i18n::text("msg.004731b3536ac249"))?;
+    let stderr_pipe = child.stderr.take();
+    let stderr_handle = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(8 * 1024).read_to_end(&mut buf);
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    });
     let tree = match crate::process_tree::ProcessTree::attach_pid(child.id()) {
         Ok(tree) => tree,
         Err(error) => {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stderr_handle.join();
             return Err(error);
         }
     };
@@ -224,16 +295,26 @@ pub(crate) fn run_with_timeout(
     loop {
         if let Some(status) = child.try_wait()? {
             drop(tree);
-            return Ok(status);
+            let stderr = stderr_handle.join().unwrap_or_default();
+            return Ok(CommandOutput { status, stderr });
         }
         if std::time::Instant::now() >= deadline {
             drop(tree);
             let _ = child.kill();
             let _ = child.wait();
-            bail!(crate::i18n::text("msg.f53cfd47f7d7909f"));
+            let _ = stderr_handle.join();
+            bail!(crate::i18n::text(timeout_key));
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn run_with_timeout(
+    command: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> Result<std::process::ExitStatus> {
+    Ok(run_with_timeout_output(command, timeout, "msg.f53cfd47f7d7909f")?.status)
 }
 
 #[cfg(windows)]
@@ -276,9 +357,13 @@ Set-RegistryString 'Software\RegisteredApplications' 'CodeBase' $capabilities
             crate::i18n::text("msg.35ea093c420525ce"),
         )
         .creation_flags(0x0800_0000);
-    let status = run_with_timeout(&mut command, std::time::Duration::from_secs(30))?;
-    if !status.success() {
-        bail!(crate::i18n::text("msg.1f6c7f71ecb3b6f7"));
+    let output = run_with_timeout_output(
+        &mut command,
+        std::time::Duration::from_secs(30),
+        "msg.f53cfd47f7d7909f",
+    )?;
+    if !output.status.success() {
+        bail!("{}", format_command_failure("msg.1f6c7f71ecb3b6f7", &output));
     }
     Ok(crate::i18n::text("msg.93c9fe941d448c88"))
 }

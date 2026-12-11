@@ -47,11 +47,11 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
 
 ## Características principales
 
-- **SSH + SSH Explorer:** una única sesión SSH para terminal y árbol de archivos, keepalive automático cada 20 s, enrutamiento adaptativo con bypass de VPN y memoria por servidor, submenú contextual de Contraseñas, Drag & Drop (Windows, GNOME/Wayland, X11) con avisos claros de error, sincronización de directorios, hosts de salto y proxies.
+- **SSH + SSH Explorer:** una única sesión SSH para terminal y árbol de archivos, keepalive automático cada 20 s, enrutamiento adaptativo con bypass de VPN y memoria por servidor, submenús rápidos al mantener `Shift` (Contraseñas, `Shift+1..9`) y `Alt` (Historial de comandos, `Alt+1..9`) durante 0,5 s, Drag & Drop (Windows, GNOME/Wayland, X11) con avisos claros de error, sincronización de directorios, hosts de salto y proxies.
 - **RDP y VNC (Windows y Linux):** multimonitor, control de portapapeles, redirección de discos y USB, Entra ID, entrada táctil y ratón relativo, audio, tarjetas inteligentes, RD Gateway e importación/exportación `.rdp`.
 - **Gestor de archivos de doble panel:** endpoints independientes (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copia directa servidor a servidor, indicador de progreso en dos capas, búsqueda recursiva y Drag & Drop nativo en Windows, GNOME/Wayland y X11.
-- **Editor de código y registro de errores:** resaltado de sintaxis (`syntect`/`two-face`), Buscar y Reemplazar con regex, formateo JSON/XML, guardado con `sudo` y tabla de errores ordenable con búsqueda, zoom persistente y copia al seleccionar.
-- **Topología de red, Traceroute y servidores locales:** topología 3D interactiva con protección frente a proxies VPN, nodos coloreados por severidad de puertos (naranja/rojo) con Nombre e IP, mapa Traceroute con línea roja de 5 pt (nativo en Linux), monitor Ping con gráficos RTT y CSV, escáner de puertos, Wake-on-LAN, IPv6 y servidores locales SFTP/HTTP/TFTP/VNC/NFS.
+- **Editor de código y registro de errores:** resaltado de sintaxis (`syntect`/`two-face`), Buscar y Reemplazar con regex, formateo JSON/XML, guardado remoto multietapa con `sudo`/`doas` y lectura `0600 root`, y tabla de errores ordenable con búsqueda, zoom persistente y copia al seleccionar.
+- **Topología de red, Traceroute y servidores locales:** topología 3D nativa unificada en Windows y Linux con protección frente a proxies VPN, nodos coloreados por severidad de puertos (naranja/rojo) con Nombre e IP, mapa Traceroute con línea roja de 5 pt (nativo en Linux), monitor Ping con gráficos RTT y CSV, escáner de puertos, Wake-on-LAN, IPv6, comprobación manual de actualizaciones en Configuración y servidores locales SFTP/HTTP/TFTP/VNC/NFS.
 - **6 idiomas de interfaz:** English, Deutsch, Español, Français, 简体中文, Русский (escalado DPI 75–250 %).
 
 ## Instalación
@@ -77,13 +77,13 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
   ```
 - **Fedora Linux x86_64 (RPM directo):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/quasar-terminal-6.34.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (AppImage universal — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.34.0-1.fc45/QUASAR-Terminal-6.34.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.34.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.29.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifiesto preparado, pendiente de revisión):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 

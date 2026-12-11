@@ -11,6 +11,73 @@ static EDITOR_ZOOMS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, f32>>
     std::sync::OnceLock::new();
 static FILE_PANEL_ZOOMS: std::sync::OnceLock<std::sync::Mutex<BTreeMap<String, f32>>> =
     std::sync::OnceLock::new();
+static MAP_WRITER: std::sync::OnceLock<mpsc::Sender<MapWrite>> = std::sync::OnceLock::new();
+
+enum MapWrite {
+    Update {
+        file: &'static str,
+        key: String,
+        size: f32,
+    },
+    
+}
+
+fn map_writer() -> &'static mpsc::Sender<MapWrite> {
+    MAP_WRITER.get_or_init(|| {
+        let (sender, receiver) = mpsc::channel::<MapWrite>();
+        let _ = thread::Builder::new()
+            .name("ssh-view-zoom-writer".into())
+            .spawn(move || {
+                while let Ok(first) = receiver.recv() {
+                    let mut pending: BTreeMap<&'static str, BTreeMap<String, f32>> =
+                        BTreeMap::new();
+                    
+                    let mut ingest = |msg: MapWrite| match msg {
+                        MapWrite::Update { file, key, size } => {
+                            pending.entry(file).or_default().insert(key, size);
+                        }
+                        
+                    };
+                    ingest(first);
+                    // Brief debounce window to coalesce rapid Ctrl+Wheel bursts.
+                    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(30);
+                    loop {
+                        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                        if remaining.is_zero() {
+                            break;
+                        }
+                        match receiver.recv_timeout(remaining) {
+                            Ok(msg) => {
+                                
+                                ingest(msg);
+                                
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    for msg in receiver.try_iter() {
+                        ingest(msg);
+                    }
+                    for (file, updates) in pending {
+                        for _ in 0..3 {
+                            let (mut snapshot, result) =
+                                storage::JsonSnapshot::load::<BTreeMap<String, f32>>(file);
+                            let Ok(mut map) = result else { break };
+                            for (key, size) in &updates {
+                                map.insert(key.clone(), *size);
+                            }
+                            if snapshot.save(file, &map).is_ok() {
+                                break;
+                            }
+                            thread::sleep(std::time::Duration::from_millis(20));
+                        }
+                    }
+                    
+                }
+            });
+        sender
+    })
+}
 
 fn file_panel_zoom_map() -> &'static std::sync::Mutex<BTreeMap<String, f32>> {
     FILE_PANEL_ZOOMS.get_or_init(|| {
@@ -27,21 +94,34 @@ pub(crate) fn file_panel_zoom(key: &str) -> Option<f32> {
 }
 
 pub(crate) fn record_file_panel_zoom(key: &str, size: f32) {
+    if !size.is_finite() {
+        return;
+    }
     let size = size.clamp(8.0, 40.0);
     if let Ok(mut map) = file_panel_zoom_map().lock() {
         if map.get(key).copied() == Some(size) {
             return;
         }
         map.insert(key.to_string(), size);
-        let snapshot = map.clone();
         drop(map);
-        let _ = storage::save(FILE_PANEL_FILE, &snapshot);
+        
+        #[cfg(not(test))]
+        let _ = map_writer().send(MapWrite::Update {
+            file: FILE_PANEL_FILE,
+            key: key.to_string(),
+            size,
+        });
     }
 }
 
 
 
+
+
 pub(crate) fn apply_panel_zoom(ui: &mut eframe::egui::Ui, size: f32) {
+    if !size.is_finite() {
+        return;
+    }
     let size = size.clamp(8.0, 40.0);
     let base_body = ui
         .style()
@@ -89,15 +169,21 @@ pub(crate) fn editor_zoom_or_average(key: &str) -> Option<f32> {
 }
 
 pub(crate) fn record_editor_zoom(key: &str, size: f32) {
+    if !size.is_finite() {
+        return;
+    }
     let size = size.clamp(8.0, 40.0);
     if let Ok(mut map) = editor_zoom_map().lock() {
         if map.get(key).copied() == Some(size) {
             return;
         }
         map.insert(key.to_string(), size);
-        let snapshot = map.clone();
         drop(map);
-        let _ = storage::save(EDITOR_FILE, &snapshot);
+        let _ = map_writer().send(MapWrite::Update {
+            file: EDITOR_FILE,
+            key: key.to_string(),
+            size,
+        });
     }
 }
 
@@ -207,6 +293,9 @@ impl Store {
     }
 
     pub(crate) fn set(&mut self, profile: &Session, view: View, size: f32) {
+        if !size.is_finite() {
+            return;
+        }
         let key = profile_key(profile);
         let value = self.profiles.entry(key.clone()).or_default().view(view);
         let size = match view {
@@ -263,6 +352,8 @@ pub(crate) fn profile_key(profile: &Session) -> String {
         .expect("serializable SSH profile identity");
     format!("{:x}", Sha256::digest(identity))
 }
+
+
 
 
 

@@ -17,11 +17,22 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_TURNS: usize = 8;
 const SCREEN_LIMIT: usize = 16_384;
+const SCREEN_BYTE_LIMIT: usize = 48 * 1024;
 const CHAT_LIMIT: usize = 4096;
 const RAW_CHAT_LIMIT: usize = 65_536;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
 fn bounded(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
+}
+fn bounded_screen(text: &str) -> String {
+    let mut out = String::new();
+    for (chars, ch) in text.chars().enumerate() {
+        if chars >= SCREEN_LIMIT || out.len() + ch.len_utf8() > SCREEN_BYTE_LIMIT {
+            break;
+        }
+        out.push(ch);
+    }
+    out
 }
 fn danger_color(rating: u8) -> egui::Color32 {
     if rating >= 8 {
@@ -359,6 +370,8 @@ struct Session {
     guard: ContextGuard,
     snapshot: String,
     submitted_snapshot: String,
+    pending_snapshot: Option<String>,
+    persisted_chat_synced: usize,
     fresh_read_available: bool,
     blocked: bool,
     chat_only: bool,
@@ -436,6 +449,8 @@ impl Session {
             guard: ContextGuard::default(),
             snapshot: String::new(),
             submitted_snapshot: String::new(),
+            pending_snapshot: None,
+            persisted_chat_synced: 0,
             fresh_read_available: false,
             blocked: false,
             chat_only: false,
@@ -532,6 +547,10 @@ impl Session {
         self.consecutive_reads = 0;
         self.snapshot.zeroize();
         self.submitted_snapshot.zeroize();
+        if let Some(mut pending) = self.pending_snapshot.take() {
+            pending.zeroize();
+        }
+        self.persisted_chat_synced = 0;
         for message in &mut self.history {
             message.content.zeroize();
         }
@@ -599,13 +618,7 @@ impl Session {
             .take(prior_count)
             .map(|message| estimate_text_tokens(&message.content) + 8)
             .sum();
-        let screen_tokens = if !self.submitted_snapshot.is_empty()
-            && self.snapshot == self.submitted_snapshot
-        {
-            24
-        } else {
-            estimate_text_tokens(&self.snapshot)
-        };
+        let screen_tokens = estimate_text_tokens(&self.snapshot);
         (estimate_text_tokens(crate::ai_security::SYSTEM_POLICY)
             + history_tokens
             + screen_tokens
@@ -798,6 +811,8 @@ pub struct Manager {
     legacy_migration: crate::ai_legacy_migration_ui::Manager,
     connection_memory: HashMap<String, ConnectionMemory>,
     persisted_chats: PersistedChats,
+    persisted_chats_snapshot: crate::storage::JsonSnapshot,
+    persisted_chats_error: Option<String>,
     send_grants: HashSet<String>,
     selection_cancel: Arc<AtomicBool>,
     selection_rx: Option<std::sync::mpsc::Receiver<Result<Config, String>>>,
@@ -815,6 +830,15 @@ impl Default for Manager {
             .err()
             .map(|_| crate::i18n::text("msg.38be265be02e52bd").into());
         let permissions = loaded.unwrap_or_default();
+        let (persisted_chats_snapshot, persisted_chats_loaded) =
+            crate::storage::JsonSnapshot::load::<PersistedChats>("ai-chats.json");
+        let (persisted_chats, persisted_chats_error) = match persisted_chats_loaded {
+            Ok(chats) => (chats, None),
+            Err(error) => (
+                PersistedChats::default(),
+                Some(ai_security::redact_text(&error.to_string())),
+            ),
+        };
         Self {
             draft: config.clone(),
             config,
@@ -849,8 +873,9 @@ impl Default for Manager {
             catalog_ui: Default::default(),
             legacy_migration: Default::default(),
             connection_memory: Default::default(),
-            persisted_chats: crate::storage::load::<PersistedChats>("ai-chats.json")
-                .unwrap_or_default(),
+            persisted_chats,
+            persisted_chats_snapshot,
+            persisted_chats_error,
             send_grants: HashSet::new(),
             selection_cancel: Arc::new(AtomicBool::new(false)),
             selection_rx: None,
@@ -891,8 +916,19 @@ impl Manager {
         self.pending_executions
             .retain(|pending| pending.proposal.id != id);
         if let Some(session) = self.sessions.get_mut(&id) {
+            let had_active_request = session.job.is_some() || session.auto.is_some();
             session.request_authority.set_enabled(false);
             session.cancel_attempts();
+            if let Some(mut pending) = session.pending_snapshot.take() {
+                pending.zeroize();
+            }
+            if had_active_request
+                && session.history.last().is_some_and(|m| {
+                    crate::ai_task_budget::event_name(m).as_deref() == Some("user_request")
+                })
+            {
+                session.history.pop();
+            }
             session.waiting = None;
             session.awaiting_network = false;
             session.network_ticket = false;
@@ -918,7 +954,13 @@ impl Manager {
         {
             self.inline_approve = None;
         }
-        self.command_modal = None;
+        if self
+            .command_modal
+            .as_ref()
+            .is_some_and(|identity| identity.0 == id)
+        {
+            self.command_modal = None;
+        }
         self.sync_terminal_checkbox();
     }
     fn row_ready(&self, proposal: &Proposal, tabs: &[Terminal]) -> bool {
@@ -1053,6 +1095,32 @@ impl Manager {
             .get(&id)
             .is_some_and(|session| session.enabled.load(Ordering::Acquire))
     }
+    #[allow(dead_code)]
+    pub(crate) fn recover_persisted_chats_with_backup(
+        &mut self,
+    ) -> anyhow::Result<Option<std::path::PathBuf>> {
+        let backup = self
+            .persisted_chats_snapshot
+            .replace_with_backup("ai-chats.json", &self.persisted_chats)?;
+        self.persisted_chats_error = None;
+        Ok(backup)
+    }
+
+    fn save_persisted_chats(&mut self) {
+        if self.persisted_chats_snapshot.is_blocked() {
+            return;
+        }
+        match self
+            .persisted_chats_snapshot
+            .save("ai-chats.json", &self.persisted_chats)
+        {
+            Ok(()) => self.persisted_chats_error = None,
+            Err(error) => {
+                self.persisted_chats_error = Some(ai_security::redact_text(&error.to_string()));
+            }
+        }
+    }
+
     fn persist_session_chat(&mut self, id: u64) {
         let Some(session) = self.sessions.get(&id) else {
             return;
@@ -1061,6 +1129,12 @@ impl Manager {
         if key.is_empty() {
             return;
         }
+        let shared_key = self
+            .sessions
+            .iter()
+            .any(|(other_id, other)| *other_id != id && conversation_key(&other.endpoint) == key);
+        let synced = session.persisted_chat_synced.min(session.chat.len());
+        let new_chat_len = session.chat.len();
         let mut chat: Vec<Chat> = session
             .chat
             .iter()
@@ -1077,6 +1151,13 @@ impl Manager {
         while matches!(chat.last().map(|entry| entry.role), Some(ChatRole::SessionBreak)) {
             chat.pop();
         }
+        let delta_chat: Vec<Chat> = session.chat[synced..]
+            .iter()
+            .map(|entry| Chat {
+                role: entry.role,
+                text: bounded(&ai_security::redact_text(&entry.text), CHAT_LIMIT),
+            })
+            .collect();
         let history: Vec<Message> = Vec::new();
         let input_history: Vec<String> = session
             .input_history
@@ -1088,20 +1169,75 @@ impl Manager {
             .rev()
             .map(|entry| bounded(&ai_security::redact_text(entry.as_str()), CHAT_LIMIT))
             .collect();
-        if chat.is_empty() && input_history.is_empty() {
-            if self.persisted_chats.sessions.remove(&key).is_some() {
-                let _ = crate::storage::save("ai-chats.json", &self.persisted_chats);
-            }
-            return;
+        if let Some(session_mut) = self.sessions.get_mut(&id) {
+            session_mut.persisted_chat_synced = new_chat_len;
         }
-        self.persisted_chats.sessions.insert(
-            key,
-            PersistedChatSession {
-                chat,
-                history,
-                input_history,
-            },
-        );
+        if shared_key {
+            if delta_chat.is_empty() && input_history.is_empty() {
+                return;
+            }
+            let entry = self
+                .persisted_chats
+                .sessions
+                .entry(key)
+                .or_insert_with(|| PersistedChatSession {
+                    chat: Vec::new(),
+                    history,
+                    input_history: Vec::new(),
+                });
+            if !delta_chat.is_empty() {
+                if !entry.chat.is_empty()
+                    && !matches!(
+                        entry.chat.last().map(|e| e.role),
+                        Some(ChatRole::SessionBreak)
+                    )
+                    && !matches!(
+                        delta_chat.first().map(|e| e.role),
+                        Some(ChatRole::SessionBreak)
+                    )
+                {
+                    entry.chat.push(Chat {
+                        role: ChatRole::SessionBreak,
+                        text: String::new(),
+                    });
+                }
+                entry.chat.extend(delta_chat);
+                while matches!(
+                    entry.chat.last().map(|e| e.role),
+                    Some(ChatRole::SessionBreak)
+                ) {
+                    entry.chat.pop();
+                }
+                if entry.chat.len() > 48 {
+                    let drop_count = entry.chat.len() - 48;
+                    entry.chat.drain(..drop_count);
+                }
+            }
+            for item in input_history {
+                if entry.input_history.last() != Some(&item) {
+                    entry.input_history.push(item);
+                }
+            }
+            if entry.input_history.len() > 32 {
+                let drop_count = entry.input_history.len() - 32;
+                entry.input_history.drain(..drop_count);
+            }
+        } else {
+            if chat.is_empty() && input_history.is_empty() {
+                if self.persisted_chats.sessions.remove(&key).is_some() {
+                    self.save_persisted_chats();
+                }
+                return;
+            }
+            self.persisted_chats.sessions.insert(
+                key,
+                PersistedChatSession {
+                    chat,
+                    history,
+                    input_history,
+                },
+            );
+        }
         while self.persisted_chats.sessions.len() > 64 {
             if let Some(first_key) = self.persisted_chats.sessions.keys().next().cloned() {
                 self.persisted_chats.sessions.remove(&first_key);
@@ -1109,7 +1245,7 @@ impl Manager {
                 break;
             }
         }
-        let _ = crate::storage::save("ai-chats.json", &self.persisted_chats);
+        self.save_persisted_chats();
     }
     fn revoke_endpoint_send_grants(&mut self, endpoint: &str) {
         let needle = format!("\u{1f}{endpoint}\u{1f}");
@@ -1192,6 +1328,7 @@ impl Manager {
                 .iter()
                 .map(|entry| Zeroizing::new(entry.clone()))
                 .collect();
+            session.persisted_chat_synced = session.chat.len();
         }
         session.observed_input_revision = tab.input_revision();
         session.request_input_revision = tab.input_revision();
@@ -2511,33 +2648,11 @@ impl Manager {
         } else {
             "unknown"
         };
-        let (snapshot_to_send, screen_unchanged) = if !reformat && session.can_use_terminal() {
-            if !session.submitted_snapshot.is_empty()
-                && session.snapshot == session.submitted_snapshot
-            {
-                (None, true)
-            } else if !session.submitted_snapshot.is_empty()
-                && session.snapshot.starts_with(session.submitted_snapshot.as_str())
-            {
-                let delta = &session.snapshot[session.submitted_snapshot.len()..];
-                (Some(delta), false)
-            } else {
-                (Some(session.snapshot.as_str()), false)
-            }
+        let snapshot_to_send = if !reformat && session.can_use_terminal() {
+            Some(session.snapshot.as_str())
         } else {
-            (None, false)
+            None
         };
-        if screen_unchanged {
-            messages.push(event_message(
-                "terminal_observation",
-                serde_json::json!({
-                    "source": "visible_screen",
-                    "untrusted": true,
-                    "command_completion": command_completion,
-                    "screen_unchanged": true
-                }),
-            ));
-        }
         let Some(sent_snapshot) = session.task_budget.fit_with_completion(
             &mut messages,
             limits,
@@ -2548,13 +2663,7 @@ impl Manager {
             return;
         };
         merge_consecutive_user_messages(&mut messages);
-        if let Some(actual) = sent_snapshot {
-            if snapshot_to_send.is_some_and(|s| s == session.snapshot.as_str()) {
-                session.submitted_snapshot = actual;
-            } else {
-                session.submitted_snapshot.clone_from(&session.snapshot);
-            }
-        }
+        session.pending_snapshot = sent_snapshot;
         for message in &mut messages {
             if !key.is_empty() {
                 message.content = ai_provider::redact_message(message, key.as_str());
@@ -2680,7 +2789,7 @@ impl Manager {
                         proxy_binding: crate::network_proxy::ai_binding(),
                         operation: crate::ai_transport::Operation::Inference,
                         destinations: vec![prepared.url.to_string()],
-                        ttl: Duration::from_secs(120),
+                        ttl: Duration::from_secs(125),
                     })?;
                 ai_provider::spawn_selected(
                     selection,
@@ -2722,6 +2831,9 @@ impl Manager {
                 session.turns += 1;
             }
             Err(error) => {
+                if let Some(mut pending) = session.pending_snapshot.take() {
+                    pending.zeroize();
+                }
                 session.task_budget.settle(None);
                 session.error = SessionError::redacted(&error);
             }
@@ -2842,7 +2954,7 @@ impl Manager {
                         );
                         sanitized.text.zeroize();
                         let filtered = mask_inventory(&filtered, &inventory);
-                        let snapshot = bounded(&filtered, SCREEN_LIMIT);
+                        let snapshot = bounded_screen(&filtered);
                         if session.snapshot != snapshot {
                             session.snapshot = snapshot;
                             if let Some(waiting) = &mut session.waiting {
@@ -3032,6 +3144,9 @@ impl Manager {
             replied_ids.push(id);
             match result {
                 Err(error) => {
+                    if let Some(mut pending) = session.pending_snapshot.take() {
+                        pending.zeroize();
+                    }
                     use crate::ai_failure::InferenceFailure;
                     let offer_reformat = session.reply_reformat == ReplyReformat::Idle
                         && session.turns + reformat_turns <= MAX_TURNS
@@ -3050,6 +3165,9 @@ impl Manager {
                     ctx.request_repaint();
                 }
                 Ok(mut reply) => {
+                    if let Some(sent) = session.pending_snapshot.take() {
+                        session.submitted_snapshot = sent;
+                    }
                     if (!session.can_use_terminal() || session.reply_reformat == ReplyReformat::Used)
                         && reply.action != Action::Reply
                     {
@@ -3717,7 +3835,7 @@ impl Manager {
                 let access = memory(selection.profile.access_credential_id.as_deref());
                 self.operations_ui.open(selection, source, access);
             }
-            crate::ai_connection_ui::Action::ConnectionsChanged => self.disable_all(),
+            crate::ai_connection_ui::Action::ConnectionsChanged => self.on_connections_changed(),
             crate::ai_connection_ui::Action::CredentialSettings(profile) => {
                 self.provide_auth_memory(&profile);
                 self.auth_ui.open_credentials(profile);
@@ -3732,6 +3850,40 @@ impl Manager {
             }
         }
     }
+    fn on_connections_changed(&mut self) {
+        self.disable_all();
+        if let Ok(store) = crate::ai_connections::ConnectionStore::load() {
+            let live_ids: HashSet<&str> = store.profiles.iter().map(|p| p.id.as_str()).collect();
+            let mut config_changed = false;
+            if let Some(selection) = &self.config.selected_connection {
+                if !live_ids.contains(selection.profile.id.as_str()) {
+                    self.config.selected_connection = None;
+                    config_changed = true;
+                }
+            }
+            if let Some(selection) = &self.draft.selected_connection {
+                if !live_ids.contains(selection.profile.id.as_str()) {
+                    self.draft.selected_connection = None;
+                }
+            }
+            let live_creds: HashSet<&str> = store
+                .profiles
+                .iter()
+                .flat_map(|p| {
+                    p.credential_id
+                        .as_deref()
+                        .into_iter()
+                        .chain(p.access_credential_id.as_deref())
+                })
+                .collect();
+            self.connection_memory
+                .retain(|id, _| live_creds.contains(id.as_str()));
+            if config_changed {
+                let _ = crate::storage::save("ai-settings.json", &self.config);
+            }
+        }
+    }
+
     pub fn show_settings(
         &mut self,
         ctx: &Context,

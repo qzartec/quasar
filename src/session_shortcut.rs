@@ -294,12 +294,16 @@ $shortcut.Save()
         .env("CODEBASE_LINK_ARGS", arguments)
         .env("CODEBASE_LINK_TITLE", title)
         .creation_flags(0x0800_0000);
-    let status = crate::protocol_registration::run_with_timeout(
+    let output = crate::protocol_registration::run_with_timeout_output(
         &mut command,
         std::time::Duration::from_secs(30),
+        "msg.bed452f4251db5ce",
     )?;
-    if !status.success() {
-        bail!(crate::i18n::text("msg.bed452f4251db5ce"));
+    if !output.status.success() {
+        bail!(
+            "{}",
+            crate::protocol_registration::format_command_failure("msg.bed452f4251db5ce", &output)
+        );
     }
     let bytes = std::fs::read(link)?;
     let mut file = tempfile::NamedTempFile::new_in(parent)?;

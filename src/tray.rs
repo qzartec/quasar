@@ -4,6 +4,21 @@ pub enum Action {
     Hide,
     Exit,
 }
+
+pub fn supports_hide_to_tray() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let forced_x11 = std::env::var("WINIT_UNIX_BACKEND")
+            .ok()
+            .is_some_and(|v| v.eq_ignore_ascii_case("x11"));
+        !(wayland && !forced_x11)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
 #[cfg(windows)]
 mod platform {
     use super::Action;
@@ -224,6 +239,9 @@ mod platform {
             }
             self.state.events.drain(..).collect()
         }
+        pub fn is_alive(&mut self) -> bool {
+            true
+        }
     }
     impl Drop for Tray {
         fn drop(&mut self) {
@@ -266,6 +284,8 @@ mod platform {
         stdin: Option<ChildStdin>,
         events: mpsc::Receiver<Action>,
         modal: bool,
+        language: crate::i18n::Language,
+        alive: bool,
     }
 
     impl Tray {
@@ -331,6 +351,8 @@ mod platform {
                     stdin,
                     events: rx,
                     modal: false,
+                    language: crate::i18n::language(),
+                    alive: true,
                 }),
                 _ => {
                     let _ = child.kill();
@@ -344,15 +366,50 @@ mod platform {
             if self.modal != modal {
                 self.modal = modal;
                 if let Some(stdin) = self.stdin.as_mut() {
-                    let _ = writeln!(stdin, "modal {}", if modal { 1 } else { 0 });
-                    let _ = stdin.flush();
+                    if writeln!(stdin, "modal {}", if modal { 1 } else { 0 }).is_err()
+                        || stdin.flush().is_err()
+                    {
+                        self.alive = false;
+                    }
+                }
+            }
+            let current_language = crate::i18n::language();
+            if self.language != current_language {
+                self.language = current_language;
+                if let Some(stdin) = self.stdin.as_mut() {
+                    if writeln!(stdin, "lang {}", current_language.code()).is_err()
+                        || stdin.flush().is_err()
+                    {
+                        self.alive = false;
+                    }
                 }
             }
             let mut out = Vec::new();
-            while let Ok(action) = self.events.try_recv() {
-                out.push(action);
+            loop {
+                match self.events.try_recv() {
+                    Ok(action) => out.push(action),
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.alive = false;
+                        break;
+                    }
+                }
+            }
+            if self.alive {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    self.alive = false;
+                }
             }
             out
+        }
+
+        pub fn is_alive(&mut self) -> bool {
+            if self.alive {
+                if let Ok(Some(_)) = self.child.try_wait() {
+                    self.alive = false;
+                }
+            }
+            self.alive
         }
     }
 
@@ -361,6 +418,13 @@ mod platform {
             if let Some(mut stdin) = self.stdin.take() {
                 let _ = writeln!(stdin, "quit");
                 let _ = stdin.flush();
+            }
+            let deadline = std::time::Instant::now() + Duration::from_millis(400);
+            while std::time::Instant::now() < deadline {
+                match self.child.try_wait() {
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                }
             }
             let _ = self.child.kill();
             let _ = self.child.wait();
@@ -394,8 +458,11 @@ mod platform {
         hide_item.connect_activate(move |_| emit("hide"));
         exit_item.connect_activate(move |_| emit("exit"));
 
+        let allow_hide = super::supports_hide_to_tray();
         menu.append(&show_item);
-        menu.append(&hide_item);
+        if allow_hide {
+            menu.append(&hide_item);
+        }
         menu.append(&sep_item);
         menu.append(&exit_item);
         menu.show_all();
@@ -411,7 +478,7 @@ mod platform {
         type AppIndicatorSetMenu = unsafe extern "C" fn(indicator: *mut c_void, menu: *mut c_void);
         type AppIndicatorSetTitle = unsafe extern "C" fn(indicator: *mut c_void, title: *const c_char);
 
-        let mut indicator_handle: Option<*mut c_void> = None;
+        let mut indicator_handle: Option<(*mut c_void, Option<AppIndicatorSetTitle>)> = None;
         for lib_name in [
             b"libayatana-appindicator3.so.1\0".as_slice(),
             b"libappindicator3.so.1\0".as_slice(),
@@ -439,13 +506,16 @@ mod platform {
                             gtk::glib::translate::ToGlibPtr::to_glib_none(&menu).0;
                         set_menu(ind, menu_ptr.cast());
                         set_status(ind, 1);
-                        if !set_title.is_null() {
+                        let set_title_fn = if !set_title.is_null() {
                             let set_title: AppIndicatorSetTitle = std::mem::transmute(set_title);
                             if let Ok(title) = CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd")) {
                                 set_title(ind, title.as_ptr());
                             }
-                        }
-                        indicator_handle = Some(ind);
+                            Some(set_title)
+                        } else {
+                            None
+                        };
+                        indicator_handle = Some((ind, set_title_fn));
                         break;
                     }
                 }
@@ -453,48 +523,126 @@ mod platform {
         }
 
         // Fallback to GTK3 GtkStatusIcon via dlopen when AppIndicator library is absent (X11 / XFCE / MATE).
-        let _status_icon: Option<*mut c_void> = if indicator_handle.is_none() {
-            type GtkStatusIconNewFromFile = unsafe extern "C" fn(*const c_char) -> *mut c_void;
-            type GtkStatusIconSetTooltip = unsafe extern "C" fn(*mut c_void, *const c_char);
-            type GtkStatusIconSetVisible = unsafe extern "C" fn(*mut c_void, c_int);
-            let lib = unsafe { libc::dlopen(b"libgtk-3.so.0\0".as_ptr().cast(), libc::RTLD_LAZY) };
-            if !lib.is_null() {
-                unsafe {
-                    let new_fn = libc::dlsym(lib, b"gtk_status_icon_new_from_file\0".as_ptr().cast());
-                    let tip_fn = libc::dlsym(lib, b"gtk_status_icon_set_tooltip_text\0".as_ptr().cast());
-                    let vis_fn = libc::dlsym(lib, b"gtk_status_icon_set_visible\0".as_ptr().cast());
-                    if !new_fn.is_null() && !vis_fn.is_null() {
-                        let new_fn: GtkStatusIconNewFromFile = std::mem::transmute(new_fn);
-                        let vis_fn: GtkStatusIconSetVisible = std::mem::transmute(vis_fn);
-                        let path_c = CString::new(icon_path.to_string_lossy().as_ref())?;
-                        let icon = new_fn(path_c.as_ptr());
-                        if !icon.is_null() {
-                            if !tip_fn.is_null() {
-                                let tip_fn: GtkStatusIconSetTooltip = std::mem::transmute(tip_fn);
-                                if let Ok(tip) = CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd")) {
-                                    tip_fn(icon, tip.as_ptr());
+        type GtkStatusIconSetTooltip = unsafe extern "C" fn(*mut c_void, *const c_char);
+        type GtkMenuPopupAtPointer = unsafe extern "C" fn(*mut c_void, *const c_void);
+        struct PopupData {
+            menu: *mut c_void,
+            popup_at_pointer: GtkMenuPopupAtPointer,
+        }
+        unsafe extern "C" fn on_status_icon_activate(_icon: *mut c_void, _data: *mut c_void) {
+            let mut out = std::io::stdout().lock();
+            let _ = writeln!(out, "show");
+            let _ = out.flush();
+        }
+        unsafe extern "C" fn on_status_icon_popup(
+            _icon: *mut c_void,
+            _button: u32,
+            _activate_time: u32,
+            data: *mut c_void,
+        ) {
+            if !data.is_null() {
+                let popup = &*(data as *const PopupData);
+                (popup.popup_at_pointer)(popup.menu, std::ptr::null());
+            }
+        }
+        let mut _popup_data: Option<Box<PopupData>> = None;
+        let status_icon: Option<(*mut c_void, Option<GtkStatusIconSetTooltip>)> =
+            if indicator_handle.is_none() {
+                type GtkStatusIconNewFromFile = unsafe extern "C" fn(*const c_char) -> *mut c_void;
+                type GtkStatusIconSetVisible = unsafe extern "C" fn(*mut c_void, c_int);
+                type GSignalConnectData = unsafe extern "C" fn(
+                    instance: *mut c_void,
+                    detailed_signal: *const c_char,
+                    c_handler: *const c_void,
+                    data: *mut c_void,
+                    destroy_data: *const c_void,
+                    connect_flags: c_int,
+                ) -> libc::c_ulong;
+                let lib = unsafe { libc::dlopen(b"libgtk-3.so.0\0".as_ptr().cast(), libc::RTLD_LAZY) };
+                if !lib.is_null() {
+                    unsafe {
+                        let new_fn =
+                            libc::dlsym(lib, b"gtk_status_icon_new_from_file\0".as_ptr().cast());
+                        let tip_fn =
+                            libc::dlsym(lib, b"gtk_status_icon_set_tooltip_text\0".as_ptr().cast());
+                        let vis_fn =
+                            libc::dlsym(lib, b"gtk_status_icon_set_visible\0".as_ptr().cast());
+                        let popup_fn =
+                            libc::dlsym(lib, b"gtk_menu_popup_at_pointer\0".as_ptr().cast());
+                        let connect_fn =
+                            libc::dlsym(lib, b"g_signal_connect_data\0".as_ptr().cast());
+                        if !new_fn.is_null()
+                            && !vis_fn.is_null()
+                            && !popup_fn.is_null()
+                            && !connect_fn.is_null()
+                        {
+                            let new_fn: GtkStatusIconNewFromFile = std::mem::transmute(new_fn);
+                            let vis_fn: GtkStatusIconSetVisible = std::mem::transmute(vis_fn);
+                            let popup_fn: GtkMenuPopupAtPointer = std::mem::transmute(popup_fn);
+                            let connect_fn: GSignalConnectData = std::mem::transmute(connect_fn);
+                            let path_c = CString::new(icon_path.to_string_lossy().as_ref())?;
+                            let icon = new_fn(path_c.as_ptr());
+                            if !icon.is_null() {
+                                let menu_ptr: *mut gtk::ffi::GtkMenu =
+                                    gtk::glib::translate::ToGlibPtr::to_glib_none(&menu).0;
+                                let mut boxed = Box::new(PopupData {
+                                    menu: menu_ptr.cast(),
+                                    popup_at_pointer: popup_fn,
+                                });
+                                let activate_id = connect_fn(
+                                    icon,
+                                    b"activate\0".as_ptr().cast(),
+                                    on_status_icon_activate as *const c_void,
+                                    std::ptr::null_mut(),
+                                    std::ptr::null(),
+                                    0,
+                                );
+                                let popup_id = connect_fn(
+                                    icon,
+                                    b"popup-menu\0".as_ptr().cast(),
+                                    on_status_icon_popup as *const c_void,
+                                    (&mut *boxed as *mut PopupData).cast(),
+                                    std::ptr::null(),
+                                    0,
+                                );
+                                if activate_id != 0 && popup_id != 0 {
+                                    let tip_fn_opt = if !tip_fn.is_null() {
+                                        let tip_fn: GtkStatusIconSetTooltip =
+                                            std::mem::transmute(tip_fn);
+                                        if let Ok(tip) =
+                                            CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd"))
+                                        {
+                                            tip_fn(icon, tip.as_ptr());
+                                        }
+                                        Some(tip_fn)
+                                    } else {
+                                        None
+                                    };
+                                    vis_fn(icon, 1);
+                                    _popup_data = Some(boxed);
+                                    Some((icon, tip_fn_opt))
+                                } else {
+                                    vis_fn(icon, 0);
+                                    None
                                 }
+                            } else {
+                                None
                             }
-                            vis_fn(icon, 1);
-                            Some(icon)
                         } else {
                             None
                         }
-                    } else {
-                        None
                     }
+                } else {
+                    None
                 }
             } else {
                 None
-            }
-        } else {
-            None
-        };
-        if indicator_handle.is_none() && _status_icon.is_none() {
+            };
+        if indicator_handle.is_none() && status_icon.is_none() {
             anyhow::bail!("no Linux tray backend available");
         }
 
-        // Listen for modal/quit commands from parent process on stdin.
+        // Listen for modal/lang/quit commands from parent process on stdin.
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
@@ -508,11 +656,15 @@ mod platform {
             let _ = cmd_tx.send("quit".to_string());
         });
 
+        let show_for_timer = show_item.clone();
         let hide_for_timer = hide_item.clone();
         let exit_for_timer = exit_item.clone();
+        let indicator_for_timer = indicator_handle;
+        let status_icon_for_timer = status_icon;
         gtk::glib::timeout_add_local(Duration::from_millis(100), move || {
             while let Ok(line) = cmd_rx.try_recv() {
-                match line.trim() {
+                let trimmed = line.trim();
+                match trimmed {
                     "modal 1" => {
                         hide_for_timer.set_sensitive(false);
                         exit_for_timer.set_sensitive(false);
@@ -525,7 +677,24 @@ mod platform {
                         gtk::main_quit();
                         return gtk::glib::ControlFlow::Break;
                     }
-                    _ => {}
+                    _ => {
+                        if let Some(code) = trimmed.strip_prefix("lang ") {
+                            crate::i18n::initialize_child(Some(code));
+                            show_for_timer.set_label(crate::i18n::text("msg.c8fcbbc5490cf780"));
+                            hide_for_timer.set_label(crate::i18n::text("msg.9463fe32c14db81b"));
+                            exit_for_timer.set_label(crate::i18n::text("msg.5690c2e63b9da5a0"));
+                            if let Ok(title) =
+                                CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd"))
+                            {
+                                if let Some((ind, Some(set_title))) = indicator_for_timer {
+                                    unsafe { set_title(ind, title.as_ptr()) };
+                                }
+                                if let Some((icon, Some(set_tip))) = status_icon_for_timer {
+                                    unsafe { set_tip(icon, title.as_ptr()) };
+                                }
+                            }
+                        }
+                    }
                 }
             }
             gtk::glib::ControlFlow::Continue
@@ -538,6 +707,7 @@ mod platform {
         }
 
         gtk::main();
+        let _ = _popup_data;
         let _ = icon_dir;
         Ok(())
     }
@@ -553,6 +723,9 @@ mod platform {
         }
         pub fn poll(&mut self, _: bool) -> Vec<Action> {
             Vec::new()
+        }
+        pub fn is_alive(&mut self) -> bool {
+            false
         }
     }
 }

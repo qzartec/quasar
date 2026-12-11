@@ -62,19 +62,14 @@ pub(super) fn start_wayland(
             return None;
         }
 
-        let shared_temp: Arc<std::sync::Mutex<Option<tempfile::TempDir>>> =
-            Arc::new(std::sync::Mutex::new(None));
-        let retain_flag = Arc::new(AtomicBool::new(false));
+        let shared_temp: Arc<TempRetention> = Arc::new(TempRetention::new());
 
         let temp_writer = Arc::clone(&shared_temp);
-        let flag_writer = Arc::clone(&retain_flag);
         thread::spawn(move || {
             if let Ok(prepared) = ready.recv() {
                 if let Some(temp) = prepared.temporary {
-                    if flag_writer.load(Ordering::Acquire) {
-                        retain_temp(temp);
-                    } else if let Ok(mut guard) = temp_writer.lock() {
-                        *guard = Some(temp);
+                    if let Some(to_retain) = temp_writer.store_temp(temp) {
+                        retain_temp(to_retain);
                     }
                 }
                 let _ = paths_tx.send(prepared.paths);
@@ -90,26 +85,19 @@ pub(super) fn start_wayland(
                         let _ = outcome_tx.send(WaylandOutcome::ExternalDropStarted);
                     }
                     eframe::wayland_dnd::DragOutcome::ExternalDropped => {
-                        retain_flag.store(true, Ordering::Release);
-                        if let Ok(mut guard) = shared_temp.lock() {
-                            if let Some(temp) = guard.take() {
-                                retain_temp(temp);
-                            }
+                        if let Some(temp) = shared_temp.mark_retained() {
+                            retain_temp(temp);
                         }
                         let _ = outcome_tx.send(WaylandOutcome::ExternalDropped);
                         break;
                     }
                     eframe::wayland_dnd::DragOutcome::InternalDrop => {
-                        if let Ok(mut guard) = shared_temp.lock() {
-                            guard.take();
-                        }
+                        shared_temp.discard();
                         let _ = outcome_tx.send(WaylandOutcome::InternalDrop);
                         break;
                     }
                     eframe::wayland_dnd::DragOutcome::Cancelled => {
-                        if let Ok(mut guard) = shared_temp.lock() {
-                            guard.take();
-                        }
+                        shared_temp.discard();
                         let _ = outcome_tx.send(WaylandOutcome::Cancelled);
                         break;
                     }
@@ -128,6 +116,43 @@ pub(super) fn start_wayland(
         None
     }
 }
+
+#[cfg(any(target_os = "linux", test))]
+struct TempRetention {
+    state: std::sync::Mutex<(bool, Option<tempfile::TempDir>)>,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl TempRetention {
+    fn new() -> Self {
+        Self {
+            state: std::sync::Mutex::new((false, None)),
+        }
+    }
+
+    fn store_temp(&self, temp: tempfile::TempDir) -> Option<tempfile::TempDir> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.0 {
+            Some(temp)
+        } else {
+            guard.1 = Some(temp);
+            None
+        }
+    }
+
+    fn mark_retained(&self) -> Option<tempfile::TempDir> {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.0 = true;
+        guard.1.take()
+    }
+
+    fn discard(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        guard.1.take();
+    }
+}
+
+
 
 pub(super) fn file_uri_from_path(path: &Path) -> Option<String> {
     if !path.is_absolute() {
@@ -1110,7 +1135,7 @@ mod linux_x11 {
 
                 let deadline = Instant::now() + Duration::from_secs(10);
                 let mut served = false;
-                while Instant::now() < deadline {
+                'wait: while Instant::now() < deadline {
                     while (api.pending)(display) > 0 {
                         let mut ev: XEvent = std::mem::zeroed();
                         (api.next_event)(display, &mut ev);
@@ -1162,7 +1187,7 @@ mod linux_x11 {
                         } else if ev.kind == CLIENT_MESSAGE
                             && ev.client.message_type == xdnd_finished
                         {
-                            break;
+                            break 'wait;
                         }
                     }
                     if served && Instant::now() + Duration::from_secs(8) > deadline {
