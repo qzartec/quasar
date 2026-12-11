@@ -2408,30 +2408,51 @@ fn authenticate_session(
         .map(|value| value.as_str())
         .unwrap_or(passphrase);
     use crate::ssh_session_info::Authentication;
-    let mut authentication = if !profile.key.is_empty() {
-        Authentication::Key
-    } else if !password.is_empty() {
-        Authentication::Password
-    } else {
+    // An empty profile already falls through to the agent. The explicit flag
+    // tries the agent first even when a password or a key file is also saved,
+    // so a YubiKey in Pageant is not skipped.
+    let use_agent = profile.agent_key || (profile.key.is_empty() && password.is_empty());
+    let mut authentication = if use_agent {
         Authentication::Agent
+    } else if !profile.key.is_empty() {
+        Authentication::Key
+    } else {
+        Authentication::Password
     };
     log_connect(
         log,
         format!(
             "Authenticating as {} ({})...",
             profile.user,
-            if !profile.key.is_empty() {
-                "publickey"
-            } else if !password.is_empty() {
-                "password"
-            } else {
+            if use_agent {
                 "agent"
+            } else if !profile.key.is_empty() {
+                "publickey"
+            } else {
+                "password"
             }
         ),
     );
     let mut accepted_password: Option<Zeroizing<String>> = None;
     let mut accepted_passphrase: Option<Zeroizing<String>> = None;
-    let initial = if !profile.key.is_empty() {
+    let agent_attempt = if use_agent {
+        let result = if let Some(path) = agent_socket {
+            authenticate_agent(&session, &profile.user, path)
+        } else {
+            session.userauth_agent(&profile.user)
+        };
+        if session.authenticated() || (profile.key.is_empty() && password.is_empty()) {
+            Some(result)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let initial = if let Some(result) = agent_attempt {
+        result
+    } else if !profile.key.is_empty() {
+        authentication = Authentication::Key;
         let mut current_passphrase = Zeroizing::new(key_passphrase.to_owned());
         let mut attempt_result = session.userauth_pubkey_file(
             &profile.user,
@@ -2475,6 +2496,7 @@ fn authenticate_session(
         }
         attempt_result
     } else if !password.is_empty() {
+        authentication = Authentication::Password;
         let res = session.userauth_password(&profile.user, password);
         if res.is_ok() && session.authenticated() {
             accepted_password = Some(Zeroizing::new(password.to_owned()));

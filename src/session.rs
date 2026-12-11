@@ -93,6 +93,10 @@ pub struct Session {
     pub open_file_manager: bool,
     pub jump: String,
     pub x11: bool,
+    /// Sign in with a key held by Pageant or the OpenSSH agent.
+    /// The private key can stay on a PIV token such as a YubiKey.
+    #[serde(default)]
+    pub agent_key: bool,
     #[serde(default)]
     pub options: crate::ssh_options::Options,
     #[serde(default)]
@@ -127,6 +131,7 @@ impl Default for Session {
             open_file_manager: false,
             jump: String::new(),
             x11: false,
+            agent_key: false,
             options: crate::ssh_options::Options::default(),
             encoding: crate::text_codec::TextEncoding::Utf8,
         }
@@ -370,8 +375,8 @@ impl Session {
         if !self.user.is_empty() {
             command.args(["-l", &self.user]);
         }
-        if !self.key.is_empty() {
-            command.args(["-i", &self.key]);
+        if let Some(key) = self.openssh_identity_file() {
+            command.args(["-i", key]);
         }
         if use_native_jump && !self.jump.is_empty() {
             command.args(["-J", &self.jump]);
@@ -456,6 +461,38 @@ impl Session {
         command.arg(self.host.trim().trim_matches(['[', ']']));
         command.env("TERM", &self.options.term);
         Ok(command)
+    }
+
+    /// Identity file passed to OpenSSH. A YubiKey or other agent key is not a file:
+    /// passing `-i` would skip the agent and ask for a key that is not on disk.
+    pub(crate) fn openssh_identity_file(&self) -> Option<&str> {
+        if self.agent_key || self.key.is_empty() {
+            None
+        } else {
+            Some(self.key.as_str())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Session;
+
+    fn profile(agent_key: bool) -> Session {
+        Session {
+            host: "example.com".into(),
+            user: "user".into(),
+            port: 22,
+            key: "id_ed25519".into(),
+            agent_key,
+            ..Session::default()
+        }
+    }
+
+    #[test]
+    fn yubikey_agent_does_not_pass_an_identity_file() {
+        assert!(profile(true).openssh_identity_file().is_none());
+        assert_eq!(profile(false).openssh_identity_file(), Some("id_ed25519"));
     }
 }
 

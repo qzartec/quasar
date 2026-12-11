@@ -76,7 +76,7 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates, SSH agent keys (Pageant / YubiKey) |
 | **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
 | **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |

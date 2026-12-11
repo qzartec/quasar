@@ -8811,6 +8811,13 @@ fn render_ssh_profile_fields(
             .clicked();
         });
     });
+    ui.checkbox(
+        &mut draft.agent_key,
+        crate::i18n::text("Ключ на YubiKey (SSH-агент)"),
+    )
+    .on_hover_text(crate::i18n::text(
+        "Подпись считает агент Pageant или OpenSSH. Приватный ключ остаётся на токене.",
+    ));
     field!("msg.bd8f871c79bbc7e6", |ui| {
         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
             let has_certificate = certificate_file_selected

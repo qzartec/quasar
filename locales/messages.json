@@ -21943,6 +21943,14 @@
     "Clé {}:{} modifiée. Connectez-vous manuellement pour vérifier l’empreinte",
     "{}:{} 的主机密钥已更改。请手动连接以验证指纹"
   ],
+  "Ключ на YubiKey (SSH-агент)": [
+    "YubiKey key (SSH agent)",
+    "Ключ на YubiKey (SSH-агент)",
+    "YubiKey-Schlüssel (SSH-Agent)",
+    "Clave de YubiKey (agente SSH)",
+    "Clé YubiKey (agent SSH)",
+    "YubiKey 密钥（SSH 代理）"
+  ],
   "Ключ не копировался.": [
     "Key was not copied.",
     "Ключ не копировался.",
@@ -33422,6 +33430,14 @@
     "Firma al entrar",
     "Signature à l’accès",
     "身份验证签名"
+  ],
+  "Подпись считает агент Pageant или OpenSSH. Приватный ключ остаётся на токене.": [
+    "Pageant or the OpenSSH agent signs the login. The private key stays on the token.",
+    "Подпись считает агент Pageant или OpenSSH. Приватный ключ остаётся на токене.",
+    "Pageant oder der OpenSSH-Agent signiert die Anmeldung. Der private Schlüssel bleibt auf dem Token.",
+    "Pageant o el agente OpenSSH firma el acceso. La clave privada permanece en el token.",
+    "Pageant ou l’agent OpenSSH signe la connexion. La clé privée reste sur le jeton.",
+    "由 Pageant 或 OpenSSH 代理签名登录。私钥留在令牌上。"
   ],
   "Подпрямоугольник VNC выходит за границы": [
     "VNC subrectangle is out of bounds",
