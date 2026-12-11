@@ -83,7 +83,7 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
 | **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
-| **Platforms & Accessibility** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), 75%–250% DPI scaling, 6 UI languages |
+| **Platforms & Updates** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), locale-independent in-app updates with a **web-style What's New changelog modal** (category cards, vector iconography, inline code chips), 75%–250% DPI scaling, 6 UI languages |
 
 ---
 
@@ -120,7 +120,7 @@ The built-in AI assistant makes **zero network requests** unless explicitly enab
 ## Installation
 
 ### Pre-built Releases & Package Managers
-Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — built-in updates (plus manual **Settings → Check for updates**) notify you when a new version is available and display full aggregated release notes with **Skip**, **Remind later**, and **Update now**:
+Download the latest verified release from [GitHub Releases](https://github.com/qzartec/quasar/releases) — locale-independent built-in updates (plus manual **Settings → Check for updates**) notify you when a new version is available and open a **web-style What's New modal** with categorized feature cards, vector icons, and aggregated release notes (**Update now**, **Remind later**, **Skip**):
 
 - **Windows x64 (Scoop):**
   ```powershell
@@ -143,12 +143,12 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/quasar-terminal-6.35.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.35.0-1.fc45/QUASAR-Terminal-6.35.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
