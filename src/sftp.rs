@@ -2408,30 +2408,63 @@ fn authenticate_session(
         .map(|value| value.as_str())
         .unwrap_or(passphrase);
     use crate::ssh_session_info::Authentication;
-    let mut authentication = if !profile.key.is_empty() {
-        Authentication::Key
-    } else if !password.is_empty() {
-        Authentication::Password
-    } else {
+    // An empty profile already falls through to the agent. The explicit flag
+    // signs with a PIV token first, then the agent, even when a password or a
+    // key file is also saved.
+    let use_agent = profile.agent_key || (profile.key.is_empty() && password.is_empty());
+    let mut authentication = if use_agent {
         Authentication::Agent
+    } else if !profile.key.is_empty() {
+        Authentication::Key
+    } else {
+        Authentication::Password
     };
     log_connect(
         log,
         format!(
             "Authenticating as {} ({})...",
             profile.user,
-            if !profile.key.is_empty() {
-                "publickey"
-            } else if !password.is_empty() {
-                "password"
-            } else {
+            if use_agent {
                 "agent"
+            } else if !profile.key.is_empty() {
+                "publickey"
+            } else {
+                "password"
             }
         ),
     );
     let mut accepted_password: Option<Zeroizing<String>> = None;
     let mut accepted_passphrase: Option<Zeroizing<String>> = None;
-    let initial = if !profile.key.is_empty() {
+    let piv_signed = if profile.agent_key {
+        match crate::piv_ssh::sign_in(&session, &profile.user, log, &mut || {
+            ask_pin(send, stop, &format!("{}:{}", profile.host, profile.port), &profile.user)
+        }) {
+            Ok(done) => done,
+            Err(error) => return Err(error),
+        }
+    } else {
+        false
+    };
+    let agent_attempt = if piv_signed {
+        Some(Ok(()))
+    } else if use_agent {
+        let result = if let Some(path) = agent_socket {
+            authenticate_agent(&session, &profile.user, path)
+        } else {
+            session.userauth_agent(&profile.user)
+        };
+        if session.authenticated() || (profile.key.is_empty() && password.is_empty()) {
+            Some(result)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let initial = if let Some(result) = agent_attempt {
+        result
+    } else if !profile.key.is_empty() {
+        authentication = Authentication::Key;
         let mut current_passphrase = Zeroizing::new(key_passphrase.to_owned());
         let mut attempt_result = session.userauth_pubkey_file(
             &profile.user,
@@ -2475,6 +2508,7 @@ fn authenticate_session(
         }
         attempt_result
     } else if !password.is_empty() {
+        authentication = Authentication::Password;
         let res = session.userauth_password(&profile.user, password);
         if res.is_ok() && session.authenticated() {
             accepted_password = Some(Zeroizing::new(password.to_owned()));
@@ -2623,6 +2657,40 @@ fn authenticate_session(
         accepted_password,
         accepted_passphrase,
     })
+}
+
+fn ask_pin(
+    send: &EventSender,
+    stop: &AtomicBool,
+    host: &str,
+    username: &str,
+) -> Result<Option<Zeroizing<String>>> {
+    if stop.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    let (answer, receive) = mpsc::channel();
+    send.send(Event::Authentication {
+        source: AuthSource::PrivateKey,
+        host: host.to_owned(),
+        username: username.to_owned(),
+        instructions: crate::i18n::text("PIN ключа PIV на YubiKey").into(),
+        prompts: vec![AuthPrompt {
+            text: "PIN".into(),
+            echo: false,
+        }],
+        answer,
+    })
+    .context(crate::i18n::text("msg.4447de0bfc0ab429"))?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+        match receive.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(mut answers)) if answers.len() == 1 => return Ok(answers.pop()),
+            Ok(_) => return Ok(None),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(None),
+        }
+    }
+    bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
 }
 
 fn authenticate_agent(

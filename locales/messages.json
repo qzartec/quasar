@@ -8991,6 +8991,30 @@
     "Tâche du navigateur de l’appli indisponible",
     "应用所属的浏览器作业不可用"
   ],
+  "PIN должен содержать от 1 до 8 символов ASCII.": [
+    "PIN must be 1 to 8 ASCII characters.",
+    "PIN должен содержать от 1 до 8 символов ASCII.",
+    "Die PIN muss 1 bis 8 ASCII-Zeichen enthalten.",
+    "El PIN debe tener de 1 a 8 caracteres ASCII.",
+    "Le PIN doit contenir de 1 à 8 caractères ASCII.",
+    "PIN 必须为 1 到 8 个 ASCII 字符。"
+  ],
+  "PIN ключа PIV на YubiKey": [
+    "PIN of the PIV key on the YubiKey",
+    "PIN ключа PIV на YubiKey",
+    "PIN des PIV-Schlüssels auf dem YubiKey",
+    "PIN de la clave PIV de la YubiKey",
+    "PIN de la clé PIV sur la YubiKey",
+    "YubiKey 上 PIV 密钥的 PIN"
+  ],
+  "PIN отклонён ({code}).": [
+    "PIN was rejected ({code}).",
+    "PIN отклонён ({code}).",
+    "PIN wurde abgelehnt ({code}).",
+    "El PIN fue rechazado ({code}).",
+    "Le PIN a été refusé ({code}).",
+    "PIN 被拒绝（{code}）。"
+  ],
   "PIN смарт-карты": [
     "Smart card PIN",
     "PIN смарт-карты",
@@ -9294,6 +9318,14 @@
     "QUASAR · Desbloqueo automático",
     "QUASAR · Déverrouillage automatique",
     "QUASAR · 自动解锁"
+  ],
+  "QUASAR сам подписывает вход ключом PIV на токене. Если токена нет, используется Pageant или агент OpenSSH.": [
+    "QUASAR signs the login with the PIV key on the token. If no token is present, Pageant or the OpenSSH agent is used.",
+    "QUASAR сам подписывает вход ключом PIV на токене. Если токена нет, используется Pageant или агент OpenSSH.",
+    "QUASAR signiert die Anmeldung mit dem PIV-Schlüssel auf dem Token. Ohne Token werden Pageant oder der OpenSSH-Agent verwendet.",
+    "QUASAR firma el acceso con la clave PIV del token. Si no hay token, se usa Pageant o el agente OpenSSH.",
+    "QUASAR signe la connexion avec la clé PIV du jeton. Sans jeton, Pageant ou l’agent OpenSSH est utilisé.",
+    "QUASAR 使用令牌上的 PIV 密钥为登录签名。若未插入令牌，则使用 Pageant 或 OpenSSH 代理。"
   ],
   "QZARTEC TERMINAL / LOCAL DISCOVERY": [
     "QZARTEC TERMINAL / LOCAL DISCOVERY",
@@ -15351,6 +15383,14 @@
     "Saisir les coordonnées à partager",
     "输入要共享的坐标"
   ],
+  "Ввод PIN отменён.": [
+    "PIN entry was cancelled.",
+    "Ввод PIN отменён.",
+    "PIN-Eingabe abgebrochen.",
+    "Entrada del PIN cancelada.",
+    "Saisie du PIN annulée.",
+    "已取消输入 PIN。"
+  ],
   "Ввод RDP через Fast-Path": [
     "RDP input over Fast-Path",
     "Ввод RDP через Fast-Path",
@@ -17942,6 +17982,14 @@
     "Seleccione el transporte HTTP de la puerta de enlace para iniciar sesión con la misma tarjeta inteligente.",
     "Sélectionnez le transport HTTP de la passerelle pour vous y connecter avec la même carte à puce.",
     "如需使用同一张智能卡登录网关，请选择 HTTP 网关传输。"
+  ],
+  "Для входа ключом с YubiKey укажите имя пользователя в профиле.": [
+    "Enter the SSH user name in the profile to sign in with a YubiKey.",
+    "Для входа ключом с YubiKey укажите имя пользователя в профиле.",
+    "Tragen Sie den SSH-Benutzernamen im Profil ein, um sich mit einem YubiKey anzumelden.",
+    "Escriba el usuario SSH en el perfil para entrar con una YubiKey.",
+    "Indiquez le nom d’utilisateur SSH dans le profil pour vous connecter avec une YubiKey.",
+    "要使用 YubiKey 登录，请在配置中填写 SSH 用户名。"
   ],
   "Для входа на удалённый рабочий стол по карте включите перенаправление считывателя в разделе устройств.": [
     "Enable card reader redirection under Devices to sign in to the remote desktop with a smart card.",
@@ -21943,6 +21991,14 @@
     "Clé {}:{} modifiée. Connectez-vous manuellement pour vérifier l’empreinte",
     "{}:{} 的主机密钥已更改。请手动连接以验证指纹"
   ],
+  "Ключ на YubiKey (SSH-агент)": [
+    "YubiKey key (SSH agent)",
+    "Ключ на YubiKey (SSH-агент)",
+    "YubiKey-Schlüssel (SSH-Agent)",
+    "Clave de YubiKey (agente SSH)",
+    "Clé YubiKey (agent SSH)",
+    "YubiKey 密钥（SSH 代理）"
+  ],
   "Ключ не копировался.": [
     "Key was not copied.",
     "Ключ не копировался.",
@@ -22670,6 +22726,14 @@
     "Respuesta FTP corta",
     "Réponse FTP courte",
     "FTP 响应过短"
+  ],
+  "Коснитесь YubiKey": [
+    "Touch the YubiKey",
+    "Коснитесь YubiKey",
+    "YubiKey berühren",
+    "Toque la YubiKey",
+    "Touchez la YubiKey",
+    "请触摸 YubiKey"
   ],
   "Курсор": [
     "Cursor",
@@ -23591,6 +23655,14 @@
     "La carte affiche les sauts qui ont répondu. Les pointillés indiquent des sauts omis ou des coordonnées inconnues. Les positions sont approximatives.",
     "地图仅显示有响应的节点。虚线表示跳过的跃点或未知坐标。地理位置仅供参考。"
   ],
+  "На ключе мигает индикатор. Коснитесь его.\nОкно закроется само.": [
+    "The indicator on the key is blinking. Touch it.\nThis window closes by itself.",
+    "На ключе мигает индикатор. Коснитесь его.\nОкно закроется само.",
+    "Die Anzeige am Schlüssel blinkt. Berühren Sie sie.\nDas Fenster schließt sich von selbst.",
+    "El indicador de la llave parpadea. Tóquelo.\nLa ventana se cerrará sola.",
+    "Le voyant de la clé clignote. Touchez-le.\nLa fenêtre se ferme toute seule.",
+    "密钥上的指示灯正在闪烁。请触摸它。\n此窗口会自行关闭。"
+  ],
   "На месте локального каталога уже существует другой объект: {}": [
     "Another item already exists at the local directory path: {}",
     "На месте локального каталога уже существует другой объект: {}",
@@ -24302,6 +24374,14 @@
     "No se pudo volver al directorio FTP original",
     "Impossible de revenir au dossier FTP initial",
     "无法返回原 FTP 目录"
+  ],
+  "Не удалось войти ключом PIV ({code}).": [
+    "PIV authentication failed ({code}).",
+    "Не удалось войти ключом PIV ({code}).",
+    "PIV-Anmeldung fehlgeschlagen ({code}).",
+    "Falló la autenticación PIV ({code}).",
+    "Échec de l’authentification PIV ({code}).",
+    "PIV 认证失败（{code}）。"
   ],
   "Не удалось войти на SSH-прокси": [
     "Cannot sign in to the SSH proxy",
@@ -26526,6 +26606,14 @@
     "Token OAuth no válido",
     "Jeton OAuth invalide",
     "OAuth 令牌无效"
+  ],
+  "Неверный PIN, осталось {count}.": [
+    "Incorrect PIN, {count} attempts left.",
+    "Неверный PIN, осталось {count}.",
+    "Falsche PIN, noch {count} Versuche.",
+    "PIN incorrecto, quedan {count} intentos.",
+    "PIN incorrect, {count} essais restants.",
+    "PIN 不正确，还剩 {count} 次尝试。"
   ],
   "Неверный callback request": [
     "Invalid callback request",
@@ -33422,6 +33510,14 @@
     "Firma al entrar",
     "Signature à l’accès",
     "身份验证签名"
+  ],
+  "Подпись считает агент Pageant или OpenSSH. Приватный ключ остаётся на токене.": [
+    "Pageant or the OpenSSH agent signs the login. The private key stays on the token.",
+    "Подпись считает агент Pageant или OpenSSH. Приватный ключ остаётся на токене.",
+    "Pageant oder der OpenSSH-Agent signiert die Anmeldung. Der private Schlüssel bleibt auf dem Token.",
+    "Pageant o el agente OpenSSH firma el acceso. La clave privada permanece en el token.",
+    "Pageant ou l’agent OpenSSH signe la connexion. La clé privée reste sur le jeton.",
+    "由 Pageant 或 OpenSSH 代理签名登录。私钥留在令牌上。"
   ],
   "Подпрямоугольник VNC выходит за границы": [
     "VNC subrectangle is out of bounds",
@@ -41238,6 +41334,22 @@
     "El token de desbloqueo automático es demasiado grande",
     "Le jeton de déverrouillage automatique est trop volumineux",
     "自动解锁令牌过大"
+  ],
+  "Токен не дождался касания. Коснитесь мигающего индикатора и повторите вход.": [
+    "The token did not see a touch. Touch the blinking indicator and try again.",
+    "Токен не дождался касания. Коснитесь мигающего индикатора и повторите вход.",
+    "Das Token hat keine Berührung erkannt. Berühren Sie die blinkende Anzeige und versuchen Sie es erneut.",
+    "El token no detectó el toque. Toque el indicador que parpadea y vuelva a intentarlo.",
+    "Le jeton n’a pas détecté le contact. Touchez le voyant clignotant et réessayez.",
+    "令牌没有检测到触摸。请触摸闪烁的指示灯并重试。"
+  ],
+  "Токен отклонил подпись ({code}).": [
+    "The token refused the signature ({code}).",
+    "Токен отклонил подпись ({code}).",
+    "Das Token hat die Signatur abgelehnt ({code}).",
+    "El token rechazó la firma ({code}).",
+    "Le jeton a refusé la signature ({code}).",
+    "令牌拒绝了签名（{code}）。"
   ],
   "Токен сеанса": [
     "Session token",
