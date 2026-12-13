@@ -104,6 +104,37 @@ impl Compatibility {
 }
 
 pub fn echo_bytes(input: &[u8]) -> Vec<u8> {
+    let mut editable_len = usize::MAX;
+    echo_bytes_bounded(input, &mut editable_len)
+}
+
+fn is_zero_width_combining(ch: char) -> bool {
+    let code = ch as u32;
+    matches!(
+        code,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x200B..=0x200F
+            | 0x202A..=0x202E
+            | 0x2060..=0x206F
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+            | 0xFEFF
+    )
+}
+
+pub fn echo_bytes_bounded(input: &[u8], editable_len: &mut usize) -> Vec<u8> {
     if input.contains(&0x1b) {
         return Vec::new();
     }
@@ -114,11 +145,34 @@ pub fn echo_bytes(input: &[u8]) -> Vec<u8> {
     let mut previous_cr = false;
     for character in text.chars() {
         match character {
-            '\r' => output.extend_from_slice(b"\r\n"),
-            '\n' if !previous_cr => output.extend_from_slice(b"\r\n"),
-            '\u{8}' | '\u{7f}' => output.extend_from_slice(b"\x08 \x08"),
-            '\t' => output.push(b'\t'),
+            '\r' => {
+                *editable_len = 0;
+                output.extend_from_slice(b"\r\n");
+            }
+            '\n' if !previous_cr => {
+                *editable_len = 0;
+                output.extend_from_slice(b"\r\n");
+            }
+            '\n' => {
+                *editable_len = 0;
+            }
+            '\u{8}' | '\u{7f}' => {
+                if *editable_len > 0 {
+                    *editable_len = editable_len.saturating_sub(1);
+                    output.extend_from_slice(b"\x08 \x08");
+                }
+            }
+            '\x03' | '\x04' | '\x15' | '\x17' => {
+                *editable_len = 0;
+            }
+            '\t' => {
+                *editable_len = editable_len.saturating_add(1);
+                output.push(b'\t');
+            }
             ch if !ch.is_control() => {
+                if !is_zero_width_combining(ch) {
+                    *editable_len = editable_len.saturating_add(1);
+                }
                 let mut buffer = [0; 4];
                 output.extend_from_slice(ch.encode_utf8(&mut buffer).as_bytes());
             }

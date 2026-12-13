@@ -223,6 +223,7 @@ fn serve(
                     | Event::StatusExit(_)
                     | Event::StatusNamedPipe(_)
                     | Event::SshInfo(_)
+                    | Event::HostMetrics(_)
                     | Event::ShellNonce(_)
                     | Event::SshShellEnded,
                 ) => {}

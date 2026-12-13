@@ -85,10 +85,25 @@ pub(super) fn record<'a>(
 }
 
 pub(super) fn finish(key: &[u8; 32]) -> Result<()> {
-    finish_inner(key).context(crate::i18n::text(ERROR))
+    finish_inner(key, CleanupMode::Strict).context(crate::i18n::text(ERROR))
 }
 
-fn finish_inner(key: &[u8; 32]) -> Result<()> {
+pub(super) fn finish_for_protection_change(key: &[u8; 32]) -> Result<()> {
+    finish_inner(key, CleanupMode::AllowMissingParent).context(crate::i18n::text(ERROR))
+}
+
+pub(super) fn forget_unreachable(key: &[u8; 32]) -> Result<()> {
+    finish_inner(key, CleanupMode::ForgetUnreachable).context(crate::i18n::text(ERROR))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CleanupMode {
+    Strict,
+    AllowMissingParent,
+    ForgetUnreachable,
+}
+
+fn finish_inner(key: &[u8; 32], mode: CleanupMode) -> Result<()> {
     let path = storage::path(FILE_NAME)?;
     let file = match File::open(&path) {
         Ok(file) => file,
@@ -118,15 +133,29 @@ fn finish_inner(key: &[u8; 32]) -> Result<()> {
     anyhow::ensure!(matches!(entries.len(), 2 | 4), crate::i18n::text(ERROR));
     let mut first_error = None;
     for entry in entries {
+        let missing_parent = entry
+            .destination
+            .parent()
+            .is_some_and(|parent| !parent.exists());
         if let Err(error) = cleanup_entry(entry, rollback) {
-            first_error.get_or_insert(error);
+            let skip = match mode {
+                CleanupMode::Strict => false,
+                CleanupMode::AllowMissingParent => missing_parent,
+                CleanupMode::ForgetUnreachable => true,
+            };
+            if !skip {
+                first_error.get_or_insert(error);
+            }
         }
     }
     if let Some(error) = first_error {
         return Err(error);
     }
-    std::fs::remove_file(path)?;
-    Ok(())
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn cleanup_entry(entry: Entry, rollback: bool) -> Result<()> {

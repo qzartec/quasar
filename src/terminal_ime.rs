@@ -25,7 +25,7 @@ impl Composition {
         let mut committed = false;
         for event in ctx.input(|input| input.events.clone()) {
             match event {
-                Event::Ime(ImeEvent::Enabled) => self.active = true,
+                Event::Ime(ImeEvent::Enabled) => {}
                 Event::Ime(ImeEvent::Preedit(text)) => {
                     self.preedit = text
                         .chars()

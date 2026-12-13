@@ -461,6 +461,7 @@ pub(crate) fn validate_host_endpoint(host: &str) -> Result<()> {
     if trimmed.is_empty() || host.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
         bail!(crate::i18n::text("msg.d3965a29ac061db4"));
     }
+    let bracketed = trimmed.starts_with('[') || trimmed.ends_with(']');
     let bare = trimmed
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
@@ -474,6 +475,9 @@ pub(crate) fn validate_host_endpoint(host: &str) -> Result<()> {
     {
         bail!(crate::i18n::text("msg.d3965a29ac061db4"));
     }
+    if (bracketed || bare.contains(':')) && bare.parse::<std::net::Ipv6Addr>().is_err() {
+        bail!(crate::i18n::text("msg.d3965a29ac061db4"));
+    }
     Ok(())
 }
 
@@ -482,7 +486,7 @@ pub(crate) fn validate_user(user: &str) -> Result<()> {
         || user.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         || user
             .bytes()
-            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-".contains(&byte))
+            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-@\\+=".contains(&byte))
     {
         bail!(CatalogError::Text("msg.ccda0a91822a4a55"));
     }
@@ -495,18 +499,21 @@ pub(crate) fn validate_jump(jump: &str) -> Result<()> {
             let address = hop.strip_prefix("ssh://").unwrap_or(hop);
             if address.is_empty()
                 || address.starts_with('-')
-                || !address.bytes().all(|byte| host_byte(byte) || byte == b'@')
+                || address.chars().any(|ch| ch.is_whitespace() || ch.is_control())
             {
                 bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
             }
-            let host_part = if let Some((hop_user, hop_host)) = address.split_once('@') {
-                if hop_user.is_empty() || hop_user.starts_with('-') || hop_host.contains('@') {
+            let host_part = if let Some((hop_user, hop_host)) = address.rsplit_once('@') {
+                if hop_user.is_empty() || validate_user(hop_user).is_err() {
                     bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
                 }
                 hop_host
             } else {
                 address
             };
+            if !host_part.bytes().all(host_byte) {
+                bail!(CatalogError::Text("msg.efa5810c0962c6e7"));
+            }
             let bare_host = host_part
                 .strip_prefix('[')
                 .and_then(|value| value.split_once(']').map(|(h, _)| h))

@@ -201,6 +201,7 @@ pub struct Terminal {
     mouse: crate::terminal_mouse::Mouse,
     pub ime: crate::terminal_ime::Composition,
     pub compatibility: crate::terminal_compat::Compatibility,
+    local_echo_len: usize,
     pub(crate) font_zoom: Option<f32>,
     revision: u64,
     has_visible_output: bool,
@@ -233,6 +234,7 @@ pub struct Terminal {
     exit_after_cr: bool,
     history_prompt: Option<HistoryPrompt>,
     history_echo: Option<HistoryEcho>,
+    secret_line_active: bool,
     exit_requested: bool,
     reboot_requested: Option<std::time::Instant>,
     pub reboot_reconnecting: bool,
@@ -329,6 +331,7 @@ impl Terminal {
             input_pending: None,
             ime: crate::terminal_ime::Composition::default(),
             compatibility: crate::terminal_compat::Compatibility::default(),
+            local_echo_len: 0,
             answerback: String::new(),
             bell: None,
             io,
@@ -375,12 +378,26 @@ impl Terminal {
             ssh_fallback_exhausted: false,
             history_prompt: None,
             history_echo: None,
+            secret_line_active: false,
             quiet_close: false,
             selection: None,
             size: (30, 100),
             resize_cache: None,
             search_scroll_request: None,
         }
+    }
+
+    pub fn ended_ssh(title: String, profile: crate::session::Session, error: String) -> Self {
+        let (io, _input, _controls, _output) = Connection::channels(Kind::Pty);
+        let mut tab = Self::from_io(title, io, None);
+        tab.track_ssh_directory(profile);
+        tab.ended = true;
+        tab.io_finished = true;
+        tab.ssh_connect_failed = !error.is_empty();
+        tab.error = error;
+        tab.status = crate::i18n::text("msg.f2fde0e2e526d4a3").into();
+        tab.status_phrase = Some("msg.f2fde0e2e526d4a3");
+        tab
     }
 
     pub fn track_ssh_directory(&mut self, profile: crate::session::Session) {
@@ -398,6 +415,12 @@ impl Terminal {
     pub fn set_ssh_session_nonce(&mut self, nonce: String) {
         if let Some(directory) = &mut self.ssh_directory {
             directory.set_session_nonce(nonce);
+        }
+    }
+
+    pub fn record_host_metrics(&mut self, metrics: crate::terminal_io::HostMetrics) {
+        if let Some(directory) = &mut self.ssh_directory {
+            directory.record_host_metrics(metrics);
         }
     }
 
@@ -663,6 +686,7 @@ impl Terminal {
             if !matches!(byte, b'\r' | b'\n' | 0x03)
                 && self.history_prompt.is_none()
                 && history_allowed
+                && !self.secret_line_active
             {
                 self.history_prompt = self.ready_history_prompt();
             }
@@ -758,6 +782,7 @@ impl Terminal {
         self.clear_exit_line_only();
         self.exit_line_exact = true;
         self.history_prompt = None;
+        self.secret_line_active = false;
     }
 
     pub(crate) fn exit_pending(&self) -> bool {
@@ -947,7 +972,9 @@ impl Terminal {
                     self.push_ssh_connect_log("Built-in SSH routes failed; trying system OpenSSH...");
                 }
                 Ok(Event::SshInfo(info)) => {
-                    self.process_text(&info.render());
+                    if !self.has_visible_output() {
+                        self.process_text(&info.render());
+                    }
                     if !self.ssh_authenticated {
                         self.ssh_authenticated = true;
                         if let Some(directory) = &self.ssh_directory {
@@ -962,6 +989,9 @@ impl Terminal {
                             }
                         }
                     }
+                }
+                Ok(Event::HostMetrics(metrics)) => {
+                    self.record_host_metrics(metrics);
                 }
                 Ok(Event::ShellNonce(nonce)) => {
                     self.set_ssh_session_nonce(nonce);
@@ -1182,6 +1212,7 @@ impl Terminal {
 
     pub(crate) fn process_text(&mut self, text: &str) {
         if !text.is_empty() {
+            self.local_echo_len = 0;
             self.revision = self.revision.wrapping_add(1);
         }
         self.log.feed(text);
@@ -1265,12 +1296,30 @@ impl Terminal {
         self.selection = None;
         self.input_pending = Some(self.ai_screen_fingerprint());
         if self.compatibility.echo {
-            let echo = crate::terminal_compat::echo_bytes(bytes);
+            let echo = crate::terminal_compat::echo_bytes_bounded(bytes, &mut self.local_echo_len);
             if !echo.is_empty() {
                 self.parser.process(&echo);
                 self.revision = self.revision.wrapping_add(1);
             }
         }
+        Ok(())
+    }
+
+    pub fn write_secret(&mut self, secret: &str) -> Result<()> {
+        if self.paste.is_some() {
+            anyhow::bail!(crate::i18n::text("msg.37f955cdda74bc71"));
+        }
+        self.input_revision = self.input_revision.wrapping_add(1);
+        let encoded = self.codec.encode(secret.as_bytes())?;
+        self.io.write(&encoded)?;
+        self.clear_exit_line_only();
+        self.exit_line_exact = false;
+        self.history_prompt = None;
+        self.history_echo = None;
+        self.secret_line_active = true;
+        self.parser.screen_mut().set_scrollback(0);
+        self.selection = None;
+        self.input_pending = Some(self.ai_screen_fingerprint());
         Ok(())
     }
 

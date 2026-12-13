@@ -19,18 +19,20 @@ pub fn ssh_profile(uri: &str) -> Result<Session> {
         !authority.contains(['/', '?', '#']),
         crate::i18n::text("msg.0271b8388f819e97")
     );
-    let (user, endpoint) = if let Some((user, endpoint)) = authority.split_once('@') {
+    let (user, endpoint) = if let Some((raw_user, endpoint)) = authority.rsplit_once('@') {
+        let decoded_user = percent_decode_user(raw_user)
+            .context(crate::i18n::text("msg.2a8ed262f98c38b9"))?;
         ensure!(
-            !user.is_empty()
-                && !user.starts_with('-')
-                && user
+            !decoded_user.is_empty()
+                && !decoded_user.starts_with('-')
+                && decoded_user
                     .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte)),
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"._-@\\+=".contains(&byte)),
             crate::i18n::text("msg.2a8ed262f98c38b9")
         );
-        (user, endpoint)
+        (decoded_user, endpoint)
     } else {
-        ("", authority)
+        (String::new(), authority)
     };
     let (host, port) = if let Some(rest) = endpoint.strip_prefix('[') {
         let (host, suffix) = rest
@@ -73,9 +75,30 @@ pub fn ssh_profile(uri: &str) -> Result<Session> {
         name,
         host,
         port,
-        user: user.into(),
+        user,
         ..Session::default()
     })
+}
+
+fn percent_decode_user(raw: &str) -> Result<String> {
+    let mut bytes = Vec::with_capacity(raw.len());
+    let mut iter = raw.bytes();
+    while let Some(b) = iter.next() {
+        if b == b'%' {
+            let hi = iter
+                .next()
+                .and_then(|c| char::from(c).to_digit(16))
+                .context(crate::i18n::text("msg.2a8ed262f98c38b9"))?;
+            let lo = iter
+                .next()
+                .and_then(|c| char::from(c).to_digit(16))
+                .context(crate::i18n::text("msg.2a8ed262f98c38b9"))?;
+            bytes.push(((hi << 4) | lo) as u8);
+        } else {
+            bytes.push(b);
+        }
+    }
+    String::from_utf8(bytes).map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.2a8ed262f98c38b9")))
 }
 
 fn parse_port(value: &str) -> Result<u16> {

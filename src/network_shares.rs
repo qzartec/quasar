@@ -397,6 +397,7 @@ pub(crate) struct Manager {
     error: ShareError,
     status: Option<&'static str>,
     nfs_available: bool,
+    pending_key_migration: Option<(String, String, String, bool)>,
 }
 impl Manager {
     pub(crate) fn has_active_connection(&self) -> bool {
@@ -460,13 +461,21 @@ impl Manager {
             error,
             status: None,
             nfs_available: nfs_tools().is_some(),
+            pending_key_migration: None,
         }
     }
-    fn credential_key(&self) -> String {
+    fn profile_credential_key(profile: &Profile) -> String {
         crate::saved_connections::credential_key(
             "smb",
-            (&self.draft.host, self.draft.account(), &self.draft.share),
+            (
+                profile.host.trim(),
+                profile.account(),
+                profile.share.trim(),
+            ),
         )
+    }
+    fn credential_key(&self) -> String {
+        Self::profile_credential_key(&self.draft)
     }
     pub(crate) fn saved_launch_pending(&self) -> bool {
         self.credentials.connect
@@ -476,6 +485,9 @@ impl Manager {
         self.credentials.arm_connect();
     }
     pub(crate) fn process_vault(&mut self, vault: &mut crate::vault::Manager) {
+        if let Some((old_key, new_key, label, clone_source)) = self.pending_key_migration.take() {
+            vault.offer_key_migration(old_key, new_key, label, clone_source);
+        }
         if self.credentials.connect {
             if let Err(e) = self.draft.validate() {
                 self.error = ShareError::Detailed(e);
@@ -556,6 +568,11 @@ impl Manager {
                 && p.name == self.draft.name),
             ShareText("msg.484c8effa11f0725")
         );
+        let old_profile = if index < profiles.len() {
+            Some(profiles[index].clone())
+        } else {
+            None
+        };
         if index == profiles.len() {
             profiles.push(self.draft.clone());
         } else {
@@ -565,6 +582,25 @@ impl Manager {
         self.profiles = profiles;
         self.editing = Some(self.entry(index));
         self.status = Some("msg.2fe8f2fd72439d26");
+        if let Some(old) = old_profile {
+            if old.protocol == Protocol::Smb && self.draft.protocol == Protocol::Smb {
+                let old_key = Self::profile_credential_key(&old);
+                let new_key = self.credential_key();
+                if old_key != new_key && self.password.is_empty() {
+                    let clone_source = self
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| i != index && Self::profile_credential_key(p) == old_key);
+                    self.pending_key_migration = Some((
+                        old_key,
+                        new_key,
+                        format!("SMB · {} · {}", self.draft.name, self.draft.host),
+                        clone_source,
+                    ));
+                }
+            }
+        }
         Ok(())
     }
     fn entry(&self, index: usize) -> crate::saved_connections::Entry {

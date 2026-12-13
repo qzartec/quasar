@@ -186,7 +186,9 @@ impl Manager {
                             (true, crate::i18n::text("msg.d3499469e84f9564")),
                         ] {
                             if ui.button(label).clicked() {
-                                match std::path::absolute(PathBuf::from(&self.key)) {
+                                let raw_key = self.key.trim().trim_matches('"');
+                                let expanded_key = crate::ssh_session_info::expand_user_path(raw_key);
+                                match std::path::absolute(expanded_key) {
                                     Ok(path) => {
                                         let mut ssh_add = CommandBuilder::new("ssh-add");
                                         if let Some(socket) = self.socket() {
@@ -459,12 +461,26 @@ impl PrivateAgent {
         let stderr = std::fs::File::create(&log)
             .map(Stdio::from)
             .unwrap_or_else(|_| Stdio::null());
-        let child = Command::new("ssh-agent")
-            .args(["-D", "-a"])
+        let mut cmd = Command::new("ssh-agent");
+        cmd.args(["-D", "-a"])
             .arg(&socket)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(stderr)
+            .stderr(stderr);
+        {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = unsafe { libc::getpid() };
+            unsafe {
+                cmd.pre_exec(move || {
+                    let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                    if libc::getppid() != parent_pid {
+                        libc::_exit(1);
+                    }
+                    Ok(())
+                });
+            }
+        }
+        let child = cmd
             .spawn()
             .context(crate::i18n::text("msg.bae696e707e7c53c"))?;
         Ok(Self {
@@ -493,7 +509,12 @@ fn identities(socket: Option<&Path>) -> Result<Vec<String>> {
 }
 
 fn read_identities(mut command: Command, socket: Option<&Path>) -> Result<Vec<String>> {
-    command.stdin(Stdio::null()).env("LC_ALL", "C");
+    use std::io::Read;
+    command
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .env("LC_ALL", "C");
     if let Some(socket) = socket {
         command.env("SSH_AUTH_SOCK", socket);
     }
@@ -502,10 +523,51 @@ fn read_identities(mut command: Command, socket: Option<&Path>) -> Result<Vec<St
         use std::os::windows::process::CommandExt;
         command.creation_flags(0x0800_0000);
     }
-    let output = command
-        .output()
+    let mut child = command
+        .spawn()
         .context(crate::i18n::text("msg.6ef73a9cf6016ae3"))?;
-    parse_identities(output)
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let stdout_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe {
+            let _ = pipe.take(256 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let stderr_reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe {
+            let _ = pipe.take(64 * 1024).read_to_end(&mut buf);
+        }
+        buf
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    bail!(crate::i18n::text("msg.a69cc1fd00d602e9"));
+                }
+                thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error).context(crate::i18n::text("msg.6ef73a9cf6016ae3"));
+            }
+        }
+    };
+    let stdout = stdout_reader.join().unwrap_or_default();
+    let stderr = stderr_reader.join().unwrap_or_default();
+    parse_identities(Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 fn parse_identities(output: Output) -> Result<Vec<String>> {

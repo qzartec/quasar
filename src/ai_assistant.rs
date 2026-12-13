@@ -785,6 +785,7 @@ pub struct Manager {
     memory_key: Option<(String, Zeroizing<String>)>,
     vault_key: Option<(String, Zeroizing<String>)>,
     vault_key_requested: Option<String>,
+    vault_sync_checked: Option<(String, u64, u64)>,
     vault_migrated: bool,
     cached_key: Option<(String, Zeroizing<String>)>,
     settings_error: String,
@@ -848,6 +849,7 @@ impl Default for Manager {
             memory_key: None,
             vault_key: None,
             vault_key_requested: None,
+            vault_sync_checked: None,
             vault_migrated: false,
             cached_key: None,
             settings_error: String::new(),
@@ -2308,12 +2310,77 @@ impl Manager {
         if !vault.is_unlocked() {
             self.vault_key = None;
             self.vault_key_requested = None;
+            self.vault_sync_checked = None;
             return;
         }
         let Ok(binding) = self.config.binding() else {
             return;
         };
         let vkey = Self::ai_vault_key(&binding);
+        let sync_stamp = (
+            binding.clone(),
+            vault.unlock_epoch(),
+            ai_security::key_sync_revision(),
+        );
+        if self.vault_sync_checked.as_ref() != Some(&sync_stamp) {
+            match ai_security::read_key_sync_state(&binding) {
+                Some(ai_security::KeySyncPending::Cleared) => {
+                    if vault.has_key(&vkey) {
+                        if vault.remove_key(vkey.clone()) {
+                            ai_security::clear_key_sync_state_for(&binding);
+                            self.vault_sync_checked = Some((
+                                binding.clone(),
+                                vault.unlock_epoch(),
+                                ai_security::key_sync_revision(),
+                            ));
+                        }
+                    } else {
+                        ai_security::clear_key_sync_state_for(&binding);
+                        self.vault_sync_checked = Some((
+                            binding.clone(),
+                            vault.unlock_epoch(),
+                            ai_security::key_sync_revision(),
+                        ));
+                    }
+                    self.vault_key = None;
+                    self.vault_key_requested = None;
+                    self.cached_key = None;
+                    return;
+                }
+                Some(ai_security::KeySyncPending::Updated) => {
+                    if let Ok(Some(fresh_key)) = ai_security::load_api_key(&binding) {
+                        if !fresh_key.trim().is_empty()
+                            && vault.store_other_password(
+                                vkey.clone(),
+                                format!("AI: {binding}"),
+                                fresh_key.clone(),
+                            )
+                        {
+                            ai_security::clear_key_sync_state_for(&binding);
+                            self.vault_sync_checked = Some((
+                                binding.clone(),
+                                vault.unlock_epoch(),
+                                ai_security::key_sync_revision(),
+                            ));
+                            self.vault_key = Some((binding, fresh_key));
+                            self.vault_key_requested = None;
+                            self.cached_key = None;
+                            return;
+                        }
+                    } else {
+                        ai_security::clear_key_sync_state_for(&binding);
+                        self.vault_sync_checked = Some((
+                            binding.clone(),
+                            vault.unlock_epoch(),
+                            ai_security::key_sync_revision(),
+                        ));
+                    }
+                }
+                None => {
+                    self.vault_sync_checked = Some(sync_stamp);
+                }
+            }
+        }
         if self
             .vault_key
             .as_ref()
@@ -2364,6 +2431,7 @@ impl Manager {
     pub fn clear_vault_key(&mut self) {
         self.vault_key = None;
         self.vault_key_requested = None;
+        self.vault_sync_checked = None;
     }
 
     fn key(&self) -> anyhow::Result<Zeroizing<String>> {
@@ -4280,10 +4348,34 @@ impl Manager {
             self.memory_key = None;
             self.vault_key = None;
             self.vault_key_requested = None;
+            self.vault_sync_checked = None;
             self.cached_key = None;
             self.key_draft = Zeroizing::new(String::new());
-            if let (Some(vault), Ok(binding)) = (vault.as_deref_mut(), self.draft.binding()) {
-                vault.remove_key(Self::ai_vault_key(&binding));
+            let mut bindings = Vec::new();
+            if let Ok(binding) = self.draft.binding() {
+                bindings.push(binding);
+            }
+            if let Ok(binding) = self.config.binding() {
+                if !bindings.contains(&binding) {
+                    bindings.push(binding);
+                }
+            }
+            if !bindings.is_empty() {
+                let mut pending_clear = Vec::new();
+                let may_have_vault = vault.as_deref().map_or(true, |v| v.may_have_vault());
+                for binding in bindings {
+                    let removed = vault
+                        .as_deref_mut()
+                        .is_some_and(|v| v.remove_key(Self::ai_vault_key(&binding)));
+                    if !removed && may_have_vault {
+                        pending_clear.push(binding);
+                    }
+                }
+                if pending_clear.is_empty() {
+                    ai_security::clear_key_sync_state();
+                } else {
+                    let _ = ai_security::record_cleared_bindings(&pending_clear);
+                }
             }
             if let Err(error) = ai_security::clear_api_key() {
                 self.settings_error = error.to_string();
@@ -4292,12 +4384,13 @@ impl Manager {
         if save {
             let result = (|| -> anyhow::Result<()> {
                 self.draft.validate()?;
+                let clean_key = Zeroizing::new(self.key_draft.trim().to_owned());
                 anyhow::ensure!(
-                    self.key_draft.len() <= 4096 && !self.key_draft.chars().any(char::is_control),
+                    clean_key.len() <= 4096 && !clean_key.chars().any(char::is_control),
                     crate::i18n::text("msg.29537aea43c28bba")
                 );
                 for key in [
-                    Some(self.key_draft.as_str()),
+                    Some(clean_key.as_str()),
                     self.memory_key.as_ref().map(|(_, key)| key.as_str()),
                 ]
                 .into_iter()
@@ -4311,29 +4404,43 @@ impl Manager {
                     );
                 }
                 let binding = self.draft.binding()?;
-                if self.save_key && !self.key_draft.trim().is_empty() {
+                if self.save_key && !clean_key.is_empty() {
+                    ai_security::save_api_key(&binding, &clean_key)?;
+                    let vault_unlocked = vault.as_deref().is_some_and(|v| v.is_unlocked());
+                    let has_vault = vault.as_deref().is_some_and(|v| v.may_have_vault());
+                    let may_have_vault = vault.as_deref().map_or(true, |v| v.may_have_vault());
                     if let Some(vault) = vault.as_deref_mut() {
-                        vault.store_other_password(
-                            Self::ai_vault_key(&binding),
-                            format!("AI: {binding}"),
-                            Zeroizing::new(self.key_draft.to_string()),
-                        );
+                        if vault_unlocked || has_vault {
+                            vault.store_other_password(
+                                Self::ai_vault_key(&binding),
+                                format!("AI: {binding}"),
+                                clean_key.clone(),
+                            );
+                        }
                     }
-                    self.vault_key = Some((
-                        binding.clone(),
-                        Zeroizing::new(self.key_draft.to_string()),
-                    ));
-                    let _ = ai_security::save_api_key(&binding, &self.key_draft);
+                    if vault_unlocked {
+                        ai_security::clear_key_sync_state();
+                        self.vault_key = Some((binding.clone(), clean_key.clone()));
+                    } else if may_have_vault {
+                        let _ = ai_security::record_key_sync_state(
+                            &binding,
+                            ai_security::KeySyncPending::Updated,
+                        );
+                        self.vault_key = None;
+                    } else {
+                        ai_security::clear_key_sync_state();
+                        self.vault_key = None;
+                    }
                 }
                 crate::storage::save("ai-settings.json", &self.draft)?;
                 self.disable_all();
                 self.cached_key = None;
-                self.memory_key = if self.key_draft.trim().is_empty() {
+                self.memory_key = if clean_key.is_empty() {
                     self.memory_key
                         .take()
                         .filter(|(existing, _)| existing == &binding)
                 } else {
-                    Some((binding, Zeroizing::new(self.key_draft.to_string())))
+                    Some((binding, clean_key))
                 };
                 self.config = self.draft.clone();
                 Ok(())

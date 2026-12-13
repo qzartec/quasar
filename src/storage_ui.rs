@@ -63,6 +63,7 @@ pub struct Settings {
     home_error: StorageMessage,
     migration: MigrationPanel,
     loading: Option<(JobKind, std::sync::mpsc::Receiver<JobResult>)>,
+    confirm_leave_vault: Option<Location>,
     attempted: bool,
     qa_migration: bool,
 }
@@ -254,20 +255,24 @@ impl Settings {
                                     "msg.b21da02044b6c4ca",
                                     "save-data-location",
                                 ) {
-                                    self.message.clear();
-                                    self.error.clear();
                                     let location = self.draft.clone();
-                                    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
-                                    self.loading = Some((JobKind::SaveLocation, receiver));
-                                    std::thread::spawn(move || {
-                                        let outcome = location
-                                            .save()
-                                            .map(|()| location)
-                                            .map_err(|error| format!("{error:#}"));
-                                        let _ = sender.send(JobResult {
-                                            outcome: JobOutcome::SavedLocation(outcome),
-                                        });
-                                    });
+                                    let leaves_vault_behind = storage::path("credentials.vault.json")
+                                        .is_ok_and(|p| p.is_file())
+                                        && location
+                                            .resolve()
+                                            .ok()
+                                            .is_some_and(|dest| {
+                                                let current_dir = storage::path("credentials.vault.json")
+                                                    .ok()
+                                                    .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+                                                current_dir.as_deref() != Some(dest.as_path())
+                                                    && !dest.join("credentials.vault.json").is_file()
+                                            });
+                                    if leaves_vault_behind {
+                                        self.confirm_leave_vault = Some(location);
+                                    } else {
+                                        self.start_save_location(location);
+                                    }
                                 }
                                 if !self.message.is_empty() {
                                     ui.label(self.message.display());
@@ -365,7 +370,53 @@ impl Settings {
                     .default_open(self.qa_migration)
                     .show(ui, |ui| self.migration.show(ui));
             });
+        if let Some(location) = self.confirm_leave_vault.clone() {
+            let mut modal_open = true;
+            let mut cancel = false;
+            let mut confirm = false;
+            crate::ui_dialogs::Window::new("msg.dd27b71fc9e3a127")
+                .id(egui::Id::new("storage-leave-vault-warning"))
+                .modal(true)
+                .open(&mut modal_open)
+                .default_width(480.)
+                .show(ctx, |ui| {
+                    ui.add(egui::Label::new(crate::i18n::text("msg.10c29cd8e0035253")).wrap());
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        cancel = ui
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                            .clicked();
+                        confirm = crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.71807cfb7a1b3121"),
+                            self.loading.is_none(),
+                        )
+                        .clicked();
+                    });
+                });
+            if !modal_open || cancel {
+                self.confirm_leave_vault = None;
+            } else if confirm {
+                self.confirm_leave_vault = None;
+                self.start_save_location(location);
+            }
+        }
         self.visible = open;
+    }
+
+    fn start_save_location(&mut self, location: Location) {
+        self.message.clear();
+        self.error.clear();
+        let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+        self.loading = Some((JobKind::SaveLocation, receiver));
+        std::thread::spawn(move || {
+            let outcome = location
+                .save()
+                .map(|()| location)
+                .map_err(|error| format!("{error:#}"));
+            let _ = sender.send(JobResult {
+                outcome: JobOutcome::SavedLocation(outcome),
+            });
+        });
     }
 }
 

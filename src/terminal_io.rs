@@ -26,12 +26,22 @@ pub enum Control {
     Break,
     Lines { dtr: bool, rts: bool },
 }
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HostMetrics {
+    pub cpu_ticks: Option<(u64, u64)>,
+    pub load: Option<f32>,
+    pub memory: Option<u8>,
+    pub uptime: Option<u64>,
+    pub hostname: Option<String>,
+}
+
 pub enum Event {
     Data(Vec<u8>),
     ConnectLog(String),
     ConnectMethodResolved(crate::ssh_options::ConnectMethod),
     OpenSshFallback(String),
     SshInfo(Box<crate::ssh_session_info::Info>),
+    HostMetrics(HostMetrics),
     ShellNonce(String),
     Status(String),
     StatusPhrase(&'static str),
@@ -130,7 +140,7 @@ impl Connection {
     }
     fn pty_inner(
         command: CommandBuilder,
-        mut diagnostic: Option<crate::ssh_session_info::OpenSsh>,
+        diagnostic: Option<crate::ssh_session_info::OpenSsh>,
     ) -> Result<Self> {
         let pair = native_pty_system().openpty(PtySize {
             rows: 30,
@@ -196,6 +206,24 @@ impl Connection {
                 cvar.notify_all();
             }
         });
+        let diagnostic = diagnostic.map(|value| Arc::new(Mutex::new(value)));
+        if let Some(poll_diag) = diagnostic.as_ref().map(Arc::clone) {
+            let poll_stop = connection.stop.clone();
+            let poll_output = output.clone();
+            thread::spawn(move || {
+                while !poll_stop.load(Ordering::Relaxed) {
+                    let polled = poll_diag
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .poll();
+                    if let Some(info) = polled {
+                        let _ = poll_output.send(Event::SshInfo(Box::new(info)));
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(45));
+                }
+            });
+        }
         let read_stop = connection.stop.clone();
         let read_output = output.clone();
         let wait_thread = wait_handle.thread().clone();
@@ -205,7 +233,12 @@ impl Connection {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
-                        if let Some(info) = diagnostic.as_mut().and_then(|value| value.poll()) {
+                        if let Some(info) = diagnostic.as_ref().and_then(|value| {
+                            value
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                .poll()
+                        }) {
                             if read_output.send(Event::SshInfo(Box::new(info))).is_err() {
                                 break;
                             }
@@ -232,10 +265,20 @@ impl Connection {
                     }
                 }
             }
-            if let Some(info) = diagnostic.as_mut().and_then(|value| value.poll()) {
+            if let Some(info) = diagnostic.as_ref().and_then(|value| {
+                value
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .poll()
+            }) {
                 let _ = read_output.send(Event::SshInfo(Box::new(info)));
             }
-            if let Some(error) = diagnostic.as_ref().and_then(|value| value.failure()) {
+            if let Some(error) = diagnostic.as_ref().and_then(|value| {
+                value
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .failure()
+            }) {
                 let _ = read_output.send(Event::Error(error));
             }
             read_stop.store(true, Ordering::Relaxed);

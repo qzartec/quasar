@@ -228,6 +228,7 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
     let base_id = ui.make_persistent_id("saved-connection-group-combo");
     let open_id = base_id.with("open");
     let idx_id = base_id.with("index");
+    let nav_id = base_id.with("navigated");
     let field_id = base_id.with("field");
 
     let mut is_open = ui
@@ -238,6 +239,10 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
         .ctx()
         .data(|d| d.get_temp::<usize>(idx_id))
         .unwrap_or(0);
+    let mut keyboard_navigated = ui
+        .ctx()
+        .data(|d| d.get_temp::<bool>(nav_id))
+        .unwrap_or(false);
 
     let query = group.trim().to_lowercase();
     let filtered: Vec<String> = if query.is_empty() {
@@ -250,31 +255,56 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
             .collect()
     };
 
+    let list = if filtered.is_empty() {
+        &groups
+    } else {
+        &filtered
+    };
     let field_focused = ui.memory(|m| m.has_focus(field_id));
-    if field_focused && is_open && !filtered.is_empty() {
-        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
-            selected_idx = (selected_idx + 1) % filtered.len();
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
-            selected_idx = if selected_idx == 0 {
-                filtered.len() - 1
-            } else {
-                selected_idx - 1
-            };
-        } else if ui.input_mut(|i| {
-            i.consume_key(egui::Modifiers::NONE, egui::Key::Tab)
-                || i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
-        }) {
-            if let Some(choice) = filtered.get(selected_idx.min(filtered.len() - 1)) {
-                *group = choice.clone();
+    if field_focused && is_open {
+        if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+            is_open = false;
+            keyboard_navigated = false;
+        } else if ui.input(|i| i.key_pressed(egui::Key::Tab)) {
+            is_open = false;
+            keyboard_navigated = false;
+        } else if !list.is_empty() {
+            if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+                if keyboard_navigated {
+                    selected_idx = (selected_idx + 1) % list.len();
+                } else {
+                    selected_idx = 0;
+                    keyboard_navigated = true;
+                }
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+                if keyboard_navigated {
+                    selected_idx = if selected_idx == 0 {
+                        list.len() - 1
+                    } else {
+                        selected_idx - 1
+                    };
+                } else {
+                    selected_idx = list.len() - 1;
+                    keyboard_navigated = true;
+                }
+            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
+                if keyboard_navigated {
+                    if let Some(choice) = list.get(selected_idx.min(list.len() - 1)) {
+                        *group = choice.clone();
+                    }
+                }
+                is_open = false;
+                keyboard_navigated = false;
             }
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)) {
             is_open = false;
-        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-            is_open = false;
+            keyboard_navigated = false;
         }
     } else if field_focused && !is_open && !groups.is_empty() {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
             is_open = true;
             selected_idx = 0;
+            keyboard_navigated = true;
         }
     }
 
@@ -285,10 +315,10 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
         top: 2.0,
         bottom: 2.0,
     };
-    let field = crate::ui_widgets::pasteable_singleline(
+    let field = crate::ui_widgets::pasteable_singleline_with_id(
         ui,
+        field_id,
         egui::TextEdit::singleline(group)
-            .id(field_id)
             .desired_width(ui.available_width().max(80.0))
             .margin(margin)
             .hint_text(crate::i18n::text("msg.9ed5aecdd190af4c"))
@@ -302,10 +332,11 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
             && groups
                 .iter()
                 .any(|g| g.to_lowercase().contains(&q) && g.to_lowercase() != q);
+        keyboard_navigated = false;
         if has_match {
             is_open = true;
             selected_idx = 0;
-        } else if q.is_empty() {
+        } else {
             is_open = false;
         }
     }
@@ -316,7 +347,15 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
         field_rect.max,
     );
     let chevron_resp = ui
-        .interact(chevron_rect, base_id.with("chevron"), egui::Sense::click())
+        .interact(
+            chevron_rect,
+            base_id.with("chevron"),
+            egui::Sense {
+                click: true,
+                drag: false,
+                focusable: false,
+            },
+        )
         .on_hover_text(crate::i18n::text("msg.907efbd4ce48253b"));
     let chevron_color = if chevron_resp.hovered() || is_open {
         ui.visuals().strong_text_color()
@@ -337,6 +376,7 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
     if chevron_resp.clicked() {
         is_open = !is_open;
         selected_idx = 0;
+        keyboard_navigated = false;
         toggled_this_frame = true;
         if is_open {
             field.request_focus();
@@ -370,10 +410,9 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
                             {
                                 is_open = false;
                             }
-                            let list = if filtered.is_empty() { &groups } else { &filtered };
                             for (i, choice) in list.iter().enumerate() {
-                                let highlighted =
-                                    !filtered.is_empty() && i == selected_idx.min(list.len() - 1);
+                                let highlighted = keyboard_navigated
+                                    && i == selected_idx.min(list.len() - 1);
                                 let response = ui.selectable_label(
                                     highlighted || group == choice,
                                     choice,
@@ -402,6 +441,7 @@ pub(crate) fn group_selector(ui: &mut egui::Ui, group: &mut String) {
     ui.ctx().data_mut(|d| {
         d.insert_temp(open_id, is_open);
         d.insert_temp(idx_id, selected_idx);
+        d.insert_temp(nav_id, keyboard_navigated);
     });
 }
 
@@ -688,6 +728,10 @@ macro_rules! saved_profile_manager {
                 Ok(duplicate)
             }
             fn save_named_profile(&mut self) -> anyhow::Result<()> {
+                self.save_named_profile_with_previous().map(|_| ())
+            }
+            #[allow(dead_code)]
+            fn save_named_profile_with_previous(&mut self) -> anyhow::Result<Option<$profile>> {
                 anyhow::ensure!(
                     !self.draft.name.trim().is_empty(),
                     crate::i18n::text("msg.be6e502c9ef15a0d")
@@ -695,15 +739,18 @@ macro_rules! saved_profile_manager {
                 self.draft.validate()?;
                 let mut profiles = self.profiles.clone();
                 let index = $crate::saved_profile_manager!(@save_index self, profiles $(, $selection)?);
-                if let Some(profile) = profiles.get_mut(index) {
+                let previous = if let Some(profile) = profiles.get_mut(index) {
+                    let old = profile.clone();
                     *profile = self.draft.clone();
+                    Some(old)
                 } else {
                     profiles.push(self.draft.clone());
-                }
+                    None
+                };
                 $crate::saved_connections::save($file, &self.profiles, &profiles)?;
                 self.profiles = profiles;
                 $(self.$selection = index;)?
-                Ok(())
+                Ok(previous)
             }
             
         }
@@ -721,6 +768,7 @@ pub(crate) fn credential_key(protocol: &str, identity: impl Serialize) -> String
 #[derive(Default)]
 pub(crate) struct PasswordState {
     key: String,
+    requested_key: String,
     requested: bool,
     pub(crate) load: bool,
     pub(crate) connect: bool,
@@ -749,10 +797,12 @@ impl PasswordState {
             {
                 self.load = true;
             }
-            ui.add(
-                egui::TextEdit::singleline(password)
-                    .password(true)
-                    .desired_width(f32::INFINITY),
+            crate::ui_widgets::secret_text_edit_enabled(
+                ui,
+                true,
+                ui.make_persistent_id("saved-password-field"),
+                None,
+                password,
             );
         });
     }
@@ -767,10 +817,12 @@ impl PasswordState {
         use zeroize::Zeroize;
         if !visible {
             self.waiting = false;
+            self.load = false;
             self.connect = false;
             self.save = false;
             self.connect_key = None;
             self.requested = false;
+            self.requested_key.clear();
             return false;
         }
         if self.waiting && self.epoch != vault.cancellation_epoch() {
@@ -778,6 +830,7 @@ impl PasswordState {
             self.connect = false;
             self.connect_key = None;
             self.requested = true;
+            self.requested_key.clear();
         }
         if self.connect && self.connect_key.is_none() {
             self.connect_key = Some(key.clone());
@@ -793,12 +846,13 @@ impl PasswordState {
             self.key = key.clone();
             self.requested = false;
             self.waiting = false;
+            self.requested_key.clear();
         }
         if self.load
             || (!self.requested
-                && vault.is_unlocked()
                 && password.is_empty()
-                && vault.has_key(&key))
+                && ((vault.is_unlocked() && vault.has_key(&key))
+                    || (self.connect && !vault.is_unlocked() && vault.may_have_vault())))
         {
             if self.load {
                 password.zeroize();
@@ -806,10 +860,12 @@ impl PasswordState {
             self.load = false;
             self.requested = true;
             self.epoch = vault.cancellation_epoch();
+            self.requested_key = key.clone();
             self.waiting = vault.request_key(key.clone());
         }
         if self.waiting && vault.available() && !vault.has_key(&key) {
             self.waiting = false;
+            self.requested_key.clear();
         }
         if self.save || self.connect && !self.waiting {
             self.save = false;
@@ -831,13 +887,26 @@ impl PasswordState {
         key: String,
         password: &mut zeroize::Zeroizing<String>,
     ) -> bool {
+        self.prepare_without_store_with_fallback(vault, visible, key, None, password)
+    }
+    pub(crate) fn prepare_without_store_with_fallback(
+        &mut self,
+        vault: &mut crate::vault::Manager,
+        visible: bool,
+        key: String,
+        fallback_key: Option<&str>,
+        password: &mut zeroize::Zeroizing<String>,
+    ) -> bool {
         use zeroize::Zeroize;
+        let fallback_key = fallback_key.filter(|k| !k.is_empty() && *k != key);
         if !visible {
             self.waiting = false;
+            self.load = false;
             self.save = false;
             self.connect = false;
             self.connect_key = None;
             self.requested = false;
+            self.requested_key.clear();
             return false;
         }
         if self.waiting && vault.cancellation_epoch() != self.epoch {
@@ -846,6 +915,7 @@ impl PasswordState {
             self.connect = false;
             self.connect_key = None;
             self.requested = true;
+            self.requested_key.clear();
         }
         if self.connect && self.connect_key.is_none() {
             self.connect_key = Some(key.clone());
@@ -861,12 +931,15 @@ impl PasswordState {
             self.key = key.clone();
             self.requested = false;
             self.waiting = false;
+            self.requested_key.clear();
         }
+        let has_saved_key = vault.is_unlocked()
+            && (vault.has_key(&key) || fallback_key.is_some_and(|k| vault.has_key(k)));
         if self.load
             || (!self.requested
-                && vault.is_unlocked()
                 && password.is_empty()
-                && vault.has_key(&key))
+                && (has_saved_key
+                    || (self.connect && !vault.is_unlocked() && vault.may_have_vault())))
         {
             if self.load {
                 password.zeroize();
@@ -874,10 +947,35 @@ impl PasswordState {
             self.load = false;
             self.requested = true;
             self.epoch = vault.cancellation_epoch();
-            self.waiting = vault.request_key(key.clone());
+            let target_key = if vault.is_unlocked() && !vault.has_key(&key) {
+                fallback_key
+                    .filter(|k| vault.has_key(k))
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| key.clone())
+            } else {
+                key.clone()
+            };
+            self.requested_key = target_key.clone();
+            self.waiting = vault.request_key(target_key);
         }
-        if self.waiting && vault.available() && !vault.has_key(&key) {
-            self.waiting = false;
+        if self.waiting && vault.available() {
+            let active_key = if self.requested_key.is_empty() {
+                key.as_str()
+            } else {
+                self.requested_key.as_str()
+            };
+            if !vault.has_key(active_key) {
+                if let Some(fallback) =
+                    fallback_key.filter(|k| *k != active_key && vault.has_key(k))
+                {
+                    self.epoch = vault.cancellation_epoch();
+                    self.requested_key = fallback.to_owned();
+                    self.waiting = vault.request_key(fallback.to_owned());
+                } else {
+                    self.waiting = false;
+                    self.requested_key.clear();
+                }
+            }
         }
         if self.save || self.connect && !self.waiting {
             self.save = false;
@@ -898,12 +996,15 @@ impl PasswordState {
         credentials: &crate::vault::Credentials,
         password: &mut String,
     ) -> bool {
-        if self.waiting && self.key == key {
+        let matches =
+            self.key == key || (!self.requested_key.is_empty() && self.requested_key == key);
+        if self.waiting && matches {
             let accepted = password.is_empty();
             if accepted {
                 *password = credentials.password.clone();
             }
             self.waiting = false;
+            self.requested_key.clear();
             return accepted;
         }
         false

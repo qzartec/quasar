@@ -32,7 +32,7 @@ pub enum Persistence {
     MemoryOnly,
     DpapiApproved,
 }
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Slot {
     binding: String,
@@ -302,8 +302,8 @@ pub fn read_selected_env(reference: &str, kind: &CredentialKind) -> Result<Zeroi
 impl Store {
     pub fn load() -> Result<Self> {
         let path = crate::storage::path(FILE)?;
-        match std::fs::read(path) {
-            Ok(bytes) => {
+        match crate::storage::read_profile_bytes(&path)? {
+            Some(bytes) => {
                 ensure!(
                     bytes.len() <= 4 * 1024 * 1024,
                     crate::ai_runtime::RuntimePhrase("msg.cea87e2e40d7352e")
@@ -336,13 +336,12 @@ impl Store {
                     snapshot: Some(bytes),
                 })
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self {
+            None => Ok(Self {
                 disk: Envelope::default(),
                 memory: BTreeMap::new(),
                 snapshot: None,
                 generations: BTreeMap::new(),
             }),
-            Err(e) => Err(e.into()),
         }
     }
     pub fn is_persisted(&self, id: &str) -> bool {
@@ -531,21 +530,68 @@ impl Store {
             .create(true)
             .truncate(false)
             .open(path)?;
-        fs2::FileExt::try_lock_exclusive(&lock)
+        crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))
             .context(crate::ai_runtime::RuntimePhrase("msg.f418f5b5241ad468"))?;
         let file = crate::storage::path(FILE)?;
-        let current = match std::fs::read(&file) {
-            Ok(b) => Some(b),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            Err(e) => return Err(e.into()),
+        let current = crate::storage::read_profile_bytes(&file)?;
+        let merged = if current == self.snapshot {
+            next
+        } else {
+            let mut on_disk = match &current {
+                Some(bytes) => {
+                    ensure!(
+                        bytes.len() <= 4 * 1024 * 1024,
+                        crate::ai_runtime::RuntimePhrase("msg.cea87e2e40d7352e")
+                    );
+                    let parsed: Envelope = serde_json::from_slice(bytes).map_err(|_| {
+                        anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.ca352e44bb6ae16f"))
+                    })?;
+                    ensure!(
+                        parsed.version == 2 && parsed.slots.len() <= 1024,
+                        crate::ai_runtime::RuntimePhrase("msg.b0088ce7e754e06c")
+                    );
+                    parsed
+                }
+                None => Envelope::default(),
+            };
+            let mut touched_ids: std::collections::BTreeSet<String> = self
+                .disk
+                .slots
+                .keys()
+                .chain(next.slots.keys())
+                .cloned()
+                .collect();
+            touched_ids.retain(|id| self.disk.slots.get(id) != next.slots.get(id));
+            for id in touched_ids {
+                if let Some(disk_slot) = on_disk.slots.get(&id) {
+                    let expected_gen = self.disk.slots.get(&id).map_or(0, |s| s.generation);
+                    ensure!(
+                        disk_slot.generation <= expected_gen,
+                        crate::ai_runtime::RuntimePhrase("msg.d297b5cd2c6192be")
+                    );
+                }
+                match next.slots.get(&id) {
+                    Some(slot) => {
+                        on_disk.slots.insert(id, slot.clone());
+                    }
+                    None => {
+                        on_disk.slots.remove(&id);
+                    }
+                }
+            }
+            ensure!(
+                on_disk.slots.len() <= 1024,
+                crate::ai_runtime::RuntimePhrase("msg.b0088ce7e754e06c")
+            );
+            on_disk
         };
-        ensure!(
-            current == self.snapshot,
-            crate::ai_runtime::RuntimePhrase("msg.d297b5cd2c6192be")
-        );
-        crate::storage::save(FILE, &next)?;
-        self.snapshot = Some(std::fs::read(file)?);
-        self.disk = next;
+        crate::storage::save(FILE, &merged)?;
+        self.snapshot = crate::storage::read_profile_bytes(&file)?;
+        for (id, slot) in &merged.slots {
+            let entry = self.generations.entry(id.clone()).or_insert(0);
+            *entry = (*entry).max(slot.generation);
+        }
+        self.disk = merged;
         Ok(())
     }
 }

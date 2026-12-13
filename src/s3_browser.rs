@@ -174,6 +174,8 @@ pub struct Browser {
     vault_state: crate::saved_connections::PasswordState,
     pub visible: bool,
     saved: SavedProfiles,
+    editing_index: Option<usize>,
+    pending_key_migration: Option<(String, String, String, bool)>,
     profile_name: String,
     profile_group: String,
     region: String,
@@ -205,6 +207,23 @@ pub(crate) struct Profile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) credential_name: Option<String>,
 }
+impl Profile {
+    pub(crate) fn credential_key(&self) -> String {
+        crate::saved_connections::credential_key(
+            "s3",
+            (
+                self.region.trim(),
+                self.bucket.trim(),
+                self.group.trim(),
+                self.credential_name
+                    .as_deref()
+                    .unwrap_or(self.name.as_str())
+                    .trim(),
+            ),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 struct ProfilesLoadError(Arc<anyhow::Error>);
 impl std::fmt::Display for ProfilesLoadError {
@@ -266,24 +285,35 @@ impl Browser {
     }
 
     fn credential_key(&self) -> String {
+        let name = self.profile_name.trim();
+        let group = self.profile_group.trim();
+        let region = self.region.trim();
+        let bucket = self.direct_bucket.trim();
         let credential_name = self
-            .saved
-            .profiles
-            .iter()
-            .find(|profile| {
-                profile.name == self.profile_name
-                    && profile.group == self.profile_group
-                    && profile.region == self.region
-                    && profile.bucket == self.direct_bucket
+            .editing_index
+            .and_then(|idx| self.saved.profiles.get(idx))
+            .filter(|profile| {
+                profile.name.trim() == name
+                    && profile.group.trim() == group
+                    && profile.region.trim() == region
+                    && profile.bucket.trim() == bucket
+            })
+            .or_else(|| {
+                self.saved.profiles.iter().find(|profile| {
+                    profile.name.trim() == name
+                        && profile.group.trim() == group
+                        && profile.region.trim() == region
+                        && profile.bucket.trim() == bucket
+                })
             })
             .and_then(|profile| profile.credential_name.as_deref());
         crate::saved_connections::credential_key(
             "s3",
             (
-                &self.region,
-                &self.direct_bucket,
-                &self.profile_group,
-                credential_name.unwrap_or(&self.profile_name),
+                region,
+                bucket,
+                group,
+                credential_name.unwrap_or(name).trim(),
             ),
         )
     }
@@ -308,6 +338,9 @@ impl Browser {
         }
     }
     pub(crate) fn process_vault(&mut self, vault: &mut crate::vault::Manager) {
+        if let Some((old_key, new_key, label, clone_source)) = self.pending_key_migration.take() {
+            vault.offer_key_migration(old_key, new_key, label, clone_source);
+        }
         let key = self.credential_key();
         if self.vault_state.identity_changed(&key) {
             self.access_key.zeroize();
@@ -364,6 +397,7 @@ impl Browser {
             upload::UploadPhrase("msg.31faa2b2e0e44dd0")
         );
         let p = crate::saved_connections::checked(&self.saved.profiles, entry)?;
+        self.editing_index = Some(entry.index);
         self.profile_name = p.name;
         self.profile_group = p.group;
         self.region = p.region;
@@ -398,46 +432,93 @@ impl Browser {
     pub fn remove_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
         self.saved.profiles =
             crate::saved_connections::remove("s3-profiles.json", &self.saved.profiles, entry)?;
+        self.editing_index = match self.editing_index {
+            Some(idx) if idx == entry.index => None,
+            Some(idx) if idx > entry.index => Some(idx - 1),
+            other => other,
+        };
         Ok(())
     }
     fn save_profile(&mut self) -> Result<()> {
         if let Some(error) = &self.saved.error {
             return Err(anyhow::Error::new(error.clone()));
         }
+        let name = self.profile_name.trim().to_owned();
+        let group = self.profile_group.trim().to_owned();
+        let region = self.region.trim().to_owned();
+        let bucket = self.direct_bucket.trim().to_owned();
         anyhow::ensure!(
-            !self.profile_name.trim().is_empty(),
+            !name.is_empty(),
             upload::UploadPhrase("msg.be6e502c9ef15a0d")
         );
         anyhow::ensure!(
-            !self.region.trim().is_empty()
-                && self
-                    .region
-                    .trim()
+            !region.is_empty()
+                && region
                     .bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-'),
             upload::UploadPhrase("msg.c0d63ae6f6af24a3")
         );
         let mut profile = Profile {
-            name: self.profile_name.trim().into(),
-            group: self.profile_group.trim().into(),
-            region: self.region.trim().into(),
-            bucket: self.direct_bucket.trim().into(),
+            name: name.clone(),
+            group: group.clone(),
+            region: region.clone(),
+            bucket: bucket.clone(),
             credential_name: None,
         };
         let mut profiles = self.saved.profiles.clone();
-        if let Some(existing) = profiles
-            .iter_mut()
-            .find(|p| p.name == profile.name && p.group == profile.group)
-        {
-            if existing.region == profile.region && existing.bucket == profile.bucket {
+        let target_index = self
+            .editing_index
+            .filter(|&idx| idx < profiles.len())
+            .or_else(|| {
+                profiles
+                    .iter()
+                    .position(|p| p.name == profile.name && p.group == profile.group)
+            });
+        let old_profile = target_index.map(|idx| profiles[idx].clone());
+        let saved_index = if let Some(idx) = target_index {
+            let existing = &mut profiles[idx];
+            if existing.name == profile.name
+                && existing.group == profile.group
+                && existing.region == profile.region
+                && existing.bucket == profile.bucket
+            {
                 profile.credential_name.clone_from(&existing.credential_name);
             }
-            *existing = profile;
+            *existing = profile.clone();
+            idx
         } else {
-            profiles.push(profile);
-        }
+            profiles.push(profile.clone());
+            profiles.len() - 1
+        };
         crate::saved_connections::save("s3-profiles.json", &self.saved.profiles, &profiles)?;
         self.saved.profiles = profiles;
+        self.editing_index = Some(saved_index);
+        self.profile_name = name;
+        self.profile_group = group;
+        self.region = region;
+        self.direct_bucket = bucket;
+        if let Some(old) = old_profile {
+            let old_key = old.credential_key();
+            let new_key = profile.credential_key();
+            if old_key != new_key
+                && self.secret.is_empty()
+                && self.access_key.is_empty()
+                && self.token.is_empty()
+            {
+                let clone_source = self
+                    .saved
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| i != saved_index && p.credential_key() == old_key);
+                self.pending_key_migration = Some((
+                    old_key,
+                    new_key,
+                    format!("S3 · {}", self.profile_name),
+                    clone_source,
+                ));
+            }
+        }
         Ok(())
     }
     fn connect(&mut self) {
@@ -959,6 +1040,7 @@ impl Browser {
             });
         self.visible = open;
         if !open {
+            self.editing_index = None;
             self.picker = None;
             self.cancel_unstarted_upload();
         }

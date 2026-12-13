@@ -10,6 +10,7 @@ pub enum Action {
     Folder(PathBuf),
     Settings,
     Setup,
+    Downgrade,
     Image(PathBuf),
     LocalPorts,
     Calculator,
@@ -77,6 +78,7 @@ impl Startup {
                 }
                 Some("--settings") => Action::Settings,
                 Some("-setup" | "--setup") => Action::Setup,
+                Some("-downgrade" | "--downgrade") => Action::Downgrade,
                 Some("--image") => Action::Image(path(crate::i18n::text("msg.d26909e7815d7f08"))?),
                 Some("--local-ports") => Action::LocalPorts,
                 Some("--calculator") => Action::Calculator,

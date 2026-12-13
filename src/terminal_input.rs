@@ -236,7 +236,7 @@ pub fn encode_key(key: Key, m: Modifiers, application_cursor: bool) -> Option<Ve
         });
     }
     let plain = match key {
-        Key::Enter if m.ctrl || m.shift => {
+        Key::Enter if m.ctrl => {
             return Some(format!("\x1b[27;{modifier};13~").into_bytes())
         }
         Key::Enter => Some(13),

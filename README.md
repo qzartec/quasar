@@ -76,14 +76,14 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
+| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **live SFTP `/proc` CPU telemetry**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
 | **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
 | **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
 | **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
-| **Platforms & Updates** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), locale-independent in-app updates with a **web-style What's New changelog modal** (category cards, vector iconography, inline code chips), 75%–250% DPI scaling, 6 UI languages |
+| **Platforms & Updates** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), locale-independent in-app updates with a **borderless pulsing update indicator**, **web-style What's New changelog modal**, **end-to-end `UPDATE` protocol logging** with one-click copy, automated Vault backup/restore & encrypted connection transfer, standard desktop file/folder dialogs, 75%–250% DPI scaling, 6 UI languages |
 
 ---
 
@@ -143,12 +143,12 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/quasar-terminal-6.36.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.36.0-1.fc45/QUASAR-Terminal-6.36.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.36.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
   ./QUASAR-Terminal-6.35.0-x86_64.AppImage
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).

@@ -1333,6 +1333,8 @@ fn normalize_proxy_bypass(raw: &str) -> String {
         .map(|entry| {
             if entry.eq_ignore_ascii_case("<local>") {
                 "<local>"
+            } else if entry == "*" {
+                "*"
             } else {
                 entry.trim_start_matches('*')
             }

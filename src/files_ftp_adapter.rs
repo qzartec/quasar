@@ -1,10 +1,10 @@
 use crate::{ftp, sftp};
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    path::{Path, PathBuf},
+    path::PathBuf,
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc::{self, Sender},
+        mpsc,
         Arc,
     },
     time::Duration,
@@ -38,6 +38,13 @@ fn split(path: &str) -> Result<(String, String)> {
         .context(crate::file_ops::LocalizedFileError("msg.5c83977c844334a0"))?;
     ftp::validate_name(name)?;
     ensure!(
+        !(directory.is_empty()
+            && name.len() == 2
+            && name.as_bytes()[0].is_ascii_alphabetic()
+            && name.as_bytes()[1] == b':'),
+        crate::file_ops::LocalizedFileError("msg.5c83977c844334a0")
+    );
+    ensure!(
         !path.split('/').any(|s| s == ".." || s == "."),
         crate::file_ops::LocalizedFileError("msg.1d758251cfa13c78")
     );
@@ -64,13 +71,69 @@ fn entries(directory: &str, values: Vec<ftp::Entry>) -> Result<Vec<sftp::Entry>>
         })
         .collect()
 }
+fn is_rename_unsupported_error(error: &anyhow::Error) -> bool {
+    if ftp::is_rename_unsupported(error) {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<FtpFailure>()
+            .is_some_and(|failure| ftp::is_rename_unsupported(&failure.0))
+    })
+}
+
+fn normalize_ftp_dir(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return "/".into();
+    }
+    if trimmed.len() >= 2
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && trimmed.as_bytes()[1] == b':'
+        && (trimmed.len() == 2 || matches!(trimmed.as_bytes()[2], b'/' | b'\\'))
+    {
+        let normalized = trimmed.replace('\\', "/");
+        if normalized.len() == 2 {
+            return format!("/{normalized}/");
+        }
+        return format!("/{normalized}");
+    }
+    if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{}", trimmed.trim_start_matches('/'))
+    }
+}
+
+fn ftp_wire_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+    {
+        if bytes.len() == 3 {
+            return format!("{}/", &path[1..]);
+        }
+        if bytes[3] == b'/' {
+            return path[1..].to_owned();
+        }
+    }
+    path.to_owned()
+}
+
+struct ActionOutput {
+    listing: Option<(String, Vec<ftp::Entry>)>,
+    size: Option<u64>,
+}
+
 fn action(
     connection: &ftp::Connection,
     action: ftp::Action,
     request: &sftp::Request,
     send: &sftp::EventSender,
     stop: &AtomicBool,
-) -> Result<Option<(String, Vec<ftp::Entry>)>> {
+) -> Result<ActionOutput> {
     ensure!(
         !cancelled(stop, request),
         crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc")
@@ -81,6 +144,7 @@ fn action(
         .try_send(action)
         .context(crate::file_ops::LocalizedFileError("msg.12f63ca8eb2e8956"))?;
     let mut listing = None;
+    let mut size = None;
     let mut failure = None;
     let mut cancelling = false;
     let mut cancel_deadline = None;
@@ -95,8 +159,25 @@ fn action(
             bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
         }
         match connection.events.recv_timeout(Duration::from_millis(50)) {
-            Ok(ftp::Event::Listed(path, values)) if !cancelling => listing = Some((path, values)),
+            Ok(ftp::Event::Trust {
+                host,
+                fingerprint,
+                previous_fingerprint,
+                answer,
+            }) => {
+                let _ = send.send(sftp::Event::Trust {
+                    host,
+                    fingerprint,
+                    previous_fingerprint,
+                    answer,
+                });
+            }
+            Ok(ftp::Event::Listed(path, values)) if !cancelling => {
+                listing = Some((normalize_ftp_dir(&path), values));
+            }
             Ok(ftp::Event::Listed(..)) => {}
+            Ok(ftp::Event::Size(value)) if !cancelling => size = value,
+            Ok(ftp::Event::Size(_)) => {}
             Ok(ftp::Event::Progress(done)) if !cancelling => {
                 let _ = send.send(sftp::Event::Progress {
                     id: request.id,
@@ -132,7 +213,7 @@ fn action(
                 if cancelling {
                     bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
                 }
-                return Ok(listing);
+                return Ok(ActionOutput { listing, size });
             }
             Ok(ftp::Event::FailureDetail(error)) if !cancelling => failure = Some(error),
             Ok(ftp::Event::FailureDetail(_)) => {}
@@ -151,7 +232,7 @@ fn action(
                 }
                 bail!(crate::file_ops::LocalizedFileError("msg.646f87b15b1efb05"))
             }
-            Ok(ftp::Event::Ready) => {}
+            Ok(ftp::Event::Ready | ftp::Event::Home(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => {
                 if cancelling {
@@ -176,11 +257,12 @@ fn list(
     );
     let (cwd, values) = action(
         connection,
-        ftp::Action::List(Some(path.into())),
+        ftp::Action::List(Some(ftp_wire_path(path))),
         request,
         send,
         stop,
     )?
+    .listing
     .context(crate::file_ops::LocalizedFileError("msg.43e1e0bafbc16b49"))?;
     Ok((cwd.clone(), entries(&cwd, values)?))
 }
@@ -192,7 +274,13 @@ fn cd_parent(
     stop: &AtomicBool,
 ) -> Result<String> {
     let (parent, name) = split(path)?;
-    action(connection, ftp::Action::Cwd(parent), request, send, stop)?;
+    action(
+        connection,
+        ftp::Action::Cwd(ftp_wire_path(&parent)),
+        request,
+        send,
+        stop,
+    )?;
     Ok(name)
 }
 fn download(
@@ -206,25 +294,29 @@ fn download(
     send: &sftp::EventSender,
     stop: &AtomicBool,
 ) -> Result<()> {
-    if directory {
+    let name = if directory {
         if let Some(total) = directory_size(connection, remote, request, send, stop, 0)? {
             send.send(sftp::Event::TransferSize { id: request.id, total })?;
         }
-    } else if let Ok((parent, name)) = split(remote) {
-        if let Ok((_, items)) = list(connection, &parent, request, send, stop) {
-            if let Some(total) = items
-                .iter()
-                .find(|entry| entry.name == name)
-                .and_then(|entry| entry.size)
-            {
+        cd_parent(connection, remote, request, send, stop)?
+    } else {
+        let name = cd_parent(connection, remote, request, send, stop)?;
+        if let Ok(output) = action(
+            connection,
+            ftp::Action::Size(name.clone()),
+            request,
+            send,
+            stop,
+        ) {
+            if let Some(total) = output.size {
                 send.send(sftp::Event::TransferSize {
                     id: request.id,
                     total,
                 })?;
             }
         }
-    }
-    let name = cd_parent(connection, remote, request, send, stop)?;
+        name
+    };
     action(
         connection,
         ftp::Action::Download {
@@ -486,57 +578,73 @@ fn execute(
                     !dest_items.iter().any(|e| e.name == new_name),
                     crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f")
                 );
-                let temp = tempfile::tempdir()?;
-                let staged = temp.path().join("staged-move");
-                download(
+                let to_trimmed = to.trim_end_matches('/');
+                match action(
                     connection,
-                    from,
-                    staged.clone(),
-                    source_entry.directory,
-                    false,
-                    false,
+                    ftp::Action::RenamePath {
+                        from: ftp_wire_path(from_trimmed),
+                        to: ftp_wire_path(to_trimmed),
+                    },
                     request,
                     send,
                     stop,
-                )?;
-                upload(
-                    connection,
-                    staged.clone(),
-                    to,
-                    source_entry.directory,
-                    true,
-                    false,
-                    request,
-                    send,
-                    stop,
-                )?;
-                let checked = temp.path().join("verified-move");
-                download(
-                    connection,
-                    from,
-                    checked.clone(),
-                    source_entry.directory,
-                    false,
-                    false,
-                    request,
-                    send,
-                    stop,
-                )?;
-                crate::file_ops::verify_same_tree(&checked, &staged, &request.cancel)?;
-                ensure!(
-                    !cancelled(stop, request),
-                    crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
-                );
-                remove(
-                    connection,
-                    from,
-                    source_entry.directory,
-                    source_entry.directory,
-                    0,
-                    request,
-                    send,
-                    stop,
-                )?;
+                ) {
+                    Ok(_) => {}
+                    Err(rename_err) if is_rename_unsupported_error(&rename_err) => {
+                        let temp = tempfile::tempdir()?;
+                        let staged = temp.path().join("staged-move");
+                        download(
+                            connection,
+                            from,
+                            staged.clone(),
+                            source_entry.directory,
+                            false,
+                            false,
+                            request,
+                            send,
+                            stop,
+                        )?;
+                        upload(
+                            connection,
+                            staged.clone(),
+                            to,
+                            source_entry.directory,
+                            true,
+                            false,
+                            request,
+                            send,
+                            stop,
+                        )?;
+                        let checked = temp.path().join("verified-move");
+                        download(
+                            connection,
+                            from,
+                            checked.clone(),
+                            source_entry.directory,
+                            false,
+                            false,
+                            request,
+                            send,
+                            stop,
+                        )?;
+                        crate::file_ops::verify_same_tree(&checked, &staged, &request.cancel)?;
+                        ensure!(
+                            !cancelled(stop, request),
+                            crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
+                        );
+                        remove(
+                            connection,
+                            from,
+                            source_entry.directory,
+                            source_entry.directory,
+                            0,
+                            request,
+                            send,
+                            stop,
+                        )?;
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
         Operation::RemoveVerified {
@@ -705,87 +813,166 @@ fn execute(
     }
     Ok(())
 }
+fn prompt_ftp_password(
+    profile: &Profile,
+    retry: bool,
+    send: &sftp::EventSender,
+    stop: &AtomicBool,
+) -> Result<Zeroizing<String>> {
+    let (answer, result) = mpsc::channel();
+    let instructions = if retry {
+        let retry_text = crate::i18n::text("msg.80fa428cb9f34ae4");
+        if profile.security == ftp::Security::Plain {
+            format!(
+                "{retry_text}\n{}",
+                crate::i18n::text("msg.51deb0a86ad07dd6")
+            )
+        } else {
+            retry_text.into()
+        }
+    } else if profile.security == ftp::Security::Plain {
+        crate::i18n::text("msg.51deb0a86ad07dd6").into()
+    } else {
+        crate::i18n::text("msg.6936ed406867a72c").into()
+    };
+    send.send(sftp::Event::Authentication {
+        source: sftp::AuthSource::Password,
+        host: format!("{}:{}", profile.host, profile.port),
+        username: profile.user.clone(),
+        instructions,
+        prompts: vec![sftp::AuthPrompt {
+            text: crate::i18n::text("msg.cb1a2074b3a027ff").into(),
+            echo: false,
+        }],
+        answer,
+    })?;
+    loop {
+        ensure!(
+            !stop.load(Ordering::Relaxed),
+            crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")
+        );
+        match result.recv_timeout(Duration::from_millis(50)) {
+            Ok(Some(mut values)) if values.len() == 1 => return Ok(values.remove(0)),
+            Ok(_) => bail!(crate::file_ops::LocalizedFileError("msg.16a549eb1277b86f")),
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => bail!(crate::file_ops::LocalizedFileError("msg.823d4984ac98867c")),
+        }
+    }
+}
+
+fn drain_idle_events(
+    connection: &ftp::Connection,
+    idle_failure: &mut Option<Arc<anyhow::Error>>,
+) -> Result<bool> {
+    loop {
+        match connection.events.try_recv() {
+            Ok(ftp::Event::FailureDetail(error)) => *idle_failure = Some(error),
+            Ok(ftp::Event::Failed(message)) => match idle_failure.take() {
+                Some(detail) => return Err(anyhow::anyhow!(FtpFailure(detail))),
+                None => bail!("{message}"),
+            },
+            Ok(ftp::Event::Closed) | Err(mpsc::TryRecvError::Disconnected) => return Ok(true),
+            Ok(_) => {}
+            Err(mpsc::TryRecvError::Empty) => return Ok(false),
+        }
+    }
+}
+
 pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::Connection {
     sftp::Connection::adapter(move |receive, send, stop| {
-        let work = || -> Result<()> {
-            if password.is_empty() {
-                let (answer, result) = mpsc::channel();
-                send.send(sftp::Event::Authentication {
-                    source: sftp::AuthSource::Password,
-                    host: format!("{}:{}", profile.host, profile.port),
-                    username: profile.user.clone(),
-                    instructions: if profile.security == ftp::Security::Plain {
-                        crate::i18n::text("msg.51deb0a86ad07dd6")
-                    } else {
-                        crate::i18n::text("msg.6936ed406867a72c")
-                    }
-                    .into(),
-                    prompts: vec![sftp::AuthPrompt {
-                        text: crate::i18n::text("msg.cb1a2074b3a027ff").into(),
-                        echo: false,
-                    }],
-                    answer,
-                })?;
-                loop {
+        let mut work = || -> Result<()> {
+            let mut auth_retries = 0usize;
+            let mut retrying_auth = false;
+            let (mut connection, home) = loop {
+                if password.is_empty() && (!ftp::is_anonymous_user(&profile.user) || retrying_auth)
+                {
+                    password = prompt_ftp_password(&profile, retrying_auth, &send, &stop)?;
+                }
+                let mut connection = ftp::Connection::start_for_adapter(
+                    profile.host.clone(),
+                    profile.port,
+                    profile.user.clone(),
+                    std::mem::take(&mut password),
+                    profile.security,
+                    profile.active,
+                    profile.effective_ftp_keepalive(),
+                );
+                let mut failure = None;
+                let outcome = loop {
                     ensure!(
                         !stop.load(Ordering::Relaxed),
                         crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")
                     );
-                    match result.recv_timeout(Duration::from_millis(50)) {
-                        Ok(Some(mut values)) if values.len() == 1 => {
-                            password = values.remove(0);
-                            break;
+                    match connection.events.recv_timeout(Duration::from_millis(50)) {
+                        Ok(ftp::Event::Trust {
+                            host,
+                            fingerprint,
+                            previous_fingerprint,
+                            answer,
+                        }) => {
+                            send.send(sftp::Event::Trust {
+                                host,
+                                fingerprint,
+                                previous_fingerprint,
+                                answer,
+                            })?;
                         }
-                        Ok(_) => bail!(crate::file_ops::LocalizedFileError("msg.16a549eb1277b86f")),
+                        Ok(ftp::Event::Home(home)) | Ok(ftp::Event::Listed(home, _)) => {
+                            break Ok(normalize_ftp_dir(&home));
+                        }
+                        Ok(ftp::Event::FailureDetail(error)) => failure = Some(error),
+                        Ok(ftp::Event::Failed(error)) => break Err((failure.take(), error)),
+                        Ok(ftp::Event::Closed) => {
+                            break Err((
+                                failure.take(),
+                                crate::i18n::text("msg.eb238482b89dd92a").into(),
+                            ));
+                        }
+                        Ok(_) => {}
                         Err(mpsc::RecvTimeoutError::Timeout) => {}
                         Err(_) => {
-                            bail!(crate::file_ops::LocalizedFileError("msg.823d4984ac98867c"))
+                            bail!(crate::file_ops::LocalizedFileError("msg.ef9384b14aef0509"))
+                        }
+                    }
+                };
+                match outcome {
+                    Ok(home) => break (connection, home),
+                    Err((detail, error)) => {
+                        let is_530 = detail.as_ref().is_some_and(|e| ftp::is_auth_failure(e));
+                        if is_530 && auth_retries < 8 && !stop.load(Ordering::Relaxed) {
+                            auth_retries += 1;
+                            retrying_auth = true;
+                            password = Zeroizing::new(String::new());
+                            connection.shutdown_and_wait();
+                            continue;
+                        }
+                        connection.shutdown_and_wait();
+                        match detail {
+                            Some(detail) => return Err(anyhow::anyhow!(FtpFailure(detail))),
+                            None => bail!("{error}"),
                         }
                     }
                 }
-            }
-            let keepalive = if profile.keepalive > 0 {
-                profile.keepalive
-            } else {
-                60
             };
-            let connection = ftp::Connection::start_with_keepalive(
-                profile.host,
-                profile.port,
-                profile.user,
-                password,
-                profile.security,
-                profile.active,
-                keepalive,
-            );
-            let mut failure = None;
-            loop {
-                ensure!(
-                    !stop.load(Ordering::Relaxed),
-                    crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")
-                );
-                match connection.events.recv_timeout(Duration::from_millis(50)) {
-                    Ok(ftp::Event::Listed(home, _)) => {
-                        send.send(sftp::Event::Connected { home })?;
-                        break;
-                    }
-                    Ok(ftp::Event::FailureDetail(error)) => failure = Some(error),
-                    Ok(ftp::Event::Failed(error)) => match failure.take() {
-                        Some(detail) => return Err(anyhow::anyhow!(FtpFailure(detail))),
-                        None => bail!("{error}"),
-                    },
-                    Ok(ftp::Event::Closed) => {
-                        bail!(crate::file_ops::LocalizedFileError("msg.eb238482b89dd92a"))
-                    }
-                    Ok(_) => {}
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(_) => bail!(crate::file_ops::LocalizedFileError("msg.ef9384b14aef0509")),
-                }
-            }
+            send.send(sftp::Event::Connected { home })?;
+            let mut idle_failure: Option<Arc<anyhow::Error>> = None;
             while !stop.load(Ordering::Relaxed) {
-                if connection.is_stopped() {
+                let closed = match drain_idle_events(&connection, &mut idle_failure) {
+                    Ok(closed) => closed,
+                    Err(error) => {
+                        connection.shutdown_and_wait();
+                        return Err(error);
+                    }
+                };
+                if closed || connection.is_stopped() {
                     connection.shutdown_and_wait();
-                    return Ok(());
+                    let _ = drain_idle_events(&connection, &mut idle_failure)?;
+                    match idle_failure.take() {
+                        Some(detail) => return Err(anyhow::anyhow!(FtpFailure(detail))),
+                        None => {
+                            bail!(crate::file_ops::LocalizedFileError("msg.8d389fb153a3682e"))
+                        }
+                    }
                 }
                 let request = match receive.recv_timeout(Duration::from_millis(50)) {
                     Ok(request) => request,
@@ -793,24 +980,39 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     Err(_) => break,
                 };
                 send.send(sftp::Event::Started(request.id))?;
-                let event = match execute(&connection, &request, &send, &stop) {
-                    Ok(()) => sftp::Event::Finished { id: request.id },
+                let (event, op_error) = match execute(&connection, &request, &send, &stop) {
+                    Ok(()) => (sftp::Event::Finished { id: request.id }, None),
                     Err(error) => {
                         let error = std::sync::Arc::new(error);
                         send.send(sftp::Event::FailureDetail {
                             id: request.id,
                             error: error.clone(),
                         })?;
-                        sftp::Event::Failed {
-                            id: request.id,
-                            message: format!("{error:#}"),
-                        }
+                        (
+                            sftp::Event::Failed {
+                                id: request.id,
+                                message: format!("{error:#}"),
+                            },
+                            Some(error),
+                        )
                     }
                 };
                 if stop.load(Ordering::Relaxed) || connection.is_stopped() {
                     connection.shutdown_and_wait();
                     send.send(event)?;
                     drop(request);
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = drain_idle_events(&connection, &mut idle_failure)?;
+                        if let Some(detail) = idle_failure.take() {
+                            return Err(anyhow::anyhow!(FtpFailure(detail)));
+                        }
+                        if let Some(error) = op_error {
+                            let _ = send.send(sftp::Event::ConnectionFailureDetail(error.clone()));
+                            let _ = send.send(sftp::Event::ConnectionFailed(format!("{error:#}")));
+                            return Ok(());
+                        }
+                        bail!(crate::file_ops::LocalizedFileError("msg.8d389fb153a3682e"));
+                    }
                     return Ok(());
                 }
                 send.send(event)?;

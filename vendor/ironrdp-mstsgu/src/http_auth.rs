@@ -341,10 +341,7 @@ impl GatewayHttpAuth {
         let mut token: Option<Vec<u8>> = None;
 
         for value in iter_auth_challenges(challenges) {
-            let preferred = match self.scheme {
-                "Negotiate" => split_auth_challenge(value, "Negotiate"),
-                _ => split_auth_challenge(value, "NTLM").or_else(|| split_auth_challenge(value, "Negotiate")),
-            };
+            let preferred = split_auth_challenge(value, self.scheme);
 
             if let Some(rest) = preferred {
                 if rest.is_empty() {
@@ -395,10 +392,7 @@ impl GatewayHttpAuth {
 
         let mut token: Option<Vec<u8>> = None;
         for value in iter_auth_challenges(challenges) {
-            let rest = match self.scheme {
-                "Negotiate" => split_auth_challenge(value, "Negotiate"),
-                _ => split_auth_challenge(value, "NTLM").or_else(|| split_auth_challenge(value, "Negotiate")),
-            };
+            let rest = split_auth_challenge(value, self.scheme);
             if let Some(rest) = rest.filter(|rest| !rest.is_empty()) {
                 token = Some(
                     STANDARD
@@ -481,7 +475,8 @@ impl GatewayHttpAuth {
                     match state {
                         GeneratorState::Suspended(ref request) => {
                             if let Some(gate) = crate::AUTH_NETWORK_GATE.get() {
-                                gate().map_err(|reason| Error::custom(
+                                let host = request.url.host_str().unwrap_or("");
+                                gate(host).map_err(|reason| Error::custom(
                                     "RD Gateway authentication network policy", std::io::Error::other(reason),
                                 ))?;
                             }

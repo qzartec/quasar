@@ -227,7 +227,7 @@ mod imp {
     const ENTROPY: &[u8] = b"CodeBase/vault/auto-unlock/v1";
     const KEYRING_SERVICE: &str = "CodeBase-dpapi-wrap";
 
-    fn profile_account_for_dir(dir: &Path) -> String {
+    fn profile_account_for_dir_raw(dir: &Path) -> String {
         use sha2::{Digest, Sha256};
         let digest = Sha256::digest(dir.to_string_lossy().as_bytes());
         let mut hex = String::with_capacity(24);
@@ -236,6 +236,23 @@ mod imp {
             let _ = write!(&mut hex, "{byte:02x}");
         }
         format!("profile-{hex}")
+    }
+
+    fn profile_account_for_dir(dir: &Path) -> String {
+        let canonical = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+        profile_account_for_dir_raw(&canonical)
+    }
+
+    fn profile_accounts() -> Result<Vec<String>> {
+        let marker = crate::storage::path("profile-scope")?;
+        let dir = marker.parent().unwrap_or(marker.as_path());
+        let primary = profile_account_for_dir(dir);
+        let legacy = profile_account_for_dir_raw(dir);
+        let mut accounts = vec![primary];
+        if !accounts.contains(&legacy) {
+            accounts.push(legacy);
+        }
+        Ok(accounts)
     }
 
     fn profile_account() -> Result<String> {
@@ -259,6 +276,53 @@ mod imp {
                 anyhow::anyhow!("{base} (ambiguous keyring entry)")
             }
             _ => anyhow::anyhow!("{base}"),
+        }
+    }
+
+    #[cfg(not(test))]
+    fn decode_master_key(raw: String) -> Result<zeroize::Zeroizing<[u8; 32]>> {
+        use base64::Engine;
+        let encoded = zeroize::Zeroizing::new(raw);
+        let decoded = zeroize::Zeroizing::new(
+            base64::engine::general_purpose::STANDARD
+                .decode(encoded.trim())
+                .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?,
+        );
+        if decoded.len() != 32 {
+            bail!(crate::i18n::text("msg.ea198ea8c24edb99"));
+        }
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        key.copy_from_slice(&decoded);
+        Ok(key)
+    }
+
+    #[cfg(all(not(test), target_os = "linux"))]
+    fn clear_ambiguous_entry(entry: &keyring::Entry) -> Result<()> {
+        let credential = entry.get_credential();
+        let ss = credential
+            .downcast_ref::<keyring::secret_service::SsCredential>()
+            .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+        ss.delete_all_passwords().map_err(map_keyring_error)
+    }
+
+    #[cfg(not(test))]
+    fn candidate_keys_for_account(account: &str) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(map_keyring_error)?;
+        match entry.get_password() {
+            Ok(raw) => Ok(vec![decode_master_key(raw)?]),
+            Err(keyring::Error::NoEntry) => Ok(Vec::new()),
+            Err(keyring::Error::Ambiguous(candidates)) => {
+                let mut keys = Vec::new();
+                for candidate in candidates {
+                    if let Ok(raw) = candidate.get_password() {
+                        if let Ok(key) = decode_master_key(raw) {
+                            keys.push(key);
+                        }
+                    }
+                }
+                Ok(keys)
+            }
+            Err(error) => Err(map_keyring_error(error)),
         }
     }
 
@@ -298,29 +362,28 @@ mod imp {
             None
         };
 
+        let accounts = profile_accounts()?;
+        for account in &accounts {
+            let keys = candidate_keys_for_account(account)?;
+            if let Some(key) = keys.into_iter().next() {
+                return Ok(key);
+            }
+        }
+        if !create {
+            return Err(map_keyring_error(keyring::Error::NoEntry));
+        }
         let account = profile_account()?;
         let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(map_keyring_error)?;
-        match entry.get_password() {
-            Ok(raw) => {
-                let encoded = zeroize::Zeroizing::new(raw);
-                let decoded = zeroize::Zeroizing::new(
-                    base64::engine::general_purpose::STANDARD
-                        .decode(encoded.trim())
-                        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?,
-                );
-                if decoded.len() != 32 {
-                    bail!(crate::i18n::text("msg.ea198ea8c24edb99"));
-                }
-                let mut key = zeroize::Zeroizing::new([0u8; 32]);
-                key.copy_from_slice(&decoded);
-                Ok(key)
-            }
-            Err(keyring::Error::NoEntry) if create => {
-                use rand_core::RngCore;
-                let mut key = zeroize::Zeroizing::new([0u8; 32]);
-                rand_core::OsRng.fill_bytes(&mut *key);
-                let encoded =
-                    zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*key));
+        use rand_core::RngCore;
+        let mut key = zeroize::Zeroizing::new([0u8; 32]);
+        rand_core::OsRng.fill_bytes(&mut *key);
+        let encoded =
+            zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*key));
+        match entry.set_password(&encoded) {
+            Ok(()) => Ok(key),
+            #[cfg(target_os = "linux")]
+            Err(keyring::Error::Ambiguous(_)) => {
+                clear_ambiguous_entry(&entry)?;
                 entry.set_password(&encoded).map_err(map_keyring_error)?;
                 Ok(key)
             }
@@ -329,26 +392,46 @@ mod imp {
     }
 
     pub(crate) fn migrate_profile_key(old_dir: &Path, new_dir: &Path) {
-        let old_account = profile_account_for_dir(old_dir);
+        let mut old_accounts = vec![profile_account_for_dir(old_dir)];
+        let old_raw = profile_account_for_dir_raw(old_dir);
+        if !old_accounts.contains(&old_raw) {
+            old_accounts.push(old_raw);
+        }
         let new_account = profile_account_for_dir(new_dir);
-        if old_account == new_account {
+        if old_accounts.iter().any(|a| a == &new_account) {
             return;
         }
         
         #[cfg(not(test))]
         {
-            let Ok(old_entry) = keyring::Entry::new(KEYRING_SERVICE, &old_account) else {
-                return;
-            };
-            let Ok(raw) = old_entry.get_password() else {
-                return;
-            };
-            let encoded = zeroize::Zeroizing::new(raw);
+            use base64::Engine;
             let Ok(new_entry) = keyring::Entry::new(KEYRING_SERVICE, &new_account) else {
                 return;
             };
-            if matches!(new_entry.get_password(), Err(keyring::Error::NoEntry)) {
-                let _ = new_entry.set_password(&encoded);
+            if !matches!(new_entry.get_password(), Err(keyring::Error::NoEntry)) {
+                return;
+            }
+            for old_account in &old_accounts {
+                let Ok(keys) = candidate_keys_for_account(old_account) else {
+                    continue;
+                };
+                let Some(key) = keys.into_iter().next() else {
+                    continue;
+                };
+                let encoded = zeroize::Zeroizing::new(
+                    base64::engine::general_purpose::STANDARD.encode(&*key),
+                );
+                match new_entry.set_password(&encoded) {
+                    Ok(()) => {}
+                    #[cfg(target_os = "linux")]
+                    Err(keyring::Error::Ambiguous(_)) => {
+                        if clear_ambiguous_entry(&new_entry).is_ok() {
+                            let _ = new_entry.set_password(&encoded);
+                        }
+                    }
+                    Err(_) => {}
+                }
+                break;
             }
         }
     }
@@ -367,8 +450,26 @@ mod imp {
     }
 
     pub fn unprotect_for(data: &[u8], purpose: &[u8]) -> Result<zeroize::Zeroizing<Vec<u8>>> {
-        let key = master_key(false)?;
-        open_with_key(&key, data, purpose)
+        #[cfg(not(test))]
+        {
+            let accounts = profile_accounts()?;
+            let mut last_error = None;
+            for account in &accounts {
+                match candidate_keys_for_account(account) {
+                    Ok(keys) => {
+                        for key in keys {
+                            match open_with_key(&key, data, purpose) {
+                                Ok(plain) => return Ok(plain),
+                                Err(error) => last_error = Some(error),
+                            }
+                        }
+                    }
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            return Err(last_error.unwrap_or_else(|| map_keyring_error(keyring::Error::NoEntry)));
+        }
+        
     }
 }
 

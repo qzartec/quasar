@@ -17,6 +17,7 @@ pub(crate) enum Probe {
     Replied,
     NoReply,
     NoIpv4,
+    SkippedProxy,
 }
 
 impl Probe {
@@ -24,7 +25,7 @@ impl Probe {
         match self {
             Self::Replied => egui::Color32::from_rgb(70, 190, 90),
             Self::NoReply => egui::Color32::from_rgb(220, 70, 70),
-            Self::NoIpv4 => egui::Color32::GRAY,
+            Self::NoIpv4 | Self::SkippedProxy => egui::Color32::GRAY,
         }
     }
 }
@@ -73,6 +74,11 @@ impl Monitor {
     }
     fn launch(&mut self, host: &str, now: Instant) {
         if crate::network_proxy::connection_uses_proxy(host.trim_matches(['[', ']'])) {
+            if let Some(entry) = self.entries.get_mut(host) {
+                entry.state = Some(Probe::SkippedProxy);
+                entry.last_probe = Some(now);
+                entry.pending = false;
+            }
             return;
         }
         if self.entries.values().filter(|entry| entry.pending).count() >= 8 {
@@ -122,6 +128,7 @@ impl Monitor {
             Some(Probe::Replied) => "msg.22d8da1e9f673237",
             Some(Probe::NoReply) => "msg.3b321c01924fbd0b",
             Some(Probe::NoIpv4) => "msg.5cefaf75e3799b7c",
+            Some(Probe::SkippedProxy) => "msg.de39ffc71b1208b1",
             None => "msg.f5450962ed55a54b",
         };
         let color = entry.state.map_or(egui::Color32::GRAY, Probe::color);
@@ -134,7 +141,7 @@ impl Monitor {
 fn probe(host: &str) -> (Instant, Probe) {
     let trimmed = host.trim_matches(['[', ']']);
     if crate::network_proxy::connection_uses_proxy(trimmed) {
-        return (Instant::now(), Probe::NoIpv4);
+        return (Instant::now(), Probe::SkippedProxy);
     }
     let mut ipv4 = None;
     let mut ipv6 = None;

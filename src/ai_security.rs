@@ -1540,4 +1540,125 @@ pub fn clear_api_key() -> Result<()> {
     }
 }
 
+const KEY_SYNC_FILE: &str = "ai-key-sync.json";
+
+static KEY_SYNC_REVISION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+
+
+pub fn key_sync_revision() -> u64 {
+    KEY_SYNC_REVISION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KeySyncPending {
+    Updated,
+    Cleared,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct KeySyncMarker {
+    binding: String,
+    action: KeySyncPending,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    cleared_bindings: Vec<String>,
+}
+
+pub fn record_key_sync_state(binding: &str, action: KeySyncPending) -> Result<()> {
+    let binding = binding_hash(binding)?;
+    crate::storage::save(
+        KEY_SYNC_FILE,
+        &KeySyncMarker {
+            binding,
+            action,
+            cleared_bindings: Vec::new(),
+        },
+    )?;
+    KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(())
+}
+
+pub fn record_cleared_bindings(bindings: &[String]) -> Result<()> {
+    let mut hashed = Vec::new();
+    for binding in bindings {
+        let hash = binding_hash(binding)?;
+        if !hashed.contains(&hash) {
+            hashed.push(hash);
+        }
+    }
+    let Some(first) = hashed.first().cloned() else {
+        clear_key_sync_state();
+        return Ok(());
+    };
+    let cleared_bindings = hashed.into_iter().skip(1).collect();
+    crate::storage::save(
+        KEY_SYNC_FILE,
+        &KeySyncMarker {
+            binding: first,
+            action: KeySyncPending::Cleared,
+            cleared_bindings,
+        },
+    )?;
+    KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    Ok(())
+}
+
+pub fn read_key_sync_state(binding: &str) -> Option<KeySyncPending> {
+    
+    let expected = binding_hash(binding).ok()?;
+    let path = crate::storage::path(KEY_SYNC_FILE).ok()?;
+    let bytes = crate::storage::read_profile_bytes(&path).ok()??;
+    let marker: KeySyncMarker = serde_json::from_slice(&bytes).ok()?;
+    if marker.binding == expected {
+        Some(marker.action)
+    } else if marker.cleared_bindings.iter().any(|b| b == &expected) {
+        Some(KeySyncPending::Cleared)
+    } else {
+        None
+    }
+}
+
+pub fn clear_key_sync_state() {
+    if let Ok(path) = crate::storage::path(KEY_SYNC_FILE) {
+        let _ = std::fs::remove_file(path);
+    }
+    KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
+pub fn clear_key_sync_state_for(binding: &str) {
+    let Ok(expected) = binding_hash(binding) else {
+        clear_key_sync_state();
+        return;
+    };
+    let Ok(path) = crate::storage::path(KEY_SYNC_FILE) else {
+        return;
+    };
+    let Some(bytes) = crate::storage::read_profile_bytes(&path).ok().flatten() else {
+        KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        return;
+    };
+    let Ok(mut marker) = serde_json::from_slice::<KeySyncMarker>(&bytes) else {
+        clear_key_sync_state();
+        return;
+    };
+    marker.cleared_bindings.retain(|b| b != &expected);
+    if marker.binding == expected {
+        if let Some(next) = marker.cleared_bindings.pop() {
+            marker.binding = next;
+            marker.action = KeySyncPending::Cleared;
+            let _ = crate::storage::save(KEY_SYNC_FILE, &marker);
+            KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            return;
+        }
+        clear_key_sync_state();
+        return;
+    }
+    let _ = crate::storage::save(KEY_SYNC_FILE, &marker);
+    KEY_SYNC_REVISION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+}
+
 

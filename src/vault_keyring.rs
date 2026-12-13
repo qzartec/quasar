@@ -51,11 +51,49 @@ pub(super) fn entry() -> Result<Entry> {
         return Err(access_error());
     }
     let id = vault_id(&storage::path(FILE).map_err(|_| access_error())?)?;
+    entry_for_id(&id)
+}
+
+fn entry_for_id(id: &str) -> Result<Entry> {
     
     #[cfg(all(not(test), any(windows, target_os = "linux")))]
-    return Entry::new(SERVICE, &id).map_err(map_keyring_error);
+    return Entry::new(SERVICE, id).map_err(map_keyring_error);
     #[cfg(not(any(test, windows, target_os = "linux")))]
-    Err(access_error())
+    {
+        let _ = id;
+        Err(access_error())
+    }
+}
+
+pub(super) fn migrate_directory(old_dir: &Path, new_dir: &Path) {
+    if !supported() {
+        return;
+    }
+    let old_vault = old_dir.join(FILE);
+    let new_vault = new_dir.join(FILE);
+    if !new_vault.is_file() {
+        return;
+    }
+    let Ok(old_id) = vault_id(&old_vault) else {
+        return;
+    };
+    let Ok(new_id) = vault_id(&new_vault) else {
+        return;
+    };
+    if old_id == new_id {
+        return;
+    }
+    let (Ok(old_entry), Ok(new_entry)) = (entry_for_id(&old_id), entry_for_id(&new_id)) else {
+        return;
+    };
+    if matches!(exists(&new_entry), Ok(true)) {
+        return;
+    }
+    if let Ok(Some(password)) = read(&old_entry) {
+        if !password.is_empty() {
+            let _ = save(&new_entry, &password);
+        }
+    }
 }
 
 

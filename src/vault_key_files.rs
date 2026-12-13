@@ -12,6 +12,14 @@ pub(super) fn finish_cleanup(key: &[u8; 32]) -> Result<()> {
     factor_cleanup::finish(key)
 }
 
+pub(super) fn finish_cleanup_for_protection_change(key: &[u8; 32]) -> Result<()> {
+    factor_cleanup::finish_for_protection_change(key)
+}
+
+pub(super) fn forget_cleanup(key: &[u8; 32]) -> Result<()> {
+    factor_cleanup::forget_unreachable(key)
+}
+
 const MAGIC: &[u8; 8] = b"BATATKF1";
 const SLOT_AAD: &[u8] = b"QUASAR/vault/v2/slot/Argon2id-v19-m65536-t3-p1/XChaCha20Poly1305";
 pub(super) const DATA_AAD: &[u8] = b"QUASAR/vault/v2/data/XChaCha20Poly1305";
@@ -92,10 +100,33 @@ fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
     Ok(bytes)
 }
 
+fn classify_factor_read_error(error: anyhow::Error) -> anyhow::Error {
+    if let Some(io) = error.downcast_ref::<std::io::Error>() {
+        match io.kind() {
+            std::io::ErrorKind::NotFound => {
+                return anyhow::anyhow!(crate::i18n::text("msg.0dc16d3000cd6e9b"));
+            }
+            std::io::ErrorKind::PermissionDenied => {
+                return anyhow::anyhow!(crate::i18n::text("msg.74c4d56d62706b38"));
+            }
+            _ => {}
+        }
+    }
+    anyhow::anyhow!(crate::i18n::text(FILE_ERROR))
+}
+
 
 
 pub(super) fn read_factors_cancellable(
     paths: &[PathBuf],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<[u8; 32]>> {
+    read_factors_cancellable_with_pin(paths, None, check_cancelled)
+}
+
+pub(super) fn read_factors_cancellable_with_pin(
+    paths: &[PathBuf],
+    pin: Option<&Zeroizing<String>>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Zeroizing<[u8; 32]>> {
     check_cancelled()?;
@@ -103,9 +134,9 @@ pub(super) fn read_factors_cancellable(
     let ordinary = |bytes: &[u8]| bytes.len() == 40 && bytes.starts_with(MAGIC);
     match paths {
         [path] => {
-            let bytes = read_bytes(path).map_err(file_error)?;
+            let bytes = read_bytes(path).map_err(classify_factor_read_error)?;
             if bytes.starts_with(hardware::MAGIC) {
-                return hardware::unwrap(&bytes, check_cancelled);
+                return hardware::unwrap_with_pin(&bytes, pin, check_cancelled);
             }
             anyhow::ensure!(ordinary(&bytes), crate::i18n::text(FILE_ERROR));
             let mut factor = Zeroizing::new([0; 32]);
@@ -113,8 +144,8 @@ pub(super) fn read_factors_cancellable(
             Ok(factor)
         }
         [left, right] => {
-            let left = read_bytes(left).map_err(file_error)?;
-            let right = read_bytes(right).map_err(file_error)?;
+            let left = read_bytes(left).map_err(classify_factor_read_error)?;
+            let right = read_bytes(right).map_err(classify_factor_read_error)?;
             anyhow::ensure!(
                 !(ordinary(&left) && ordinary(&right)),
                 crate::i18n::text("msg.8bda28167aa63478")
@@ -252,7 +283,50 @@ fn publish_factor_file(stage: &Path, path: &Path) -> Result<()> {
 
 
 
+
+
+
+fn retry_fs_op<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    let mut attempt = 0;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(error) => {
+                #[cfg(windows)]
+                let transient = matches!(error.raw_os_error(), Some(5 | 32));
+                #[cfg(not(windows))]
+                let transient = false;
+                if transient && attempt < 8 {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(25 * attempt));
+                    continue;
+                }
+                return Err(error);
+            }
+        }
+    }
+}
+
+fn file_sha256(path: &Path) -> Result<[u8; 32]> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES);
+    Ok(Sha256::digest(&bytes).into())
+}
+
+fn remove_rollback_file(backup: &Path) -> Result<()> {
+    
+    match retry_fs_op(|| std::fs::remove_file(backup)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 pub(super) fn restore_pending_envelope() -> Result<()> {
+    
     let backup = storage::path(ROLLBACK_FILE)?;
     match std::fs::symlink_metadata(&backup) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -260,35 +334,20 @@ pub(super) fn restore_pending_envelope() -> Result<()> {
         Ok(metadata) => anyhow::ensure!(metadata.is_file(), crate::i18n::text("msg.3a249e48ab4c90e7")),
     }
     validate_envelope(&read_envelope_json(&backup)?)?;
-    std::fs::rename(backup, storage::path(FILE)?)
+    let live = storage::path(FILE)?;
+    retry_fs_op(|| std::fs::rename(&backup, &live))
         .context(crate::i18n::text("msg.3a249e48ab4c90e7"))
 }
 
-pub(super) fn protect(
-    state: &mut Option<Unlocked>,
-    password: &str,
-    options: Protection,
-    check_cancelled: &impl Fn() -> Result<()>,
-) -> Result<()> {
-    let _lock = file_lock()?;
-    let unlocked = refresh_or_lock(state)?;
-    protect_with(unlocked, password, options, check_cancelled, |envelope| {
-        write_envelope(envelope, false, check_cancelled).map(|_| ())
-    })?;
-    unlocked.disk_sha256 = read_envelope_with_hash().ok().map(|(_, hash)| hash);
-    Ok(())
+struct PreparedProtection {
+    paths: Vec<PathBuf>,
+    data_key: Zeroizing<[u8; 32]>,
+    slots: Vec<Slot>,
+    stages: Vec<tempfile::NamedTempFile>,
+    encoded: Vec<Zeroizing<Vec<u8>>>,
 }
 
-fn protect_with(
-    unlocked: &mut Unlocked,
-    password: &str,
-    options: Protection,
-    check_cancelled: &impl Fn() -> Result<()>,
-    publish_envelope: impl FnOnce(&Envelope) -> Result<()>,
-) -> Result<()> {
-    check_cancelled()?;
-    restore_pending_envelope()?;
-    finish_cleanup(&unlocked.key)?;
+fn resolve_protection_paths(options: &Protection) -> Result<Vec<PathBuf>> {
     let primary = destination(&options.primary)?;
     let recovery = options
         .recovery
@@ -297,27 +356,43 @@ fn protect_with(
         .collect::<Result<Vec<_>>>()?;
     anyhow::ensure!(matches!(recovery.len(), 1 | 3));
     if recovery.len() == 3 && recovery.iter().all(|path| path.parent() == recovery[0].parent()) {
-        let paths = recovery.iter().map(|path| path.display().to_string()).collect::<Vec<_>>().join("\n");
+        let paths = recovery
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
         bail!(crate::tr_format!("msg.c26e7f1fd9b50d03", paths = paths));
     }
-    let paths: Vec<&PathBuf> = std::iter::once(&primary).chain(&recovery).collect();
+    let paths: Vec<PathBuf> = std::iter::once(primary).chain(recovery).collect();
     for (index, path) in paths.iter().enumerate() {
         anyhow::ensure!(
             !paths[..index].contains(path) && !path.try_exists()?,
             crate::i18n::text("msg.265b520da0456145")
         );
     }
+    Ok(paths)
+}
 
+fn prepare_protection(
+    password: &str,
+    options: Protection,
+    paths: Vec<PathBuf>,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<PreparedProtection> {
+    check_cancelled()?;
     let primary_factor = Zeroizing::new(random::<32>()?);
     let recovery_factor = Zeroizing::new(random::<32>()?);
     let data_key = Zeroizing::new(random::<32>()?);
     let primary_bytes = match options.hardware {
         Some((provider, key)) => Zeroizing::new(hardware::wrap(
-            provider, &key, &primary_factor, check_cancelled,
+            provider,
+            &key,
+            &primary_factor,
+            check_cancelled,
         )?),
         None => file_bytes(MAGIC, &primary_factor[..]),
     };
-    let recovery_bytes = if recovery.len() == 3 {
+    let recovery_bytes = if paths.len() == 4 {
         split_recovery(&recovery_factor)?
     } else {
         vec![file_bytes(MAGIC, &recovery_factor[..])]
@@ -326,45 +401,116 @@ fn protect_with(
         Slot::wrap(password, &primary_factor, &data_key)?,
         Slot::wrap(password, &recovery_factor, &data_key)?,
     ];
+    check_cancelled()?;
+    let mut stages = Vec::with_capacity(paths.len());
+    for (index, path) in paths.iter().enumerate() {
+        let parent = path.parent().expect("resolved factor path");
+        let stage = if index == 0 {
+            crate::ssh_server::private_factor_temporary(parent)?
+        } else {
+            crate::ssh_server::private_recovery_factor_temporary(parent)?
+        };
+        stages.push(stage);
+    }
+    let encoded: Vec<Zeroizing<Vec<u8>>> = std::iter::once(primary_bytes)
+        .chain(recovery_bytes)
+        .collect();
+    for (stage, bytes) in stages.iter_mut().zip(&encoded) {
+        stage.as_file_mut().write_all(bytes)?;
+        stage.as_file().sync_all()?;
+    }
+    let staged_paths: Vec<PathBuf> = stages
+        .iter()
+        .map(|file| file.path().to_path_buf())
+        .collect();
+    validate_staged_factors(
+        &staged_paths,
+        &primary_factor,
+        &recovery_factor,
+        check_cancelled,
+    )?;
+    check_cancelled()?;
+    Ok(PreparedProtection {
+        paths,
+        data_key,
+        slots,
+        stages,
+        encoded,
+    })
+}
+
+fn commit_prepared(
+    unlocked: &mut Unlocked,
+    prepared: PreparedProtection,
+    check_cancelled: &impl Fn() -> Result<()>,
+    publish_envelope: impl FnOnce(&Envelope) -> Result<()>,
+) -> Result<()> {
+    let PreparedProtection {
+        paths,
+        data_key,
+        slots,
+        stages,
+        encoded,
+    } = prepared;
+    for path in &paths {
+        anyhow::ensure!(
+            !path.try_exists()?,
+            crate::i18n::text("msg.265b520da0456145")
+        );
+    }
     let envelope = encrypt_with_slots(&data_key[..], &unlocked.salt, &unlocked.contents, &slots)?;
     check_cancelled()?;
-    let stages = paths.iter()
-        .map(|path| crate::ssh_server::private_factor_temporary(path.parent().expect("resolved factor path")))
-        .collect::<std::io::Result<Vec<_>>>()?;
-    let staged: Vec<_> = stages.iter().map(|file| file.path().to_path_buf()).collect();
-    let encoded = std::iter::once(&primary_bytes).chain(&recovery_bytes);
+    let staged: Vec<PathBuf> = stages
+        .iter()
+        .map(|file| file.path().to_path_buf())
+        .collect();
     factor_cleanup::record(
-        &unlocked.key, &data_key,
-        stages.iter().zip(&paths).zip(encoded.clone())
+        &unlocked.key,
+        &data_key,
+        stages
+            .iter()
+            .zip(&paths)
+            .zip(&encoded)
             .map(|((stage, destination), bytes)| (stage, destination.as_path(), &bytes[..])),
     )?;
 
+    let mut previous_sha256: Option<[u8; 32]> = None;
     let commit = (|| -> Result<()> {
-        for (stage, bytes) in stages.into_iter().zip(encoded) {
-            let (mut file, _) = stage.keep().map_err(|error| error.error)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
+        for stage in stages {
+            let _ = stage.keep().map_err(|error| error.error)?;
         }
-        validate_staged_factors(&staged, &primary_factor, &recovery_factor, check_cancelled)?;
         check_cancelled()?;
         let live = storage::path(FILE)?;
         let backup = storage::path(ROLLBACK_FILE)?;
         let mut previous = Vec::new();
         File::open(&live)?.take(MAX_BYTES + 1).read_to_end(&mut previous)?;
-        anyhow::ensure!(previous.len() as u64 <= MAX_BYTES, crate::i18n::text("msg.87c1f75f6d0bf4b8"));
+        anyhow::ensure!(
+            previous.len() as u64 <= MAX_BYTES,
+            crate::i18n::text("msg.87c1f75f6d0bf4b8")
+        );
         validate_envelope(&serde_json::from_slice(&previous)?)?;
+        previous_sha256 = Some(Sha256::digest(&previous).into());
         storage::write_atomic(&backup, &previous, true, || Ok(()))?;
+        check_cancelled()?;
         publish_envelope(&envelope)?;
         for (stage, path) in staged.iter().zip(&paths) {
             publish_factor_file(stage, path)?;
         }
-        check_cancelled()?;
-        std::fs::remove_file(backup)?;
+        remove_rollback_file(&backup)?;
         Ok(())
     })();
     if let Err(error) = commit {
         let rollback_err = restore_pending_envelope().err();
-        let _ = finish_cleanup(&unlocked.key);
+        let live_restored = rollback_err.is_none()
+            && previous_sha256.is_none_or(|expected| {
+                storage::path(FILE)
+                    .and_then(|live| file_sha256(&live))
+                    .ok()
+                    == Some(expected)
+            });
+        if live_restored {
+            let _ = finish_cleanup(&unlocked.key);
+        }
         if let Some(rollback) = rollback_err {
             return Err(anyhow::anyhow!("{error:#}; {rollback:#}"));
         }
@@ -376,6 +522,34 @@ fn protect_with(
     let _ = finish_cleanup(&unlocked.key);
     Ok(())
 }
+
+pub(super) fn protect(
+    state: &mut Option<Unlocked>,
+    password: &str,
+    options: Protection,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    check_cancelled()?;
+    let paths = {
+        let _lock = file_lock()?;
+        let unlocked = refresh_or_lock(state)?;
+        restore_pending_envelope()?;
+        finish_cleanup_for_protection_change(&unlocked.key)?;
+        resolve_protection_paths(&options)?
+    };
+    let prepared = prepare_protection(password, options, paths, check_cancelled)?;
+    let _lock = file_lock()?;
+    let unlocked = refresh_or_lock(state)?;
+    restore_pending_envelope()?;
+    finish_cleanup_for_protection_change(&unlocked.key)?;
+    commit_prepared(unlocked, prepared, check_cancelled, |envelope| {
+        write_envelope(envelope, false, check_cancelled).map(|_| ())
+    })?;
+    unlocked.disk_sha256 = read_envelope_with_hash().ok().map(|(_, hash)| hash);
+    Ok(())
+}
+
+
 
 fn validate_staged_factors(
     staged: &[PathBuf],

@@ -276,7 +276,19 @@ impl Session {
         Ok(command)
     }
     pub fn command_with(&self, options: &[String]) -> Result<CommandBuilder> {
+        self.validate_endpoint()?;
+        crate::session_catalog::validate_user(&self.user)?;
+        crate::session_catalog::validate_jump(&self.jump)?;
+        crate::session_catalog::validate_key(&self.key)?;
+        self.options.validate()?;
+        if self.vault_certificate.is_some() {
+            bail!(crate::i18n::text("msg.909f7edeecda4263"));
+        }
+        if self.certificate.chars().any(char::is_control) {
+            bail!(crate::i18n::text("msg.d022ad3874509767"));
+        }
         let mut options = options.to_vec();
+        let mut proxy_option_created: Option<String> = None;
         if self.terminal_proxy {
             let proxy = self
                 .file_proxy
@@ -287,9 +299,11 @@ impl Session {
                 .strip_prefix('[')
                 .and_then(|host| host.strip_suffix(']'))
                 .unwrap_or(&self.host);
+            let proxy_opt = proxy.command_option(host, self.port, &self.jump)?;
+            proxy_option_created = Some(proxy_opt.clone());
             options.extend([
                 "-o".into(),
-                proxy.command_option(host, self.port, &self.jump)?,
+                proxy_opt,
                 "-o".into(),
                 format!("HostName={host}"),
                 "-o".into(),
@@ -311,13 +325,22 @@ impl Session {
                 &self.jump,
             )? {
                 used_global_proxy = true;
+                proxy_option_created = Some(option.clone());
                 options.extend(["-o".into(), option]);
             }
         }
-        let mut command = self.command_base(
+        let mut command = match self.command_base(
             &options,
             !self.terminal_proxy && !used_global_proxy,
-        )?;
+        ) {
+            Ok(command) => command,
+            Err(error) => {
+                if let Some(opt) = proxy_option_created.as_deref() {
+                    crate::network_proxy::cleanup_proxy_option_file(opt);
+                }
+                return Err(error);
+            }
+        };
         if !self.terminal_proxy {
             if used_global_proxy {
                 command.env_remove("QZARTEC_PROXY_PASSWORD");
@@ -378,6 +401,14 @@ impl Session {
         }
         if self.x11 {
             command.arg("-X");
+            #[cfg(windows)]
+            if let Some(xauth) = crate::x11_nested::find_xauth() {
+                let escaped = xauth
+                    .to_string_lossy()
+                    .replace('\\', "/")
+                    .replace('%', "%%");
+                command.args(["-o", &format!("XAuthLocation=\"{escaped}\"")]);
+            }
         } else {
             command.arg("-x");
         }

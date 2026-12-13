@@ -36,6 +36,7 @@ pub struct Settings {
 struct Runtime {
     settings: Settings,
     passwords: [Zeroizing<String>; 2],
+    empty_vault_keys: [Option<String>; 2],
     revision: u64,
     load_error: Option<String>,
 }
@@ -141,6 +142,23 @@ pub fn credentials_ready() -> bool {
         || s.settings.connection.user.is_empty()
         || !s.passwords[0].is_empty()
 }
+pub(crate) fn connection_vault_key() -> Option<String> {
+    let s = read_state();
+    let route = &s.settings.connection;
+    (route.enabled && !route.user.is_empty()).then(|| vault_key(route, 0))
+}
+pub(crate) fn connection_vault_load_pending(vault: &crate::vault::Manager) -> bool {
+    if credentials_ready() || !vault.is_unlocked() {
+        return false;
+    }
+    let Some(key) = connection_vault_key() else {
+        return false;
+    };
+    if !vault.has_key(&key) {
+        return false;
+    }
+    read_state().empty_vault_keys[0].as_deref() != Some(key.as_str())
+}
 impl Route {
     fn validate(&self) -> Result<()> {
         if !self.enabled {
@@ -168,16 +186,26 @@ impl Route {
     }
     pub(crate) fn bypasses(&self, host: &str) -> bool {
         let host = host.trim().trim_matches(['[', ']']);
+        let host_lower = host.to_ascii_lowercase();
         self.bypass
             .split([',', ';', '\n'])
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .any(|s| {
                 let entry = s.trim_matches(['[', ']']);
-                entry == "*"
-                    || host.eq_ignore_ascii_case(entry.trim_start_matches('.'))
+                if entry == "*" {
+                    return true;
+                }
+                if let Some(prefix) = entry.strip_suffix('*') {
+                    if !prefix.is_empty()
+                        && host_lower.starts_with(&prefix.to_ascii_lowercase())
+                    {
+                        return true;
+                    }
+                }
+                host.eq_ignore_ascii_case(entry.trim_start_matches('.'))
                     || (entry.starts_with('.')
-                        && host.to_ascii_lowercase().ends_with(&entry.to_ascii_lowercase()))
+                        && host_lower.ends_with(&entry.to_ascii_lowercase()))
             })
     }
     fn url(&self) -> Result<url::Url> {
@@ -214,14 +242,36 @@ impl Route {
     }
 }
 pub(crate) fn direct(host: &str, port: u16, timeout: Duration) -> Result<TcpStream> {
+    direct_cancellable(host, port, timeout, None)
+}
+
+fn check_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
+    if cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire)) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::ConnectionAborted,
+            ProxyText("msg.fdd2c17f0c709572"),
+        )
+        .into());
+    }
+    Ok(())
+}
+
+fn direct_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<TcpStream> {
+    check_cancel(cancel).context(ProxyText("msg.fc74ca6c8d04412b"))?;
     let deadline = std::time::Instant::now() + timeout;
     let addresses = (host, port).to_socket_addrs()?;
+    check_cancel(cancel).context(ProxyText("msg.fc74ca6c8d04412b"))?;
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
         return Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
             .context(ProxyText("msg.fc74ca6c8d04412b"));
     }
-    dial_addresses(addresses, remaining, || Ok(()))
+    dial_addresses(addresses, remaining, || check_cancel(cancel))
         .context(ProxyText("msg.fc74ca6c8d04412b"))
 }
 
@@ -249,12 +299,26 @@ pub(crate) fn dial_addresses(
         .map(anyhow::Error::from)
         .unwrap_or_else(|| anyhow::anyhow!(ProxyText("msg.1f7fa5c9e07bb2f2"))))
 }
-struct DeadlineSocket {
+struct DeadlineSocket<'a> {
     socket: TcpStream,
     deadline: std::time::Instant,
+    cancel: Option<&'a std::sync::atomic::AtomicBool>,
 }
-impl DeadlineSocket {
+impl DeadlineSocket<'_> {
+    fn check_cancel(&self) -> std::io::Result<()> {
+        if self
+            .cancel
+            .is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Acquire))
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::ConnectionAborted,
+                ProxyText("msg.fdd2c17f0c709572"),
+            ));
+        }
+        Ok(())
+    }
     fn remaining(&self) -> std::io::Result<Duration> {
+        self.check_cancel()?;
         self.deadline
             .checked_duration_since(std::time::Instant::now())
             .filter(|d| !d.is_zero())
@@ -266,16 +330,56 @@ impl DeadlineSocket {
             })
     }
 }
-impl Read for DeadlineSocket {
+impl Read for DeadlineSocket<'_> {
     fn read(&mut self, bytes: &mut [u8]) -> std::io::Result<usize> {
-        self.socket.set_read_timeout(Some(self.remaining()?))?;
-        self.socket.read(bytes)
+        loop {
+            let remaining = self.remaining()?;
+            let slice = if self.cancel.is_some() {
+                remaining.min(Duration::from_millis(100))
+            } else {
+                remaining
+            };
+            self.socket.set_read_timeout(Some(slice))?;
+            match self.socket.read(bytes) {
+                Err(err)
+                    if self.cancel.is_some()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        )
+                        && std::time::Instant::now() < self.deadline =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
 }
-impl Write for DeadlineSocket {
+impl Write for DeadlineSocket<'_> {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.socket.set_write_timeout(Some(self.remaining()?))?;
-        self.socket.write(bytes)
+        loop {
+            let remaining = self.remaining()?;
+            let slice = if self.cancel.is_some() {
+                remaining.min(Duration::from_millis(100))
+            } else {
+                remaining
+            };
+            self.socket.set_write_timeout(Some(slice))?;
+            match self.socket.write(bytes) {
+                Err(err)
+                    if self.cancel.is_some()
+                        && matches!(
+                            err.kind(),
+                            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                        )
+                        && std::time::Instant::now() < self.deadline =>
+                {
+                    continue;
+                }
+                result => return result,
+            }
+        }
     }
     fn flush(&mut self) -> std::io::Result<()> {
         self.socket.flush()
@@ -292,7 +396,32 @@ pub(crate) fn connect_with_route(
     timeout: Duration,
 ) -> (bool, Result<TcpStream>) {
     let snapshot = read_state().clone();
-    connect_snapshot(&snapshot, host, port, timeout)
+    connect_snapshot_cancellable(&snapshot, host, port, timeout, None)
+}
+
+pub(crate) fn connect_with_route_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> (bool, Result<TcpStream>) {
+    let snapshot = read_state().clone();
+    connect_snapshot_cancellable(&snapshot, host, port, timeout, Some(cancel))
+}
+
+pub(crate) fn connect_snapshot_route(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> (bool, Option<(Route, Zeroizing<String>)>, Result<TcpStream>) {
+    let snapshot = read_state().clone();
+    let (using_proxy, result) = connect_snapshot_cancellable(&snapshot, host, port, timeout, None);
+    let route = if using_proxy && snapshot.load_error.is_none() {
+        Some((snapshot.settings.connection, snapshot.passwords[0].clone()))
+    } else {
+        None
+    };
+    (using_proxy, route, result)
 }
 
 fn connect_snapshot(
@@ -300,6 +429,16 @@ fn connect_snapshot(
     host: &str,
     port: u16,
     timeout: Duration,
+) -> (bool, Result<TcpStream>) {
+    connect_snapshot_cancellable(snapshot, host, port, timeout, None)
+}
+
+fn connect_snapshot_cancellable(
+    snapshot: &Runtime,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> (bool, Result<TcpStream>) {
     let route = &snapshot.settings.connection;
     let unbracketed_host = host
@@ -312,7 +451,7 @@ fn connect_snapshot(
     }
     (
         using_proxy,
-        connect_route(route, &snapshot.passwords[0], host, port, timeout),
+        connect_route_cancellable(route, &snapshot.passwords[0], host, port, timeout, cancel),
     )
 }
 pub(crate) fn connect_explicit_route(
@@ -322,7 +461,7 @@ pub(crate) fn connect_explicit_route(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream> {
-    connect_route(route, password, host, port, timeout)
+    connect_route_cancellable(route, password, host, port, timeout, None)
 }
 
 pub(crate) fn connect_route(
@@ -332,24 +471,37 @@ pub(crate) fn connect_route(
     port: u16,
     timeout: Duration,
 ) -> Result<TcpStream> {
+    connect_route_cancellable(route, password, host, port, timeout, None)
+}
+
+fn connect_route_cancellable(
+    route: &Route,
+    password: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<TcpStream> {
     let host = host
         .strip_prefix('[')
         .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
     if !route.enabled || route.bypasses(host) {
-        return direct(host, port, timeout);
+        return direct_cancellable(host, port, timeout, cancel);
     }
+    check_cancel(cancel)?;
     route.validate()?;
     ensure!(
         route.user.is_empty() || !password.is_empty(),
         ProxyText("msg.650e5c4f0eadae75")
     );
     let proxy_host = route.host.trim().trim_matches(['[', ']']);
-    let socket =
-        direct(proxy_host, route.port, timeout).context(ProxyText("msg.e89e69d511a405bd"))?;
+    let socket = direct_cancellable(proxy_host, route.port, timeout, cancel)
+        .context(ProxyText("msg.e89e69d511a405bd"))?;
     let mut socket = DeadlineSocket {
         socket,
         deadline: std::time::Instant::now() + timeout,
+        cancel,
     };
     match route.kind {
         Kind::Http => {
@@ -410,18 +562,52 @@ pub(crate) fn connect_route(
             ensure!((200..300).contains(&status), ProxyResponse::Http(status));
         }
         Kind::Socks4 => {
-            let proxy = crate::ssh_proxy::Proxy {
-                kind: if route.remote_dns {
-                    crate::ssh_proxy::Kind::Socks4a
-                } else {
-                    crate::ssh_proxy::Kind::Socks4
-                },
-                host: route.host.clone(),
-                port: route.port,
-                ..Default::default()
-            };
             ensure!(route.user.is_empty(), ProxyText("msg.73897f6fec12dcb1"));
-            proxy.negotiate(&mut socket.socket, host, port)?;
+            ensure!(
+                !host.is_empty()
+                    && host.len() <= 253
+                    && !host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || "/@?#".contains(c)),
+                ProxyText("msg.a64717deecaf0021")
+            );
+            socket.check_cancel()?;
+            let (address, domain) = match host.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(address)) => (address, None),
+                Ok(std::net::IpAddr::V6(_)) => {
+                    anyhow::bail!(ProxyText("msg.68158c347d0069f1"))
+                }
+                Err(_) if route.remote_dns => (std::net::Ipv4Addr::new(0, 0, 0, 1), Some(host)),
+                Err(_) => {
+                    let address = (host, port)
+                        .to_socket_addrs()?
+                        .find_map(|addr| match addr.ip() {
+                            std::net::IpAddr::V4(v4) => Some(v4),
+                            std::net::IpAddr::V6(_) => None,
+                        })
+                        .context(ProxyText("msg.2835779e23a2229d"))?;
+                    (address, None)
+                }
+            };
+            ensure!(
+                domain.is_some()
+                    || !address.octets().starts_with(&[0, 0, 0])
+                    || address.is_unspecified(),
+                ProxyText("msg.d6377beeae3a068a")
+            );
+            let mut request = vec![4, 1];
+            request.extend_from_slice(&port.to_be_bytes());
+            request.extend_from_slice(&address.octets());
+            request.push(0);
+            if let Some(domain) = domain {
+                request.extend_from_slice(domain.as_bytes());
+                request.push(0);
+            }
+            socket.write_all(&request)?;
+            let mut response = [0; 8];
+            socket.read_exact(&mut response)?;
+            ensure!(response[0] == 0, ProxyText("msg.ab938b27fbf50d1f"));
+            ensure!(response[1] == 90, ProxyResponse::Socks4(response[1]));
         }
         Kind::Socks5 => {
             let auth = !route.user.is_empty();
@@ -589,12 +775,14 @@ impl std::error::Error for ProxyDirectError {}
 #[derive(Debug)]
 enum ProxyResponse {
     Http(u16),
+    Socks4(u8),
     Socks(u8),
 }
 impl std::fmt::Display for ProxyResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let text = match self {
             Self::Http(status) => crate::tr_format!("msg.8d36e283635cee7d", status = status),
+            Self::Socks4(code) => crate::tr_format!("msg.343906a54db35445", code),
             Self::Socks(code) => crate::tr_format!("msg.100c7378592b6c8f", code),
         };
         f.write_str(&text)
@@ -631,50 +819,112 @@ pub struct Manager {
     pending: [Option<mpsc::Receiver<ProxyResult>>; 2],
     startup: bool,
     load_queue: std::collections::VecDeque<String>,
+    requested_load: [Option<(u64, u64)>; 2],
+    last_vault_revision: u64,
     unlock_requested: bool,
     vault_was_unlocked: bool,
-    save_queue: std::collections::VecDeque<(String, String, crate::vault::Credentials)>,
+    save_queue: std::collections::VecDeque<(String, String, crate::vault::Credentials, u64)>,
 }
 impl Manager {
+    pub(crate) fn flush_save_queue(&mut self, vault: &mut crate::vault::Manager) {
+        if !vault.is_unlocked() {
+            return;
+        }
+        while let Some((key, label, credentials, _)) = self.save_queue.pop_front() {
+            if !credentials.is_empty() {
+                let _ = vault.store(key, label, credentials);
+            }
+        }
+    }
+
     pub fn ui(&mut self, ctx: &egui::Context, vault: &mut crate::vault::Manager) {
-        self.startup_unlock(vault);
-        if !self.vault_was_unlocked && vault.is_unlocked() && self.load_queue.is_empty() {
+        if self.vault_was_unlocked && !vault.is_unlocked() {
+            self.vault_locked();
+        }
+        self.vault_was_unlocked = vault.is_unlocked();
+        let vault_rev = vault.vault_revision();
+        if vault_rev != self.last_vault_revision {
+            self.last_vault_revision = vault_rev;
+            self.requested_load = Default::default();
+            let mut s = write_state();
+            s.empty_vault_keys = Default::default();
+        }
+        if vault.is_unlocked() {
             let s = read_state();
+            let revision = s.revision;
             for (i, r) in [&s.settings.connection, &s.settings.ai]
                 .into_iter()
                 .enumerate()
             {
                 if r.enabled && !r.user.is_empty() && s.passwords[i].is_empty() {
-                    self.load_queue.push_back(vault_key(r, i));
+                    let key = vault_key(r, i);
+                    let stamp = (revision, vault_rev);
+                    if vault.has_key(&key)
+                        && self.requested_load[i] != Some(stamp)
+                        && !self.load_queue.contains(&key)
+                        && !self.save_queue.iter().any(|(k, _, _, _)| k == &key)
+                    {
+                        self.load_queue.push_back(key);
+                        self.requested_load[i] = Some(stamp);
+                    }
                 }
             }
         }
-        if self.vault_was_unlocked && !vault.is_unlocked() {
-            self.vault_locked();
-        }
-        self.vault_was_unlocked = vault.is_unlocked();
-        if let Some((key, label, credentials)) = self.save_queue.front() {
-            if vault.available() && vault.store(key.clone(), label.clone(), credentials.clone()) {
-                if let Some((key, _, credentials)) = self.save_queue.pop_front() {
-                    let mut runtime = write_state();
+        self.startup_unlock(vault);
+        let current_epoch = vault.cancellation_epoch();
+        while self.save_queue.front().is_some_and(|(_, _, creds, epoch)| {
+            creds.is_empty() || (current_epoch != *epoch && current_epoch != 0)
+        }) {
+            if let Some((key, _, creds, epoch)) = self.save_queue.pop_front() {
+                if !creds.is_empty() && current_epoch != epoch && current_epoch != 0 {
                     for i in 0..2 {
-                        let route = if i == 0 {
-                            &runtime.settings.connection
-                        } else {
-                            &runtime.settings.ai
-                        };
-                        if key == vault_key(route, i) {
-                            runtime.passwords[i] = Zeroizing::new(credentials.password.clone());
-                            runtime.revision = runtime.revision.wrapping_add(1);
-                        }
                         let draft = if i == 0 {
                             &self.draft.connection
                         } else {
                             &self.draft.ai
                         };
                         if key == vault_key(draft, i) {
-                            self.passwords[i] = Zeroizing::new(credentials.password.clone());
-                            self.result[i] = ProxyResult::Phrase("msg.7d4a75a46561c1f4");
+                            self.result[i] = ProxyResult::Phrase("msg.a5b4b9686b8c7202");
+                        }
+                    }
+                }
+            }
+        }
+        if let Some((key, label, credentials, _)) = self.save_queue.front() {
+            if vault.available() {
+                if vault.store(key.clone(), label.clone(), credentials.clone()) {
+                    if let Some((key, _, credentials, _)) = self.save_queue.pop_front() {
+                        let mut runtime = write_state();
+                        for i in 0..2 {
+                            let route = if i == 0 {
+                                &runtime.settings.connection
+                            } else {
+                                &runtime.settings.ai
+                            };
+                            if key == vault_key(route, i) {
+                                runtime.passwords[i] = Zeroizing::new(credentials.password.clone());
+                                runtime.revision = runtime.revision.wrapping_add(1);
+                            }
+                            let draft = if i == 0 {
+                                &self.draft.connection
+                            } else {
+                                &self.draft.ai
+                            };
+                            if key == vault_key(draft, i) {
+                                self.passwords[i] = Zeroizing::new(credentials.password.clone());
+                                self.result[i] = ProxyResult::Phrase("msg.7d4a75a46561c1f4");
+                            }
+                        }
+                    }
+                } else if let Some((key, _, _, _)) = self.save_queue.pop_front() {
+                    for i in 0..2 {
+                        let draft = if i == 0 {
+                            &self.draft.connection
+                        } else {
+                            &self.draft.ai
+                        };
+                        if key == vault_key(draft, i) {
+                            self.result[i] = ProxyResult::Phrase("msg.a5b4b9686b8c7202");
                         }
                     }
                 }
@@ -839,10 +1089,13 @@ impl Manager {
                                             },
                                         );
                                     });
+                                    let can_save_proxy_password = !self.passwords[i].is_empty()
+                                        && !r.host.trim().is_empty()
+                                        && !r.user.trim().is_empty();
                                     if crate::ui_widgets::save_button(
                                         ui,
                                         crate::i18n::text("msg.b3c1c7e12a3d5c6c"),
-                                        true,
+                                        can_save_proxy_password,
                                     ) {
                                         let mut credentials = crate::vault::Credentials::default();
                                         credentials.password = self.passwords[i].to_string();
@@ -850,6 +1103,7 @@ impl Manager {
                                             vault_key(r, i),
                                             format!("Proxy · {}:{} · {}", r.host, r.port, r.user),
                                             credentials,
+                                            vault.cancellation_epoch(),
                                         ));
                                         if !vault.is_unlocked() {
                                             vault.visible = true;
@@ -919,15 +1173,24 @@ impl Manager {
                                 .and_then(|_| crate::storage::save("proxy.json", &self.draft))
                             {
                                 Ok(()) => {
-                                    let mut s = write_state();
-                                    s.settings = self.draft.clone();
-                                    s.load_error = None;
-                                    s.passwords = self.passwords.clone();
-                                    s.revision = s.revision.wrapping_add(1);
+                                    let old_settings = {
+                                        let mut s = write_state();
+                                        let previous = s.settings.clone();
+                                        s.settings = self.draft.clone();
+                                        s.load_error = None;
+                                        s.passwords = self.passwords.clone();
+                                        s.empty_vault_keys = Default::default();
+                                        s.revision = s.revision.wrapping_add(1);
+                                        previous
+                                    };
+                                    self.requested_load = Default::default();
                                     self.result[0] = ProxyResult::Phrase("msg.8211d27fa9c82c9d");
-                                    for (i, route) in [&self.draft.connection, &self.draft.ai]
-                                        .into_iter()
-                                        .enumerate()
+                                    for (i, (old_route, route)) in [
+                                        (&old_settings.connection, &self.draft.connection),
+                                        (&old_settings.ai, &self.draft.ai),
+                                    ]
+                                    .into_iter()
+                                    .enumerate()
                                     {
                                         if route.enabled
                                             && !route.user.is_empty()
@@ -943,7 +1206,26 @@ impl Manager {
                                                     route.host, route.port, route.user
                                                 ),
                                                 credentials,
+                                                vault.cancellation_epoch(),
                                             ));
+                                        } else if old_route.enabled
+                                            && !old_route.user.is_empty()
+                                            && route.enabled
+                                            && !route.user.is_empty()
+                                        {
+                                            let old_key = vault_key(old_route, i);
+                                            let new_key = vault_key(route, i);
+                                            if old_key != new_key {
+                                                vault.offer_key_migration(
+                                                    old_key,
+                                                    new_key,
+                                                    format!(
+                                                        "Proxy · {}:{} · {}",
+                                                        route.host, route.port, route.user
+                                                    ),
+                                                    false,
+                                                );
+                                            }
                                         }
                                     }
                                 }
@@ -955,6 +1237,11 @@ impl Manager {
             });
         if close {
             open = false;
+        }
+        if !open {
+            self.passwords = Default::default();
+            self.draft = Settings::default();
+            self.loaded = false;
         }
         self.open = open;
         if self.pending.iter().any(Option::is_some) {
@@ -991,6 +1278,7 @@ fn vault_key(route: &Route, index: usize) -> String {
 }
 pub fn clear_passwords() {
     let mut s = write_state();
+    s.empty_vault_keys = Default::default();
     if s.passwords.iter().any(|p| !p.is_empty()) {
         s.passwords = Default::default();
         s.revision = s.revision.wrapping_add(1);
@@ -1001,6 +1289,9 @@ impl Manager {
         self.passwords = Default::default();
         self.loaded = false;
         self.save_queue.clear();
+        self.load_queue.clear();
+        self.requested_load = Default::default();
+        self.unlock_requested = false;
         clear_passwords();
     }
     fn startup_unlock(&mut self, vault: &mut crate::vault::Manager) {
@@ -1035,8 +1326,13 @@ impl Manager {
                 &s.settings.ai
             };
             if retrieved.key == vault_key(r, i) {
-                s.passwords[i] = Zeroizing::new(retrieved.credentials.password.clone());
-                s.revision = s.revision.wrapping_add(1);
+                if retrieved.credentials.password.is_empty() {
+                    s.empty_vault_keys[i] = Some(retrieved.key.clone());
+                } else {
+                    s.passwords[i] = Zeroizing::new(retrieved.credentials.password.clone());
+                    s.empty_vault_keys[i] = None;
+                    s.revision = s.revision.wrapping_add(1);
+                }
             }
             let draft = if i == 0 {
                 &self.draft.connection
@@ -1288,6 +1584,83 @@ fn format_ssh_destination(host: &str, port: u16) -> String {
     }
 }
 
+struct SecretFileGuard(Option<std::path::PathBuf>);
+impl SecretFileGuard {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self(Some(path))
+    }
+    fn path(&self) -> &std::path::Path {
+        self.0
+            .as_deref()
+            .unwrap_or_else(|| std::path::Path::new(""))
+    }
+    fn disarm(mut self) -> std::path::PathBuf {
+        self.0.take().unwrap_or_default()
+    }
+}
+impl Drop for SecretFileGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+pub(crate) fn ssh_option_for_route(
+    route: &Route,
+    password: &str,
+    host: &str,
+    port: u16,
+) -> Result<(String, std::path::PathBuf)> {
+    route.validate()?;
+    let exe = std::env::current_exe()?;
+    let exe = exe
+        .to_str()
+        .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
+    let payload = StdioProxyPayload {
+        route: route.clone(),
+        password: password.to_owned(),
+        hops: Vec::new(),
+        target: (host.trim().trim_matches(['[', ']']).to_owned(), port),
+    };
+    let encoded = Zeroizing::new(serde_json::to_vec(&payload)?);
+    let payload_guard =
+        SecretFileGuard::new(write_one_time_secret_file("qzartec-net-proxy", &encoded)?);
+    let payload_path_str = payload_guard
+        .path()
+        .to_str()
+        .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
+    let option = format_network_proxy_command(exe, payload_path_str)?;
+    Ok((option, payload_guard.disarm()))
+}
+
+pub(crate) fn cleanup_proxy_option_file(option: &str) {
+    for flag in ["--network-proxy-stdio ", "--ssh-proxy-stdio "] {
+        if let Some((_, rest)) = option.split_once(flag) {
+            let trimmed = rest.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(trimmed)
+                .replace("%%", "%")
+                .replace("'\\''", "'");
+            if !unquoted.is_empty() {
+                let path = std::path::Path::new(&unquoted);
+                if path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| {
+                        n.starts_with("qzartec-net-proxy-") || n.starts_with("qzartec-ssh-proxy-")
+                    })
+                {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+    }
+}
+
 fn format_network_proxy_command(exe: &str, payload_path: &str) -> Result<String> {
     Ok(format!(
         "ProxyCommand={} --network-proxy-stdio {}",
@@ -1398,11 +1771,15 @@ fn ssh_option_for(
         target: (target_host.to_owned(), port),
     };
     let encoded = Zeroizing::new(serde_json::to_vec(&payload)?);
-    let payload_path = write_one_time_secret_file("qzartec-net-proxy", &encoded)?;
-    let payload_path_str = payload_path
+    let payload_guard =
+        SecretFileGuard::new(write_one_time_secret_file("qzartec-net-proxy", &encoded)?);
+    let payload_path_str = payload_guard
+        .path()
         .to_str()
         .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
-    Ok(Some(format_network_proxy_command(exe, payload_path_str)?))
+    let option = format_network_proxy_command(exe, payload_path_str)?;
+    let _ = payload_guard.disarm();
+    Ok(Some(option))
 }
 pub fn run_from_args() -> Result<()> {
     own_stdio_process_tree()?;
@@ -1453,8 +1830,10 @@ pub fn run_from_args() -> Result<()> {
             target: (gateway.trim().trim_matches(['[', ']']).to_owned(), gateway_port),
         };
         let encoded = Zeroizing::new(serde_json::to_vec(&next_payload)?);
-        let next_file = write_one_time_secret_file("qzartec-net-proxy", &encoded)?;
-        let next_file_str = next_file
+        let next_guard =
+            SecretFileGuard::new(write_one_time_secret_file("qzartec-net-proxy", &encoded)?);
+        let next_file_str = next_guard
+            .path()
             .to_str()
             .context(crate::i18n::text("msg.d6d940cd497eaa49"))?;
         let mut command = std::process::Command::new("ssh");
@@ -1490,7 +1869,9 @@ pub fn run_from_args() -> Result<()> {
             use std::os::windows::process::CommandExt;
             command.creation_flags(0x0800_0000);
         }
-        return crate::process_tree::run_stdio_child(command);
+        let status = crate::process_tree::run_stdio_child(command);
+        drop(next_guard);
+        return status;
     }
     relay_stdio(connect_route(
         &route,
@@ -1504,11 +1885,16 @@ pub(crate) fn relay_stdio(mut socket: TcpStream) -> Result<()> {
     let _ = crate::sftp::enable_tcp_keepalive(&socket, crate::session::DEFAULT_KEEPALIVE_SECONDS);
     socket.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut upstream = socket.try_clone()?;
+    let stdin_eof = std::sync::Arc::new(std::sync::Mutex::new(None::<std::time::Instant>));
+    let stdin_eof_bg = std::sync::Arc::clone(&stdin_eof);
     let stdin_worker = std::thread::Builder::new()
         .name("proxy-stdin".into())
         .spawn(move || {
             let _ = std::io::copy(&mut std::io::stdin().lock(), &mut upstream);
             let _ = upstream.shutdown(std::net::Shutdown::Write);
+            if let Ok(mut slot) = stdin_eof_bg.lock() {
+                *slot = Some(std::time::Instant::now());
+            }
         })?;
     let mut out = std::io::stdout().lock();
     let mut bytes = [0; 32768];
@@ -1525,7 +1911,15 @@ pub(crate) fn relay_stdio(mut socket: TcpStream) -> Result<()> {
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                continue
+                let eof_expired = stdin_eof
+                    .lock()
+                    .ok()
+                    .and_then(|slot| *slot)
+                    .is_some_and(|at| at.elapsed() >= Duration::from_millis(1500));
+                if eof_expired {
+                    break Ok(());
+                }
+                continue;
             }
             Err(e) => break Err(e.into()),
         }
@@ -1734,13 +2128,14 @@ fn bridge_connection(
     let host = url
         .host_str()
         .context(crate::i18n::text("msg.6e81e8535a212534"))?;
-    let mut outgoing = connect_route(
+    let mut outgoing = connect_route_cancellable(
         route,
         password,
         host,
         url.port_or_known_default()
             .context(crate::i18n::text("msg.ae6789f1b44da8a8"))?,
         Duration::from_secs(10),
+        Some(stop),
     )?;
     {
         let mut all = sockets

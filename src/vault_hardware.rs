@@ -85,7 +85,7 @@ pub(super) fn wrap(
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Vec<u8>> {
     anyhow::ensure!(valid_key_name(key), crate::i18n::text(KEY_POLICY_ERROR));
-    let ciphertext = crypt(provider, key, factor, false, check_cancelled)?;
+    let ciphertext = crypt_with_pin(provider, key, factor, false, None, check_cancelled)?;
     let mut data = MAGIC.to_vec();
     serde_json::to_writer(
         &mut data,
@@ -99,8 +99,17 @@ pub(super) fn wrap(
     Ok(data)
 }
 
+#[allow(dead_code)]
 pub(super) fn unwrap(
     data: &[u8],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<[u8; 32]>> {
+    unwrap_with_pin(data, None, check_cancelled)
+}
+
+pub(super) fn unwrap_with_pin(
+    data: &[u8],
+    pin: Option<&Zeroizing<String>>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Zeroizing<[u8; 32]>> {
     let wrapper: Wrapper =
@@ -110,7 +119,8 @@ pub(super) fn unwrap(
         valid_key_name(&wrapper.key) && (256..=512).contains(&wrapper.ciphertext.len()),
         crate::i18n::text(FILE_ERROR)
     );
-    let plaintext = crypt(wrapper.provider, &wrapper.key, &wrapper.ciphertext, true, check_cancelled)?;
+    let plaintext =
+        crypt_with_pin(wrapper.provider, &wrapper.key, &wrapper.ciphertext, true, pin, check_cancelled)?;
     anyhow::ensure!(plaintext.len() == 32, crate::i18n::text(HARDWARE_ERROR));
     let mut factor = Zeroizing::new([0; 32]);
     factor.copy_from_slice(&plaintext);
@@ -118,14 +128,24 @@ pub(super) fn unwrap(
 }
 
 #[cfg(windows)]
-use process::crypt;
-
-#[cfg(target_os = "linux")]
-fn crypt(
+fn crypt_with_pin(
     provider: Provider,
     key: &str,
     input: &[u8],
     decrypt: bool,
+    _pin: Option<&Zeroizing<String>>,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
+    process::crypt(provider, key, input, decrypt, check_cancelled)
+}
+
+#[cfg(target_os = "linux")]
+fn crypt_with_pin(
+    provider: Provider,
+    key: &str,
+    input: &[u8],
+    decrypt: bool,
+    pin: Option<&Zeroizing<String>>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Zeroizing<Vec<u8>>> {
     use std::io::Read;
@@ -171,7 +191,10 @@ fn crypt(
             let mut c = Command::new("pkcs11-tool");
             c.arg(if decrypt { "--decrypt" } else { "--encrypt" });
             if decrypt {
-                if std::env::var_os("QUASAR_PKCS11_PIN").is_some() {
+                if let Some(pin_value) = pin.filter(|value| !value.is_empty()) {
+                    c.env("QUASAR_PKCS11_PIN", pin_value.as_str());
+                    c.args(["--login", "--pin", "env:QUASAR_PKCS11_PIN"]);
+                } else if std::env::var_os("QUASAR_PKCS11_PIN").is_some() {
                     c.args(["--login", "--pin", "env:QUASAR_PKCS11_PIN"]);
                 } else if std::env::var_os("PKCS11_PIN").is_some() {
                     c.args(["--login", "--pin", "env:PKCS11_PIN"]);
@@ -245,7 +268,14 @@ fn crypt(
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn crypt(_: Provider, _: &str, _: &[u8], _: bool, _: &impl Fn() -> Result<()>) -> Result<Zeroizing<Vec<u8>>> {
+fn crypt_with_pin(
+    _: Provider,
+    _: &str,
+    _: &[u8],
+    _: bool,
+    _: Option<&Zeroizing<String>>,
+    _: &impl Fn() -> Result<()>,
+) -> Result<Zeroizing<Vec<u8>>> {
     bail!(crate::i18n::text(HARDWARE_ERROR))
 }
 

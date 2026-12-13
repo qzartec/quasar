@@ -37,9 +37,9 @@ pub const BASH_HOOK: &str = r#"if ! declare -F __codebase_report_pwd >/dev/null;
         if (( SECONDS >= ${__batat_stats_due:-0} )); then
             if [[ -z ${__batat_stats_seen:-} ]]; then
                 __batat_stats_seen=1
-                __batat_stats_due=$((SECONDS + 15))
+                __batat_stats_due=$((SECONDS + 3))
             else
-                __batat_stats_due=$((SECONDS + 60))
+                __batat_stats_due=$((SECONDS + 15))
             fi
             [[ ! -r /proc/loadavg ]] || read -r load rest </proc/loadavg
             [[ ! -r /proc/uptime ]] || read -r uptime rest </proc/uptime
@@ -87,10 +87,9 @@ fi"#;
 pub const ZSH_HOOK: &str = r#"if ! typeset -f __codebase_report_pwd >/dev/null 2>&1; then
     __codebase_report_pwd() {
         emulate -L zsh
-        local path=$PWD escaped='' byte char i
-        LC_ALL=C
-        for ((i = 1; i <= ${#path}; i++)); do
-            char=${path[i]}
+        local LC_ALL=C dir=$PWD escaped='' byte char i
+        for ((i = 1; i <= ${#dir}; i++)); do
+            char=${dir[i]}
             case $char in
                 [a-zA-Z0-9._~/-]) escaped+=$char ;;
                 *) printf -v byte '%%%02X' "'$char"; escaped+=$byte ;;
@@ -98,9 +97,44 @@ pub const ZSH_HOOK: &str = r#"if ! typeset -f __codebase_report_pwd >/dev/null 2
         done
         printf '\033]7;file://%s\007' "$escaped"
     }
+    __codebase_report_stats() {
+        emulate -L zsh
+        local LC_ALL=C load='-' memory='-' disk='-' uptime='-' rest total=0 available=0 key value
+        if (( SECONDS >= ${__batat_stats_due:-0} )); then
+            if [[ -z ${__batat_stats_seen:-} ]]; then
+                __batat_stats_seen=1
+                __batat_stats_due=$((SECONDS + 3))
+            else
+                __batat_stats_due=$((SECONDS + 15))
+            fi
+            [[ ! -r /proc/loadavg ]] || read -r load rest </proc/loadavg
+            [[ ! -r /proc/uptime ]] || read -r uptime rest </proc/uptime
+            if [[ -r /proc/meminfo ]]; then
+                while read -r key value rest; do
+                    case $key in MemTotal:) total=$value ;; MemAvailable:) available=$value; break ;; esac
+                done </proc/meminfo
+            fi
+            if (( total > 0 && available > 0 && available <= total )); then
+                memory=$(((total - available) * 100 / total))
+            fi
+            local cpu_total='-' cpu_idle='-' user nice system idle iowait irq softirq steal
+            if [[ -r /proc/stat ]] && read -r key user nice system idle iowait irq softirq steal rest </proc/stat && [[ $key == cpu ]]; then
+                cpu_idle=$((idle + iowait))
+                cpu_total=$((user + nice + system + cpu_idle + irq + softirq + steal))
+            fi
+            local host=${HOST%%.*} ip='-'
+            if [[ -n ${SSH_CONNECTION:-} ]]; then
+                read -r rest rest ip rest <<<"$SSH_CONNECTION"
+            fi
+            host=${host//,/}
+            ip=${ip//,/}
+            printf '\033]777;batat-stats;%s,%s,%s,%s,%s,%s,%s,%s\007' "$load" "$memory" "$disk" "${uptime%%.*}" "$cpu_total" "$cpu_idle" "${host:--}" "${ip:--}"
+        fi
+    }
     autoload -Uz add-zsh-hook
     add-zsh-hook chpwd __codebase_report_pwd
     add-zsh-hook precmd __codebase_report_pwd
+    add-zsh-hook precmd __codebase_report_stats
 fi"#;
 
 pub const FISH_HOOK: &str = r#"function __codebase_report_pwd --on-variable PWD
@@ -138,16 +172,47 @@ pub fn shell_command() -> String {
     shell_command_with_nonce("")
 }
 
+fn flatten_posix_lines(script: &str) -> String {
+    let mut out = String::with_capacity(script.len());
+    for raw in script.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            let needs_space_only = out.ends_with('{')
+                || out.ends_with(";;")
+                || out.ends_with(" then")
+                || out == "then"
+                || out.ends_with(" do")
+                || out == "do"
+                || out.ends_with(" else")
+                || out == "else"
+                || out.ends_with(" in")
+                || out == "in";
+            if needs_space_only {
+                out.push(' ');
+            } else {
+                out.push_str("; ");
+            }
+        }
+        out.push_str(line);
+    }
+    out
+}
+
 pub fn shell_command_with_nonce(nonce: &str) -> String {
+    let valid_nonce = !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_alphanumeric());
     let start = BASH_HOOK
         .find("__codebase_report_pwd()")
         .expect("Bash reporter");
     let end = BASH_HOOK
         .find("    if [[ $(declare -p PROMPT_COMMAND")
         .expect("Bash reporter registration");
-    let mut body = BASH_HOOK[start..end].trim_end().to_owned();
-    if !nonce.is_empty() && nonce.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        body = body
+    let mut bash_body = BASH_HOOK[start..end].trim_end().to_owned();
+    let mut zsh_body = ZSH_HOOK.to_owned();
+    if valid_nonce {
+        bash_body = bash_body
             .replace(
                 r"printf '\033]777;batat-history;%s\007'",
                 &format!(r"printf '\033]777;batat-history;{nonce};%s\007'"),
@@ -160,11 +225,68 @@ pub fn shell_command_with_nonce(nonce: &str) -> String {
                 r"printf '\033]777;batat-prompt;1\007'",
                 &format!(r"printf '\033]777;batat-prompt;{nonce};1\007'"),
             );
+        zsh_body = zsh_body.replace(
+            r"printf '\033]777;batat-stats;%s,%s,%s,%s,%s,%s,%s,%s\007'",
+            &format!(r"printf '\033]777;batat-stats;{nonce};%s,%s,%s,%s,%s,%s,%s,%s\007'"),
+        );
     }
-    let reporter = format!("{body}; __codebase_report_pwd; __codebase_report_session");
-    let quote = |text: &str| format!("'{}'", text.replace("'", "'\"'\"'"));
-    let motd = "if [ -r /run/motd.dynamic ]; then cat /run/motd.dynamic; elif [ -r /etc/motd ]; then cat /etc/motd; fi";
-    format!("{motd}\ncase \"${{SHELL##*/}}\" in\nbash) PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}\"{}; export PROMPT_COMMAND; exec \"$SHELL\" --login -i ;;\nfish) exec \"$SHELL\" --login --interactive --init-command {} ;;\n*) exec \"${{SHELL:-/bin/sh}}\" -il ;;\nesac", quote(&reporter), quote(FISH_HOOK))
+    let bash_body = flatten_posix_lines(&bash_body);
+    let zsh_body = flatten_posix_lines(&zsh_body);
+    let fish_init = FISH_HOOK
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let bash_rc = format!(
+        "rm -f -- \"${{BASH_SOURCE[0]}}\" 2>/dev/null; \
+         [ -r /etc/profile ] && . /etc/profile; \
+         if [ -r ~/.bash_profile ]; then . ~/.bash_profile; \
+         elif [ -r ~/.bash_login ]; then . ~/.bash_login; \
+         elif [ -r ~/.profile ]; then . ~/.profile; \
+         elif [ -r ~/.bashrc ]; then . ~/.bashrc; fi; \
+         {bash_body}; \
+         if [[ $(declare -p PROMPT_COMMAND 2>/dev/null) == 'declare -a '* ]]; then \
+         PROMPT_COMMAND+=(__codebase_report_pwd __codebase_report_session); \
+         else \
+         PROMPT_COMMAND=\"${{PROMPT_COMMAND:+$PROMPT_COMMAND; }}__codebase_report_pwd; __codebase_report_session\"; \
+         fi"
+    );
+    let zshenv = "_q_t=\"$__QUASAR_TMP_ZDOTDIR\"; [ -r \"${__QUASAR_ORIG_ZDOTDIR:-$HOME}/.zshenv\" ] && . \"${__QUASAR_ORIG_ZDOTDIR:-$HOME}/.zshenv\"; if [ \"${ZDOTDIR:-}\" != \"$_q_t\" ]; then __QUASAR_ORIG_ZDOTDIR=\"${ZDOTDIR:-}\"; ZDOTDIR=\"$_q_t\"; fi; unset _q_t";
+    let zprofile = "[ -r \"${__QUASAR_ORIG_ZDOTDIR:-$HOME}/.zprofile\" ] && . \"${__QUASAR_ORIG_ZDOTDIR:-$HOME}/.zprofile\"";
+    let zshrc = format!(
+        "if [ -n \"${{__QUASAR_ORIG_ZDOTDIR:-}}\" ]; then export ZDOTDIR=\"$__QUASAR_ORIG_ZDOTDIR\"; else unset ZDOTDIR; fi; \
+         rm -rf -- \"$__QUASAR_TMP_ZDOTDIR\" 2>/dev/null; \
+         unset __QUASAR_ORIG_ZDOTDIR __QUASAR_TMP_ZDOTDIR; \
+         [ -r \"${{ZDOTDIR:-$HOME}}/.zshrc\" ] && . \"${{ZDOTDIR:-$HOME}}/.zshrc\"; \
+         {zsh_body}"
+    );
+    let quote = |text: &str| format!("'{}'", text.replace('\'', "'\"'\"'"));
+    let motd = "if [ ! -e \"$HOME/.hushlogin\" ]; then if [ -r /run/motd.dynamic ]; then cat /run/motd.dynamic; elif [ -r /etc/motd ]; then cat /etc/motd; fi; fi";
+    let inner = format!(
+        "{motd}; case \"${{SHELL##*/}}\" in \
+         bash) _q=$(mktemp \"${{TMPDIR:-/tmp}}/quasar-bash.XXXXXX\" 2>/dev/null); \
+         if [ -n \"$_q\" ] && printf '%s\\n' {bash_rc} >\"$_q\" 2>/dev/null; then \
+         exec \"$SHELL\" --rcfile \"$_q\" -i; \
+         else exec \"$SHELL\" --login -i; fi ;; \
+         zsh) _q=$(mktemp -d \"${{TMPDIR:-/tmp}}/quasar-zsh.XXXXXX\" 2>/dev/null); \
+         if [ -n \"$_q\" ] && printf '%s\\n' {zshenv} >\"$_q/.zshenv\" 2>/dev/null \
+         && printf '%s\\n' {zprofile} >\"$_q/.zprofile\" 2>/dev/null \
+         && printf '%s\\n' {zshrc} >\"$_q/.zshrc\" 2>/dev/null; then \
+         export __QUASAR_ORIG_ZDOTDIR=\"${{ZDOTDIR:-}}\" __QUASAR_TMP_ZDOTDIR=\"$_q\" ZDOTDIR=\"$_q\"; \
+         exec \"$SHELL\" -il; \
+         else exec \"$SHELL\" -il; fi ;; \
+         fish) exec \"$SHELL\" --login --interactive --init-command {fish_init} ;; \
+         csh|tcsh) exec \"$SHELL\" -l ;; \
+         *) exec \"${{SHELL:-/bin/sh}}\" -l 2>/dev/null || exec \"${{SHELL:-/bin/sh}}\" ;; \
+         esac",
+        bash_rc = quote(&bash_rc),
+        zshenv = quote(zshenv),
+        zprofile = quote(zprofile),
+        zshrc = quote(&zshrc),
+        fish_init = quote(&fish_init),
+    );
+    format!("/bin/sh -c {}", quote(&inner))
 }
 
 pub struct Directory {
@@ -261,6 +383,10 @@ impl Directory {
 
     pub fn metrics(&self) -> &Metrics {
         &self.state.metrics
+    }
+
+    pub fn record_host_metrics(&mut self, metrics: crate::terminal_io::HostMetrics) {
+        self.state.record_host_metrics(metrics);
     }
 
     pub fn path(&self) -> Option<&str> {
@@ -371,14 +497,23 @@ impl OscDirectory {
         true
     }
 
-    fn record_metrics(&mut self, payload: &[u8]) {
-        self.metrics = Metrics::parse(payload);
-        let current = self.metrics.cpu_ticks;
+    fn push_cpu_ticks(&mut self, current: Option<(u64, u64)>) {
+        const MIN_CPU_TICK_DELTA: u64 = 10;
         if let (Some((total, idle)), Some((old_total, old_idle))) = (current, self.cpu_previous) {
-            if let (Some(total), Some(idle)) = (total.checked_sub(old_total), idle.checked_sub(old_idle)) {
-                if total > 0 && idle <= total {
-                    self.cpu_samples.push_back((((total - idle) as u128 * 100 + total as u128 / 2) / total as u128) as u8);
-                    self.cpu_sample_times.push_back(chrono::Utc::now().timestamp());
+            if let (Some(delta_total), Some(delta_idle)) =
+                (total.checked_sub(old_total), idle.checked_sub(old_idle))
+            {
+                if delta_total < MIN_CPU_TICK_DELTA {
+                    return;
+                }
+                if delta_idle <= delta_total {
+                    let sample = (((delta_total - delta_idle) as u128 * 100
+                        + delta_total as u128 / 2)
+                        / delta_total as u128)
+                        .min(100) as u8;
+                    self.cpu_samples.push_back(sample);
+                    self.cpu_sample_times
+                        .push_back(chrono::Utc::now().timestamp());
                     if self.cpu_samples.len() > 60 {
                         self.cpu_samples.pop_front();
                     }
@@ -388,7 +523,35 @@ impl OscDirectory {
                 }
             }
         }
-        self.cpu_previous = current;
+        if current.is_some() {
+            self.cpu_previous = current;
+        }
+    }
+
+    fn record_metrics(&mut self, payload: &[u8]) {
+        self.metrics = Metrics::parse(payload);
+        let current = self.metrics.cpu_ticks;
+        self.push_cpu_ticks(current);
+    }
+
+    fn record_host_metrics(&mut self, metrics: crate::terminal_io::HostMetrics) {
+        if let Some(load) = metrics.load.filter(|v| v.is_finite() && *v >= 0.0) {
+            self.metrics.load = Some(load);
+        }
+        if let Some(memory) = metrics.memory.filter(|v| *v <= 100) {
+            self.metrics.memory = Some(memory);
+        }
+        if let Some(uptime) = metrics.uptime {
+            self.metrics.uptime = Some(uptime);
+        }
+        if let Some(hostname) = metrics.hostname.as_deref().and_then(sanitize_host_field) {
+            self.metrics.hostname = Some(hostname);
+        }
+        let ticks = metrics.cpu_ticks.filter(|(total, idle)| total >= idle);
+        if ticks.is_some() {
+            self.metrics.cpu_ticks = ticks;
+        }
+        self.push_cpu_ticks(ticks);
     }
 
     fn record_history(&mut self, bytes: &[u8]) {

@@ -29,6 +29,7 @@ trait TransferProfile {
     fn group(&self) -> &str;
     fn identity(&self) -> Identity;
     fn strip_local_credentials(&mut self) {}
+    fn strip_host_only_resources(&mut self) {}
     fn validate_import(&self) -> Result<()>;
 }
 
@@ -112,6 +113,10 @@ impl TransferProfile for crate::rdp_transport::Profile {
         self.smartcard_login = false;
         self.smartcard_fingerprint.clear();
         self.gateway_smartcard_fingerprint = None;
+        self.strip_host_only_resources();
+    }
+
+    fn strip_host_only_resources(&mut self) {
         self.shared_folder.clear();
         self.shared_folder_read_only = false;
         self.extra_folders.clear();
@@ -220,14 +225,18 @@ macro_rules! profile_lists {
                 groups
             }
 
-            fn retain_groups(&mut self, groups: &BTreeSet<String>) {
+            fn retain_groups(&mut self, groups: &BTreeSet<String>, preserve_vault_bindings: bool) {
                 $(
                     self.$kind.retain(|profile| groups.contains(profile.group().trim()));
-                    self.$kind.iter_mut().for_each(TransferProfile::strip_local_credentials);
+                    if preserve_vault_bindings {
+                        self.$kind.iter_mut().for_each(TransferProfile::strip_host_only_resources);
+                    } else {
+                        self.$kind.iter_mut().for_each(TransferProfile::strip_local_credentials);
+                    }
                 )+
             }
 
-            fn retain_new(&mut self, existing: &Self) -> Result<usize> {
+            fn retain_new(&mut self, existing: &Self, preserve_vault_bindings: bool) -> Result<usize> {
                 let mut duplicates = 0;
                 $(
                     let mut seen: HashSet<_> =
@@ -238,11 +247,23 @@ macro_rules! profile_lists {
                         unique
                     });
                     for profile in &mut self.$kind {
-                        profile.strip_local_credentials();
+                        if preserve_vault_bindings {
+                            profile.strip_host_only_resources();
+                        } else {
+                            profile.strip_local_credentials();
+                        }
                         profile.validate_import()?;
                     }
                 )+
                 Ok(duplicates)
+            }
+
+            fn strip_local_credentials(&mut self) {
+                $(
+                    self.$kind
+                        .iter_mut()
+                        .for_each(TransferProfile::strip_local_credentials);
+                )+
             }
 
             pub(super) fn len(&self) -> usize {
@@ -255,6 +276,7 @@ macro_rules! profile_lists {
                     duplicates,
                     saved_all: false,
                     errors: Vec::new(),
+                    vault_imported: None,
                 };
                 $(
                     if !self.$kind.is_empty() {
@@ -320,6 +342,8 @@ struct Document {
     format: String,
     version: u32,
     profiles: Profiles,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    vault_envelope_b64: Option<String>,
 }
 
 pub(super) struct ImportOutcome {
@@ -327,15 +351,32 @@ pub(super) struct ImportOutcome {
     pub(super) duplicates: usize,
     pub(super) saved_all: bool,
     pub(super) errors: Vec<(String, String)>,
+    pub(super) vault_imported: Option<bool>,
 }
 
-pub(super) fn export(path: &Path, mut profiles: Profiles, groups: &BTreeSet<String>) -> Result<()> {
-    profiles.retain_groups(groups);
+
+
+pub(super) fn export_with_vault(
+    path: &Path,
+    mut profiles: Profiles,
+    groups: &BTreeSet<String>,
+    include_vault: bool,
+) -> Result<()> {
+    let vault_envelope_b64 = if include_vault {
+        use base64::Engine;
+        crate::vault::export_encrypted_vault_bytes()?
+            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+    } else {
+        None
+    };
+    let preserve_bindings = vault_envelope_b64.is_some();
+    profiles.retain_groups(groups, preserve_bindings);
     ensure!(profiles.len() != 0, "no profiles selected for export");
     let bytes = serde_json::to_vec_pretty(&Document {
         format: FORMAT.into(),
         version: 1,
         profiles,
+        vault_envelope_b64,
     })?;
     ensure!(
         bytes.len() <= MAX_DOCUMENT,
@@ -384,8 +425,30 @@ pub(super) fn import(path: &Path, existing: &Profiles) -> Result<ImportOutcome> 
         document.profiles.len() <= MAX_PROFILES,
         "connection list exceeds maximum profile count ({MAX_PROFILES})"
     );
-    let duplicates = document.profiles.retain_new(existing)?;
-    Ok(document.profiles.commit(existing, duplicates))
+    let envelope_bytes = match document.vault_envelope_b64.as_deref() {
+        Some(encoded) => {
+            use base64::Engine;
+            Some(
+                base64::engine::general_purpose::STANDARD
+                    .decode(encoded.trim())
+                    .map_err(|_| anyhow::anyhow!("invalid encrypted vault backup encoding"))?,
+            )
+        }
+        None => None,
+    };
+    let duplicates = document
+        .profiles
+        .retain_new(existing, envelope_bytes.is_some())?;
+    let vault_imported = match envelope_bytes {
+        Some(bytes) => Some(crate::vault::import_encrypted_vault_bytes(&bytes)?),
+        None => None,
+    };
+    if vault_imported == Some(false) {
+        document.profiles.strip_local_credentials();
+    }
+    let mut outcome = document.profiles.commit(existing, duplicates);
+    outcome.vault_imported = vault_imported;
+    Ok(outcome)
 }
 
 

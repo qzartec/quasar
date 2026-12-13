@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.37.0" date="2026-12-13">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.37.0-1.fc45</url>
+      <description>
+        <p>Major reliability, security, and ergonomics release introducing a borderless pulsing update indicator, full end-to-end update protocol logging, automated password vault backups and encrypted connection transfer, live SSH CPU telemetry, and rebuilt desktop file and image dialogs.</p>
+      </description>
+    </release>
     <release version="6.36.0" date="2026-12-11">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.36.0-1.fc45</url>
       <description>

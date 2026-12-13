@@ -614,6 +614,16 @@ pub(crate) fn private_factor_temporary(directory: &Path) -> std::io::Result<temp
     tempfile::Builder::new().prefix(".batat-factor-").make_in(directory, create)
 }
 
+pub(crate) fn private_recovery_factor_temporary(
+    directory: &Path,
+) -> std::io::Result<tempfile::NamedTempFile> {
+    #[cfg(windows)]
+    let create = |path: &Path| private_key_windows::create_with_policy(path, false);
+    #[cfg(not(windows))]
+    let create = create_private_key_file;
+    tempfile::Builder::new().prefix(".batat-factor-").make_in(directory, create)
+}
+
 #[cfg(windows)]
 pub(crate) fn protect_directory(path: &Path) -> std::io::Result<()> {
     private_key_windows::protect_directory(path)

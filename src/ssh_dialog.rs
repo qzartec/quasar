@@ -195,6 +195,11 @@ impl Dialog {
                     }
                 });
             }
+            if trust.is_none()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                trust = Some(Trust::Reject);
+            }
         }
         if let Some(trust) = trust {
             status = Some(if matches!(&trust, Trust::Reject) {
@@ -223,8 +228,8 @@ impl Dialog {
             if !auth.instructions.is_empty() {
                 ui.label(&auth.instructions);
             }
-            let mut focused = false;
             let mut enter = false;
+            let mut next_focus: Option<usize> = None;
             let count = auth.prompts.len();
             egui::ScrollArea::vertical()
                 .max_height(220.0)
@@ -238,15 +243,25 @@ impl Dialog {
                                 .password(!prompt.echo)
                                 .char_limit(4096),
                         );
-                        focused |= field.has_focus() || field.lost_focus();
-                        if auth.focus && index == 0 {
+                        if (auth.focus && index == 0) || next_focus == Some(index) {
                             field.request_focus();
                         }
-                        enter |= index + 1 == count
-                            && field.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter));
+                        if field.lost_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                        {
+                            if index + 1 < count {
+                                next_focus = Some(index + 1);
+                            } else {
+                                enter = true;
+                            }
+                        }
                     }
                 });
+            if count == 0
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                enter = true;
+            }
             auth.focus = false;
             crate::ui_widgets::dialog_actions(ui, |ui| {
                 let cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
@@ -256,7 +271,6 @@ impl Dialog {
                     crate::i18n::text("msg.a42aee58d60a7d2a"),
                 );
 
-                focused |= proceed.has_focus() || cancel.has_focus();
                 if proceed.clicked() || enter {
                     submit = Some(true);
                 }
@@ -264,7 +278,7 @@ impl Dialog {
                     submit = Some(false);
                 }
             });
-            if focused
+            if submit.is_none()
                 && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
             {
                 submit = Some(false);

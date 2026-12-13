@@ -23,13 +23,15 @@ use std::{
 };
 use zeroize::Zeroizing;
 
+fn check_rdp_auth_network_gate(host: &str) -> std::result::Result<(), &'static str> {
+    crate::network_proxy::require_direct_transport(host, "RDP")
+        .map_err(|_| crate::i18n::text("msg.ab74e0d4bb0aac94"))
+}
+
 fn install_auth_network_gate() {
     static INSTALL: std::sync::Once = std::sync::Once::new();
     INSTALL.call_once(|| {
-        ironrdp_client::rdp::install_qzartec_auth_network_gate(|| {
-            crate::network_proxy::require_direct_transport("", "RDP")
-                .map_err(|_| "RDP authentication HTTP is unavailable with the current QUASAR proxy settings")
-        });
+        ironrdp_client::rdp::install_qzartec_auth_network_gate(check_rdp_auth_network_gate);
     });
 }
 
@@ -93,7 +95,7 @@ pub enum CredentialGuard {
     Ntlm,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Folder {
     pub path: String,
@@ -104,7 +106,7 @@ fn one() -> u8 {
     1
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RemoteApp {
     pub program: String,
@@ -172,7 +174,7 @@ impl ClipboardSettings {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Profile {
     pub name: String,
@@ -416,8 +418,16 @@ impl Profile {
         if !DESKTOP_SCALES.contains(&self.scale) {
             bail!(RdpText("msg.b56725c76356f335"));
         }
-        if require_username && self.nla && self.vmconnect.is_none() && self.username.is_empty() {
-            bail!(RdpText("msg.e957b555d568d18f"));
+        if require_username
+            && self.vmconnect.is_none()
+            && (self.nla
+                || (self.gateway_mode != GatewayMode::Disabled && self.gateway_same_account))
+            && self.username.trim().is_empty()
+        {
+            if self.nla {
+                bail!(RdpText("msg.e957b555d568d18f"));
+            }
+            bail!(RdpText("msg.bf1a6f9f1807ced8"));
         }
         if self.vmconnect.is_some()
             && (!cfg!(windows)
@@ -461,8 +471,20 @@ impl Profile {
                 bail!(RdpText("msg.bcd468c31deaaa98"));
             }
         }
-        if self.gateway_mode != GatewayMode::Disabled && self.gateway_endpoint.trim().is_empty() {
-            bail!(RdpText("msg.910abfa221a84515"));
+        if self.gateway_mode != GatewayMode::Disabled {
+            if self.gateway_endpoint.trim().is_empty() {
+                bail!(RdpText("msg.910abfa221a84515"));
+            }
+            if parse_gateway_authority(&self.gateway_endpoint).is_none() {
+                bail!(RdpText("msg.622988863f32c7a7"));
+            }
+            if require_username
+                && !self.gateway_same_account
+                && !self.uses_gateway_smartcard()
+                && self.gateway_username.trim().is_empty()
+            {
+                bail!(RdpText("msg.bf1a6f9f1807ced8"));
+            }
         }
         if let Some(port) = self.ssh_forward_port {
             if port == 0 {
@@ -633,8 +655,31 @@ impl Profile {
             && self.vmconnect.is_none()
     }
 
+    pub fn uses_global_proxy(&self) -> bool {
+        if self.vmconnect.is_some() || self.ssh_forward_port.is_some() {
+            return false;
+        }
+        if self.gateway_mode != GatewayMode::Always
+            && crate::network_proxy::connection_uses_proxy(normalize_host_literal(&self.host))
+        {
+            return true;
+        }
+        if self.gateway_mode != GatewayMode::Disabled {
+            let gw_host = parse_gateway_authority(&self.gateway_endpoint)
+                .map(|(host, _)| host)
+                .unwrap_or_else(|| normalize_host_literal(&self.gateway_endpoint).to_owned());
+            if !gw_host.is_empty() && crate::network_proxy::connection_uses_proxy(&gw_host) {
+                return true;
+            }
+        }
+        false
+    }
+
     pub(crate) fn requires_password(&self) -> bool {
-        self.nla && self.vmconnect.is_none() && !self.smartcard_login
+        self.vmconnect.is_none()
+            && !self.smartcard_login
+            && (self.nla
+                || (self.gateway_mode != GatewayMode::Disabled && self.gateway_same_account))
     }
 
     pub(crate) fn requires_gateway_password(&self) -> bool {
@@ -694,13 +739,13 @@ impl Profile {
     }
 
     pub fn folders(&self) -> impl Iterator<Item = (&str, bool)> + '_ {
-        std::iter::once((self.shared_folder.as_str(), self.shared_folder_read_only))
-            .filter(|(path, _)| !path.trim().is_empty())
+        std::iter::once((self.shared_folder.trim(), self.shared_folder_read_only))
+            .filter(|(path, _)| !path.is_empty())
             .chain(
                 self.extra_folders
                     .iter()
-                    .filter(|folder| !folder.path.trim().is_empty())
-                    .map(|folder| (folder.path.as_str(), folder.read_only)),
+                    .map(|folder| (folder.path.trim(), folder.read_only))
+                    .filter(|(path, _)| !path.is_empty()),
             )
     }
 
@@ -841,6 +886,72 @@ pub struct LocalMonitor {
     top: i32,
     primary: bool,
     attributes: ironrdp_pdu::gcc::ExtendedMonitorInfo,
+}
+
+pub(crate) fn parse_gateway_authority(raw: &str) -> Option<(String, u16)> {
+    if raw.chars().any(char::is_control) {
+        return None;
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || !trimmed.is_ascii()
+        || trimmed.chars().any(|c| {
+            c.is_control()
+                || c.is_whitespace()
+                || matches!(c, '/' | '?' | '#' | '@' | '\\')
+        })
+    {
+        return None;
+    }
+    let (host, port) = if let Some(rest) = trimmed.strip_prefix('[') {
+        let (inner, suffix) = rest.split_once(']')?;
+        if inner.parse::<std::net::Ipv6Addr>().is_err() {
+            return None;
+        }
+        let port = if suffix.is_empty() {
+            443
+        } else {
+            let port_str = suffix.strip_prefix(':')?;
+            if port_str.is_empty() || !port_str.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = port_str.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            port
+        };
+        (inner.to_owned(), port)
+    } else if let Some((h, p)) = trimmed.split_once(':') {
+        if h.is_empty()
+            || h.contains([':', '[', ']'])
+            || p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        let port = p.parse::<u16>().ok()?;
+        if port == 0 {
+            return None;
+        }
+        (h.to_owned(), port)
+    } else {
+        if trimmed.contains(['[', ']']) {
+            return None;
+        }
+        (trimmed.to_owned(), 443)
+    };
+    let parsed = url::Url::parse(&format!("https://{trimmed}")).ok()?;
+    if !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.path() != "/"
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || parsed.host_str().is_none()
+    {
+        return None;
+    }
+    Some((host, port))
 }
 
 pub(crate) fn normalize_host_literal(host: &str) -> &str {
@@ -1308,6 +1419,7 @@ async fn relay_engine_events(
 fn supported_frame_size(width: u16, height: u16) -> bool {
     width != 0 && height != 0 && usize::from(width) * usize::from(height) <= 64 * 1024 * 1024
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Trust {
     Once,
     Remember,
@@ -1616,7 +1728,7 @@ impl GatewayCardRequest {
         let upn = profile.gateway_smartcard_upn().ok_or(RdpText("msg.9986a5a644fb57f4"))?;
         let fingerprint = profile.gateway_smartcard_hash().ok_or(RdpText("msg.bcd468c31deaaa98"))?;
         Ok(Some(Self {
-            endpoint: profile.gateway_endpoint.clone(),
+            endpoint: profile.gateway_endpoint.trim().to_owned(),
             upn,
             fingerprint,
             pin,
@@ -1705,6 +1817,7 @@ pub(crate) fn inspect_shared_folder(
     use std::path::{Component, Path, PathBuf, Prefix};
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 
+    let path = path.trim();
     let selected = Path::new(path);
     let Some(Component::Prefix(prefix)) = selected.components().next() else {
         return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
@@ -1754,7 +1867,8 @@ pub(crate) fn inspect_shared_folder(
     path: &str,
     _read_only: bool,
 ) -> std::result::Result<std::path::PathBuf, RejectedFolder> {
-    let selected = std::path::Path::new(path.trim());
+    let path = path.trim();
+    let selected = std::path::Path::new(path);
     if !selected.is_absolute() || selected.parent().is_none() {
         return Err(RejectedFolder::new(RdpText("msg.ddf68cb837fbc30a")));
     }
@@ -2091,14 +2205,17 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
         ConnectorErrorKind::Negotiation(_) => return "msg.6ed4da1ff2f47a5f",
         _ => {}
     }
-    if let Some(gw_class) = ironrdp_client::rdp::classify_gateway_error(error) {
-        return match gw_class {
-            ironrdp_client::rdp::GatewayFailureClass::AuthDenied => "msg.68bde03e794bfbcf",
-            ironrdp_client::rdp::GatewayFailureClass::PolicyOrGatewayDenied => {
-                "msg.55720a135c10b1eb"
+    let gw_class = ironrdp_client::rdp::classify_gateway_error(error);
+    if let Some(gw_class) = gw_class {
+        match gw_class {
+            ironrdp_client::rdp::GatewayFailureClass::AuthDenied => {
+                return "msg.68bde03e794bfbcf"
             }
-            ironrdp_client::rdp::GatewayFailureClass::TunnelError => "msg.3980a929ce8c48c5",
-        };
+            ironrdp_client::rdp::GatewayFailureClass::PolicyOrGatewayDenied => {
+                return "msg.55720a135c10b1eb"
+            }
+            ironrdp_client::rdp::GatewayFailureClass::TunnelError => {}
+        }
     }
     let mut cause = error.source();
     while let Some(error) = cause {
@@ -2124,6 +2241,12 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
             .map(|error| error as &(dyn std::error::Error + 'static))
             .or_else(|| error.source());
     }
+    if matches!(
+        gw_class,
+        Some(ironrdp_client::rdp::GatewayFailureClass::TunnelError)
+    ) {
+        return "msg.3980a929ce8c48c5";
+    }
     if ironrdp_client::rdp::is_retryable_connection_error(error) {
         "msg.fa570eaaf1a7f101"
     } else {
@@ -2131,12 +2254,98 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
     }
 }
 
+struct CancelOnDrop(Option<Arc<AtomicBool>>);
+impl CancelOnDrop {
+    fn new(flag: Arc<AtomicBool>) -> Self {
+        Self(Some(flag))
+    }
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        if let Some(flag) = self.0.take() {
+            flag.store(true, Ordering::Release);
+        }
+    }
+}
+
+async fn direct_tcp_stream(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let bare = normalize_host_literal(host);
+    let deadline = tokio::time::Instant::now() + timeout;
+    let lookup_timeout = deadline.saturating_duration_since(tokio::time::Instant::now());
+    let addresses: Vec<std::net::SocketAddr> = tokio::time::timeout(
+        lookup_timeout,
+        tokio::net::lookup_host((bare, port)),
+    )
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            ProxyIoError {
+                source: std::io::Error::from(std::io::ErrorKind::TimedOut).into(),
+                using_proxy: false,
+            },
+        )
+    })?
+    .map_err(|err| {
+        std::io::Error::new(
+            err.kind(),
+            ProxyIoError {
+                source: err.into(),
+                using_proxy: false,
+            },
+        )
+    })?
+    .take(8)
+    .collect();
+    if addresses.is_empty() {
+        return Err(std::io::Error::other(ProxyIoError {
+            source: anyhow::anyhow!(RdpText("msg.fa570eaaf1a7f101")),
+            using_proxy: false,
+        }));
+    }
+    let mut last = None;
+    for (index, address) in addresses.iter().enumerate() {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let share = remaining / (addresses.len() - index) as u32;
+        if share.is_zero() {
+            let err = std::io::Error::from(std::io::ErrorKind::TimedOut);
+            return Err(std::io::Error::new(
+                err.kind(),
+                ProxyIoError {
+                    source: err.into(),
+                    using_proxy: false,
+                },
+            ));
+        }
+        match tokio::time::timeout(share, tokio::net::TcpStream::connect(address)).await {
+            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Err(error)) => last = Some(error),
+            Err(_) => last = Some(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+        }
+    }
+    let err = last.unwrap_or_else(|| std::io::Error::from(std::io::ErrorKind::TimedOut));
+    Err(std::io::Error::new(
+        err.kind(),
+        ProxyIoError {
+            source: err.into(),
+            using_proxy: false,
+        },
+    ))
+}
+
 async fn proxy_tcp_stream(
     host: String,
     port: u16,
     timeout: Option<Duration>,
 ) -> std::io::Result<tokio::net::TcpStream> {
-    routed_tcp_stream(host, port, timeout)
+    routed_tcp_stream_cancellable(host, port, timeout, None)
         .await
         .map(|(stream, _)| stream)
 }
@@ -2146,11 +2355,36 @@ async fn routed_tcp_stream(
     port: u16,
     timeout: Option<Duration>,
 ) -> std::io::Result<(tokio::net::TcpStream, bool)> {
-    tokio::task::spawn_blocking(move || {
-        let (using_proxy, result) = crate::network_proxy::connect_with_route(
+    routed_tcp_stream_cancellable(host, port, timeout, None).await
+}
+
+async fn routed_tcp_stream_cancellable(
+    host: String,
+    port: u16,
+    timeout: Option<Duration>,
+    external_stop: Option<Arc<AtomicBool>>,
+) -> std::io::Result<(tokio::net::TcpStream, bool)> {
+    let connect_timeout = timeout.unwrap_or(CONNECT_TIMEOUT);
+    if external_stop
+        .as_ref()
+        .is_some_and(|stop| stop.load(Ordering::Acquire))
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
+    }
+    let bare = normalize_host_literal(&host);
+    if !crate::network_proxy::connection_uses_proxy(bare) {
+        let stream = direct_tcp_stream(bare, port, connect_timeout).await?;
+        return Ok((stream, true));
+    }
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut drop_guard = CancelOnDrop::new(cancel.clone());
+    let task_cancel = cancel.clone();
+    let result = tokio::task::spawn_blocking(move || {
+        let (using_proxy, result) = crate::network_proxy::connect_with_route_cancellable(
             &host,
             port,
-            timeout.unwrap_or(CONNECT_TIMEOUT),
+            connect_timeout,
+            &task_cancel,
         );
         result
             .map(|stream| (stream, !using_proxy))
@@ -2159,13 +2393,15 @@ async fn routed_tcp_stream(
                 using_proxy,
             })
     })
-    .await
-    .map_err(|_| std::io::Error::other(RdpText("msg.70f5095c6c5bc2e5")))?
-    .map_err(std::io::Error::other)
-    .and_then(|(stream, direct)| {
-        stream.set_nonblocking(true)?;
-        Ok((tokio::net::TcpStream::from_std(stream)?, direct))
-    })
+    .await;
+    drop_guard.disarm();
+    result
+        .map_err(|_| std::io::Error::other(RdpText("msg.70f5095c6c5bc2e5")))?
+        .map_err(std::io::Error::other)
+        .and_then(|(stream, direct)| {
+            stream.set_nonblocking(true)?;
+            Ok((tokio::net::TcpStream::from_std(stream)?, direct))
+        })
 }
 
 #[derive(Debug)]
@@ -2202,7 +2438,12 @@ pub(crate) fn routed_tcp_connector() -> ironrdp_client::config::TcpConnector {
     Arc::new(|host, port, timeout| Box::pin(routed_tcp_stream(host, port, timeout)))
 }
 
-fn tcp_connector(profile: &Profile) -> ironrdp_client::config::TcpConnector {
+
+
+fn tcp_connector_with_stop(
+    profile: &Profile,
+    stop: Option<Arc<AtomicBool>>,
+) -> ironrdp_client::config::TcpConnector {
     if profile.vmconnect.is_some() {
         let port = profile.port;
         return Arc::new(move |host, destination_port, timeout| {
@@ -2222,7 +2463,10 @@ fn tcp_connector(profile: &Profile) -> ironrdp_client::config::TcpConnector {
         });
     }
     let Some(local_port) = profile.ssh_forward_port else {
-        return Arc::new(|host, port, timeout| Box::pin(routed_tcp_stream(host, port, timeout)));
+        return Arc::new(move |host, port, timeout| {
+            let stop = stop.clone();
+            Box::pin(routed_tcp_stream_cancellable(host, port, timeout, stop))
+        });
     };
     let destination = Destination::from_parts(&profile.host, profile.port);
     Arc::new(move |host, port, timeout| {
@@ -2488,7 +2732,13 @@ impl Connection {
                 bail!(RdpText("msg.af09cac102e50942"));
             }
         } else if profile.requires_password() && password.is_empty() {
-            bail!(RdpText("msg.451db1a741922100"));
+            if profile.nla {
+                bail!(RdpText("msg.451db1a741922100"));
+            }
+            bail!(RdpText("msg.e679eb124f78d3db"));
+        }
+        if profile.requires_gateway_password() && gateway_password.is_empty() {
+            bail!(RdpText("msg.e679eb124f78d3db"));
         }
         #[cfg(windows)]
         let card_request = profile.smartcard_login.then(|| (
@@ -2624,7 +2874,7 @@ impl Connection {
             )
             .with_location_redirection(location_requested)
             .with_udp_transport(profile.allow_udp_sideband())
-            .with_tcp_connector(tcp_connector(profile));
+            .with_tcp_connector(tcp_connector_with_stop(profile, Some(signals.stop.clone())));
         if profile.classic_glyphs && profile.classic_glyphs_available() {
             builder = builder
                 .with_experimental_classic_glyphs(true)
@@ -2739,12 +2989,12 @@ impl Connection {
                 })
                 .with_transport(if profile.gateway_rpch {
                     TransportKind::GatewayRpch {
-                        endpoint: profile.gateway_endpoint.clone(),
+                        endpoint: profile.gateway_endpoint.trim().to_owned(),
                         prefer_direct: profile.gateway_mode == GatewayMode::Detect,
                     }
                 } else {
                     TransportKind::Gateway {
-                        endpoint: profile.gateway_endpoint.clone(),
+                        endpoint: profile.gateway_endpoint.trim().to_owned(),
                         prefer_direct: profile.gateway_mode == GatewayMode::Detect,
                     }
                 });
@@ -2930,18 +3180,26 @@ impl Connection {
                         .enable_all()
                         .build()
                     {
-                        Ok(runtime) => runtime.block_on(async move {
-                            let relay = relay_engine_events(
-                                engine_events, control_sender, latest_frame,
-                                fault_sender, relay_input, worker_stop,
-                            );
-                            use tracing::instrument::WithSubscriber;
-                            let relay = tokio::spawn(relay.with_subscriber(relay_dispatch));
-                            client.run().await;
-                            if let Err(error) = relay.await {
-                                tracing::error!(%error, "RDP output relay stopped unexpectedly");
+                        Ok(runtime) => {
+                            let relay_stop = worker_stop.clone();
+                            runtime.block_on(async move {
+                                let relay = relay_engine_events(
+                                    engine_events, control_sender, latest_frame,
+                                    fault_sender, relay_input, relay_stop,
+                                );
+                                use tracing::instrument::WithSubscriber;
+                                let relay = tokio::spawn(relay.with_subscriber(relay_dispatch));
+                                client.run().await;
+                                if let Err(error) = relay.await {
+                                    tracing::error!(%error, "RDP output relay stopped unexpectedly");
+                                }
+                            });
+                            if worker_stop.load(Ordering::Acquire) {
+                                runtime.shutdown_timeout(Duration::from_millis(200));
+                            } else {
+                                runtime.shutdown_timeout(Duration::from_secs(2));
                             }
-                        }),
+                        }
                         Err(error) => {
                             let _ = fault_sender.send(Fault::Worker(error));
                         }

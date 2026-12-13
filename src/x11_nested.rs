@@ -217,6 +217,8 @@ impl Drop for Manager {
 struct Server {
     child: Option<Child>,
     _tree: Option<crate::process_tree::ProcessTree>,
+    #[cfg(target_os = "linux")]
+    _supervisor: Option<mpsc::Sender<()>>,
     display: String,
     authority: PathBuf,
     stopping: Option<Instant>,
@@ -241,7 +243,8 @@ impl Server {
             .find(|number| {
                 !Path::new(&format!("/tmp/.X{number}-lock")).exists()
                     && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
-                    && (query.is_none() || tcp_display_available(*number))
+                    && ((query.is_none() && access != AccessMode::Full)
+                        || tcp_display_available(*number))
             })
             .context(crate::i18n::text("msg.053a85d9f1256513"))?;
         let temporary = tempfile::Builder::new().prefix("codebase-x11-").tempdir()?;
@@ -277,15 +280,44 @@ impl Server {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
-        let child = command
+        command
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(File::create(&log)?)
-            .spawn()
-            .context(crate::i18n::text("msg.e9e9598af2d4ff6d"))?;
+            .stderr(File::create(&log)?);
+        let (child_tx, child_rx) = mpsc::channel();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+        thread::Builder::new()
+            .name("codebase-x11-supervisor".into())
+            .spawn(move || {
+                {
+                    use std::os::unix::process::CommandExt;
+                    let parent_pid = unsafe { libc::getpid() };
+                    unsafe {
+                        command.pre_exec(move || {
+                            let _ = libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                            if libc::getppid() != parent_pid {
+                                libc::_exit(1);
+                            }
+                            Ok(())
+                        });
+                    }
+                }
+                let spawned = command
+                    .spawn()
+                    .context(crate::i18n::text("msg.e9e9598af2d4ff6d"));
+                let ok = spawned.is_ok();
+                let _ = child_tx.send(spawned);
+                if ok {
+                    let _ = stop_rx.recv();
+                }
+            })?;
+        let child = child_rx
+            .recv()
+            .context(crate::i18n::text("msg.e9e9598af2d4ff6d"))??;
         let mut server = Self {
             child: Some(child),
             _tree: None,
+            _supervisor: Some(stop_tx),
             display,
             authority,
             stopping: None,
@@ -351,7 +383,11 @@ impl Server {
             .args(["-listen", "tcp", "-auth"])
             .arg(&authority);
         match access {
-            AccessMode::OnDemand => {}
+            AccessMode::OnDemand => {
+                if query.is_none() {
+                    command.arg("-localhost");
+                }
+            }
             AccessMode::Full => {
                 command.arg("-ac");
             }
@@ -440,6 +476,31 @@ fn find_vcxsrv_in(roots: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
         .into_iter()
         .map(|folder| folder.join("VcXsrv").join("vcxsrv.exe"))
         .find(|path| path.is_file())
+}
+
+#[cfg(windows)]
+pub fn find_xauth() -> Option<PathBuf> {
+    if let Some(vcxsrv) = find_vcxsrv_in(
+        ["ProgramFiles", "ProgramFiles(x86)"]
+            .into_iter()
+            .filter_map(std::env::var_os)
+            .map(PathBuf::from),
+    ) {
+        if let Some(candidate) = vcxsrv.parent().map(|dir| dir.join("xauth.exe")) {
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("xauth.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+    }
+    None
 }
 
 fn tcp_display_available(number: u16) -> bool {
@@ -561,6 +622,8 @@ fn write_windows_authority(path: &Path, number: u16, cookie: &[u8; 16]) -> Resul
         file.write_all(&(field.len() as u16).to_be_bytes())?;
         file.write_all(field)?;
     }
+    drop(file);
+    let _ = crate::network_proxy::restrict_file_to_current_user(path);
     Ok(())
 }
 

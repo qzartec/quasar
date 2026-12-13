@@ -121,26 +121,93 @@ impl ImageError {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum BrowserSortColumn {
+    Name,
+    Size,
+    Kind,
+    Date,
+}
+
 struct Browser {
     worker: DirectoryWorker,
     directory: PathBuf,
+    initialized: bool,
     entries: Vec<Entry>,
     selected: Option<PathBuf>,
     loading: bool,
     list_focus: bool,
+    scroll_to_selected: bool,
     row_ids: Vec<egui::Id>,
+    back_history: Vec<PathBuf>,
+    forward_history: Vec<PathBuf>,
+    sort_column: BrowserSortColumn,
+    sort_desc: bool,
+    search: String,
+    show_hidden: bool,
+    places: Vec<crate::file_picker::PlaceEntry>,
+    places_rx: Option<mpsc::Receiver<Vec<crate::file_picker::PlaceEntry>>>,
 }
 impl Browser {
     fn new() -> std::io::Result<Self> {
         Ok(Self {
             worker: DirectoryWorker::new()?,
             directory: PathBuf::new(),
+            initialized: false,
             entries: Vec::new(),
             selected: None,
             loading: false,
             list_focus: false,
+            scroll_to_selected: false,
             row_ids: Vec::new(),
+            back_history: Vec::new(),
+            forward_history: Vec::new(),
+            sort_column: BrowserSortColumn::Name,
+            sort_desc: false,
+            search: String::new(),
+            show_hidden: true,
+            places: Vec::new(),
+            places_rx: crate::file_picker::request_places(),
         })
+    }
+
+    fn sort_entries(&mut self) {
+        let col = self.sort_column;
+        let desc = self.sort_desc;
+        self.entries.sort_by(|a, b| {
+            let dir_ord = b.directory.cmp(&a.directory);
+            if dir_ord != std::cmp::Ordering::Equal {
+                return dir_ord;
+            }
+            let primary = match col {
+                BrowserSortColumn::Name => crate::file_picker::natural_cmp(
+                    &a.name.to_string_lossy(),
+                    &b.name.to_string_lossy(),
+                ),
+                BrowserSortColumn::Size => a.size.cmp(&b.size),
+                BrowserSortColumn::Kind => {
+                    let ak = a
+                        .path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    let bk = b
+                        .path
+                        .extension()
+                        .map(|e| e.to_string_lossy().to_ascii_lowercase())
+                        .unwrap_or_default();
+                    ak.cmp(&bk)
+                }
+                BrowserSortColumn::Date => a.modified.cmp(&b.modified),
+            };
+            let ordered = if desc { primary.reverse() } else { primary };
+            ordered.then_with(|| {
+                crate::file_picker::natural_cmp(
+                    &a.name.to_string_lossy(),
+                    &b.name.to_string_lossy(),
+                )
+            })
+        });
     }
 }
 
@@ -269,6 +336,10 @@ impl Viewer {
     }
 
     fn navigate(&mut self, ctx: &egui::Context, directory: PathBuf) {
+        self.navigate_with_history(ctx, directory, true);
+    }
+
+    fn navigate_with_history(&mut self, ctx: &egui::Context, directory: PathBuf, record: bool) -> bool {
         self.cancel_preview();
         self.preview_failed = None;
         if self.browser.is_none() {
@@ -278,12 +349,12 @@ impl Viewer {
                     if self.stage != Stage::Full || matches!(self.error, ImageError::Empty) {
                         self.error = ImageError::Folder(error);
                     }
-                    return;
+                    return false;
                 }
             }
         }
         let Some(browser) = self.browser.as_mut() else {
-            return;
+            return false;
         };
         if browser.worker.request(directory.clone()).is_none() {
             browser.loading = false;
@@ -293,13 +364,23 @@ impl Viewer {
                     "image browser queue is full",
                 ));
             }
-            return;
+            return false;
         }
+        if record && browser.initialized && directory != browser.directory {
+            browser.back_history.push(browser.directory.clone());
+            if browser.back_history.len() > 64 {
+                browser.back_history.remove(0);
+            }
+            browser.forward_history.clear();
+        }
+        browser.initialized = true;
         browser.directory = directory.clone();
         browser.entries.clear();
         browser.selected = None;
         browser.row_ids.clear();
         browser.list_focus = false;
+        browser.scroll_to_selected = false;
+        browser.search.clear();
         browser.loading = true;
         self.address = directory.to_string_lossy().into_owned();
         self.address_invalid = false;
@@ -307,6 +388,37 @@ impl Viewer {
             self.error.clear();
         }
         ctx.request_repaint();
+        true
+    }
+
+    fn go_back(&mut self, ctx: &egui::Context) {
+        let next = self
+            .browser
+            .as_ref()
+            .and_then(|browser| Some((browser.back_history.last()?.clone(), browser.directory.clone())));
+        if let Some((prev, current)) = next {
+            if self.navigate_with_history(ctx, prev, false) {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.back_history.pop();
+                    browser.forward_history.push(current);
+                }
+            }
+        }
+    }
+
+    fn go_forward(&mut self, ctx: &egui::Context) {
+        let next = self
+            .browser
+            .as_ref()
+            .and_then(|browser| Some((browser.forward_history.last()?.clone(), browser.directory.clone())));
+        if let Some((fwd, current)) = next {
+            if self.navigate_with_history(ctx, fwd, false) {
+                if let Some(browser) = self.browser.as_mut() {
+                    browser.forward_history.pop();
+                    browser.back_history.push(current);
+                }
+            }
+        }
     }
 
     fn refresh(&mut self, ctx: &egui::Context) {
@@ -315,7 +427,7 @@ impl Viewer {
             .as_ref()
             .map(|browser| browser.directory.clone())
             .unwrap_or_else(computer_directory);
-        self.navigate(ctx, directory);
+        self.navigate_with_history(ctx, directory, false);
     }
 
     fn apply_address(&mut self, ctx: &egui::Context) {
@@ -328,7 +440,7 @@ impl Viewer {
             self.navigate(ctx, computer_directory());
             return;
         }
-        let path = PathBuf::from(address);
+        let path = crate::file_picker::normalize_user_path(address);
         if path.is_absolute() {
             self.navigate(ctx, path);
         } else {
@@ -558,7 +670,10 @@ impl Viewer {
         self.poll_listing();
         self.poll_decode(ctx);
         self.start_pending(ctx);
-        if self.browser.as_ref().is_some_and(|browser| browser.loading)
+        if self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.loading || browser.places_rx.is_some())
             || self.decoding.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -569,6 +684,18 @@ impl Viewer {
         let Some(browser) = self.browser.as_mut() else {
             return;
         };
+        if let Some(rx) = &browser.places_rx {
+            match rx.try_recv() {
+                Ok(places) => {
+                    browser.places = places;
+                    browser.places_rx = None;
+                }
+                Err(TryRecvError::Disconnected) => {
+                    browser.places_rx = None;
+                }
+                Err(TryRecvError::Empty) => {}
+            }
+        }
         let Some(listing) = browser.worker.try_recv() else {
             return;
         };
@@ -579,6 +706,7 @@ impl Viewer {
         match listing.result {
             Ok(entries) => {
                 browser.entries = entries;
+                browser.sort_entries();
                 let keep = match &browser.selected {
                     Some(selected) => browser
                         .entries
@@ -710,7 +838,10 @@ impl Viewer {
         }
         self.sync_preview();
         self.start_pending(ctx);
-        if self.browser.as_ref().is_some_and(|browser| browser.loading)
+        if self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| browser.loading || browser.places_rx.is_some())
             || self.decoding.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(100));
@@ -765,13 +896,88 @@ impl Viewer {
             .browser
             .as_ref()
             .and_then(|browser| browser.directory.parent().map(Path::to_path_buf));
+        let can_back = self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| !browser.back_history.is_empty());
+        let can_forward = self
+            .browser
+            .as_ref()
+            .is_some_and(|browser| !browser.forward_history.is_empty());
+        let show_hidden = self
+            .browser
+            .as_ref()
+            .is_none_or(|browser| browser.show_hidden);
         let selected_file = self
             .selection()
             .is_some_and(|selection| !selection.directory);
         let images_only = self.images_only;
+        let mut focus_address = false;
+        let mut focus_search = false;
+        let mut shortcut_back = false;
+        let mut shortcut_forward = false;
+        let mut shortcut_up = false;
+        let mut shortcut_refresh = false;
+        ui.input_mut(|input| {
+            if input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                shortcut_back = true;
+            }
+            if input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                shortcut_forward = true;
+            }
+            if input.consume_key(egui::Modifiers::ALT, egui::Key::ArrowUp) {
+                shortcut_up = true;
+            }
+            if input.consume_key(egui::Modifiers::NONE, egui::Key::F5) {
+                shortcut_refresh = true;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::L)
+                || input.consume_key(egui::Modifiers::ALT, egui::Key::D)
+            {
+                focus_address = true;
+            }
+            if input.consume_key(egui::Modifiers::COMMAND, egui::Key::F) {
+                focus_search = true;
+            }
+        });
+        if shortcut_back && !busy {
+            self.go_back(ctx);
+        } else if shortcut_forward && !busy {
+            self.go_forward(ctx);
+        } else if shortcut_up && !busy {
+            if let Some(parent) = parent.clone() {
+                self.navigate(ctx, parent);
+            }
+        } else if shortcut_refresh && !busy {
+            self.refresh(ctx);
+        }
         
+        let search_id = egui::Id::new("image-viewer-search");
+        let mut inline_search = false;
         ui.horizontal_wrapped(|ui| {
-            use crate::ui_widgets::{icon_button, Icon};
+            use crate::ui_widgets::{icon_button, sized_icon_button, Icon};
+            if icon_button(
+                ui,
+                Icon::ArrowLeft,
+                crate::i18n::text("msg.1a9fb1f3cf8e189a"),
+                false,
+                !busy && can_back,
+            )
+            .clicked()
+            {
+                self.go_back(ctx);
+            }
+            if icon_button(
+                ui,
+                Icon::ArrowRight,
+                crate::i18n::text("msg.fe23379de9dc0d92"),
+                false,
+                !busy && can_forward,
+            )
+            .clicked()
+            {
+                self.go_forward(ctx);
+            }
             let up = icon_button(
                 ui,
                 Icon::Up,
@@ -830,6 +1036,31 @@ impl Viewer {
                     }
                 }
             }
+            if icon_button(
+                ui,
+                Icon::Eye,
+                crate::i18n::text("msg.e0536c5fbd214ca1"),
+                show_hidden,
+                true,
+            )
+            .clicked()
+            {
+                if let Some(browser) = &mut self.browser {
+                    browser.show_hidden = !browser.show_hidden;
+                    if !browser.show_hidden {
+                        let hide_selected = browser.selected.as_ref().is_some_and(|path| {
+                            browser
+                                .entries
+                                .iter()
+                                .find(|entry| &entry.path == path)
+                                .is_some_and(crate::file_picker::is_hidden_entry)
+                        });
+                        if hide_selected {
+                            browser.selected = None;
+                        }
+                    }
+                }
+            }
             let refresh = icon_button(
                 ui,
                 Icon::Refresh,
@@ -854,11 +1085,117 @@ impl Viewer {
             if open.clicked() {
                 self.open_selected(ctx);
             }
+            if let Some(browser) = &mut self.browser {
+                let remaining = ui.available_width();
+                if remaining >= 140.0 {
+                    inline_search = true;
+                    let search_w = remaining.min(200.0);
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !browser.search.is_empty()
+                            && ui
+                                .push_id("image-viewer-search-clear", |ui| {
+                                    sized_icon_button(
+                                        ui,
+                                        Icon::Close,
+                                        crate::i18n::text("msg.6e1f7baa472fcfbb"),
+                                        false,
+                                        true,
+                                        24.0,
+                                        0.0,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                        {
+                            browser.search.clear();
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut browser.search)
+                                .id(search_id)
+                                .desired_width((search_w - 30.0).max(70.0))
+                                .hint_text(crate::i18n::text("msg.180f58ab975323f9")),
+                        );
+                        if focus_search {
+                            resp.request_focus();
+                        }
+                        if resp.has_focus() {
+                            browser.list_focus = false;
+                        }
+                    });
+                }
+            }
             if busy {
                 ui.spinner();
             }
         });
+        if !inline_search {
+            if let Some(browser) = &mut self.browser {
+                ui.horizontal(|ui| {
+                    let search_w = ui.available_width();
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if !browser.search.is_empty()
+                            && ui
+                                .push_id("image-viewer-search-clear", |ui| {
+                                    crate::ui_widgets::sized_icon_button(
+                                        ui,
+                                        crate::ui_widgets::Icon::Close,
+                                        crate::i18n::text("msg.6e1f7baa472fcfbb"),
+                                        false,
+                                        true,
+                                        24.0,
+                                        0.0,
+                                    )
+                                })
+                                .inner
+                                .clicked()
+                        {
+                            browser.search.clear();
+                        }
+                        let resp = ui.add(
+                            egui::TextEdit::singleline(&mut browser.search)
+                                .id(search_id)
+                                .desired_width((search_w - 30.0).max(60.0))
+                                .hint_text(crate::i18n::text("msg.180f58ab975323f9")),
+                        );
+                        if focus_search {
+                            resp.request_focus();
+                        }
+                        if resp.has_focus() {
+                            browser.list_focus = false;
+                        }
+                    });
+                });
+            }
+        }
         
+        let mut breadcrumb_target = None;
+        if let Some(directory) = self.browser.as_ref().map(|b| b.directory.clone()) {
+            let crumbs = crate::file_picker::path_breadcrumbs(&directory);
+            if !crumbs.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 2.0;
+                    for (idx, (segment, path)) in crumbs.iter().enumerate() {
+                        if idx > 0 {
+                            ui.label(egui::RichText::new("›").weak().small());
+                        }
+                        let is_last = idx + 1 == crumbs.len();
+                        if is_last {
+                            ui.label(egui::RichText::new(segment).strong().small());
+                        } else if busy {
+                            ui.label(egui::RichText::new(segment).weak().small());
+                        } else if ui
+                            .add(egui::Button::new(egui::RichText::new(segment).small()).frame(false))
+                            .clicked()
+                        {
+                            breadcrumb_target = Some(path.clone());
+                        }
+                    }
+                });
+            }
+        }
+        if let Some(path) = breadcrumb_target {
+            self.navigate(ctx, path);
+        }
         ui.horizontal(|ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.1fb883143c35e685"));
             let margin = egui::Margin::symmetric(4.0, 2.0);
@@ -869,6 +1206,9 @@ impl Viewer {
                     .desired_width(edit_width)
                     .hint_text(crate::i18n::text("msg.24355708a2cc8baa")),
             );
+            if focus_address {
+                response.request_focus();
+            }
             
             if response.has_focus() {
                 if let Some(browser) = &mut self.browser {
@@ -886,7 +1226,7 @@ impl Viewer {
         });
         if self.address_invalid {
             ui.colored_label(
-                egui::Color32::LIGHT_RED,
+                ui.visuals().error_fg_color,
                 crate::i18n::text("msg.bec31da298ee90a7"),
             );
         }
@@ -898,116 +1238,309 @@ impl Viewer {
         }
         crate::ui_widgets::error_notification(ui, self.error.display());
         ui.separator();
-        crate::ui_widgets::resizable_columns(ui, COLUMNS_KEY, 2, |panels| {
-            self.list_ui(&mut panels[0], ctx);
-            self.preview_ui(&mut panels[1]);
-        });
+        let places = self
+            .browser
+            .as_ref()
+            .map(|b| (b.directory.clone(), b.places.clone()))
+            .unwrap_or_default();
+        let show_sidebar = !places.1.is_empty() && ui.available_width() >= 680.0;
+        let mut place_target = None;
+        if show_sidebar {
+            let sidebar_w = (ui.available_width() * 0.18).clamp(136.0, 178.0);
+            let avail_h = ui.available_height().max(120.0);
+            ui.horizontal_top(|ui| {
+                egui::Frame::none()
+                    .fill(ui.visuals().faint_bg_color)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .rounding(4.0)
+                    .inner_margin(egui::Margin::same(6.0))
+                    .show(ui, |ui| {
+                        ui.vertical(|ui| {
+                            ui.set_width((sidebar_w - 12.0).max(80.0));
+                            ui.set_height((avail_h - 14.0).max(80.0));
+                            egui::ScrollArea::vertical()
+                                .id_salt("image-viewer-places")
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    let mut shown_quick = false;
+                                    let mut shown_drive = false;
+                                    for place in &places.1 {
+                                        match place.group {
+                                            crate::file_picker::PlaceGroup::Quick
+                                                if !shown_quick =>
+                                            {
+                                                shown_quick = true;
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::text(
+                                                        "msg.f7c5138921a6c036",
+                                                    ))
+                                                    .weak()
+                                                    .small(),
+                                                );
+                                            }
+                                            crate::file_picker::PlaceGroup::Drive
+                                                if !shown_drive =>
+                                            {
+                                                if shown_quick {
+                                                    ui.add_space(4.0);
+                                                    ui.separator();
+                                                    ui.add_space(2.0);
+                                                }
+                                                shown_drive = true;
+                                                ui.label(
+                                                    egui::RichText::new(crate::i18n::text(
+                                                        "msg.e9cd5d2dc6ab2814",
+                                                    ))
+                                                    .weak()
+                                                    .small(),
+                                                );
+                                            }
+                                            _ => {}
+                                        }
+                                        let label = place
+                                            .label_key
+                                            .map(crate::i18n::text)
+                                            .or(place.custom_label.as_deref())
+                                            .unwrap_or("");
+                                        let active = places.0 == place.path;
+                                        if crate::ui_widgets::icon_label(
+                                            ui,
+                                            place.icon,
+                                            label,
+                                            active,
+                                        )
+                                        .clicked()
+                                        {
+                                            place_target = Some(place.path.clone());
+                                        }
+                                    }
+                                });
+                        });
+                    });
+                ui.vertical(|ui| {
+                    crate::ui_widgets::resizable_columns(ui, COLUMNS_KEY, 2, |panels| {
+                        self.list_ui(&mut panels[0], ctx);
+                        self.preview_ui(&mut panels[1]);
+                    });
+                });
+            });
+        } else {
+            crate::ui_widgets::resizable_columns(ui, COLUMNS_KEY, 2, |panels| {
+                self.list_ui(&mut panels[0], ctx);
+                self.preview_ui(&mut panels[1]);
+            });
+        }
+        if let Some(path) = place_target {
+            self.navigate(ctx, path);
+        }
     }
 
     fn list_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         
         let columns = browser_columns(ui.available_width());
-        column_header(ui, &columns);
+        let (sort_col, sort_desc) = self
+            .browser
+            .as_ref()
+            .map(|b| (b.sort_column, b.sort_desc))
+            .unwrap_or((BrowserSortColumn::Name, false));
+        if let Some(clicked_col) = column_header(ui, &columns, sort_col, sort_desc) {
+            if let Some(browser) = self.browser.as_mut() {
+                if browser.sort_column == clicked_col {
+                    browser.sort_desc = !browser.sort_desc;
+                } else {
+                    browser.sort_column = clicked_col;
+                    browser.sort_desc = false;
+                }
+                browser.sort_entries();
+            }
+        }
         
         let mut activate = None;
         let images_only = self.images_only;
+        let mut go_parent = None;
         {
             let Some(browser) = self.browser.as_mut() else {
                 return;
             };
+            let query = browser.search.trim().to_lowercase();
+            let show_hidden = browser.show_hidden;
             let shown: Vec<usize> = browser
                 .entries
                 .iter()
                 .enumerate()
-                .filter(|(_, entry)| visible_entry(entry, images_only))
+                .filter(|(_, entry)| {
+                    visible_entry(entry, images_only)
+                        && (show_hidden || !crate::file_picker::is_hidden_entry(entry))
+                        && (query.is_empty()
+                            || entry.name.to_string_lossy().to_lowercase().contains(&query))
+                })
                 .map(|(index, _)| index)
                 .collect();
+            if !browser.loading {
+                if let Some(selected) = browser.selected.as_ref() {
+                    if !shown
+                        .iter()
+                        .any(|&index| &browser.entries[index].path == selected)
+                    {
+                        browser.selected = None;
+                    }
+                }
+            }
+            let list_focus_id = egui::Id::new("image-viewer-list-focus");
+            let want_scroll = std::mem::take(&mut browser.scroll_to_selected);
+            let selected_pos = browser.selected.as_ref().and_then(|selected| {
+                shown
+                    .iter()
+                    .position(|&index| &browser.entries[index].path == selected)
+            });
             browser.row_ids.clear();
-            egui::ScrollArea::vertical()
-                .id_salt("image-viewer-list")
-                .auto_shrink([false; 2])
-                .show(ui, |ui| {
-                    for &index in &shown {
-                        let (path, name, icon, size, kind, date, directory) = {
-                            let entry = &browser.entries[index];
-                            let (icon, size, kind, date) = entry_cells(entry);
-                            (
-                                entry.path.clone(),
-                                entry.name.to_string_lossy().into_owned(),
-                                icon,
-                                size,
-                                kind,
-                                date,
-                                entry.directory,
-                            )
-                        };
-                        let selected = browser.selected.as_ref() == Some(&path);
-                        let response = entry_row(
-                            ui, icon, &name, &size, &kind, &date, selected, &columns,
-                        );
-                        browser.row_ids.push(response.id);
-                        
-                        if response.has_focus() {
-                            browser.list_focus = true;
-                        }
-                        if response.clicked() {
-                            browser.list_focus = true;
-                            let already_selected =
-                                browser.selected.as_ref() == Some(&path);
-                            if !already_selected {
-                                self.error.clear();
-                            }
-                            browser.selected = Some(path.clone());
-                            response.request_focus();
-                            if already_selected && response.double_clicked() {
-                                activate = Some(if directory {
-                                    Activate::Directory(path)
-                                } else {
-                                    Activate::File(path)
-                                });
-                            }
-                        }
-                    }
-                    if shown.is_empty() && !browser.loading {
+            let list_rect = if shown.is_empty() && !browser.loading {
+                egui::ScrollArea::vertical()
+                    .id_salt("image-viewer-list")
+                    .auto_shrink([false; 2])
+                    .show(ui, |ui| {
                         ui.label(crate::i18n::text("msg.ca53ecf72e52223a"));
-                    }
-                });
+                    })
+                    .inner_rect
+            } else {
+                let row_h = crate::ui_widgets::CONTROL;
+                egui::ScrollArea::vertical()
+                    .id_salt("image-viewer-list")
+                    .auto_shrink([false; 2])
+                    .show_rows(ui, row_h, shown.len(), |ui, range| {
+                        if want_scroll {
+                            if let Some(target_pos) = selected_pos {
+                                if !range.contains(&target_pos) {
+                                    let row_step = row_h + ui.spacing().item_spacing.y;
+                                    let origin_y =
+                                        ui.cursor().top() - (range.start as f32 * row_step);
+                                    let target_rect = egui::Rect::from_min_size(
+                                        egui::pos2(
+                                            ui.cursor().left(),
+                                            origin_y + target_pos as f32 * row_step,
+                                        ),
+                                        egui::vec2(ui.available_width().max(1.0), row_h),
+                                    );
+                                    ui.scroll_to_rect(target_rect, Some(egui::Align::Center));
+                                }
+                            }
+                        }
+                        for pos in range {
+                            let index = shown[pos];
+                            let (path, name, icon, size, kind, date, directory) = {
+                                let entry = &browser.entries[index];
+                                let (icon, size, kind, date) = entry_cells(entry);
+                                (
+                                    entry.path.clone(),
+                                    entry.name.to_string_lossy().into_owned(),
+                                    icon,
+                                    size,
+                                    kind,
+                                    date,
+                                    entry.directory,
+                                )
+                            };
+                            let selected = browser.selected.as_ref() == Some(&path);
+                            let response = entry_row(
+                                ui,
+                                icon,
+                                &name,
+                                &size,
+                                &kind,
+                                &date,
+                                selected,
+                                pos % 2 == 1,
+                                &columns,
+                            );
+                            browser.row_ids.push(response.id);
+                            if want_scroll && selected {
+                                response.scroll_to_me(Some(egui::Align::Center));
+                            }
+                            
+                            if response.clicked() {
+                                browser.list_focus = true;
+                                let already_selected =
+                                    browser.selected.as_ref() == Some(&path);
+                                if !already_selected {
+                                    self.error.clear();
+                                }
+                                browser.selected = Some(path.clone());
+                                ui.memory_mut(|memory| memory.request_focus(list_focus_id));
+                                if already_selected && response.double_clicked() {
+                                    activate = Some(if directory {
+                                        Activate::Directory(path)
+                                    } else {
+                                        Activate::File(path)
+                                    });
+                                }
+                            }
+                        }
+                    })
+                    .inner_rect
+            };
+            let list_focus_resp = ui.interact(
+                list_rect,
+                list_focus_id,
+                egui::Sense::focusable_noninteractive(),
+            );
+            if list_focus_resp.has_focus() {
+                browser.list_focus = true;
+                ui.painter()
+                    .rect_stroke(list_rect, 3.0, ui.visuals().selection.stroke);
+            }
             if let Some(focused) = ui.memory(|memory| memory.focused()) {
-                if !browser.row_ids.contains(&focused) {
+                if focused != list_focus_id {
                     browser.list_focus = false;
                 }
             }
-            if browser.list_focus && !browser.loading && !shown.is_empty() {
-                let (up, down, enter) = ui.input(|input| {
+            if browser.list_focus && !browser.loading {
+                let (up, down, home, end, page_up, page_down, enter, backspace) = ui.input(|input| {
                     (
                         input.key_pressed(egui::Key::ArrowUp),
                         input.key_pressed(egui::Key::ArrowDown),
+                        input.key_pressed(egui::Key::Home),
+                        input.key_pressed(egui::Key::End),
+                        input.key_pressed(egui::Key::PageUp),
+                        input.key_pressed(egui::Key::PageDown),
                         input.key_pressed(egui::Key::Enter),
+                        input.key_pressed(egui::Key::Backspace),
                     )
                 });
-                if up || down {
+                if backspace {
+                    go_parent = browser.directory.parent().map(Path::to_path_buf);
+                } else if !shown.is_empty() && (up || down || home || end || page_up || page_down) {
                     let current = match &browser.selected {
                         Some(selected) => shown
                             .iter()
                             .position(|&index| &browser.entries[index].path == selected),
                         None => None,
                     };
-                    let next = if up {
+                    let last = shown.len() - 1;
+                    let next = if home {
+                        0
+                    } else if end {
+                        last
+                    } else if page_up {
+                        current.unwrap_or(0).saturating_sub(10)
+                    } else if page_down {
+                        (current.unwrap_or(0) + 10).min(last)
+                    } else if up {
                         current.unwrap_or(shown.len()).saturating_sub(1)
                     } else {
-                        current.map_or(0, |index| (index + 1).min(shown.len() - 1))
+                        current.map_or(0, |index| (index + 1).min(last))
                     };
                     let path = browser.entries[shown[next]].path.clone();
                     if browser.selected.as_ref() != Some(&path) {
                         self.error.clear();
                     }
                     browser.selected = Some(path);
+                    browser.scroll_to_selected = true;
                 }
-                if enter {
+                if enter && !shown.is_empty() {
                     let target_entry = match &browser.selected {
-                        Some(selected) => browser
-                            .entries
+                        Some(selected) => shown
                             .iter()
+                            .map(|&index| &browser.entries[index])
                             .find(|entry| &entry.path == selected)
                             .map(|entry| (entry.path.clone(), entry.directory)),
                         None => None,
@@ -1023,7 +1556,9 @@ impl Viewer {
             }
         }
         
-        if let Some(action) = activate {
+        if let Some(parent) = go_parent {
+            self.navigate(ctx, parent);
+        } else if let Some(action) = activate {
             self.activate(ctx, action);
         }
     }
@@ -1244,53 +1779,109 @@ fn browser_columns(width: f32) -> Columns {
     }
 }
 
-fn column_header(ui: &mut egui::Ui, columns: &Columns) {
-    let height = ui.spacing().interact_size.y.max(18.0);
+fn column_header(
+    ui: &mut egui::Ui,
+    columns: &Columns,
+    sort_col: BrowserSortColumn,
+    sort_desc: bool,
+) -> Option<BrowserSortColumn> {
+    let height = ui.spacing().interact_size.y.max(20.0);
     let (rect, _response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         egui::Sense::hover(),
     );
     let font = egui::TextStyle::Small.resolve(ui.style());
-    let color = ui.visuals().weak_text_color();
+    let mut clicked = None;
     let mut left = rect.left() + 30.0;
-    let painter = ui.painter();
-    painter.text(
-        egui::pos2(left, rect.center().y),
+    let mut draw_col = |col: BrowserSortColumn,
+                        key: &'static str,
+                        col_left: f32,
+                        col_width: f32,
+                        align: egui::Align2| {
+        if col_width <= 0.0 {
+            return;
+        }
+        let cell_rect = egui::Rect::from_min_max(
+            egui::pos2(col_left, rect.top()),
+            egui::pos2((col_left + col_width).min(rect.right()), rect.bottom()),
+        );
+        let resp = ui.interact(
+            cell_rect,
+            ui.id().with(("img-sort-col", key)),
+            egui::Sense {
+                click: true,
+                drag: false,
+                focusable: false,
+            },
+        );
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(cell_rect, 3.0, ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let base = crate::i18n::text(key);
+        let label = if sort_col == col {
+            format!("{base} {}", if sort_desc { "▼" } else { "▲" })
+        } else {
+            base.to_owned()
+        };
+        let color = if sort_col == col {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        let text_x = match align {
+            egui::Align2::RIGHT_CENTER => cell_rect.right() - 6.0,
+            _ => cell_rect.left() + 2.0,
+        };
+        ui.painter().with_clip_rect(cell_rect).text(
+            egui::pos2(text_x, cell_rect.center().y),
+            align,
+            label,
+            font.clone(),
+            color,
+        );
+        if resp.clicked() {
+            clicked = Some(col);
+        }
+    };
+    draw_col(
+        BrowserSortColumn::Name,
+        "msg.1da7e9372e2f45a2",
+        left,
+        columns.name,
         egui::Align2::LEFT_CENTER,
-        crate::i18n::text("msg.1da7e9372e2f45a2"),
-        font.clone(),
-        color,
     );
     left += columns.name;
     if columns.size > 0.0 {
-        painter.text(
-            egui::pos2(left + columns.size - 6.0, rect.center().y),
+        draw_col(
+            BrowserSortColumn::Size,
+            "msg.572095d4a787920a",
+            left,
+            columns.size,
             egui::Align2::RIGHT_CENTER,
-            crate::i18n::text("msg.572095d4a787920a"),
-            font.clone(),
-            color,
         );
         left += columns.size;
     }
     if columns.kind > 0.0 {
-        painter.text(
-            egui::pos2(left + 2.0, rect.center().y),
+        draw_col(
+            BrowserSortColumn::Kind,
+            "msg.d4a6795c199fb461",
+            left,
+            columns.kind,
             egui::Align2::LEFT_CENTER,
-            crate::i18n::text("msg.d4a6795c199fb461"),
-            font.clone(),
-            color,
         );
         left += columns.kind;
     }
     if columns.date > 0.0 {
-        painter.text(
-            egui::pos2(left + 2.0, rect.center().y),
+        draw_col(
+            BrowserSortColumn::Date,
+            "msg.4a215c69782c8292",
+            left,
+            columns.date,
             egui::Align2::LEFT_CENTER,
-            crate::i18n::text("msg.4a215c69782c8292"),
-            font,
-            color,
         );
     }
+    clicked
 }
 
 fn entry_row(
@@ -1301,16 +1892,27 @@ fn entry_row(
     kind: &str,
     date: &str,
     selected: bool,
+    zebra: bool,
     columns: &Columns,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), crate::ui_widgets::CONTROL),
-        egui::Sense::click(),
+        egui::Sense {
+            click: true,
+            drag: false,
+            focusable: false,
+        },
     );
+    if !ui.is_rect_visible(rect) {
+        return response;
+    }
     let visuals = ui.style().interact_selectable(&response, selected);
     if selected || response.hovered() {
         ui.painter()
             .rect(rect.shrink(1.5), 4.0, visuals.weak_bg_fill, visuals.bg_stroke);
+    } else if zebra {
+        ui.painter()
+            .rect_filled(rect.shrink(1.5), 2.0, ui.visuals().faint_bg_color);
     }
     let icon_rect = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 7.0, rect.center().y - 8.0),

@@ -80,10 +80,25 @@ fn encrypted(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
+pub(super) fn is_encrypted(path: &Path) -> Result<bool> {
+    encrypted(path)
+}
+
 pub(super) fn request(
     profile: &crate::session::Session,
     supplied: &str,
     reconnect: bool,
+    events: &Sender<Event>,
+    stop: &AtomicBool,
+) -> Result<Option<Zeroizing<String>>> {
+    request_with_retry(profile, supplied, reconnect, false, events, stop)
+}
+
+pub(super) fn request_with_retry(
+    profile: &crate::session::Session,
+    supplied: &str,
+    reconnect: bool,
+    retry: bool,
     events: &Sender<Event>,
     stop: &AtomicBool,
 ) -> Result<Option<Zeroizing<String>>> {
@@ -93,19 +108,29 @@ pub(super) fn request(
     if stop.load(Ordering::Relaxed) {
         bail!(crate::i18n::text("msg.efdfb28539c04e04"));
     }
-    if !encrypted(Path::new(&profile.key))? {
+    if !encrypted(&crate::ssh_session_info::expand_user_path(&profile.key))? {
         return Ok(None);
     }
     let (answer, receive) = mpsc::channel();
+    let base_instructions = crate::i18n::phrase(
+        "msg.e79f4df6a8a1b1bd",
+        &[("path", profile.key.clone())],
+    );
+    let instructions = if retry {
+        format!(
+            "{}\n{}",
+            crate::i18n::text("msg.bdb4db3b943eb9ef"),
+            base_instructions
+        )
+    } else {
+        base_instructions
+    };
     events
         .send(Event::Authentication {
             source: AuthSource::PrivateKey,
             host: format!("{}:{}", profile.host, profile.port),
             username: profile.user.clone(),
-            instructions: crate::i18n::phrase(
-                "msg.e79f4df6a8a1b1bd",
-                &[("path", profile.key.clone())],
-            ),
+            instructions,
             prompts: vec![AuthPrompt {
                 text: crate::i18n::text("msg.c7ee0f49d1e4cba0").into(),
                 echo: false,

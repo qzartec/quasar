@@ -7,7 +7,7 @@ static QZARTEC_TCP_CONNECTOR: std::sync::OnceLock<TcpConnector> = std::sync::Onc
 /// Install the application's stable dialer. The callback may consult current proxy settings.
 pub fn set_tcp_connector(connector: TcpConnector) { let _ = QZARTEC_TCP_CONNECTOR.set(connector); }
 
-type AuthNetworkGate = fn() -> Result<(), &'static str>;
+type AuthNetworkGate = fn(&str) -> Result<(), &'static str>;
 static AUTH_NETWORK_GATE: std::sync::OnceLock<AuthNetworkGate> = std::sync::OnceLock::new();
 
 /// Install an application's outbound authentication policy. The first registration wins.
@@ -110,14 +110,50 @@ impl fmt::Debug for GwSmartCardCredentials {
     }
 }
 
-#[cfg(feature = "smartcard")]
-impl Drop for GwSmartCardCredentials {
-    fn drop(&mut self) {
-        zeroize::Zeroize::zeroize(&mut self.pin);
+fn zeroize_string(value: &mut String) {
+    #[cfg(feature = "smartcard")]
+    zeroize::Zeroize::zeroize(value);
+    #[cfg(not(feature = "smartcard"))]
+    {
+        // SAFETY: Zero bytes are valid UTF-8 and the string is cleared immediately after.
+        let bytes = unsafe { value.as_bytes_mut() };
+        for byte in bytes.iter_mut() {
+            // SAFETY: `byte` is a valid aligned mutable reference within the string buffer.
+            unsafe {
+                core::ptr::write_volatile(byte, 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        value.clear();
     }
 }
 
-#[derive(Clone, Debug)]
+fn zeroize_vec(value: &mut Vec<u8>) {
+    #[cfg(feature = "smartcard")]
+    zeroize::Zeroize::zeroize(value);
+    #[cfg(not(feature = "smartcard"))]
+    {
+        for byte in value.iter_mut() {
+            // SAFETY: `byte` is a valid aligned mutable reference within the buffer.
+            unsafe {
+                core::ptr::write_volatile(byte, 0);
+            }
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        value.clear();
+    }
+}
+
+impl Drop for GwSmartCardCredentials {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.pin);
+        if let Some(private_key) = self.private_key.as_mut() {
+            zeroize_vec(private_key);
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct GwConnectTarget {
     /// Gateway host with an optional port.
     ///
@@ -130,6 +166,24 @@ pub struct GwConnectTarget {
     pub smart_card: Option<Box<GwSmartCardCredentials>>,
 
     pub server: String,
+}
+
+impl fmt::Debug for GwConnectTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GwConnectTarget")
+            .field("gw_endpoint", &self.gw_endpoint)
+            .field("gw_user", &self.gw_user)
+            .field("gw_pass", &"<redacted>")
+            .field("smart_card", &self.smart_card)
+            .field("server", &self.server)
+            .finish()
+    }
+}
+
+impl Drop for GwConnectTarget {
+    fn drop(&mut self) {
+        zeroize_string(&mut self.gw_pass);
+    }
 }
 
 /// Policy parameters reported by the gateway during [tunnel authorization][MS-TSGU 2.2.10.17].

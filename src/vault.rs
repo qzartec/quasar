@@ -38,6 +38,7 @@ use std::{
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 const FILE: &str = "credentials.vault.json";
+const BACKUP_FILE: &str = "credentials.vault.bak";
 const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const VAULT_IO_ERROR: &str = "msg.6abad060af3bdcba";
 const AAD: &[u8] = b"CodeBase/vault/v1/Argon2id-v19-m65536-t3-p1/XChaCha20Poly1305";
@@ -121,6 +122,8 @@ struct Record {
     key: String,
     label: String,
     credentials: Credentials,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    hint: Option<String>,
 }
 
 struct StoreRequest {
@@ -195,6 +198,8 @@ struct SavedRecord {
     key: String,
     label: String,
     fields: Vec<CredentialField>,
+    #[cfg_attr(test, serde(skip_serializing_if = "Option::is_none"))]
+    hint: Option<String>,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
@@ -299,6 +304,7 @@ struct Unlocked {
 #[cfg_attr(test, derive(Serialize))]
 enum VaultLocation {
     #[default]
+    Unknown,
     Missing,
     Present,
     Unreadable(String),
@@ -313,6 +319,7 @@ struct Snapshot {
     ssh_certificates: Vec<StoredCertificate>,
     pending_certificate_cleanup: bool,
     pending_factor_cleanup: bool,
+    backup_available: bool,
     auto: bool,
     key_files: bool,
 }
@@ -333,6 +340,7 @@ enum Command {
     Create(Zeroizing<String>, bool),
     Unlock(Zeroizing<String>, bool),
     UnlockWithFiles(Zeroizing<String>, Vec<PathBuf>, bool),
+    UnlockWithFilesPin(Zeroizing<String>, Vec<PathBuf>, bool, Zeroizing<String>),
     VerifyConnectionTransfer {
         password: Zeroizing<String>,
         factors: Vec<PathBuf>,
@@ -354,10 +362,13 @@ enum Command {
     },
     ClearField(String, CredentialField),
     MoveProfile(ProfileMove, mpsc::Sender<Result<bool>>),
+    MigrateKey(KeyMigration),
     ImportSshCertificate(PathBuf, mpsc::Sender<Result<String>>),
     RemoveSshCertificate(String),
     RetryCertificateCleanup,
     RetryFactorCleanup,
+    ForgetFactorCleanup,
+    RestoreFromBackup,
     Remove(String),
     Get(String),
     CopyPassword(String, CredentialField),
@@ -386,20 +397,53 @@ pub(crate) struct ProfileMove {
     pub shared_source_confirmed: bool,
 }
 
+#[derive(Clone)]
+pub(crate) struct KeyMigration {
+    pub old_key: String,
+    pub new_key: String,
+    pub new_label: String,
+    pub clone_source: bool,
+}
+
+#[derive(Clone, Copy)]
+enum FactorPathTarget {
+    UnlockPrimary,
+    UnlockSecond,
+    RememberFirst,
+    RememberSecond,
+    CurrentFirst,
+    CurrentSecond,
+    OtherFirst,
+    OtherSecond,
+    NewPrimary,
+    NewRecovery,
+    NewExtra0,
+    NewExtra1,
+}
+
 struct Message {
     generation: u64,
     command: Command,
     opening: Option<Arc<AtomicBool>>,
 }
+enum RetryWrite {
+    Put(Record),
+    ReplaceKey {
+        old_key: String,
+        record: Record,
+    },
+}
+
 struct Response {
     generation: u64,
     snapshot: Snapshot,
     error: String,
     cleanup_warning: String,
     readout: Option<Readout>,
-    written_record: Option<(String, String)>,
+    written_record: Option<(String, String, Option<RetryWrite>)>,
     cleared_certificate_refs: Vec<String>,
     preserve_remembered_for_factors: bool,
+    mutated_vault: bool,
 }
 
 pub struct Retrieved {
@@ -446,7 +490,20 @@ fn ssh_terminal_password_label(profile: &Session, hint: &str) -> String {
     format!("{}{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", hint.trim(), profile_label(profile))
 }
 
-fn ssh_terminal_password_hint(label: &str) -> &str {
+fn ssh_terminal_password_hint<'a>(
+    stored_hint: Option<&'a str>,
+    label: &'a str,
+    profile: Option<&Session>,
+) -> &'a str {
+    if let Some(hint) = stored_hint.filter(|hint| !hint.is_empty()) {
+        return hint;
+    }
+    if let Some(profile) = profile {
+        let suffix = format!("{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", profile_label(profile));
+        if let Some(hint) = label.strip_suffix(&suffix) {
+            return hint;
+        }
+    }
     label
         .rsplit_once(SSH_TERMINAL_PASSWORD_LABEL_SEP)
         .map_or(label, |(hint, _)| hint)
@@ -651,6 +708,28 @@ fn save_envelope_cancellable(
     write_envelope(envelope, false, check_cancelled)
 }
 
+fn write_backup_if_valid(live: &Path) {
+    let Ok(file) = File::open(live) else {
+        return;
+    };
+    let mut existing = Vec::new();
+    if file.take(MAX_BYTES + 1).read_to_end(&mut existing).is_err() {
+        return;
+    }
+    if existing.len() as u64 > MAX_BYTES {
+        return;
+    }
+    let Ok(parsed) = serde_json::from_slice::<Envelope>(&existing) else {
+        return;
+    };
+    if validate_envelope(&parsed).is_err() {
+        return;
+    }
+    if let Ok(backup_path) = storage::path(BACKUP_FILE) {
+        let _ = storage::write_atomic(&backup_path, &existing, false, || Ok(()));
+    }
+}
+
 fn write_envelope(
     envelope: &Envelope,
     exclusive: bool,
@@ -662,8 +741,125 @@ fn write_envelope(
         crate::i18n::text("msg.87c1f75f6d0bf4b8")
     );
     let hash: [u8; 32] = Sha256::digest(&bytes).into();
-    storage::write_atomic(&storage::path(FILE)?, &bytes, exclusive, before_commit)?;
+    let live = storage::path(FILE)?;
+    if !exclusive {
+        write_backup_if_valid(&live);
+    }
+    storage::write_atomic(&live, &bytes, exclusive, before_commit)?;
     Ok(hash)
+}
+
+fn restore_from_backup() -> Result<()> {
+    let _lock = file_lock()?;
+    let backup_path = storage::path(BACKUP_FILE)?;
+    let mut bytes = Vec::new();
+    File::open(&backup_path)
+        .context(crate::i18n::text(VAULT_IO_ERROR))?
+        .take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context(crate::i18n::text(VAULT_IO_ERROR))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        crate::i18n::text("msg.87c1f75f6d0bf4b8")
+    );
+    let parsed: Envelope =
+        serde_json::from_slice(&bytes).context(crate::i18n::text("msg.3a7f3a151a83b58c"))?;
+    validate_envelope(&parsed)?;
+    let rollback = storage::path("credentials.vault.rollback")?;
+    if rollback.try_exists().unwrap_or(false) {
+        let mut quarantined = false;
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for attempt in 0..16u32 {
+            let suffix = if attempt == 0 {
+                format!("credentials.vault.rollback.corrupt-{stamp}")
+            } else {
+                format!("credentials.vault.rollback.corrupt-{stamp}-{attempt}")
+            };
+            let corrupt_path = storage::path(&suffix)?;
+            if !corrupt_path.try_exists().unwrap_or(true) {
+                if std::fs::rename(&rollback, &corrupt_path).is_ok() {
+                    quarantined = true;
+                }
+                break;
+            }
+        }
+        if !quarantined {
+            let _ = std::fs::remove_file(&rollback);
+        }
+        anyhow::ensure!(
+            !rollback.try_exists().unwrap_or(true),
+            crate::i18n::text(VAULT_IO_ERROR)
+        );
+    }
+    let live = storage::path(FILE)?;
+    if live.try_exists().unwrap_or(false) {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        for attempt in 0..16u32 {
+            let suffix = if attempt == 0 {
+                format!("credentials.vault.corrupt-{stamp}")
+            } else {
+                format!("credentials.vault.corrupt-{stamp}-{attempt}")
+            };
+            let corrupt_path = storage::path(&suffix)?;
+            if !corrupt_path.try_exists().unwrap_or(true) {
+                let _ = std::fs::rename(&live, &corrupt_path);
+                break;
+            }
+        }
+    }
+    storage::write_atomic(&live, &bytes, false, || Ok(()))?;
+    Ok(())
+}
+
+pub(crate) fn export_encrypted_vault_bytes() -> Result<Option<Vec<u8>>> {
+    let _lock = file_lock()?;
+    key_files::restore_pending_envelope()?;
+    let live = storage::path(FILE)?;
+    let file = match File::open(&live) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error).context(crate::i18n::text(VAULT_IO_ERROR)),
+    };
+    let mut bytes = Vec::new();
+    file.take(MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .context(crate::i18n::text(VAULT_IO_ERROR))?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        crate::i18n::text("msg.87c1f75f6d0bf4b8")
+    );
+    let parsed: Envelope =
+        serde_json::from_slice(&bytes).context(crate::i18n::text("msg.3a7f3a151a83b58c"))?;
+    validate_envelope(&parsed)?;
+    Ok(Some(bytes))
+}
+
+pub(crate) fn import_encrypted_vault_bytes(bytes: &[u8]) -> Result<bool> {
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        crate::i18n::text("msg.87c1f75f6d0bf4b8")
+    );
+    let parsed: Envelope =
+        serde_json::from_slice(bytes).context(crate::i18n::text("msg.3a7f3a151a83b58c"))?;
+    validate_envelope(&parsed)?;
+    let _lock = file_lock()?;
+    key_files::restore_pending_envelope()?;
+    let live = storage::path(FILE)?;
+    if live.try_exists()? {
+        return Ok(false);
+    }
+    storage::write_atomic(&live, bytes, true, || Ok(()))?;
+    Ok(true)
+}
+
+pub(crate) fn migrate_keyring_for_directory(old_dir: &Path, new_dir: &Path) {
+    master_keyring::migrate_directory(old_dir, new_dir);
 }
 
 
@@ -674,6 +870,16 @@ fn open_cancellable(
     password: &str,
     create: bool,
     key_files: &[PathBuf],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Unlocked> {
+    open_cancellable_with_pin(password, create, key_files, None, check_cancelled)
+}
+
+fn open_cancellable_with_pin(
+    password: &str,
+    create: bool,
+    key_files: &[PathBuf],
+    pin: Option<&Zeroizing<String>>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Unlocked> {
     check_cancelled()?;
@@ -721,7 +927,7 @@ fn open_cancellable(
         key_files::restore_pending_envelope()?;
         read_envelope_with_hash()?
     };
-    unlock_envelope(password, key_files, envelope, hash, check_cancelled)
+    unlock_envelope_with_pin(password, key_files, pin, envelope, hash, check_cancelled)
 }
 
 fn unlock_envelope(
@@ -731,8 +937,19 @@ fn unlock_envelope(
     hash: [u8; 32],
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<Unlocked> {
+    unlock_envelope_with_pin(password, key_files, None, envelope, hash, check_cancelled)
+}
+
+fn unlock_envelope_with_pin(
+    password: &str,
+    key_files: &[PathBuf],
+    pin: Option<&Zeroizing<String>>,
+    envelope: Envelope,
+    hash: [u8; 32],
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<Unlocked> {
     let key = if envelope.version == 2 {
-        let factor = key_files::read_factors_cancellable(key_files, check_cancelled)?;
+        let factor = key_files::read_factors_cancellable_with_pin(key_files, pin, check_cancelled)?;
         check_cancelled()?;
         key_files::unlock(&envelope.slots, password, &factor)?
     } else {
@@ -860,24 +1077,49 @@ fn unlock_manual(
     remember: bool,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
-    unlock_manual_with_entry(
+    unlock_manual_with_entry_and_pin(
         state,
         password,
         create,
         factors,
         remember,
         None,
+        None,
         check_cancelled,
     )
 }
 
-fn unlock_manual_with_entry(
+fn unlock_manual_with_pin(
+    state: &mut Option<Unlocked>,
+    password: Zeroizing<String>,
+    create: bool,
+    factors: &[PathBuf],
+    remember: bool,
+    pin: Option<&Zeroizing<String>>,
+    check_cancelled: &impl Fn() -> Result<()>,
+) -> Result<()> {
+    unlock_manual_with_entry_and_pin(
+        state,
+        password,
+        create,
+        factors,
+        remember,
+        None,
+        pin,
+        check_cancelled,
+    )
+}
+
+
+
+fn unlock_manual_with_entry_and_pin(
     state: &mut Option<Unlocked>,
     password: Zeroizing<String>,
     create: bool,
     factors: &[PathBuf],
     remember: bool,
     saved_entry: Option<&keyring::Entry>,
+    pin: Option<&Zeroizing<String>>,
     check_cancelled: &impl Fn() -> Result<()>,
 ) -> Result<()> {
     let use_saved = !factors.is_empty() && password.is_empty();
@@ -899,7 +1141,7 @@ fn unlock_manual_with_entry(
     } else {
         password
     };
-    let mut unlocked = open_cancellable(&password, create, factors, check_cancelled)?;
+    let mut unlocked = open_cancellable_with_pin(&password, create, factors, pin, check_cancelled)?;
     check_cancelled()?;
     if use_saved {
         unlocked.remembered = true;
@@ -993,6 +1235,7 @@ fn snapshot(state: &Option<Unlocked>) -> Snapshot {
                         fields: CredentialField::ALL.into_iter()
                             .filter(|field| !field.value(&r.credentials).is_empty())
                             .collect(),
+                        hint: r.hint.clone(),
                     })
                     .collect()
             })
@@ -1000,6 +1243,7 @@ fn snapshot(state: &Option<Unlocked>) -> Snapshot {
         auto: state.as_ref().is_some_and(|unlocked| unlocked.remembered),
         key_files,
         pending_factor_cleanup: state.is_some() && key_files::cleanup_pending(),
+        backup_available: storage::path(BACKUP_FILE).is_ok_and(|path| path.is_file()),
         ssh_certificates: state
             .as_ref()
             .map(|s| s.contents.ssh_certificates.clone())
@@ -1150,23 +1394,69 @@ fn move_profile_record(
         let mut cloned_terminal = Vec::new();
         for idx in terminal_indices {
             let suffix = updated.records[idx].key[old_term_prefix.len()..].to_owned();
-            let hint = ssh_terminal_password_hint(&updated.records[idx].label).to_owned();
+            let hint = ssh_terminal_password_hint(
+                updated.records[idx].hint.as_deref(),
+                &updated.records[idx].label,
+                None,
+            )
+            .to_owned();
             let new_key = format!("{new_term_prefix}{suffix}");
             let new_label = format!("{hint}{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", transfer.label);
             if transfer.shared_source_confirmed {
                 let mut copy = updated.records[idx].clone();
                 copy.key = new_key;
                 copy.label = new_label;
+                copy.hint = Some(hint);
                 cloned_terminal.push(copy);
             } else {
                 updated.records[idx].key = new_key;
                 updated.records[idx].label = new_label;
+                updated.records[idx].hint = Some(hint);
             }
         }
         updated.records.extend(cloned_terminal);
         commit_contents(unlocked, updated, now)?;
         Ok(true)
     })
+}
+
+fn migrate_key_record(
+    state: &mut Option<Unlocked>,
+    migration: KeyMigration,
+    now: Instant,
+) -> Result<()> {
+    if migration.old_key == migration.new_key || migration.old_key.is_empty() || migration.new_key.is_empty() {
+        return Ok(());
+    }
+    let _lock = file_lock()?;
+    let unlocked = refresh_or_lock(state)?;
+    let Some(index) = unlocked
+        .contents
+        .records
+        .iter()
+        .position(|record| record.key == migration.old_key)
+    else {
+        return Ok(());
+    };
+    if unlocked
+        .contents
+        .records
+        .iter()
+        .any(|record| record.key == migration.new_key)
+    {
+        return Ok(());
+    }
+    let mut updated = unlocked.contents.clone();
+    if migration.clone_source {
+        let mut copy = updated.records[index].clone();
+        copy.key = migration.new_key;
+        copy.label = migration.new_label;
+        updated.records.push(copy);
+    } else {
+        updated.records[index].key = migration.new_key;
+        updated.records[index].label = migration.new_label;
+    }
+    commit_contents(unlocked, updated, now)
 }
 
 fn remove_ssh_certificate(state: &mut Option<Unlocked>, id: String, now: Instant) -> Result<()> {
@@ -1212,11 +1502,14 @@ fn finish_certificate_cleanup(
 
 
 
+
+
 fn execute_cancellable(
     state: &mut Option<Unlocked>,
     command: Command,
     now: Instant,
     opening: Option<&AtomicBool>,
+    post_commit_warning: &mut String,
 ) -> Result<Option<Readout>> {
     let check_cancelled = || {
         anyhow::ensure!(
@@ -1290,6 +1583,10 @@ fn execute_cancellable(
             anyhow::ensure!(state.is_none(), crate::i18n::text("msg.0693dcadf9ba3716"));
             unlock_manual(state, password, false, &paths, remember, &check_cancelled)?;
         }
+        Command::UnlockWithFilesPin(password, paths, remember, pin) => {
+            anyhow::ensure!(state.is_none(), crate::i18n::text("msg.0693dcadf9ba3716"));
+            unlock_manual_with_pin(state, password, false, &paths, remember, Some(&pin), &check_cancelled)?;
+        }
         Command::VerifyConnectionTransfer { password, factors, cancelled, reply, repaint } => {
             let check = || {
                 anyhow::ensure!(!cancelled.load(Ordering::Acquire));
@@ -1355,7 +1652,7 @@ fn execute_cancellable(
                             let _lock = file_lock()?;
                             let unlocked = refresh_or_lock(state)?;
                             key_files::restore_pending_envelope()?;
-                            key_files::finish_cleanup(&unlocked.key)?;
+                            key_files::finish_cleanup_for_protection_change(&unlocked.key)?;
                             let hash = save_envelope_cancellable(&encrypt(&key[..], &salt, &unlocked.contents)?, &check_cancelled)?;
                             let downgraded = !unlocked.slots.is_empty();
                             unlocked.key = key;
@@ -1369,13 +1666,24 @@ fn execute_cancellable(
                 }
             };
             let unlocked = state.as_mut().unwrap();
-            refresh_remembered(unlocked);
+            
+            #[cfg(not(test))]
+            let skip_refresh = false;
+            if !skip_refresh {
+                refresh_remembered(unlocked);
+            }
             if unlocked.remembered {
-                if let Err(error) = save_remembered(unlocked, &password) {
+                
+                #[cfg(not(test))]
+                let keyring_result = save_remembered(unlocked, &password);
+                if let Err(error) = keyring_result {
                     if master_keyring::entry().and_then(|entry| master_keyring::delete(&entry)).is_ok() {
                         unlocked.remembered = false;
                     }
-                    return Err(error);
+                    *post_commit_warning = crate::tr_format!(
+                        "msg.40edec8be517960c",
+                        error = format!("{error:#}")
+                    );
                 }
             }
             return Ok(notice.map(Readout::Notice));
@@ -1461,6 +1769,9 @@ fn execute_cancellable(
             let result = move_profile_record(state, transfer, now);
             let _ = reply.send(result);
         }
+        Command::MigrateKey(migration) => {
+            migrate_key_record(state, migration, now)?;
+        }
         Command::RemoveSshCertificate(id) => {
             remove_ssh_certificate(state, id, now)?;
         }
@@ -1470,6 +1781,17 @@ fn execute_cancellable(
             let _lock = file_lock()?;
             key_files::restore_pending_envelope()?;
             key_files::finish_cleanup(&unlocked.key)?;
+        }
+        Command::ForgetFactorCleanup => {
+            let unlocked = state.as_ref().context(crate::i18n::text("msg.27ca27e9592bb3e2"))?;
+            let _lock = file_lock()?;
+            key_files::restore_pending_envelope()?;
+            key_files::forget_cleanup(&unlocked.key)?;
+        }
+        Command::RestoreFromBackup => {
+            anyhow::ensure!(state.is_none(), crate::i18n::text("msg.0693dcadf9ba3716"));
+            restore_from_backup()?;
+            return Ok(Some(Readout::Notice("msg.df6b415e82362e3c")));
         }
         Command::Put(mut record) => {
             anyhow::ensure!(
@@ -1481,6 +1803,9 @@ fn execute_cancellable(
             let mut updated = unlocked.contents.clone();
             if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
                 std::mem::swap(&mut stored.label, &mut record.label);
+                if record.hint.is_some() {
+                    stored.hint = record.hint.take();
+                }
                 stored.credentials.merge_from(&mut record.credentials);
             } else {
                 updated.records.push(record);
@@ -1503,6 +1828,9 @@ fn execute_cancellable(
             }
             if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
                 std::mem::swap(&mut stored.label, &mut record.label);
+                if record.hint.is_some() {
+                    stored.hint = record.hint.take();
+                }
                 stored.credentials.merge_from(&mut record.credentials);
             } else {
                 updated.records.push(record);
@@ -1543,7 +1871,8 @@ pub(crate) fn run_clipboard_probe(report: &std::path::Path) -> anyhow::Result<()
 pub struct Manager {
     pub visible: bool,
     focus_password: bool,
-    requests: SyncSender<Message>,
+    requests: Option<SyncSender<Message>>,
+    worker: Option<thread::JoinHandle<()>>,
     responses: Receiver<Response>,
     generation: u64,
     state: Snapshot,
@@ -1560,6 +1889,7 @@ pub struct Manager {
     new_confirmation: String,
     key_file_input: String,
     second_share_input: String,
+    smartcard_pin: Zeroizing<String>,
     new_key_file: String,
     recovery_file: String,
     extra_recovery_files: [String; 2],
@@ -1573,6 +1903,16 @@ pub struct Manager {
     record_edit: Option<(String, String, CredentialField, Zeroizing<String>)>,
     record_save_confirm: bool,
     protect_confirmation: Option<ProtectionChange>,
+    forget_cleanup_confirm: bool,
+    restore_backup_confirm: bool,
+    key_migration_prompt: Option<KeyMigration>,
+    queued_migration_prompts: std::collections::VecDeque<KeyMigration>,
+    pending_key_migrations: std::collections::VecDeque<KeyMigration>,
+    factor_picker: Option<(
+        crate::file_picker_broker::Ticket,
+        crate::ui_dialogs::OwnerIdentity,
+        FactorPathTarget,
+    )>,
     notice: Option<&'static str>,
     copy_pending: Option<String>,
     copy_ready: Option<Zeroizing<String>>,
@@ -1588,17 +1928,20 @@ pub struct Manager {
     settings_checked: bool,
     keep_open_on_unlock: bool,
     cancellation_epoch: u64,
+    unlock_epoch: u64,
+    vault_revision: u64,
     ignored_get_generation: Option<u64>,
     opening: Option<Arc<AtomicBool>>,
     change_protection_cancel: Option<Arc<AtomicBool>>,
     lock_requested: Arc<AtomicBool>,
+    sync_external_pending: bool,
     pending_records: std::collections::VecDeque<Record>,
     pending_replaces: std::collections::VecDeque<(String, Record)>,
     pending_removes: std::collections::VecDeque<String>,
     store_requests: std::collections::VecDeque<StoreRequest>,
     ssh_store_reply: Option<Receiver<bool>>,
     pending_profile_move: Option<(ProfileMove, mpsc::Sender<Result<bool>>)>,
-    write_errors: std::collections::BTreeMap<String, (String, String)>,
+    write_errors: std::collections::BTreeMap<String, (String, String, Option<RetryWrite>)>,
     pending_get: std::collections::VecDeque<String>,
 }
 
@@ -1615,7 +1958,7 @@ impl Manager {
         let _ = thread::Builder::new()
             .name("vault-legacy-forget".into())
             .spawn(forget_auto);
-        thread::spawn(move || {
+        let worker = thread::spawn(move || {
             let mut state: Option<Unlocked> = None;
             let mut last_opening: Option<Arc<AtomicBool>> = None;
             let apply_lock = |state: &mut Option<Unlocked>,
@@ -1634,8 +1977,22 @@ impl Manager {
                     last_opening = None;
                 }
                 let is_lock_msg = matches!(&message, Ok(m) if matches!(&m.command, Command::Lock));
+                let is_write_mutation = matches!(
+                    &message,
+                    Ok(m) if matches!(
+                        &m.command,
+                        Command::Put(_)
+                            | Command::ReplaceKey { .. }
+                            | Command::ClearField(..)
+                            | Command::Remove(_)
+                            | Command::MoveProfile(..)
+                            | Command::MigrateKey(_)
+                    )
+                );
                 let locked_on_wake = if is_lock_msg {
                     worker_lock.store(false, Ordering::Release);
+                    false
+                } else if is_write_mutation {
                     false
                 } else {
                     apply_lock(&mut state, &mut last_opening)
@@ -1646,22 +2003,44 @@ impl Manager {
                             &message.command, Command::RemoveSshCertificate(_) | Command::RetryCertificateCleanup
                         );
                         let is_lock_command = matches!(&message.command, Command::Lock);
-                        let is_unlock_with_files =
-                            matches!(&message.command, Command::UnlockWithFiles(..));
+                        let is_unlock_with_files = matches!(
+                            &message.command,
+                            Command::UnlockWithFiles(..) | Command::UnlockWithFilesPin(..)
+                        );
                         let is_passive_status =
                             matches!(&message.command, Command::Status | Command::SyncExternal);
-                        let written_record = match &message.command {
-                            Command::Put(record) | Command::ReplaceKey { record, .. } => {
-                                Some((record.key.clone(), record.label.clone()))
-                            }
+                        let is_read_only = matches!(
+                            &message.command,
+                            Command::Status
+                                | Command::Get(_)
+                                | Command::CopyPassword(..)
+                                | Command::VerifyConnectionTransfer { .. }
+                                | Command::RefreshRemembered
+                        );
+                        let write_backup = match &message.command {
+                            Command::Put(record) => Some((
+                                record.key.clone(),
+                                record.label.clone(),
+                                RetryWrite::Put(record.clone()),
+                            )),
+                            Command::ReplaceKey { old_key, record } => Some((
+                                record.key.clone(),
+                                record.label.clone(),
+                                RetryWrite::ReplaceKey {
+                                    old_key: old_key.clone(),
+                                    record: record.clone(),
+                                },
+                            )),
                             _ => None,
                         };
                         let was_unlocked = state.is_some();
+                        let mut post_commit_warning = String::new();
                         let mut result = execute_cancellable(
                             &mut state,
                             message.command,
                             Instant::now(),
                             message.opening.as_deref(),
+                            &mut post_commit_warning,
                         );
                         if !was_unlocked && state.is_some() {
                             last_opening = message.opening;
@@ -1670,11 +2049,11 @@ impl Manager {
                                 last_opening = None;
                             }
                         }
-                        if !is_lock_command && apply_lock(&mut state, &mut last_opening) {
+                        if !is_lock_command && apply_lock(&mut state, &mut last_opening) && !is_write_mutation {
                             result = Ok(None);
                         }
                         let mut cleared_certificate_refs = Vec::new();
-                        let mut cleanup_warning = String::new();
+                        let mut cleanup_warning = post_commit_warning;
                         if (!was_unlocked && state.is_some()) || (result.is_ok() && retry_cleanup) {
                             if state.is_some() {
                                 if let Err(error) = finish_certificate_cleanup(
@@ -1683,7 +2062,7 @@ impl Manager {
                                     let wrapped = error.context(crate::i18n::text("msg.ec6cb38ed2f49b0a"));
                                     if retry_cleanup {
                                         result = Err(wrapped);
-                                    } else {
+                                    } else if cleanup_warning.is_empty() {
                                         cleanup_warning = format!("{wrapped:#}");
                                     }
                                 }
@@ -1702,6 +2081,10 @@ impl Manager {
                             Ok(value) => (value, String::new()),
                             Err(e) => (None, format!("{e:#}")),
                         };
+                        let written_record = write_backup.map(|(key, label, retry_write)| {
+                            let retry = if error.is_empty() { None } else { Some(retry_write) };
+                            (key, label, retry)
+                        });
                         if send
                             .send(Response {
                                 generation: message.generation,
@@ -1712,6 +2095,7 @@ impl Manager {
                                 written_record,
                                 cleared_certificate_refs,
                                 preserve_remembered_for_factors,
+                                mutated_vault: !is_read_only,
                             })
                             .is_err()
                         {
@@ -1729,6 +2113,7 @@ impl Manager {
                                 written_record: None,
                                 cleared_certificate_refs: Vec::new(),
                                 preserve_remembered_for_factors: false,
+                                mutated_vault: true,
                             });
                         }
                     }
@@ -1739,7 +2124,8 @@ impl Manager {
         let mut manager = Self {
             visible: false,
             focus_password: true,
-            requests,
+            requests: Some(requests),
+            worker: Some(worker),
             responses,
             generation: 0,
             state: Snapshot::default(),
@@ -1756,6 +2142,7 @@ impl Manager {
             new_confirmation: String::new(),
             key_file_input: String::new(),
             second_share_input: String::new(),
+            smartcard_pin: Zeroizing::default(),
             new_key_file: String::new(),
             recovery_file: String::new(),
             extra_recovery_files: Default::default(),
@@ -1769,6 +2156,12 @@ impl Manager {
             record_edit: None,
             record_save_confirm: false,
             protect_confirmation: None,
+            forget_cleanup_confirm: false,
+            restore_backup_confirm: false,
+            key_migration_prompt: None,
+            queued_migration_prompts: Default::default(),
+            pending_key_migrations: Default::default(),
+            factor_picker: None,
             notice: None,
             copy_pending: None,
             copy_ready: None,
@@ -1784,10 +2177,13 @@ impl Manager {
             settings_checked: false,
             keep_open_on_unlock: false,
             cancellation_epoch: 0,
+            unlock_epoch: 0,
+            vault_revision: 0,
             ignored_get_generation: None,
             opening: None,
             change_protection_cancel: None,
             lock_requested,
+            sync_external_pending: false,
             pending_records: Default::default(),
             pending_replaces: Default::default(),
             pending_removes: Default::default(),
@@ -1819,24 +2215,32 @@ impl Manager {
 
     
 
+    
+
     fn submit(&mut self, command: Command) -> bool {
         if self.worker_dead {
             self.error = crate::i18n::text("msg.cf2753a1a0692709").into();
             return false;
         }
+        let Some(requests) = self.requests.as_ref() else {
+            self.error = crate::i18n::text("msg.cf2753a1a0692709").into();
+            return false;
+        };
         let generation = self.generation.wrapping_add(1);
         let (opening, change_protection_cancel) = match &command {
             Command::VerifyConnectionTransfer { cancelled, .. } => (Some(cancelled.clone()), None),
-            Command::TryAutoUnlock | Command::Create(..) | Command::Unlock(..) | Command::UnlockWithFiles(..) => {
-                (Some(Arc::new(AtomicBool::new(false))), None)
-            }
+            Command::TryAutoUnlock
+            | Command::Create(..)
+            | Command::Unlock(..)
+            | Command::UnlockWithFiles(..)
+            | Command::UnlockWithFilesPin(..) => (Some(Arc::new(AtomicBool::new(false))), None),
             Command::ChangeProtection { .. } | Command::Remember(_) => {
                 (None, Some(Arc::new(AtomicBool::new(false))))
             }
             _ => (None, None),
         };
         let worker_cancel = opening.clone().or_else(|| change_protection_cancel.clone());
-        match self.requests.try_send(Message {
+        match requests.try_send(Message {
             generation,
             command,
             opening: worker_cancel,
@@ -1942,6 +2346,18 @@ impl Manager {
         !matches!(self.state.location, VaultLocation::Missing)
     }
 
+    pub(crate) fn is_status_loaded(&self) -> bool {
+        !matches!(self.state.location, VaultLocation::Unknown)
+    }
+
+    pub(crate) fn unlock_epoch(&self) -> u64 {
+        self.unlock_epoch
+    }
+
+    pub(crate) fn vault_revision(&self) -> u64 {
+        self.vault_revision
+    }
+
     pub fn request(&mut self, profile: &Session) -> bool {
         self.request_key(profile_key(profile))
     }
@@ -2004,6 +2420,77 @@ impl Manager {
         self.state.entries.iter().any(|record| record.key == key)
     }
 
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        !self.pending_records.is_empty()
+            || !self.pending_replaces.is_empty()
+            || !self.pending_removes.is_empty()
+            || self.pending_profile_move.is_some()
+            || !self.pending_key_migrations.is_empty()
+    }
+
+    pub(crate) fn offer_key_migration(
+        &mut self,
+        old_key: String,
+        new_key: String,
+        new_label: String,
+        clone_source: bool,
+    ) {
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key {
+            return;
+        }
+        let should_offer =
+            self.has_key(&old_key) || (!self.is_unlocked() && self.may_have_vault());
+        if !should_offer || self.has_key(&new_key) {
+            return;
+        }
+        let migration = KeyMigration {
+            old_key,
+            new_key,
+            new_label,
+            clone_source,
+        };
+        if self.key_migration_prompt.is_none() {
+            self.key_migration_prompt = Some(migration);
+        } else if self
+            .key_migration_prompt
+            .as_ref()
+            .is_some_and(|existing| existing.new_key == migration.new_key)
+        {
+            self.key_migration_prompt = Some(migration);
+        } else {
+            self.queued_migration_prompts
+                .retain(|existing| existing.new_key != migration.new_key);
+            self.queued_migration_prompts.push_back(migration);
+        }
+    }
+
+    pub(crate) fn migrate_key_now(
+        &mut self,
+        old_key: String,
+        new_key: String,
+        new_label: String,
+        clone_source: bool,
+    ) -> bool {
+        if old_key.is_empty() || new_key.is_empty() || old_key == new_key || self.worker_dead || self.locking {
+            return false;
+        }
+        let migration = KeyMigration {
+            old_key,
+            new_key,
+            new_label,
+            clone_source,
+        };
+        if self.available() && self.pending_records.is_empty() && self.pending_key_migrations.is_empty() {
+            self.submit(Command::MigrateKey(migration))
+        } else {
+            self.pending_key_migrations.push_back(migration);
+            if !self.state.unlocked {
+                self.visible = true;
+            }
+            true
+        }
+    }
+
     pub(crate) fn ssh_terminal_passwords(&self, profile: &Session) -> Vec<SshTerminalPasswordEntry> {
         let prefix = ssh_terminal_password_prefix(profile);
         let mut entries: Vec<SshTerminalPasswordEntry> = self
@@ -2013,7 +2500,12 @@ impl Manager {
             .filter(|record| record.key.starts_with(&prefix))
             .map(|record| SshTerminalPasswordEntry {
                 key: record.key.clone(),
-                hint: ssh_terminal_password_hint(&record.label).to_owned(),
+                hint: ssh_terminal_password_hint(
+                    record.hint.as_deref(),
+                    &record.label,
+                    Some(profile),
+                )
+                .to_owned(),
             })
             .collect();
         entries.sort_by(|a, b| {
@@ -2030,7 +2522,7 @@ impl Manager {
         &mut self,
         profile: &Session,
         hint: &str,
-        password: Zeroizing<String>,
+        mut password: Zeroizing<String>,
     ) -> bool {
         let hint = hint.trim();
         if hint.is_empty() || password.is_empty() {
@@ -2038,7 +2530,12 @@ impl Manager {
         }
         let key = ssh_terminal_password_key(profile, hint);
         let label = ssh_terminal_password_label(profile, hint);
-        self.store_other_password(key, label, password)
+        self.store_with_hint(
+            key,
+            label,
+            Credentials::password_only(std::mem::take(&mut *password)),
+            Some(hint.to_owned()),
+        )
     }
 
     pub(crate) fn replace_ssh_terminal_password(
@@ -2058,6 +2555,7 @@ impl Manager {
             key: ssh_terminal_password_key(profile, hint),
             label: ssh_terminal_password_label(profile, hint),
             credentials,
+            hint: Some(hint.to_owned()),
         };
         if self.available() {
             self.submit(Command::ReplaceKey { old_key, record })
@@ -2122,7 +2620,7 @@ impl Manager {
         }
         let (reply, receive) = mpsc::channel();
         self.store_requests.push_back(StoreRequest {
-            record: Record { key, label, credentials },
+            record: Record { key, label, credentials, hint: None },
             reply,
         });
         Some(receive)
@@ -2147,17 +2645,30 @@ impl Manager {
         }
     }
 
-    pub fn store(&mut self, key: String, label: String, mut credentials: Credentials) -> bool {
+    pub fn store(&mut self, key: String, label: String, credentials: Credentials) -> bool {
+        self.store_with_hint(key, label, credentials, None)
+    }
+
+    fn store_with_hint(
+        &mut self,
+        key: String,
+        label: String,
+        mut credentials: Credentials,
+        hint: Option<String>,
+    ) -> bool {
         if credentials.is_empty() || self.worker_dead || self.locking {
             return false;
         }
         if let Some(record) = self.pending_records.iter_mut().find(|record| record.key == key) {
             record.label = label;
+            if hint.is_some() {
+                record.hint = hint;
+            }
             record.credentials.merge_from(&mut credentials);
         } else if self.available() && self.pending_records.is_empty() {
-            return self.submit(Command::Put(Record { key, label, credentials }));
+            return self.submit(Command::Put(Record { key, label, credentials, hint }));
         } else {
-            self.pending_records.push_back(Record { key, label, credentials });
+            self.pending_records.push_back(Record { key, label, credentials, hint });
         }
         if !self.state.unlocked {
             self.visible = true;
@@ -2171,6 +2682,9 @@ impl Manager {
         self.record_save_confirm = false;
         self.ssh_store_reply = None;
         self.protect_confirmation = None;
+        self.forget_cleanup_confirm = false;
+        self.restore_backup_confirm = false;
+        self.factor_picker = None;
         self.remember_password = None;
         self.focus_remember_password = false;
         self.remember_factors.iter_mut().for_each(String::clear);
@@ -2183,6 +2697,7 @@ impl Manager {
         self.new_master.zeroize();
         self.new_confirmation.zeroize();
         self.current_master.zeroize();
+        self.smartcard_pin.zeroize();
         self.current_factors.iter_mut().for_each(String::clear);
         self.other_factors.iter_mut().for_each(String::clear);
         self.key_file_input.clear();
@@ -2213,6 +2728,7 @@ impl Manager {
         self.pending_removes.clear();
         self.store_requests.clear();
         self.pending_profile_move = None;
+        self.pending_key_migrations.clear();
         self.pending_get.clear();
     }
 
@@ -2223,20 +2739,61 @@ impl Manager {
     }
 
     pub fn sync_external(&mut self) {
-        if (!self.state.unlocked && self.visible)
-            || self.busy
-            || self.locking
-            || self.worker_dead
+        if self.locking || self.worker_dead || (!self.state.unlocked && self.visible) {
+            return;
+        }
+        if self.busy
             || self.opening.is_some()
             || self.change_protection_cancel.is_some()
             || !self.error.is_empty()
             || !self.pending_records.is_empty()
+            || !self.pending_replaces.is_empty()
+            || !self.pending_removes.is_empty()
             || self.pending_profile_move.is_some()
+            || !self.pending_key_migrations.is_empty()
             || !self.pending_get.is_empty()
         {
+            if self.state.unlocked {
+                self.sync_external_pending = true;
+            }
             return;
         }
+        self.sync_external_pending = false;
         let _ = self.submit(Command::SyncExternal);
+    }
+
+    pub fn flush_and_lock(&mut self, timeout: Duration, shutdown: bool) {
+        self.clear_clipboard();
+        let deadline = Instant::now() + timeout;
+        if self.state.unlocked && !self.worker_dead && !self.locking {
+            while Instant::now() < deadline {
+                let _ = self.poll();
+                if !self.state.unlocked || self.worker_dead {
+                    break;
+                }
+                if !self.busy
+                    && self.pending_records.is_empty()
+                    && self.pending_replaces.is_empty()
+                    && self.pending_removes.is_empty()
+                    && self.pending_profile_move.is_none()
+                    && self.pending_key_migrations.is_empty()
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+        self.lock();
+        while self.busy && !self.worker_dead && Instant::now() < deadline {
+            let _ = self.poll();
+            thread::sleep(Duration::from_millis(10));
+        }
+        if shutdown {
+            self.requests = None;
+            if let Some(worker) = self.worker.take() {
+                let _ = worker.join();
+            }
+        }
     }
 
     pub fn lock(&mut self) {
@@ -2250,7 +2807,14 @@ impl Manager {
         self.pending_records.clear();
         self.pending_replaces.clear();
         self.pending_removes.clear();
+        self.pending_key_migrations.clear();
+        self.queued_migration_prompts.clear();
+        self.key_migration_prompt = None;
         self.pending_get.clear();
+        self.sync_external_pending = false;
+        if self.state.unlocked {
+            self.vault_revision = self.vault_revision.wrapping_add(1);
+        }
         self.state.unlocked = false;
         self.auto_unlock_pending = false;
         self.keep_open_on_unlock = false;
@@ -2258,7 +2822,9 @@ impl Manager {
         self.settings_checked = false;
         self.state.entries.clear();
         self.state.ssh_certificates.clear();
-        self.write_errors.clear();
+        for (_, _, retry) in self.write_errors.values_mut() {
+            *retry = None;
+        }
         self.locking = true;
         if !self.submit(Command::Lock) {
             self.generation = self.generation.wrapping_add(1);
@@ -2279,6 +2845,9 @@ impl Manager {
                         self.clear_clipboard();
                         self.clear_fields();
                         self.pending_profile_move = None;
+                        if self.state.unlocked {
+                            self.vault_revision = self.vault_revision.wrapping_add(1);
+                        }
                         self.state.unlocked = false;
                         self.state.entries.clear();
                         self.state.ssh_certificates.clear();
@@ -2293,6 +2862,14 @@ impl Manager {
             };
             self.cleared_certificate_refs.extend(response.cleared_certificate_refs);
             if response.generation != self.generation {
+                if let Some((key, label, retry)) = response.written_record {
+                    if response.error.is_empty() {
+                        self.write_errors.remove(&key);
+                    } else {
+                        let stored_retry = if self.state.unlocked { retry } else { None };
+                        self.write_errors.insert(key, (label, response.error, stored_retry));
+                    }
+                }
                 continue;
             }
             self.busy = false;
@@ -2301,22 +2878,34 @@ impl Manager {
             let previous_remembered_for_factors = self.remembered_for_factors;
             if !response.snapshot.unlocked {
                 self.clear_fields();
+                for (_, _, retry) in self.write_errors.values_mut() {
+                    *retry = None;
+                }
             }
-            let opened = !self.state.unlocked && response.snapshot.unlocked;
+            let was_unlocked = self.state.unlocked;
+            let opened = !was_unlocked && response.snapshot.unlocked;
             let cancelled_opening = self.opening.take().is_some_and(|open| open.load(Ordering::Acquire));
             let _ = self.change_protection_cancel.take();
             if cancelled_opening {
                 self.state.location = response.snapshot.location;
                 self.state.key_files = response.snapshot.key_files;
+                self.state.backup_available = response.snapshot.backup_available;
                 self.error.clear();
                 continue;
             }
             self.state = response.snapshot;
-            if let Some((key, label)) = response.written_record {
+            if opened {
+                self.unlock_epoch = self.unlock_epoch.wrapping_add(1);
+            }
+            if opened || (was_unlocked && !self.state.unlocked) || response.mutated_vault {
+                self.vault_revision = self.vault_revision.wrapping_add(1);
+            }
+            if let Some((key, label, retry)) = response.written_record {
                 if response.error.is_empty() {
                     self.write_errors.remove(&key);
                 } else {
-                    self.write_errors.insert(key, (label, response.error));
+                    let stored_retry = if self.state.unlocked { retry } else { None };
+                    self.write_errors.insert(key, (label, response.error, stored_retry));
                     self.visible = true;
                 }
             } else {
@@ -2381,8 +2970,13 @@ impl Manager {
                 self.submit(Command::Remove(key));
             } else if let Some((transfer, send)) = self.pending_profile_move.take() {
                 self.submit(Command::MoveProfile(transfer, send));
+            } else if let Some(migration) = self.pending_key_migrations.pop_front() {
+                self.submit(Command::MigrateKey(migration));
             } else if let Some(key) = self.pending_get.pop_front() {
                 self.submit(Command::Get(key));
+            } else if self.sync_external_pending {
+                self.sync_external_pending = false;
+                self.submit(Command::SyncExternal);
             }
         }
         retrieved

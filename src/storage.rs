@@ -29,7 +29,7 @@ pub struct Location {
 }
 
 impl Location {
-    fn resolve(&self) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self) -> Result<PathBuf> {
         match self.mode {
             LocationMode::Profile => {
                 validate_external(&profile_directory()?, &installation_roots()?)
@@ -54,9 +54,20 @@ impl Location {
 
     pub fn save(&self) -> Result<()> {
         let control_directory = validate_external(&profile_directory()?, &installation_roots()?)?;
+        let previous = path("credentials.vault.json")
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
         let directory = self.resolve()?;
         std::fs::create_dir_all(&directory)
             .with_context(|| crate::tr_format!("msg.4f15266a276fb71a", directory.display()))?;
+        if let Some(old_dir) = previous {
+            if !same_resolved_path(&old_dir, &directory)
+                && directory.join("credentials.vault.json").is_file()
+            {
+                crate::dpapi::migrate_profile_key(&old_dir, &directory);
+                crate::vault::migrate_keyring_for_directory(&old_dir, &directory);
+            }
+        }
         write_json(&control_directory.join("storage-location.json"), self)
     }
 }
@@ -319,6 +330,25 @@ fn migration_manifest(root: &Path, cancel: &AtomicBool) -> Result<Vec<MigrationF
         !is_link(&std::fs::symlink_metadata(root)?),
         crate::i18n::text("msg.1318c10f7c9c9d78")
     );
+    let rollback_path = root.join("credentials.vault.rollback");
+    anyhow::ensure!(
+        !rollback_path.try_exists().unwrap_or(false),
+        crate::i18n::text("msg.3a249e48ab4c90e7")
+    );
+    let _vault_lock = if root.join("credentials.vault.json").is_file() {
+        let lock_path = root.join("credentials.vault.lock");
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_exclusive_with_timeout(&file, std::time::Duration::from_secs(2))
+            .context(crate::i18n::text("msg.80efbbe4313d6175"))?;
+        Some(file)
+    } else {
+        None
+    };
     let capability = cap_std::fs::Dir::open_ambient_dir(root, cap_std::ambient_authority())?;
     let mut pending = vec![(root.to_owned(), 0usize)];
     let mut files = Vec::new();
@@ -351,7 +381,11 @@ fn migration_manifest(root: &Path, cancel: &AtomicBool) -> Result<Vec<MigrationF
                 crate::i18n::text("msg.bde3c2439b161769")
             );
             let relative = path.strip_prefix(root)?.to_owned();
-            if relative == Path::new("storage-location.json") {
+            if relative == Path::new("storage-location.json")
+                || relative
+                    .extension()
+                    .is_some_and(|ext| ext.to_string_lossy().eq_ignore_ascii_case("lock"))
+            {
                 continue;
             }
             let mut file = capability.open(&relative)?;
@@ -534,6 +568,7 @@ pub fn activate_external(destination: &Path, retained_source: Option<&Path>) -> 
     if let Some(source) = retained_source {
         let source = resolved_path(source)?;
         crate::dpapi::migrate_profile_key(&source, &location.custom);
+        crate::vault::migrate_keyring_for_directory(&source, &location.custom);
         if !location
             .acknowledged_legacy
             .iter()

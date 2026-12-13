@@ -7,6 +7,8 @@ const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
 const MODE_HIDE_CURSOR: u8 = 0b0000_0100;
 const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
+const MODE_INSERT: u8 = 0b0010_0000;
+const MODE_NO_AUTOWRAP: u8 = 0b0100_0000;
 /// A resize may preserve the previous grid instead of losing content or cursor
 /// state. Callers must use `actual` for transport and painting dimensions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,6 +105,7 @@ pub struct Screen {
     cursor_style: CursorStyle,
 
     last_char: Option<char>,
+    no_autowrap_end: bool,
 }
 
 impl Screen {
@@ -127,6 +130,7 @@ impl Screen {
             cursor_style: CursorStyle::default(),
 
             last_char: None,
+            no_autowrap_end: false,
         }
     }
 
@@ -138,6 +142,7 @@ impl Screen {
     /// [`on_scroll`]: crate::Callbacks::on_scroll
     /// [`Parser::set_size`]: crate::Parser::set_size
     pub fn set_size(&mut self, rows: core::num::NonZeroU16, cols: core::num::NonZeroU16) {
+        self.no_autowrap_end = false;
         self.grid.set_size(crate::grid::Size { rows, cols }, |_| {});
         self.alternate_grid.set_size(self.grid.size(), |_| {});
     }
@@ -196,7 +201,7 @@ impl Screen {
     ///
     /// The value given will be clamped to the actual size of the scrollback.
     pub fn set_scrollback(&mut self, rows: usize) {
-        self.grid_mut().set_scrollback(rows);
+        self.grid_mut_raw().set_scrollback(rows);
     }
 
     /// Clears the scrollback history for the active screen and returns the
@@ -767,7 +772,7 @@ impl Screen {
         }
     }
 
-    fn grid_mut(&mut self) -> &mut crate::grid::Grid {
+    fn grid_mut_raw(&mut self) -> &mut crate::grid::Grid {
         if self.mode(MODE_ALTERNATE_SCREEN) {
             &mut self.alternate_grid
         } else {
@@ -775,18 +780,25 @@ impl Screen {
         }
     }
 
+    fn grid_mut(&mut self) -> &mut crate::grid::Grid {
+        self.no_autowrap_end = false;
+        self.grid_mut_raw()
+    }
+
     fn enter_alternate_grid(&mut self) {
+        self.no_autowrap_end = false;
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
     }
 
     fn exit_alternate_grid(&mut self) {
+        self.no_autowrap_end = false;
         self.clear_mode(MODE_ALTERNATE_SCREEN);
     }
 
     fn save_cursor(&mut self) {
-        self.grid_mut().save_cursor();
+        self.grid_mut_raw().save_cursor();
         self.saved_attrs = self.attrs;
     }
 
@@ -800,6 +812,9 @@ impl Screen {
     }
 
     fn clear_mode(&mut self, mode: u8) {
+        if mode & MODE_NO_AUTOWRAP != 0 {
+            self.no_autowrap_end = false;
+        }
         self.modes &= !mode;
     }
 
@@ -919,7 +934,7 @@ impl Screen {
         let attrs = self.attrs;
 
         if base_pos.col > 0 {
-            if let Some(prev_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+            if let Some(prev_cell) = self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                 row: base_pos.row,
                 col: base_pos.col - 1,
             }) {
@@ -930,7 +945,7 @@ impl Screen {
         }
 
         if cell_was_wide && !cell_is_wide {
-            if let Some(next_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+            if let Some(next_cell) = self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                 row: base_pos.row,
                 col: base_pos.col + 1,
             }) {
@@ -939,7 +954,7 @@ impl Screen {
         }
 
         if !cell_was_wide && cell_is_wide {
-            if let Some(next_cell) = self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+            if let Some(next_cell) = self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                 row: base_pos.row,
                 col: base_pos.col + 1,
             }) {
@@ -948,14 +963,14 @@ impl Screen {
                 next_cell.set_wide_continuation(true);
                 if next_cell_was_wide {
                     if let Some(next_next_cell) =
-                        self.grid_mut().drawing_cell_mut(crate::grid::Pos {
+                        self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                             row: base_pos.row,
                             col: base_pos.col + 2,
                         })
                     {
                         next_next_cell.clear(attrs);
                         if base_pos.col + 2 == size.cols() - 1 {
-                            if let Some(row) = self.grid_mut().drawing_row_mut(base_pos.row) {
+                            if let Some(row) = self.grid_mut_raw().drawing_row_mut(base_pos.row) {
                                 row.wrap(false);
                             }
                         }
@@ -986,6 +1001,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
     ///
     /// [`on_scroll`]: crate::Callbacks::on_scroll
     pub fn set_size_with_cb(&mut self, rows: core::num::NonZeroU16, cols: core::num::NonZeroU16) {
+        self.screen.no_autowrap_end = false;
         let callbacks = &mut self.callbacks;
         self.screen
             .grid
@@ -1013,28 +1029,50 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         let mut base_pos;
         let cell_was_wide;
 
+        let no_autowrap = screen.mode(MODE_NO_AUTOWRAP);
+        let cols = screen.grid().size().cols();
+
         if width > 0 {
-            let wrap = screen.new_character_should_wrap(width);
-            let on_row = Self::on_row(screen, &mut self.callbacks);
-            screen.grid_mut().col_wrap(width, wrap, on_row);
+            if no_autowrap {
+                screen.grid_mut_raw().col_clamp_for_width(width);
+            } else {
+                let wrap = screen.new_character_should_wrap(width);
+                let on_row = Self::on_row(screen, &mut self.callbacks);
+                screen.grid_mut_raw().col_wrap(width, wrap, on_row);
+            }
             // col_wrap always sets self.grid().pos() to a valid cell
             base_pos = screen.grid().pos();
+            if screen.mode(MODE_INSERT) {
+                screen.grid_mut_raw().insert_cells(width);
+            }
             cell_was_wide = screen.grid().drawing_cell(base_pos).unwrap().is_wide();
 
             screen
-                .grid_mut()
+                .grid_mut_raw()
                 .drawing_cell_mut(base_pos)
                 .unwrap()
                 .set(c, attrs);
             screen.last_char = Some(c);
-            screen.grid_mut().col_inc(width);
+            if no_autowrap {
+                screen.grid_mut_raw().col_inc_clamp(width);
+                screen.no_autowrap_end = base_pos.col.saturating_add(width) >= cols;
+            } else {
+                screen.grid_mut_raw().col_inc(width);
+                screen.no_autowrap_end = false;
+            }
         } else {
-            if pos.col == 0 {
+            let effective_col =
+                if no_autowrap && screen.no_autowrap_end && pos.col == cols.saturating_sub(1) {
+                    cols
+                } else {
+                    pos.col
+                };
+            if effective_col == 0 {
                 return;
             }
             base_pos = crate::grid::Pos {
                 row: pos.row,
-                col: pos.col - 1,
+                col: effective_col - 1,
             };
             let Some(is_cont) = screen
                 .grid()
@@ -1044,12 +1082,12 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 return;
             };
             if is_cont {
-                if pos.col < 2 {
+                if effective_col < 2 {
                     return;
                 }
                 base_pos = crate::grid::Pos {
                     row: pos.row,
-                    col: pos.col - 2,
+                    col: effective_col - 2,
                 };
             }
             let Some(was_wide) = screen.grid().drawing_cell(base_pos).map(crate::Cell::is_wide)
@@ -1058,12 +1096,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             };
             cell_was_wide = was_wide;
 
-            let cols = screen.grid().size().cols();
             if cols < 2 && c == '\u{FE0F}' {
                 return;
             }
 
-            if let Some(cell) = screen.grid_mut().drawing_cell_mut(base_pos) {
+            if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(base_pos) {
                 cell.append(c);
             } else {
                 return;
@@ -1076,7 +1113,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 if cols < 2 {
                     return;
                 }
-                if pos.col >= cols {
+                if effective_col >= cols {
                     let Some((contents, saved_attrs)) = screen
                         .grid()
                         .drawing_cell(base_pos)
@@ -1084,19 +1121,35 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     else {
                         return;
                     };
-                    if let Some(cell) = screen.grid_mut().drawing_cell_mut(base_pos) {
+                    if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(base_pos) {
                         cell.clear(saved_attrs);
                     }
-                    let on_row = Self::on_row(screen, &mut self.callbacks);
-                    screen.grid_mut().col_wrap(1, true, on_row);
-                    let new_pos = screen.grid().pos();
-                    if let Some(cell) = screen.grid_mut().drawing_cell_mut(new_pos) {
-                        cell.set_contents(&contents, saved_attrs);
+                    if no_autowrap {
+                        let new_pos = crate::grid::Pos {
+                            row: base_pos.row,
+                            col: cols - 2,
+                        };
+                        if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(new_pos) {
+                            cell.set_contents(&contents, saved_attrs);
+                        }
+                        screen.grid_mut_raw().col_set(cols - 1);
+                        screen.no_autowrap_end = true;
+                        base_pos = new_pos;
+                    } else {
+                        let on_row = Self::on_row(screen, &mut self.callbacks);
+                        screen.grid_mut_raw().col_wrap(1, true, on_row);
+                        let new_pos = screen.grid().pos();
+                        if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(new_pos) {
+                            cell.set_contents(&contents, saved_attrs);
+                        }
+                        screen.grid_mut_raw().col_inc(2);
+                        base_pos = new_pos;
                     }
-                    screen.grid_mut().col_inc(2);
-                    base_pos = new_pos;
+                } else if no_autowrap {
+                    screen.grid_mut_raw().col_inc_clamp(1);
+                    screen.no_autowrap_end = base_pos.col.saturating_add(2) >= cols;
                 } else {
-                    screen.grid_mut().col_inc(1);
+                    screen.grid_mut_raw().col_inc(1);
                 }
             }
         }
@@ -1134,6 +1187,23 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     pub fn cr(&mut self) {
         self.screen.grid_mut().col_set(0);
+    }
+
+    pub fn ind(&mut self) {
+        self.lf();
+    }
+
+    pub fn nel(&mut self) {
+        self.cr();
+        self.lf();
+    }
+
+    pub fn cht(&mut self, count: u16) {
+        self.screen.grid_mut().col_tab_count(count);
+    }
+
+    pub fn cbt(&mut self, count: u16) {
+        self.screen.grid_mut().col_backtab(count);
     }
 
     // escape codes
@@ -1328,6 +1398,26 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
         self.screen.grid_mut().row_set(row - 1);
     }
 
+    // CSI h
+    pub fn sm(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
+        for param in params {
+            match param {
+                [4] => self.screen.set_mode(MODE_INSERT),
+                _ => unhandled(self),
+            }
+        }
+    }
+
+    // CSI l
+    pub fn rm(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
+        for param in params {
+            match param {
+                [4] => self.screen.clear_mode(MODE_INSERT),
+                _ => unhandled(self),
+            }
+        }
+    }
+
     // CSI ? h
     pub fn decset(&mut self, params: &vte::Params, mut unhandled: impl FnMut(&mut Self)) {
         for param in params {
@@ -1335,6 +1425,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.set_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(true),
+                [7] => screen.clear_mode(MODE_NO_AUTOWRAP),
                 [9] => screen.set_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.clear_mode(MODE_HIDE_CURSOR),
                 [47] => screen.enter_alternate_grid(),
@@ -1351,6 +1442,8 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.set_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1047] => screen.enter_alternate_grid(),
+                [1048] => self.decsc(),
                 [1049] => {
                     self.decsc();
                     self.screen.alternate_grid.clear();
@@ -1369,6 +1462,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             match param {
                 [1] => screen.clear_mode(MODE_APPLICATION_CURSOR),
                 [6] => screen.grid_mut().set_origin_mode(false),
+                [7] => screen.set_mode(MODE_NO_AUTOWRAP),
                 [9] => screen.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
@@ -1389,6 +1483,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [1006] => {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
+                [1047] => {
+                    screen.alternate_grid.clear();
+                    screen.exit_alternate_grid();
+                }
+                [1048] => self.decrc(),
                 [1049] => {
                     screen.exit_alternate_grid();
                     self.decrc();

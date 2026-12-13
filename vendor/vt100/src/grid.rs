@@ -793,45 +793,50 @@ impl Grid {
     }
 
     pub fn erase_row(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         self.current_row_mut().clear(attrs);
     }
 
     pub fn erase_row_forward(&mut self, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let size = self.size;
-        let pos = self.pos;
+        let start = self.pos.col;
         let row = self.current_row_mut();
-        for col in pos.col..size.cols() {
+        for col in start..size.cols() {
             row.erase(col, attrs);
         }
     }
 
     pub fn erase_row_backward(&mut self, attrs: crate::attrs::Attrs) {
-        let size = self.size;
+        self.col_clamp();
         let pos = self.pos;
         let row = self.current_row_mut();
-        for col in 0..=pos.col.min(size.cols() - 1) {
+        for col in 0..=pos.col {
             row.erase(col, attrs);
         }
     }
 
     pub fn insert_cells(&mut self, count: u16) {
-        let pos = self.pos;
+        self.col_clamp();
+        let col = self.pos.col;
         let row = self.current_row_mut();
-        row.insert(pos.col, count);
+        row.insert(col, count);
     }
 
     pub fn delete_cells(&mut self, count: u16) {
+        self.col_clamp();
         let size = self.size;
-        let pos = self.pos;
+        let col = self.pos.col;
         let row = self.current_row_mut();
-        row.remove(pos.col..pos.col.saturating_add(count).min(size.cols()));
+        row.remove(col..col.saturating_add(count).min(size.cols()));
     }
 
     pub fn erase_cells(&mut self, count: u16, attrs: crate::attrs::Attrs) {
+        self.col_clamp();
         let size = self.size;
-        let pos = self.pos;
+        let col = self.pos.col;
         let row = self.current_row_mut();
-        for col in pos.col..((pos.col.saturating_add(count)).min(size.cols())) {
+        for col in col..((col.saturating_add(count)).min(size.cols())) {
             row.erase(col, attrs);
         }
     }
@@ -843,6 +848,7 @@ impl Grid {
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
             return;
         }
+        self.pos.col = 0;
 
         let between = &mut self.rows[usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
         let num_between = between.len();
@@ -859,6 +865,7 @@ impl Grid {
         if !(self.scroll_top..=self.scroll_bottom).contains(&self.pos.row) {
             return;
         }
+        self.pos.col = 0;
         let between = &mut self.rows[usize::from(self.pos.row)..=usize::from(self.scroll_bottom)];
         let num_between = between.len();
         let num_removed = usize::from(count).min(num_between);
@@ -991,6 +998,7 @@ impl Grid {
     }
 
     pub fn row_inc_clamp(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         self.row_clamp_bottom(in_scroll_region);
@@ -1000,6 +1008,7 @@ impl Grid {
     where
         F: FnMut(&crate::row::Row),
     {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_add(count);
         let lines = self.row_clamp_bottom(in_scroll_region);
@@ -1012,12 +1021,14 @@ impl Grid {
     }
 
     pub fn row_dec_clamp(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         self.pos.row = self.pos.row.saturating_sub(count);
         self.row_clamp_top(in_scroll_region);
     }
 
     pub fn row_dec_scroll(&mut self, count: u16) {
+        self.col_clamp();
         let in_scroll_region = self.in_scroll_region();
         // need to account for clamping by both row_clamp_top and by
         // saturating_sub
@@ -1028,6 +1039,7 @@ impl Grid {
     }
 
     pub fn row_set(&mut self, i: u16) {
+        self.col_clamp();
         self.pos.row = i;
         self.row_clamp();
     }
@@ -1037,18 +1049,49 @@ impl Grid {
     }
 
     pub fn col_inc_clamp(&mut self, count: u16) {
+        self.col_clamp();
         self.pos.col = self.pos.col.saturating_add(count);
         self.col_clamp();
     }
 
     pub fn col_dec(&mut self, count: u16) {
+        self.col_clamp();
         self.pos.col = self.pos.col.saturating_sub(count);
     }
 
     pub fn col_tab(&mut self) {
+        self.col_clamp();
         self.pos.col -= self.pos.col % 8;
         self.pos.col = self.pos.col.saturating_add(8);
         self.col_clamp();
+    }
+
+    pub fn col_tab_count(&mut self, count: u16) {
+        for _ in 0..count {
+            self.col_tab();
+        }
+    }
+
+    pub fn col_backtab(&mut self, count: u16) {
+        self.col_clamp();
+        for _ in 0..count {
+            if self.pos.col == 0 {
+                break;
+            }
+            let rem = self.pos.col % 8;
+            if rem == 0 {
+                self.pos.col = self.pos.col.saturating_sub(8);
+            } else {
+                self.pos.col -= rem;
+            }
+        }
+    }
+
+    pub fn col_clamp_for_width(&mut self, width: u16) {
+        let max_col = self.size.cols().saturating_sub(width.max(1));
+        if self.pos.col > max_col {
+            self.pos.col = max_col;
+        }
     }
 
     pub fn col_set(&mut self, i: u16) {

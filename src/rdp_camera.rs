@@ -119,9 +119,12 @@ impl CameraPicker {
         use crate::i18n::text;
 
         self.poll();
-        if ui
-            .add_enabled(!self.is_pending(), egui::Button::new(text("msg.3fdfbc5feca82843")))
-            .clicked()
+        if crate::ui_widgets::button_enabled(
+            ui,
+            !self.is_pending(),
+            text("msg.3fdfbc5feca82843"),
+        )
+        .clicked()
         {
             self.refresh(ui.ctx());
         }
@@ -135,17 +138,23 @@ impl CameraPicker {
             let label = |index: usize| {
                 format!("{} ({})", self.devices()[index].friendly_name, index + 1)
             };
-            ui.add_enabled_ui(!self.devices().is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("rdp-camera-device")
-                    .width(ui.available_width())
-                    .selected_text(selected.map(label).unwrap_or_else(|| text("msg.a197482172589185").into()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut selected, None, text("msg.a197482172589185"));
-                        for index in 0..self.devices().len() {
-                            ui.selectable_value(&mut selected, Some(index), label(index));
-                        }
-                    });
-            });
+            let selected_text = selected
+                .map(label)
+                .unwrap_or_else(|| text("msg.a197482172589185").into());
+            crate::ui_widgets::combo_box_enabled(
+                ui,
+                !self.devices().is_empty(),
+                "rdp-camera-device",
+                Some(ui.available_width()),
+                false,
+                selected_text,
+                |ui| {
+                    ui.selectable_value(&mut selected, None, text("msg.a197482172589185"));
+                    for index in 0..self.devices().len() {
+                        ui.selectable_value(&mut selected, Some(index), label(index));
+                    }
+                },
+            );
         });
         self.select(selected);
     }

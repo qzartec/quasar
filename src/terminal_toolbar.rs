@@ -166,7 +166,7 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, error: &mu
     let count = directory.history().len().min(50);
     let has_history = count != 0;
     let popup = ui.make_persistent_id(("ssh-history-bubble", tab.id));
-    let label = i18n::text("msg.bbc1260a674bf6dd");
+    let label = i18n::text("msg.7d049346ca7825c4");
     let bubble = ui_widgets::pulsing_icon_button(
         ui,
         ui_widgets::Icon::HistoryBubble,
@@ -174,7 +174,8 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, error: &mu
         has_history,
         has_history,
         animate && has_history && !tab.ended && !ui.memory(|memory| memory.is_popup_open(popup)),
-    );
+    )
+    .on_disabled_hover_text(label);
     ui_widgets::reveal_focused(ui, &bubble);
     if bubble.clicked() {
         ui.memory_mut(|memory| memory.toggle_popup(popup));

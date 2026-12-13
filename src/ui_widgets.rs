@@ -463,7 +463,8 @@ pub fn field_label(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
 }
 
 pub(crate) fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &str) -> Response {
-    if enabled {
+    let effective = enabled && ui.is_enabled();
+    if effective {
         return ui.checkbox(checked, label);
     }
     ui.add_enabled_ui(false, |ui| {
@@ -489,6 +490,370 @@ pub(crate) fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, l
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, false, *checked, label));
         response
     }).inner
+}
+
+pub(crate) fn button_enabled(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetText>) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let button = egui::Button::new(label);
+    ui.add_enabled(effective, if effective { button } else { button.sense(Sense::hover()) })
+}
+
+pub(crate) fn selectable_value_enabled<Value: PartialEq>(
+    ui: &mut Ui,
+    enabled: bool,
+    current_value: &mut Value,
+    selected_value: Value,
+    text: impl Into<egui::WidgetText>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        return ui.selectable_value(current_value, selected_value, text);
+    }
+    let selected = *current_value == selected_value;
+    ui.add_enabled_ui(false, |ui| {
+        let galley = text
+            .into()
+            .into_galley(ui, None, ui.available_width().max(0.0), egui::TextStyle::Button);
+        let padding = ui.spacing().button_padding;
+        let size = (galley.size() + padding * 2.0).max(ui.spacing().interact_size);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected {
+            ui.painter().rect(
+                rect,
+                visuals.rounding,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+        response
+    })
+    .inner
+}
+
+pub(crate) fn text_edit_enabled<'a>(
+    ui: &mut Ui,
+    enabled: bool,
+    edit: egui::TextEdit<'a>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        pasteable_singleline(ui, edit)
+    } else {
+        ui.add_enabled(
+            false,
+            edit.interactive(false).desired_width(ui.available_width()),
+        )
+    }
+}
+
+pub fn clear_secret_text_edit_state(ctx: &egui::Context, id: egui::Id) {
+    let mut state = egui::text_edit::TextEditState::default();
+    state.clear_undoer();
+    state.store(ctx, id);
+}
+
+pub fn secret_text_edit_enabled(
+    ui: &mut Ui,
+    enabled: bool,
+    id: egui::Id,
+    size: Option<egui::Vec2>,
+    text: &mut String,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        if ui.memory(|memory| memory.has_focus(id)) {
+            ui.input_mut(|input| {
+                for event in &mut input.events {
+                    if let egui::Event::Paste(pasted) = event {
+                        pasted.retain(|c| {
+                            !c.is_control()
+                                && !matches!(
+                                    c,
+                                    '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
+                                )
+                        });
+                    }
+                }
+            });
+        }
+        let mut edit = egui::TextEdit::singleline(text)
+            .id(id)
+            .password(true)
+            .desired_width(f32::INFINITY);
+        let mut output = if let Some(size) = size {
+            edit = edit.min_size(size);
+            ui.allocate_ui_with_layout(
+                size,
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| edit.show(ui),
+            )
+            .inner
+        } else {
+            edit.show(ui)
+        };
+        output.state.clear_undoer();
+        if text.is_empty() {
+            output.state.cursor.set_char_range(None);
+        }
+        output.state.store(ui.ctx(), output.response.id);
+        text_edit_context_menu(&output.response, true);
+        output.response
+    } else {
+        if text.is_empty() {
+            clear_secret_text_edit_state(ui.ctx(), id);
+        }
+        let edit = egui::TextEdit::singleline(text)
+            .id(id)
+            .password(true)
+            .interactive(false)
+            .desired_width(f32::INFINITY);
+        if let Some(size) = size {
+            ui.add_enabled_ui(false, |ui| ui.add_sized(size, edit)).inner
+        } else {
+            ui.add_enabled(false, edit)
+        }
+    }
+}
+
+pub(crate) fn sized_text_edit_enabled<'a>(
+    ui: &mut Ui,
+    enabled: bool,
+    size: impl Into<egui::Vec2>,
+    edit: egui::TextEdit<'a>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let size = size.into();
+    if effective {
+        let id = ui.next_auto_id();
+        if ui.memory(|memory| memory.has_focus(id)) {
+            ui.input_mut(|input| {
+                for event in &mut input.events {
+                    if let egui::Event::Paste(text) = event {
+                        text.retain(|c| {
+                            !c.is_control()
+                                && !matches!(
+                                    c,
+                                    '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
+                                )
+                        });
+                        text.truncate(text.trim_end().len());
+                    }
+                }
+            });
+        }
+        let response = ui.add_sized(size, edit.id(id).desired_width(f32::INFINITY));
+        text_edit_context_menu(&response, true);
+        response
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            ui.add_sized(size, edit.interactive(false).desired_width(f32::INFINITY))
+        })
+        .inner
+    }
+}
+
+pub(crate) fn drag_value_enabled<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    enabled: bool,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    width: Option<f32>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let format_num = |num: f64| -> String {
+        if Num::INTEGRAL {
+            format!("{}", num.round() as i64)
+        } else {
+            format!("{num}")
+        }
+    };
+    let box_w = width.unwrap_or(72.0);
+    if !effective {
+        let mut display = format_num(value.to_f64());
+        return ui
+            .add_enabled_ui(false, |ui| {
+                ui.add_sized(
+                    [box_w, 28.],
+                    egui::TextEdit::singleline(&mut display)
+                        .interactive(false)
+                        .horizontal_align(egui::Align::Center)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
+    }
+    let id = ui.next_auto_id();
+    let state_id = id.with("num-buf");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mut buf = if focused {
+        ui.data_mut(|d| {
+            d.get_temp::<String>(state_id)
+                .unwrap_or_else(|| format_num(value.to_f64()))
+        })
+    } else {
+        format_num(value.to_f64())
+    };
+    let mut stepped = false;
+    if focused {
+        let step_delta = if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        {
+            1.0
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            -1.0
+        } else {
+            0.0
+        };
+        if step_delta != 0.0 {
+            let next = (value.to_f64() + step_delta).clamp(min_v, max_v);
+            *value = Num::from_f64(next);
+            buf = format_num(value.to_f64());
+            ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let end = egui::text::CCursor::new(buf.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), id);
+            }
+            stepped = true;
+        }
+    }
+    let mut response = ui.add_sized(
+        [box_w, 28.],
+        egui::TextEdit::singleline(&mut buf)
+            .id(id)
+            .horizontal_align(egui::Align::Center)
+            .desired_width(f32::INFINITY),
+    );
+    if stepped {
+        response.mark_changed();
+    }
+    text_edit_context_menu(&response, true);
+    if response.gained_focus() {
+        buf = format_num(value.to_f64());
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(buf.chars().count()),
+            )));
+            state.store(ui.ctx(), id);
+        }
+        ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+        ui.ctx().request_repaint();
+    } else if response.has_focus() && !stepped && response.changed() {
+        let allow_minus = min_v < 0.0;
+        let allow_dot = !Num::INTEGRAL;
+        let mut filtered = String::with_capacity(buf.len());
+        for (idx, ch) in buf.chars().enumerate() {
+            if ch.is_ascii_digit()
+                || (allow_minus && ch == '-' && idx == 0)
+                || (allow_dot && ch == '.' && !filtered.contains('.'))
+            {
+                filtered.push(ch);
+            }
+        }
+        let was_filtered = filtered != buf;
+        buf = filtered;
+        if let Ok(parsed) = buf.parse::<f64>() {
+            if parsed.is_finite() {
+                let clamped = parsed.clamp(min_v, max_v);
+                *value = Num::from_f64(clamped);
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+        if was_filtered {
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let len = buf.chars().count();
+                if let Some(range) = state.cursor.char_range() {
+                    let p = range.primary.index.min(len);
+                    let s = range.secondary.index.min(len);
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    )));
+                    state.store(ui.ctx(), id);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    if response.lost_focus() {
+        if let Ok(parsed) = buf.trim().parse::<f64>() {
+            if parsed.is_finite() {
+                let clamped = parsed.clamp(min_v, max_v);
+                *value = Num::from_f64(clamped);
+            }
+        }
+        ui.data_mut(|d| d.remove::<String>(state_id));
+        if buf != format_num(value.to_f64()) {
+            ui.ctx().request_repaint();
+        }
+    }
+    response
+}
+
+pub(crate) fn combo_box_enabled<R>(
+    ui: &mut Ui,
+    enabled: bool,
+    id_salt: impl std::hash::Hash,
+    width: Option<f32>,
+    wrap: bool,
+    selected_text: impl Into<egui::WidgetText>,
+    menu_contents: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(selected_text);
+        if let Some(w) = width {
+            combo = combo.width(w);
+        }
+        if wrap {
+            combo = combo.wrap();
+        }
+        combo.show_ui(ui, menu_contents).response
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            let text = selected_text.into();
+            let desired_w = width.unwrap_or_else(|| ui.spacing().combo_width);
+            let icon_space = 18.0;
+            let wrap_width = (desired_w - ui.spacing().button_padding.x * 2.0 - icon_space).max(24.0);
+            let galley = text.into_galley(ui, wrap.then_some(egui::TextWrapMode::Wrap), wrap_width, egui::TextStyle::Button);
+            let height = (galley.size().y + ui.spacing().button_padding.y * 2.0).max(ui.spacing().interact_size.y);
+            let actual_w = if width.is_some() {
+                desired_w
+            } else {
+                (galley.size().x + ui.spacing().button_padding.x * 2.0 + icon_space).max(desired_w)
+            };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(actual_w, height), Sense::hover());
+            let visuals = ui.style().interact(&response);
+            ui.painter().rect(rect, visuals.rounding, visuals.bg_fill, visuals.bg_stroke);
+            let text_pos = egui::pos2(
+                rect.left() + ui.spacing().button_padding.x,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, visuals.text_color());
+            let cx = rect.right() - 10.0;
+            let cy = rect.center().y;
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(cx - 3.5, cy - 1.5),
+                    egui::pos2(cx, cy + 2.0),
+                    egui::pos2(cx + 3.5, cy - 1.5),
+                ],
+                visuals.fg_stroke,
+            ));
+            response
+        })
+        .inner
+    }
 }
 
 pub fn measure_caption_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
@@ -824,7 +1189,14 @@ pub fn resizable_pair(ui: &mut Ui, key: &str, area: egui::Rect, stacked: bool) -
         egui::vec2(padding, 0.)
     });
     let response = ui
-        .interact(divider, ui.id().with(&key), Sense::click_and_drag())
+        .interact(
+            divider,
+            ui.id().with(&key),
+            Sense {
+                focusable: false,
+                ..Sense::click_and_drag()
+            },
+        )
         .on_hover_cursor(if stacked {
             egui::CursorIcon::ResizeVertical
         } else {
@@ -1148,6 +1520,11 @@ pub enum Icon {
     Connections,
     Up,
     Down,
+    ArrowLeft,
+    ArrowRight,
+    SortAZ,
+    SortZA,
+    Eye,
     DocumentStart,
     DocumentEnd,
     Refresh,
@@ -1209,8 +1586,10 @@ pub(crate) fn sized_icon_button(
     size: f32,
     pulse: f32,
 ) -> Response {
-    ui.add_enabled(enabled, |ui: &mut Ui| {
-        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), Sense::click());
+    let effective = enabled && ui.is_enabled();
+    ui.add_enabled(effective, |ui: &mut Ui| {
+        let sense = if effective { Sense::click() } else { Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
         
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact_selectable(&response, selected);
@@ -1247,13 +1626,15 @@ pub fn labeled_icon_button(
     label: &str,
     enabled: bool,
 ) -> Response {
-    ui.add_enabled(enabled, |ui: &mut Ui| {
+    let effective = enabled && ui.is_enabled();
+    ui.add_enabled(effective, |ui: &mut Ui| {
         let text = egui::WidgetText::from(label);
         let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
         let icon_size = 16.;
         let gap = 6.;
         let width = (CONTROL + gap + galley.size().x).ceil();
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), Sense::click());
+        let sense = if effective { Sense::click() } else { Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), sense);
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact(&response);
             let background = rect.shrink(1.5);
@@ -1380,8 +1761,11 @@ pub(crate) fn text_edit_context_menu(response: &Response, editable: bool) {
     });
 }
 
-pub(crate) fn pasteable_singleline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
-    let id = ui.next_auto_id();
+pub(crate) fn pasteable_singleline_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    field: egui::TextEdit<'_>,
+) -> Response {
     if ui.memory(|memory| memory.has_focus(id)) {
         ui.input_mut(|input| {
             for event in &mut input.events {
@@ -1398,9 +1782,17 @@ pub(crate) fn pasteable_singleline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Re
             }
         });
     }
-    let response = ui.add(field.id(id).desired_width(ui.available_width()));
+    let response = ui.add(field.id(id));
     text_edit_context_menu(&response, ui.is_enabled());
     response
+}
+
+pub(crate) fn pasteable_singleline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    pasteable_singleline_with_id(
+        ui,
+        ui.next_auto_id(),
+        field.desired_width(ui.available_width()),
+    )
 }
 
 pub fn vertical_splitter(
@@ -1418,7 +1810,10 @@ pub fn vertical_splitter(
                 ((rect.height() - GAP) * 0.5).clamp(0., PANEL_SPLITTER_PADDING),
             )),
             id,
-            Sense::drag(),
+            Sense {
+                focusable: false,
+                ..Sense::drag()
+            },
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
         .on_hover_text(crate::i18n::text("msg.5dd1d9ae4b71efe9"));
@@ -1702,6 +2097,32 @@ pub fn tab_strip_with_status(
     reconnected: &[bool],
     pinned: &[bool],
 ) -> TabAction {
+    tab_strip_with_capabilities(
+        ui,
+        tabs,
+        selected,
+        offset,
+        duplicate,
+        active,
+        ended,
+        reconnected,
+        pinned,
+        &[],
+    )
+}
+
+pub fn tab_strip_with_capabilities(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+    reconnected: &[bool],
+    pinned: &[bool],
+    supports_terminal_actions: &[bool],
+) -> TabAction {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let reserved = if duplicate { CONTROL + GAP } else { 0.0 };
     const MIN_TAB_WIDTH: f32 = 148.;
@@ -1802,17 +2223,32 @@ pub fn tab_strip_with_status(
                                         action.close = Some(index);
                                     }
                                     response.context_menu(|ui| {
+                                        let can_manage = supports_terminal_actions
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(true);
                                         let pin_key = if is_pinned {
                                             "msg.9fb423fbc9181142"
                                         } else {
                                             "msg.22d1d6cdd386d5ff"
                                         };
-                                        if ui.button(crate::i18n::text(pin_key)).clicked() {
+                                        if ui
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(pin_key)),
+                                            )
+                                            .clicked()
+                                        {
                                             action.toggle_pin = Some(index);
                                             ui.close_menu();
                                         }
                                         if ui
-                                            .button(crate::i18n::text("msg.194306e20807e8a7"))
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.194306e20807e8a7",
+                                                )),
+                                            )
                                             .clicked()
                                         {
                                             action.rename = Some(index);
@@ -1835,7 +2271,12 @@ pub fn tab_strip_with_status(
                                             ui.close_menu();
                                         }
                                         if ui
-                                            .button(crate::i18n::text("msg.00fea8a656bd30e2"))
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.00fea8a656bd30e2",
+                                                )),
+                                            )
                                             .clicked()
                                         {
                                             action.duplicate_tab = Some(index);
@@ -1912,8 +2353,16 @@ pub fn primary_action(ui: &mut Ui, label: &str) -> Response {
 }
 
 pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let effective = enabled && ui.is_enabled();
     let button = primary_button(ui, label);
-    ui.add_enabled(enabled, if enabled { button } else { button.sense(Sense::hover()) })
+    ui.add_enabled(
+        effective,
+        if effective {
+            button
+        } else {
+            button.sense(Sense::hover())
+        },
+    )
 }
 
 pub fn confirm_save(ctx: &egui::Context, id: egui::Id, requested: bool) -> bool {
@@ -1955,7 +2404,20 @@ pub fn save_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
 }
 
 pub fn profile_save_button(ui: &mut Ui, existing: bool, label: &str, enabled: bool) -> bool {
-    let response = primary_enabled(ui, label, enabled);
+    profile_save_button_with_hover(ui, existing, label, enabled, None)
+}
+
+pub(crate) fn profile_save_button_with_hover(
+    ui: &mut Ui,
+    existing: bool,
+    label: &str,
+    enabled: bool,
+    disabled_hover: Option<&str>,
+) -> bool {
+    let mut response = primary_enabled(ui, label, enabled);
+    if let Some(hover) = disabled_hover {
+        response = response.on_disabled_hover_text(hover);
+    }
     
     if existing {
         confirm_save(ui.ctx(), response.id, response.clicked())
@@ -2453,18 +2915,26 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(7.8, 11.4), (3., 6.)]);
         }
         Icon::Paste => {
+            line(&[(4.0, 2.5), (2.0, 2.5), (2.0, 13.5), (6.5, 13.5)]);
+            line(&[(9.0, 2.5), (11.0, 2.5), (11.0, 5.5)]);
             ui.painter().rect_stroke(
-                egui::Rect::from_min_max(p(3., 3.), p(13., 14.5)),
-                1.2,
+                egui::Rect::from_min_max(p(4.0, 1.0), p(9.0, 3.6)),
+                1.0,
                 stroke,
             );
-            ui.painter().rect_stroke(
-                egui::Rect::from_min_max(p(5.5, 1.5), p(10.5, 4.)),
-                0.8,
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    p(6.5, 5.5),
+                    p(11.5, 5.5),
+                    p(14.5, 8.5),
+                    p(14.5, 15.0),
+                    p(6.5, 15.0),
+                ],
                 stroke,
-            );
-            line(&[(5.5, 7.5), (10.5, 7.5)]);
-            line(&[(5.5, 10.5), (10.5, 10.5)]);
+            ));
+            line(&[(11.5, 5.5), (11.5, 8.5), (14.5, 8.5)]);
+            line(&[(8.2, 9.8), (12.6, 9.8)]);
+            line(&[(8.2, 12.6), (11.8, 12.6)]);
         }
         Icon::Undo => {
             line(&[
@@ -2635,6 +3105,51 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             if matches!(icon, Icon::Download) {
                 line(&[(2., 12.), (2., 15.), (14., 15.), (14., 12.)]);
             }
+        }
+        Icon::ArrowLeft => {
+            line(&[(13.5, 8.), (2.5, 8.)]);
+            line(&[(7.2, 3.3), (2.5, 8.), (7.2, 12.7)]);
+        }
+        Icon::ArrowRight => {
+            line(&[(2.5, 8.), (13.5, 8.)]);
+            line(&[(8.8, 3.3), (13.5, 8.), (8.8, 12.7)]);
+        }
+        Icon::SortAZ => {
+            let letter = Stroke::new(1.35_f32, stroke.color);
+            ui.painter().add(egui::Shape::line(
+                vec![p(1.8, 7.2), p(4.5, 1.6), p(7.2, 7.2)],
+                letter,
+            ));
+            ui.painter().line_segment([p(2.8, 5.2), p(6.2, 5.2)], letter);
+            ui.painter().add(egui::Shape::line(
+                vec![p(2.0, 9.4), p(7.0, 9.4), p(2.0, 14.6), p(7.0, 14.6)],
+                letter,
+            ));
+            line(&[(12.2, 2.0), (12.2, 14.0)]);
+            line(&[(9.6, 11.2), (12.2, 14.0), (14.8, 11.2)]);
+        }
+        Icon::SortZA => {
+            let letter = Stroke::new(1.35_f32, stroke.color);
+            ui.painter().add(egui::Shape::line(
+                vec![p(1.8, 7.2), p(4.5, 1.6), p(7.2, 7.2)],
+                letter,
+            ));
+            ui.painter().line_segment([p(2.8, 5.2), p(6.2, 5.2)], letter);
+            ui.painter().add(egui::Shape::line(
+                vec![p(2.0, 9.4), p(7.0, 9.4), p(2.0, 14.6), p(7.0, 14.6)],
+                letter,
+            ));
+            line(&[(12.2, 14.0), (12.2, 2.0)]);
+            line(&[(9.6, 4.8), (12.2, 2.0), (14.8, 4.8)]);
+        }
+        Icon::Eye => {
+            line(&[(1.5, 8.), (4.5, 4.2), (8., 3.2), (11.5, 4.2), (14.5, 8.)]);
+            line(&[(1.5, 8.), (4.5, 11.8), (8., 12.8), (11.5, 11.8), (14.5, 8.)]);
+            ui.painter().circle_stroke(
+                p(8., 8.),
+                rect.width() * 0.17,
+                Stroke::new(1.4_f32, stroke.color),
+            );
         }
         Icon::DocumentStart => {
             line(&[(2., 2.), (14., 2.)]);

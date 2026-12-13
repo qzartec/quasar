@@ -1,5 +1,5 @@
 use crate::session::Session;
-use std::io::Read;
+use std::io::{Read, Seek, SeekFrom};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Authentication {
@@ -33,13 +33,34 @@ fn safe(value: &str) -> String {
         .collect()
 }
 
+pub fn expand_user_path(raw: &str) -> std::path::PathBuf {
+    let trimmed = raw.trim();
+    if trimmed == "~" {
+        if let Some(base) = directories::BaseDirs::new() {
+            return base.home_dir().to_path_buf();
+        }
+    } else if let Some(rest) = trimmed
+        .strip_prefix("~/")
+        .or_else(|| trimmed.strip_prefix("~\\"))
+    {
+        if let Some(base) = directories::BaseDirs::new() {
+            let mut path = base.home_dir().to_path_buf();
+            if !rest.is_empty() {
+                path.push(rest);
+            }
+            return path;
+        }
+    }
+    std::path::PathBuf::from(trimmed)
+}
+
 pub fn normalize_profile(mut profile: Session) -> anyhow::Result<Session> {
     if profile.vault_certificate.is_none()
         && profile.key.is_empty()
         && !profile.certificate.is_empty()
     {
         let mut prefix = zeroize::Zeroizing::new([0u8; 256]);
-        let mut file = std::fs::File::open(&profile.certificate)?;
+        let mut file = std::fs::File::open(expand_user_path(&profile.certificate))?;
         let count = file.read(&mut prefix[..])?;
         if is_private_key(&prefix[..count]) {
             profile.key = std::mem::take(&mut profile.certificate);
@@ -204,9 +225,15 @@ impl OpenSsh {
         if self.done {
             return None;
         }
-        let file = std::fs::File::open(self.directory.path().join("transport.log")).ok()?;
+        let mut file = std::fs::File::open(self.directory.path().join("transport.log")).ok()?;
+        let max_bytes: u64 = 256 * 1024;
+        if let Ok(meta) = file.metadata() {
+            if meta.len() > max_bytes {
+                let _ = file.seek(SeekFrom::End(-(max_bytes as i64)));
+            }
+        }
         let mut bytes = Vec::new();
-        file.take(256 * 1024).read_to_end(&mut bytes).ok()?;
+        file.take(max_bytes).read_to_end(&mut bytes).ok()?;
         let log = String::from_utf8_lossy(&bytes);
         let mut lines: Vec<String> = log
             .lines()
@@ -217,7 +244,7 @@ impl OpenSsh {
                     && !trimmed.starts_with("debug")
                     && !trimmed.starts_with("Authenticated ")
             })
-            .take(6)
+            .take(18)
             .map(|line| {
                 line.chars()
                     .filter(|ch| !ch.is_control())
@@ -229,7 +256,7 @@ impl OpenSsh {
             return None;
         }
         lines.reverse();
-        Some(lines.join("\n").chars().take(512).collect())
+        Some(lines.join("\n").chars().take(1536).collect())
     }
     fn parse(profile: &Session, log: &str) -> Option<Info> {
         let line = log

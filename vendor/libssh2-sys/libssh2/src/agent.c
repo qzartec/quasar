@@ -169,6 +169,7 @@ static int agent_transact_pageant(LIBSSH2_AGENT *agent,
     unsigned char *p;
     unsigned char *p2;
     LRESULT id;
+    DWORD_PTR result = 0;
     COPYDATASTRUCT cds;
 
     if(!transctx || transctx->request_len > AGENT_MAX_MSGLEN - 4)
@@ -201,7 +202,14 @@ static int agent_transact_pageant(LIBSSH2_AGENT *agent,
     cds.cbData = (DWORD)(1 + strlen(mapname));
     cds.lpData = mapname;
 
-    id = SendMessage(hwnd, WM_COPYDATA, (WPARAM)NULL, (LPARAM)&cds);
+    if(!SendMessageTimeout(hwnd, WM_COPYDATA, (WPARAM)NULL, (LPARAM)&cds,
+                           SMTO_ABORTIFHUNG | SMTO_NORMAL, 10000, &result)) {
+        UnmapViewOfFile(p);
+        CloseHandle(filemap);
+        return ssh2_err(agent->session, LIBSSH2_ERROR_AGENT_PROTOCOL,
+                        "pageant timed out");
+    }
+    id = (LRESULT)result;
     if(id > 0) {
         transctx->response_len = ssh2_ntohu32(p);
         if(transctx->response_len > AGENT_MAX_MSGLEN - 4) {
@@ -739,11 +747,11 @@ static struct {
     const char *name;
     struct agent_ops *ops;
 } agent_supported_backends[] = {
-#ifdef SSH2_AGENT_BACKEND_WIN32_PAGEANT
-    { SSH2_AGENT_BACKEND_WIN32_PAGEANT, &agent_ops_pageant },
-#endif
 #ifdef SSH2_AGENT_BACKEND_WIN32_OPENSSH
     { SSH2_AGENT_BACKEND_WIN32_OPENSSH, &agent_ops_openssh },
+#endif
+#ifdef SSH2_AGENT_BACKEND_WIN32_PAGEANT
+    { SSH2_AGENT_BACKEND_WIN32_PAGEANT, &agent_ops_pageant },
 #endif
 #ifdef SSH2_AGENT_BACKEND_UNIX
     { SSH2_AGENT_BACKEND_UNIX, &agent_ops_unix },
@@ -1146,13 +1154,52 @@ int libssh2_agent_connect(LIBSSH2_AGENT *agent)
  */
 int libssh2_agent_list_identities(LIBSSH2_AGENT *agent)
 {
+    int rc;
+
     if(!agent)
         return LIBSSH2_ERROR_BAD_USE;
 
     memset(&agent->transctx, 0, sizeof(agent->transctx));
     /* Abandon the last fetched identities */
     agent_free_identities(agent);
-    return agent_list_identities(agent);
+    rc = agent_list_identities(agent);
+    if((rc == LIBSSH2_ERROR_NONE && !ssh2_list_first(&agent->head)) ||
+       (rc < 0 && rc != LIBSSH2_ERROR_EAGAIN)) {
+        int i;
+        int cur = -1;
+        for(i = 0; agent_supported_backends[i].name; i++) {
+            if(agent_supported_backends[i].ops == agent->ops) {
+                cur = i;
+                break;
+            }
+        }
+        if(cur >= 0) {
+            for(i = cur + 1; agent_supported_backends[i].name; i++) {
+                int fallback_rc;
+                libssh2_agent_disconnect(agent);
+                agent->ops = agent_supported_backends[i].ops;
+                if(agent->ops->connect_it(agent) != LIBSSH2_ERROR_NONE) {
+                    continue;
+                }
+                memset(&agent->transctx, 0, sizeof(agent->transctx));
+                agent_free_identities(agent);
+                fallback_rc = agent_list_identities(agent);
+                if(fallback_rc == LIBSSH2_ERROR_NONE &&
+                   ssh2_list_first(&agent->head)) {
+                    return LIBSSH2_ERROR_NONE;
+                }
+                if(fallback_rc == LIBSSH2_ERROR_EAGAIN) {
+                    return LIBSSH2_ERROR_EAGAIN;
+                }
+            }
+            libssh2_agent_disconnect(agent);
+            agent->ops = agent_supported_backends[cur].ops;
+            if(rc == LIBSSH2_ERROR_NONE) {
+                (void)agent->ops->connect_it(agent);
+            }
+        }
+    }
+    return rc;
 }
 
 /*

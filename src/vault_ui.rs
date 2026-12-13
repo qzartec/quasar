@@ -5,17 +5,81 @@ pub(crate) fn factor_paths(inputs: &[String; 2]) -> Vec<PathBuf> {
         .map(PathBuf::from).collect()
 }
 
-pub(crate) fn transfer_factor_fields(ui: &mut egui::Ui, inputs: &mut [String; 2]) {
-    factor_fields(ui, "msg.cee5422289290e2b", inputs);
+pub(crate) fn transfer_factor_fields(
+    ui: &mut egui::Ui,
+    inputs: &mut [String; 2],
+    min_caption_width: f32,
+) {
+    factor_fields(ui, "msg.cee5422289290e2b", inputs, min_caption_width);
 }
 
-fn factor_fields(ui: &mut egui::Ui, label: &str, [first, second]: &mut [String; 2]) {
+fn factor_fields(
+    ui: &mut egui::Ui,
+    label: &str,
+    [first, second]: &mut [String; 2],
+    min_caption_width: f32,
+) {
     let first_label = crate::i18n::text(label);
     let second_label = crate::i18n::text("msg.d0e36d5fc2f8a3d0");
-    let caption_width = crate::ui_widgets::measure_caption_width(ui, &[first_label, second_label]);
+    let caption_width = crate::ui_widgets::measure_caption_width(ui, &[first_label, second_label])
+        .max(min_caption_width);
     for (text, input) in [(first_label, first), (second_label, second)] {
         crate::ui_widgets::connection_field_with_width(ui, text, caption_width, |ui| {
             ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+        });
+    }
+}
+
+fn path_edit_with_browse(
+    ui: &mut egui::Ui,
+    input: &mut String,
+    target: FactorPathTarget,
+    save_mode: bool,
+    can_browse: bool,
+    picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+) {
+    if can_browse {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let tooltip = crate::i18n::text(if save_mode {
+                "msg.c55183cb0aa97161"
+            } else {
+                "msg.cf7f568bb37d5fa5"
+            });
+            if crate::ui_widgets::icon_button(
+                ui,
+                crate::ui_widgets::Icon::Folder,
+                tooltip,
+                false,
+                true,
+            )
+            .clicked()
+            {
+                *picker_request = Some((target, save_mode, ui.ctx().viewport_id()));
+            }
+            ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+        });
+    } else {
+        ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+    }
+}
+
+fn factor_fields_with_browse(
+    ui: &mut egui::Ui,
+    label: &str,
+    [first, second]: &mut [String; 2],
+    targets: [FactorPathTarget; 2],
+    can_browse: bool,
+    picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+) {
+    let first_label = crate::i18n::text(label);
+    let second_label = crate::i18n::text("msg.d0e36d5fc2f8a3d0");
+    let caption_width = crate::ui_widgets::measure_caption_width(ui, &[first_label, second_label]);
+    for ((text, input), target) in [(first_label, first), (second_label, second)]
+        .into_iter()
+        .zip(targets)
+    {
+        crate::ui_widgets::connection_field_with_width(ui, text, caption_width, |ui| {
+            path_edit_with_browse(ui, input, target, false, can_browse, picker_request);
         });
     }
 }
@@ -100,7 +164,39 @@ impl Manager {
         profiles: &[Session],
         owner: egui::ViewportId,
     ) {
+        self.show_for_owner_with_broker(ctx, profiles, owner, None);
+    }
+
+    pub(crate) fn show_for_owner_with_broker(
+        &mut self,
+        ctx: &egui::Context,
+        profiles: &[Session],
+        owner: egui::ViewportId,
+        broker: Option<&mut crate::file_picker_broker::Broker>,
+    ) {
         
+        if let Some((ticket, picker_owner, target)) = &self.factor_picker {
+            if let Some(reply) = ticket.try_take() {
+                if crate::ui_dialogs::owner_identity_live(ctx, *picker_owner) {
+                    match reply {
+                        crate::file_picker_broker::Reply::Selected(selection) => {
+                            if let Some(path) = selection.paths.into_iter().next() {
+                                let text = path.display().to_string();
+                                *self.factor_target_mut(*target) = text;
+                            }
+                        }
+                        crate::file_picker_broker::Reply::Failed(error) => {
+                            self.error = crate::i18n::phrase(
+                                "msg.c6b9df78c0d73c03",
+                                &[("error", error.to_string())],
+                            );
+                        }
+                        crate::file_picker_broker::Reply::Cancelled => {}
+                    }
+                }
+                self.factor_picker = None;
+            }
+        }
         if let Some(notice) = self.notice.take() {
             crate::ui_widgets::success_notification(ctx, notice);
         }
@@ -110,6 +206,7 @@ impl Manager {
             }
         }
         self.vault_store_confirmation(ctx);
+        self.vault_key_migration_confirmation(ctx);
         if let Some(reply) = &self.ssh_store_reply {
             match reply.try_recv() {
                 Ok(accepted) => {
@@ -127,8 +224,11 @@ impl Manager {
             self.auto_unlock_checked = false;
             self.settings_checked = false;
             self.keep_open_on_unlock = false;
+            self.factor_picker = None;
             return;
         }
+        let can_browse = broker.is_some() && self.factor_picker.is_none();
+        let mut picker_request: Option<(FactorPathTarget, bool, egui::ViewportId)> = None;
         let unlocked = self.state.unlocked;
         if self.allow_auto_unlock && !unlocked && !self.auto_unlock_checked && !self.busy {
             self.auto_unlock_checked = true;
@@ -138,6 +238,7 @@ impl Manager {
         }
         if self.auto_unlock_pending
             || (!unlocked && !self.auto_unlock_checked && self.allow_auto_unlock && self.busy)
+            || (!unlocked && matches!(self.state.location, VaultLocation::Unknown) && self.busy)
         {
             ctx.request_repaint_after(std::time::Duration::from_millis(25));
             return;
@@ -183,20 +284,36 @@ impl Manager {
                     self.vault_activity_error(ui);
                     if self.state.pending_factor_cleanup {
                         ui.label(crate::i18n::text("msg.351987c4ebc67679"));
-                        if crate::ui_widgets::primary_enabled(
-                            ui, crate::i18n::text("msg.5189135a6110bd31"), self.available(),
-                        ).clicked() {
-                            self.submit(Command::RetryFactorCleanup);
-                        }
+                        ui.horizontal_wrapped(|ui| {
+                            if crate::ui_widgets::primary_enabled(
+                                ui, crate::i18n::text("msg.5189135a6110bd31"), self.available(),
+                            ).clicked() {
+                                self.submit(Command::RetryFactorCleanup);
+                            }
+                            if ui
+                                .add_enabled(
+                                    self.available(),
+                                    egui::Button::new(crate::i18n::text("msg.beb186a353de74f4")),
+                                )
+                                .clicked()
+                            {
+                                self.forget_cleanup_confirm = true;
+                            }
+                        });
                     }
                     ui.scope(|ui| {
                         if ui.available_width() >= 760. {
                             crate::ui_widgets::resizable_columns(ui, "vault", 2, |columns| {
-                                self.vault_unlocked_controls(&mut columns[0], profiles);
+                                self.vault_unlocked_controls(
+                                    &mut columns[0],
+                                    profiles,
+                                    can_browse,
+                                    &mut picker_request,
+                                );
                                 self.vault_saved_records(&mut columns[1]);
                             });
                         } else {
-                            self.vault_unlocked_controls(ui, profiles);
+                            self.vault_unlocked_controls(ui, profiles, can_browse, &mut picker_request);
                             ui.separator();
                             self.vault_saved_records(ui);
                         }
@@ -219,6 +336,7 @@ impl Manager {
                         self.vault_delete_confirmation(ui.ctx());
                         self.vault_password_confirmation(ui.ctx());
                         self.vault_protect_confirmation(ui.ctx());
+                        self.vault_forget_cleanup_confirmation(ui.ctx());
                     }
                 } else {
                     let create = matches!(self.state.location, VaultLocation::Missing);
@@ -301,6 +419,14 @@ impl Manager {
                             ui.add_enabled_ui(readable, |ui| {
                                 let primary_label = crate::i18n::text("msg.cee5422289290e2b");
                                 let second_label = crate::i18n::text("msg.6e77a6dfddad5213");
+                                #[cfg(target_os = "linux")]
+                                let pin_label = crate::i18n::text("msg.e50700999ab433a8");
+                                #[cfg(target_os = "linux")]
+                                let caption_width = crate::ui_widgets::measure_caption_width(
+                                    ui,
+                                    &[primary_label, second_label, pin_label],
+                                );
+                                #[cfg(not(target_os = "linux"))]
                                 let caption_width = crate::ui_widgets::measure_caption_width(
                                     ui,
                                     &[primary_label, second_label],
@@ -310,9 +436,13 @@ impl Manager {
                                     primary_label,
                                     caption_width,
                                     |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut self.key_file_input)
-                                                .desired_width(f32::INFINITY),
+                                        path_edit_with_browse(
+                                            ui,
+                                            &mut self.key_file_input,
+                                            FactorPathTarget::UnlockPrimary,
+                                            false,
+                                            can_browse,
+                                            &mut picker_request,
                                         );
                                     },
                                 );
@@ -321,11 +451,26 @@ impl Manager {
                                     second_label,
                                     caption_width,
                                     |ui| {
+                                        path_edit_with_browse(
+                                            ui,
+                                            &mut self.second_share_input,
+                                            FactorPathTarget::UnlockSecond,
+                                            false,
+                                            can_browse,
+                                            &mut picker_request,
+                                        );
+                                    },
+                                );
+                                #[cfg(target_os = "linux")]
+                                crate::ui_widgets::connection_field_with_width(
+                                    ui,
+                                    pin_label,
+                                    caption_width,
+                                    |ui| {
                                         ui.add(
-                                            egui::TextEdit::singleline(
-                                                &mut self.second_share_input,
-                                            )
-                                            .desired_width(f32::INFINITY),
+                                            egui::TextEdit::singleline(&mut *self.smartcard_pin)
+                                                .password(true)
+                                                .desired_width(f32::INFINITY),
                                         );
                                     },
                                 );
@@ -347,6 +492,16 @@ impl Manager {
                             close_requested = true;
                         }
                         if !readable {
+                            if self.state.backup_available
+                                && ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new(crate::i18n::text("msg.d5ca36909d7604f8")),
+                                    )
+                                    .clicked()
+                            {
+                                self.restore_backup_confirm = true;
+                            }
                             if crate::ui_widgets::primary_enabled(
                                 ui,
                                 crate::i18n::text("msg.5189135a6110bd31"),
@@ -373,6 +528,10 @@ impl Manager {
                         {
                             let remember = self.remember_on_unlock && !self.master.is_empty();
                             let password = Zeroizing::new(std::mem::take(&mut self.master));
+                            let pin = std::mem::replace(
+                                &mut self.smartcard_pin,
+                                Zeroizing::new(String::new()),
+                            );
                             self.confirmation.zeroize();
                             self.submit(if create {
                                 Command::Create(password, remember)
@@ -381,12 +540,19 @@ impl Manager {
                                 if !self.second_share_input.trim().is_empty() {
                                     paths.push(PathBuf::from(self.second_share_input.trim()));
                                 }
-                                Command::UnlockWithFiles(password, paths, remember)
+                                if pin.is_empty() {
+                                    Command::UnlockWithFiles(password, paths, remember)
+                                } else {
+                                    Command::UnlockWithFilesPin(password, paths, remember, pin)
+                                }
                             } else {
                                 Command::Unlock(password, remember)
                             });
                         }
                     });
+                    if !close_requested {
+                        self.vault_restore_backup_confirmation(ui.ctx());
+                    }
                 }
                 let content_height = ui.min_rect().height();
                 let next_overflows = unlocked && content_height > (available_height - 56.0).max(0.0);
@@ -401,9 +567,84 @@ impl Manager {
             open = false;
         }
         if !open {
+            if !self.state.unlocked && self.has_pending_writes() {
+                crate::ui_widgets::notify(
+                    ctx,
+                    egui::Id::new("vault-pending-save-cancelled"),
+                    crate::i18n::text("msg.3ffacd251fce75e2"),
+                );
+            }
             self.close_window();
         }
         self.visible = open;
+        if let Some((target, save_mode, viewport)) = picker_request.filter(|_| self.visible) {
+            if let (Some(picker_owner), Some(broker)) =
+                (crate::ui_dialogs::owner_identity(ctx, viewport), broker)
+            {
+                broker.activate_owner(picker_owner);
+                let current = self.factor_target_mut(target).trim().to_owned();
+                let current_path = PathBuf::from(&current);
+                let directory = current_path
+                    .parent()
+                    .filter(|p| !p.as_os_str().is_empty() && p.is_dir())
+                    .map(Path::to_path_buf)
+                    .or_else(|| {
+                        directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf())
+                    })
+                    .unwrap_or_default();
+                let suggested_name = if save_mode {
+                    current_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("vault.key")
+                        .to_owned()
+                } else {
+                    String::new()
+                };
+                let request = crate::file_picker::Request {
+                    id: egui::Id::new("vault-factor-file-picker"),
+                    owner: viewport,
+                    title: Some(if save_mode {
+                        "msg.c55183cb0aa97161"
+                    } else {
+                        "msg.cf7f568bb37d5fa5"
+                    }),
+                    mode: if save_mode {
+                        crate::file_picker::Mode::SaveFile
+                    } else {
+                        crate::file_picker::Mode::OpenFile
+                    },
+                    directory,
+                    suggested_name: suggested_name.into(),
+                    filters: Vec::new(),
+                };
+                match broker.client().submit(request, picker_owner) {
+                    Ok(ticket) => {
+                        self.factor_picker = Some((ticket, picker_owner, target));
+                    }
+                    Err(_) => {
+                        self.error = crate::i18n::text("msg.cc993a7d4be5ccd4").into();
+                    }
+                }
+            }
+        }
+    }
+
+    fn factor_target_mut(&mut self, target: FactorPathTarget) -> &mut String {
+        match target {
+            FactorPathTarget::UnlockPrimary => &mut self.key_file_input,
+            FactorPathTarget::UnlockSecond => &mut self.second_share_input,
+            FactorPathTarget::RememberFirst => &mut self.remember_factors[0],
+            FactorPathTarget::RememberSecond => &mut self.remember_factors[1],
+            FactorPathTarget::CurrentFirst => &mut self.current_factors[0],
+            FactorPathTarget::CurrentSecond => &mut self.current_factors[1],
+            FactorPathTarget::OtherFirst => &mut self.other_factors[0],
+            FactorPathTarget::OtherSecond => &mut self.other_factors[1],
+            FactorPathTarget::NewPrimary => &mut self.new_key_file,
+            FactorPathTarget::NewRecovery => &mut self.recovery_file,
+            FactorPathTarget::NewExtra0 => &mut self.extra_recovery_files[0],
+            FactorPathTarget::NewExtra1 => &mut self.extra_recovery_files[1],
+        }
     }
 
     pub(crate) fn close_window(&mut self) {
@@ -523,7 +764,9 @@ impl Manager {
             crate::ui_widgets::error_notification(ui, &self.error);
         }
         let mut dismissed = Vec::new();
-        for (key, (label, error)) in &self.write_errors {
+        let mut retry_key = None;
+        let available = self.available();
+        for (key, (label, error, retry)) in &self.write_errors {
             ui.group(|ui| {
                 ui.horizontal(|ui| {
                     ui.label(label);
@@ -539,6 +782,16 @@ impl Manager {
                         {
                             dismissed.push(key.clone());
                         }
+                        if retry.is_some()
+                            && crate::ui_widgets::primary_enabled(
+                                ui,
+                                crate::i18n::text("msg.5189135a6110bd31"),
+                                available,
+                            )
+                            .clicked()
+                        {
+                            retry_key = Some(key.clone());
+                        }
                     });
                 });
                 crate::ui_widgets::error_notification(ui, error);
@@ -546,6 +799,18 @@ impl Manager {
         }
         for key in dismissed {
             self.write_errors.remove(&key);
+        }
+        if let Some(key) = retry_key {
+            if let Some((_, _, Some(retry))) = self.write_errors.remove(&key) {
+                match retry {
+                    RetryWrite::Put(record) => {
+                        self.submit(Command::Put(record));
+                    }
+                    RetryWrite::ReplaceKey { old_key, record } => {
+                        self.submit(Command::ReplaceKey { old_key, record });
+                    }
+                }
+            }
         }
     }
     fn vault_policy(&mut self, ui: &mut egui::Ui) {
@@ -565,13 +830,19 @@ impl Manager {
             );
         });
     }
-    fn vault_unlocked_controls(&mut self, ui: &mut egui::Ui, profiles: &[Session]) {
+    fn vault_unlocked_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        profiles: &[Session],
+        can_browse: bool,
+        picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+    ) {
         let password_right_edge = ui.max_rect().right();
         ui.heading(crate::i18n::text("msg.ffecc533e896383d"));
         self.vault_policy(ui);
-        self.vault_remember_controls(ui, password_right_edge);
+        self.vault_remember_controls(ui, password_right_edge, can_browse, picker_request);
         ui.separator();
-        self.vault_protection_controls(ui, password_right_edge);
+        self.vault_protection_controls(ui, password_right_edge, can_browse, picker_request);
         ui.separator();
         egui::CollapsingHeader::new(crate::i18n::text("msg.4c8e9dcca24f4cd5"))
             .default_open(true)
@@ -625,7 +896,13 @@ impl Manager {
             });
     }
 
-    fn vault_remember_controls(&mut self, ui: &mut egui::Ui, password_right_edge: f32) {
+    fn vault_remember_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        password_right_edge: f32,
+        can_browse: bool,
+        picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+    ) {
         let mut enabled = self.state.auto || self.remember_password.is_some();
         if ui.add_enabled(
             !self.busy && self.remember_password.is_none() && super::master_keyring::supported(),
@@ -657,7 +934,17 @@ impl Manager {
             }
         }
         if self.state.key_files {
-            transfer_factor_fields(ui, &mut self.remember_factors);
+            factor_fields_with_browse(
+                ui,
+                "msg.cee5422289290e2b",
+                &mut self.remember_factors,
+                [
+                    FactorPathTarget::RememberFirst,
+                    FactorPathTarget::RememberSecond,
+                ],
+                can_browse,
+                picker_request,
+            );
         }
         let valid = !self.busy && !password.is_empty()
             && (!self.state.key_files || !self.remember_factors[0].trim().is_empty());
@@ -685,7 +972,13 @@ impl Manager {
         }
     }
 
-    fn vault_protection_controls(&mut self, ui: &mut egui::Ui, password_right_edge: f32) {
+    fn vault_protection_controls(
+        &mut self,
+        ui: &mut egui::Ui,
+        password_right_edge: f32,
+        can_browse: bool,
+        picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+    ) {
         let protection = egui::CollapsingHeader::new(crate::i18n::text("msg.aca388dbff398a6e"))
             .id_salt("vault-protection-settings");
         
@@ -703,8 +996,25 @@ impl Manager {
             }
             if self.state.key_files {
                 ui.label(crate::i18n::text("msg.bda710fbf7cf24ee"));
-                factor_fields(ui, "msg.40901672c3eceac0", &mut self.current_factors);
-                factor_fields(ui, "msg.46d7d2f290f8474d", &mut self.other_factors);
+                factor_fields_with_browse(
+                    ui,
+                    "msg.40901672c3eceac0",
+                    &mut self.current_factors,
+                    [
+                        FactorPathTarget::CurrentFirst,
+                        FactorPathTarget::CurrentSecond,
+                    ],
+                    can_browse,
+                    picker_request,
+                );
+                factor_fields_with_browse(
+                    ui,
+                    "msg.46d7d2f290f8474d",
+                    &mut self.other_factors,
+                    [FactorPathTarget::OtherFirst, FactorPathTarget::OtherSecond],
+                    can_browse,
+                    picker_request,
+                );
             }
             let valid = self.protection_ready();
             crate::ui_widgets::dialog_actions(ui, |ui| {
@@ -722,7 +1032,9 @@ impl Manager {
             });
             egui::CollapsingHeader::new(crate::i18n::text("msg.353807b0f1da305a"))
                 .id_salt("vault-new-factor-paths")
-                .show(ui, |ui| self.vault_new_factor_files(ui, valid));
+                .show(ui, |ui| {
+                    self.vault_new_factor_files(ui, valid, can_browse, picker_request)
+                });
         });
     }
 
@@ -732,7 +1044,13 @@ impl Manager {
             && (!self.state.key_files || !self.current_factors[0].trim().is_empty())
     }
 
-    fn vault_new_factor_files(&mut self, ui: &mut egui::Ui, valid: bool) {
+    fn vault_new_factor_files(
+        &mut self,
+        ui: &mut egui::Ui,
+        valid: bool,
+        can_browse: bool,
+        picker_request: &mut Option<(FactorPathTarget, bool, egui::ViewportId)>,
+    ) {
         let protect_label = crate::i18n::text(if self.state.key_files {
             "msg.91db8c975db11551"
         } else {
@@ -811,14 +1129,30 @@ impl Manager {
         }
         let caption_width = crate::ui_widgets::measure_caption_width(ui, &group_labels);
         crate::ui_widgets::connection_field_with_width(ui, primary_label, caption_width, |ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_key_file).desired_width(f32::INFINITY));
+            path_edit_with_browse(
+                ui,
+                &mut self.new_key_file,
+                FactorPathTarget::NewPrimary,
+                true,
+                can_browse,
+                picker_request,
+            );
         });
         if self.threshold_recovery {
             let [second, third] = &mut self.extra_recovery_files;
-            for (index, value) in [&mut self.recovery_file, second, third].into_iter().enumerate() {
+            let targets = [
+                FactorPathTarget::NewRecovery,
+                FactorPathTarget::NewExtra0,
+                FactorPathTarget::NewExtra1,
+            ];
+            for (index, (value, target)) in [&mut self.recovery_file, second, third]
+                .into_iter()
+                .zip(targets)
+                .enumerate()
+            {
                 let label = &share_labels[index];
                 crate::ui_widgets::connection_field_with_width(ui, label, caption_width, |ui| {
-                    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY));
+                    path_edit_with_browse(ui, value, target, true, can_browse, picker_request);
                 });
             }
         } else {
@@ -827,9 +1161,13 @@ impl Manager {
                 recovery_label,
                 caption_width,
                 |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.recovery_file)
-                            .desired_width(f32::INFINITY),
+                    path_edit_with_browse(
+                        ui,
+                        &mut self.recovery_file,
+                        FactorPathTarget::NewRecovery,
+                        true,
+                        can_browse,
+                        picker_request,
                     );
                 },
             );
@@ -904,6 +1242,118 @@ impl Manager {
         }
     }
 
+    fn vault_forget_cleanup_confirmation(&mut self, ctx: &egui::Context) {
+        if !self.forget_cleanup_confirm {
+            return;
+        }
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        crate::ui_dialogs::Window::new("msg.5ba8adb48b9cf474")
+            .id(egui::Id::new("vault-forget-factor-cleanup"))
+            .modal(true)
+            .open(&mut open)
+            .default_width(460.)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(crate::i18n::text("msg.81471b506bb5fcb9")).wrap());
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).clicked();
+                    confirm = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.27bca309f5f89bc6"),
+                        self.available(),
+                    )
+                    .clicked();
+                });
+            });
+        if !open || cancel {
+            self.forget_cleanup_confirm = false;
+        } else if confirm && self.submit(Command::ForgetFactorCleanup) {
+            self.forget_cleanup_confirm = false;
+        }
+    }
+
+    fn vault_restore_backup_confirmation(&mut self, ctx: &egui::Context) {
+        if !self.restore_backup_confirm {
+            return;
+        }
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        crate::ui_dialogs::Window::new("msg.e55c9c55a9967bfe")
+            .id(egui::Id::new("vault-restore-backup"))
+            .modal(true)
+            .open(&mut open)
+            .default_width(460.)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(crate::i18n::text("msg.a1a719ff37e56f18")).wrap());
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).clicked();
+                    confirm = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.d5ca36909d7604f8"),
+                        !self.busy,
+                    )
+                    .clicked();
+                });
+            });
+        if !open || cancel {
+            self.restore_backup_confirm = false;
+        } else if confirm && self.submit(Command::RestoreFromBackup) {
+            self.restore_backup_confirm = false;
+        }
+    }
+
+    fn vault_key_migration_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(migration) = self.key_migration_prompt.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut skip = false;
+        let body_key = if migration.clone_source {
+            "msg.73cd1fd68c3527e9"
+        } else {
+            "msg.0c46ac572efb1950"
+        };
+        let action_key = if migration.clone_source {
+            "msg.f02956c16588a718"
+        } else {
+            "msg.758cc605c3217be5"
+        };
+        crate::ui_dialogs::Window::new("msg.2e8cfa0724082522")
+            .id(egui::Id::new("vault-key-migration"))
+            .modal(true)
+            .open(&mut open)
+            .default_width(480.)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(&migration.new_label).wrap());
+                ui.add(egui::Label::new(crate::i18n::text(body_key)).wrap());
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    skip = ui
+                        .button(crate::i18n::text("msg.100d535dc0d7089d"))
+                        .clicked();
+                    confirm = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text(action_key),
+                        !self.worker_dead && !self.locking,
+                    )
+                    .clicked();
+                });
+            });
+        if !open || skip {
+            self.key_migration_prompt = self.queued_migration_prompts.pop_front();
+        } else if confirm {
+            self.key_migration_prompt = self.queued_migration_prompts.pop_front();
+            self.migrate_key_now(
+                migration.old_key,
+                migration.new_key,
+                migration.new_label,
+                migration.clone_source,
+            );
+        }
+    }
+
     fn vault_password_confirmation(&mut self, ctx: &egui::Context) {
         if !self.record_save_confirm {
             return;
@@ -922,6 +1372,7 @@ impl Manager {
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(&label);
+                ui.label(field.label(&key));
                 ui.label(crate::i18n::text("msg.9d2cc4d12041ecd9"));
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     cancel = ui
@@ -1004,7 +1455,7 @@ impl Manager {
                     if self.state.entries.is_empty() {
                         ui.weak(crate::i18n::text("msg.d471bd95deae94ae"));
                     }
-                    for SavedRecord { key, label, fields } in self.state.entries.clone() {
+                    for SavedRecord { key, label, fields, .. } in self.state.entries.clone() {
                         let default_field = fields.first().copied().unwrap_or(CredentialField::Password);
                         ui.push_id(&key, |ui| {
                             ui.horizontal(|ui| {
@@ -1017,13 +1468,20 @@ impl Manager {
                                     .max(24.);
                                 if editing {
                                     let mut cancel = false;
-                                    if let Some((_, _, _, password)) = &mut self.record_edit {
+                                    if let Some((_, _, edited_field, password)) = &mut self.record_edit {
+                                        let hint = if matches!(edited_field, CredentialField::Password)
+                                            && !key.starts_with("s3:")
+                                        {
+                                            crate::i18n::text("msg.f104cf99dcdb5ddf")
+                                        } else {
+                                            edited_field.label(&key)
+                                        };
                                         let field = ui.add(
                                             egui::TextEdit::singleline(&mut **password)
                                                 .password(true)
                                                 .margin(egui::Margin::ZERO)
                                                 .desired_width(width)
-                                                .hint_text(crate::i18n::text("msg.f104cf99dcdb5ddf")),
+                                                .hint_text(hint),
                                         );
                                         
                                         let focus_id = egui::Id::new(("vault-record-edit-focus", &key));
@@ -1073,7 +1531,27 @@ impl Manager {
                                     )
                                     .on_hover_text(&label);
                                     let _ = name.context_menu(|ui| {
-                                        if ui
+                                        if fields.len() > 1 {
+                                            ui.menu_button(crate::i18n::text("msg.38fdd16c00e52f1c"), |ui| {
+                                                for field in &fields {
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.available(),
+                                                            egui::Button::new(field.label(&key)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if self.submit(Command::CopyPassword(
+                                                            key.clone(),
+                                                            *field,
+                                                        )) {
+                                                            self.copy_pending = Some(key.clone());
+                                                        }
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                        } else if ui
                                             .add_enabled(
                                                 self.available(),
                                                 egui::Button::new(crate::i18n::text("msg.38fdd16c00e52f1c"))
@@ -1087,7 +1565,33 @@ impl Manager {
                                             ui.close_menu();
                                         }
                                         ui.separator();
-                                        if ui
+                                        if fields.len() > 1 {
+                                            ui.menu_button(crate::i18n::text("msg.ce56529561074048"), |ui| {
+                                                for field in &fields {
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.available(),
+                                                            egui::Button::new(field.label(&key)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.record_edit = Some((
+                                                            key.clone(),
+                                                            label.clone(),
+                                                            *field,
+                                                            Zeroizing::new(String::new()),
+                                                        ));
+                                                        ui.ctx().data_mut(|data| {
+                                                            data.insert_temp(
+                                                                egui::Id::new(("vault-record-edit-focus", &key)),
+                                                                true,
+                                                            )
+                                                        });
+                                                        ui.close_menu();
+                                                    }
+                                                }
+                                            });
+                                        } else if ui
                                             .add_enabled(
                                                 self.available(),
                                                 egui::Button::new(crate::i18n::text("msg.ce56529561074048"))
@@ -1111,9 +1615,9 @@ impl Manager {
                                         }
                                         ui.separator();
                                         ui.menu_button(crate::i18n::text("msg.bf8154ff44d0fc4f"), |ui| {
-                                            for field in fields {
+                                            for field in &fields {
                                                 if ui.add_enabled(self.available(), egui::Button::new(field.label(&key))).clicked() {
-                                                    self.delete = Some(DeleteRequest::Field(key.clone(), field));
+                                                    self.delete = Some(DeleteRequest::Field(key.clone(), *field));
                                                     ui.close_menu();
                                                 }
                                             }
@@ -1131,40 +1635,108 @@ impl Manager {
                                         }
                                     });
                                     
-                                    if icon_button(
+                                    let copy_btn = icon_button(
                                         ui,
                                         Icon::Copy,
                                         crate::i18n::text("msg.38fdd16c00e52f1c"),
                                         false,
                                         self.available(),
-                                    )
-                                    .clicked()
-                                    {
-                                        if self.submit(Command::CopyPassword(key.clone(), default_field)) {
+                                    );
+                                    let copy_popup_id = ui.make_persistent_id(("vault-copy-field", &key));
+                                    if copy_btn.clicked() {
+                                        if fields.len() > 1 {
+                                            ui.memory_mut(|m| m.toggle_popup(copy_popup_id));
+                                        } else if self.submit(Command::CopyPassword(key.clone(), default_field)) {
                                             self.copy_pending = Some(key.clone());
                                         }
                                     }
-                                    if icon_button(
+                                    if fields.len() > 1 {
+                                        egui::popup_below_widget(
+                                            ui,
+                                            copy_popup_id,
+                                            &copy_btn,
+                                            egui::PopupCloseBehavior::CloseOnClick,
+                                            |ui| {
+                                                ui.set_min_width(140.0);
+                                                for field in &fields {
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.available(),
+                                                            egui::Button::new(field.label(&key)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        if self.submit(Command::CopyPassword(
+                                                            key.clone(),
+                                                            *field,
+                                                        )) {
+                                                            self.copy_pending = Some(key.clone());
+                                                        }
+                                                        ui.memory_mut(|m| m.close_popup());
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    }
+                                    let edit_btn = icon_button(
                                         ui,
                                         Icon::Edit,
                                         crate::i18n::text("msg.ce56529561074048"),
                                         false,
                                         self.available(),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.record_edit = Some((
-                                            key.clone(),
-                                            label.clone(),
-                                            default_field,
-                                            Zeroizing::new(String::new()),
-                                        ));
-                                        ui.ctx().data_mut(|data| {
-                                            data.insert_temp(
-                                                egui::Id::new(("vault-record-edit-focus", &key)),
-                                                true,
-                                            )
-                                        });
+                                    );
+                                    let edit_popup_id = ui.make_persistent_id(("vault-edit-field", &key));
+                                    if edit_btn.clicked() {
+                                        if fields.len() > 1 {
+                                            ui.memory_mut(|m| m.toggle_popup(edit_popup_id));
+                                        } else {
+                                            self.record_edit = Some((
+                                                key.clone(),
+                                                label.clone(),
+                                                default_field,
+                                                Zeroizing::new(String::new()),
+                                            ));
+                                            ui.ctx().data_mut(|data| {
+                                                data.insert_temp(
+                                                    egui::Id::new(("vault-record-edit-focus", &key)),
+                                                    true,
+                                                )
+                                            });
+                                        }
+                                    }
+                                    if fields.len() > 1 {
+                                        egui::popup_below_widget(
+                                            ui,
+                                            edit_popup_id,
+                                            &edit_btn,
+                                            egui::PopupCloseBehavior::CloseOnClick,
+                                            |ui| {
+                                                ui.set_min_width(140.0);
+                                                for field in &fields {
+                                                    if ui
+                                                        .add_enabled(
+                                                            self.available(),
+                                                            egui::Button::new(field.label(&key)),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.record_edit = Some((
+                                                            key.clone(),
+                                                            label.clone(),
+                                                            *field,
+                                                            Zeroizing::new(String::new()),
+                                                        ));
+                                                        ui.ctx().data_mut(|data| {
+                                                            data.insert_temp(
+                                                                egui::Id::new(("vault-record-edit-focus", &key)),
+                                                                true,
+                                                            )
+                                                        });
+                                                        ui.memory_mut(|m| m.close_popup());
+                                                    }
+                                                }
+                                            },
+                                        );
                                     }
                                     let delete = icon_button(
                                         ui,

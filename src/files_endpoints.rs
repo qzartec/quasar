@@ -63,13 +63,23 @@ impl Pane {
                     manager.panels.active = Side::Local;
                 }
                 Choice::Ssh(profile) => {
-                    manager.active_profile = Some(profile.clone());
-                    manager.connection = Some(Connection::start(
-                        profile.clone(),
-                        password,
-                        Zeroizing::new(String::new()),
-                        false,
+                    let normalized = crate::ssh_session_info::normalize_profile(profile.clone())
+                        .unwrap_or_else(|_| profile.clone());
+                    let explorer = normalized.explorer_profile().into_owned();
+                    let compatibility = explorer.options.browser == crate::ssh_options::Browser::Scp;
+                    let (ssh_password, ssh_passphrase) = if !explorer.key.trim().is_empty() {
+                        (Zeroizing::new(String::new()), password)
+                    } else {
+                        (password, Zeroizing::new(String::new()))
+                    };
+                    manager.active_profile = Some(explorer.clone());
+                    manager.connection = Some(Connection::start_with_metrics(
+                        explorer,
+                        ssh_password,
+                        ssh_passphrase,
+                        compatibility,
                         socket.map(Path::to_owned),
+                        false,
                     ));
                     manager.connecting = true;
                     manager.status = FileStatus::Phrase("msg.4728c8072e97f02e");
@@ -77,6 +87,7 @@ impl Pane {
                 }
                 Choice::Ftp(profile) => {
                     manager.credential_scope = Some(profile.credential_key());
+                    manager.legacy_credential_scope = Some(profile.legacy_credential_key());
                     manager.active_profile = Some(Session {
                         name: profile.name.clone(),
                         host: profile.host.clone(),
@@ -166,7 +177,7 @@ struct Transfer {
     target_binding: String,
     entry: Entry,
     destination: String,
-    temporary: tempfile::TempDir,
+    temporary: Option<tempfile::TempDir>,
     staged: PathBuf,
     moving: bool,
     options: Options,
@@ -176,6 +187,18 @@ struct Transfer {
     publish_progress: Arc<crate::file_ops::CopyProgress>,
     batch_done: Arc<std::sync::atomic::AtomicU64>,
     published_bytes: u64,
+}
+
+impl Transfer {
+    fn direct_download(&self, target_side: Side) -> bool {
+        self.source_side == Side::Remote
+            && target_side == Side::Local
+            && (!self.moving || !self.entry.directory)
+    }
+
+    fn direct_upload(&self, target_side: Side) -> bool {
+        self.source_side == Side::Local && target_side == Side::Remote && !self.moving
+    }
 }
 
 struct Comparison {
@@ -210,6 +233,15 @@ impl Drop for Comparison {
         self.cancel.store(true, Ordering::Relaxed);
     }
 }
+struct PendingFtpOverwrite {
+    source: usize,
+    source_side: Side,
+    target: usize,
+    entries: Vec<Entry>,
+    moving: bool,
+    directory: Option<String>,
+}
+
 pub(in crate::files) struct Commander {
     panes: [Pane; 2],
     active: usize,
@@ -224,6 +256,7 @@ pub(in crate::files) struct Commander {
     batch_failures: usize,
     result: String,
     confirm_move: Option<(usize, Vec<Entry>)>,
+    confirm_ftp_overwrite: Option<PendingFtpOverwrite>,
     comparison: Option<Comparison>,
     compare_equal_next: bool,
     clipboard: Option<FileClipboard>,
@@ -261,6 +294,17 @@ impl CommanderError {
 
 
 impl Commander {
+    pub(in crate::files) fn collect_errors(
+        &mut self,
+        journal: &mut crate::connection_error_log::Journal,
+    ) {
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                manager.collect_errors(journal);
+            }
+        }
+    }
+
     pub(in crate::files) fn has_active_connection(&self) -> bool {
         self.current.is_some()
             || self.panes.iter().any(|pane| {
@@ -377,6 +421,7 @@ impl Commander {
         self.panes[1].select_password(file_profile_choice(profile), 1, socket, password);
         if let Some(manager) = &mut self.panes[1].manager {
             manager.credential_scope = Some(profile.credential_key());
+            manager.legacy_credential_scope = Some(profile.legacy_credential_key());
         }
         self.active = 1;
         Ok(())
@@ -431,6 +476,7 @@ impl Commander {
             batch_failures: 0,
             result: String::new(),
             confirm_move: None,
+            confirm_ftp_overwrite: None,
             comparison: None,
             compare_equal_next: false,
             clipboard: None,
@@ -578,6 +624,7 @@ impl Commander {
         }
         entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let mut choice = self.panes[index].choice.clone();
+        let mut picked = false;
         let popup_id = ui.make_persistent_id(("endpoint-popup", index));
         let width = ui.available_width().max(40.0);
         let button_text = format!("{}  ▾", self.panes[index].title(parent));
@@ -613,6 +660,7 @@ impl Commander {
                             )
                             .clicked()
                         {
+                            picked = true;
                             ui.memory_mut(|m| m.close_popup());
                         }
                         let groups: std::collections::BTreeSet<_> =
@@ -626,6 +674,7 @@ impl Commander {
                                         .selectable_value(&mut choice, value.clone(), name)
                                         .clicked()
                                     {
+                                        picked = true;
                                         ui.memory_mut(|m| m.close_popup());
                                     }
                                 }
@@ -639,24 +688,61 @@ impl Commander {
                     });
             },
         );
-        if choice != self.panes[index].choice {
+        let disconnected_remote = self.panes[index].side() == Side::Remote && {
             let manager = self.panes[index].manager(parent);
-            if manager.has_unsaved_editor_work() {
-                self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
-            } else {
-                let scope = self
-                    .ftp_profiles
-                    .iter()
-                    .find(|profile| file_profile_choice(profile) == choice)
-                    .map(|profile| profile.credential_key());
-                self.panes[index].select(choice, index, socket);
-                if let Some(manager) = &mut self.panes[index].manager {
-                    if scope.is_some() {
-                        manager.credential_scope = scope;
-                    }
+            !manager.connected && !manager.connecting
+        };
+        if choice != self.panes[index].choice || (picked && disconnected_remote) {
+            self.select_pane_choice(parent, index, choice, socket);
+        }
+    }
+    fn select_pane_choice(
+        &mut self,
+        parent: &mut Manager,
+        index: usize,
+        choice: Choice,
+        socket: Option<&Path>,
+    ) {
+        let manager = self.panes[index].manager(parent);
+        if manager.has_unsaved_editor_work() {
+            self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
+            return;
+        }
+        let scopes = self
+            .ftp_profiles
+            .iter()
+            .find(|profile| file_profile_choice(profile) == choice)
+            .map(|profile| (profile.credential_key(), profile.legacy_credential_key()));
+        let existing_scopes = (choice == self.panes[index].choice)
+            .then(|| {
+                self.panes[index].manager.as_ref().map(|manager| {
+                    (
+                        manager.credential_scope.clone(),
+                        manager.legacy_credential_scope.clone(),
+                    )
+                })
+            })
+            .flatten();
+        self.panes[index].select(choice, index, socket);
+        if let Some(manager) = &mut self.panes[index].manager {
+            if let Some((scope, legacy_scope)) = scopes {
+                manager.credential_scope = Some(scope);
+                manager.legacy_credential_scope = Some(legacy_scope);
+            } else if let Some((scope, legacy_scope)) = existing_scopes {
+                if manager.credential_scope.is_none() {
+                    manager.credential_scope = scope;
                 }
-                self.active = index;
+                if manager.legacy_credential_scope.is_none() {
+                    manager.legacy_credential_scope = legacy_scope;
+                }
             }
+        }
+        self.active = index;
+    }
+    fn reconnect_pane(&mut self, parent: &mut Manager, index: usize, socket: Option<&Path>) {
+        let choice = self.panes[index].choice.clone();
+        if choice != Choice::Computer && choice != Choice::ActiveSsh {
+            self.select_pane_choice(parent, index, choice, socket);
         }
     }
     fn ssh_choices(index: usize, sessions: &[Session]) -> Vec<Choice> {
@@ -665,6 +751,8 @@ impl Commander {
             .chain(sessions.iter().cloned().map(Choice::Ssh))
             .collect()
     }
+    
+
     
     
     
@@ -848,6 +936,28 @@ impl Commander {
         manager.external_target = false;
         manager.external_mode = false;
         self.sync_clipboard_from_pane(self.active, parent, toolbar_clip_before);
+        let mut transfer_options_changed = false;
+        ui.horizontal_wrapped(|ui| {
+            transfer_options_changed |= ui
+                .checkbox(
+                    &mut parent.transfer_options.overwrite,
+                    crate::i18n::text("msg.9d944a463a3a5379"),
+                )
+                .changed();
+            transfer_options_changed |= ui
+                .checkbox(
+                    &mut parent.transfer_options.resume,
+                    crate::i18n::text("msg.7e77ad42847ab785"),
+                )
+                .changed();
+        });
+        if transfer_options_changed {
+            for pane in &mut self.panes {
+                if let Some(manager) = &mut pane.manager {
+                    manager.transfer_options = parent.transfer_options;
+                }
+            }
+        }
         if ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("commander-compare-request")))
             .unwrap_or(false)
@@ -877,12 +987,17 @@ impl Commander {
                     })
             })
             .or_else(|| ctx.pointer_hover_pos());
+        let mut reconnect_panes = Vec::new();
         crate::ui_widgets::resizable_columns(ui, "file-endpoints", 2, |columns| {
             for (index, column) in columns.iter_mut().enumerate() {
                 column.set_max_height(height);
                 self.selector(column, index, parent, sessions, socket);
                 column.push_id(("endpoint-pane", index), |ui| {
                     let side = self.panes[index].side();
+                    let choice_can_reconnect = !matches!(
+                        self.panes[index].choice,
+                        Choice::Computer | Choice::ActiveSsh
+                    );
                     let target_ready = self.panes[1 - index].ready(parent);
                     let clip_before = self.sync_clipboard_to_pane(index, parent);
                     let manager = self.panes[index].manager(parent);
@@ -926,6 +1041,7 @@ impl Commander {
                     manager.external_mode = true;
                     if side == Side::Remote {
                         if manager.active_terminal.is_none() {
+                            manager.poll_authentication_vault(&ctx, vault);
                             manager.trust_ui(ui);
                             manager.authentication_ui(ui, vault);
                         }
@@ -933,6 +1049,22 @@ impl Commander {
                             ui.horizontal(|ui| {
                                 ui.spinner();
                                 ui.label(manager.status.display());
+                            });
+                        } else if !manager.connected
+                            && choice_can_reconnect
+                            && manager.challenge.is_none()
+                            && manager.authentication.is_none()
+                        {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(manager.status.display());
+                                if crate::ui_widgets::primary_action(
+                                    ui,
+                                    crate::i18n::text("msg.f5f84b959a73999f"),
+                                )
+                                .clicked()
+                                {
+                                    reconnect_panes.push(index);
+                                }
                             });
                         }
                     }
@@ -957,22 +1089,14 @@ impl Commander {
                     let manager = self.panes[index].manager(parent);
                     crate::ui_widgets::error_notification(
                         ui,
-                        &if manager.active_profile.is_some() {
-                            crate::connection_errors::describe(
-                                if manager.ftp_mode {
-                                    "FTP"
-                                } else {
-                                    "SSH / SFTP"
-                                },
-                                &manager.display_file_error(),
-                            )
-                        } else {
-                            manager.display_file_error()
-                        },
+                        &manager.display_described_file_error(),
                     );
                 });
             }
         });
+        for index in reconnect_panes {
+            self.reconnect_pane(parent, index, socket);
+        }
         if let Some((moving, entries)) = toolbar_action {
             self.request_transfer(parent, toolbar_source, entries, moving);
         }
@@ -1049,13 +1173,8 @@ impl Commander {
             let manager = self.panes[index].manager(parent);
             if manager.error.is_empty() {
                 None
-            } else if manager.active_profile.is_some() {
-                Some(crate::connection_errors::describe(
-                    if manager.ftp_mode { "FTP" } else { "SSH / SFTP" },
-                    &manager.display_file_error(),
-                ))
             } else {
-                Some(manager.display_file_error())
+                Some(manager.display_described_file_error())
             }
         });
         let shown_error = self
@@ -1120,7 +1239,7 @@ impl Commander {
                 decision = Some(false);
             }
             match decision {
-                Some(true) => self.enqueue(
+                Some(true) => self.enqueue_or_confirm_ftp(
                     parent,
                     source,
                     self.panes[source].side(),
@@ -1131,6 +1250,62 @@ impl Commander {
                 ),
                 Some(false) => {}
                 None => self.confirm_move = Some((source, entries)),
+            }
+        }
+        if let Some(pending) = self.confirm_ftp_overwrite.take() {
+            let mut decision = None;
+            let mut dialog_open = true;
+            crate::ui_dialogs::Window::new("msg.190e2d85be75a4a4")
+                .open(&mut dialog_open)
+                .id(egui::Id::new("endpoint-ftp-overwrite-confirmation"))
+                .collapsible(false)
+                .modal(true)
+                .resizable(false)
+                .show(&ctx, |ui| {
+                    ui.label(crate::i18n::text("msg.bc2865e70abb3352"));
+                    for entry in pending.entries.iter().take(6) {
+                        ui.label(&entry.name);
+                    }
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        if ui
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                            .clicked()
+                        {
+                            decision = Some(false);
+                        }
+                        if crate::ui_widgets::primary_action(
+                            ui,
+                            crate::i18n::text("msg.c20163fda1931290"),
+                        )
+                        .clicked()
+                        {
+                            decision = Some(true);
+                        }
+                    });
+                    if decision.is_none()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        })
+                    {
+                        decision = Some(false);
+                    }
+                });
+            if !dialog_open {
+                decision = Some(false);
+            }
+            match decision {
+                Some(true) => self.enqueue_with_overwrite(
+                    parent,
+                    pending.source,
+                    pending.source_side,
+                    pending.target,
+                    pending.entries,
+                    pending.moving,
+                    pending.directory,
+                    true,
+                ),
+                Some(false) => {}
+                None => self.confirm_ftp_overwrite = Some(pending),
             }
         }
     }
@@ -1144,7 +1319,7 @@ impl Commander {
         if moving {
             self.confirm_move = Some((source, entries));
         } else {
-            self.enqueue(
+            self.enqueue_or_confirm_ftp(
                 parent,
                 source,
                 self.panes[source].side(),
@@ -1152,6 +1327,57 @@ impl Commander {
                 entries,
                 false,
                 None,
+            );
+        }
+    }
+    fn enqueue_or_confirm_ftp(
+        &mut self,
+        parent: &mut Manager,
+        source: usize,
+        source_side: Side,
+        target: usize,
+        entries: Vec<Entry>,
+        moving: bool,
+        directory: Option<String>,
+    ) {
+        if !self.panes[target].ready(parent)
+            || (source_side == Side::Remote && !self.panes[source].ready(parent))
+        {
+            self.enqueue_with_overwrite(
+                parent,
+                source,
+                source_side,
+                target,
+                entries,
+                moving,
+                directory,
+                false,
+            );
+            return;
+        }
+        let needs_ftp_overwrite_confirm = self.panes[target].side() == Side::Remote && {
+            let manager = self.panes[target].manager(parent);
+            manager.ftp_mode && !manager.transfer_options.overwrite
+        };
+        if needs_ftp_overwrite_confirm {
+            self.confirm_ftp_overwrite = Some(PendingFtpOverwrite {
+                source,
+                source_side,
+                target,
+                entries,
+                moving,
+                directory,
+            });
+        } else {
+            self.enqueue_with_overwrite(
+                parent,
+                source,
+                source_side,
+                target,
+                entries,
+                moving,
+                directory,
+                false,
             );
         }
     }
@@ -1164,6 +1390,28 @@ impl Commander {
         entries: Vec<Entry>,
         moving: bool,
         directory: Option<String>,
+    ) {
+        self.enqueue_with_overwrite(
+            parent,
+            source,
+            source_side,
+            target,
+            entries,
+            moving,
+            directory,
+            false,
+        );
+    }
+    fn enqueue_with_overwrite(
+        &mut self,
+        parent: &mut Manager,
+        source: usize,
+        source_side: Side,
+        target: usize,
+        entries: Vec<Entry>,
+        moving: bool,
+        directory: Option<String>,
+        force_overwrite: bool,
     ) {
         if !self.panes[target].ready(parent) {
             self.set_error_phrase("msg.52184ddac53fdc05");
@@ -1188,7 +1436,10 @@ impl Commander {
                 target_manager.explorer_root.clone()
             }
         });
-        let options = target_manager.transfer_options;
+        let mut options = target_manager.transfer_options;
+        if force_overwrite {
+            options.overwrite = true;
+        }
         let target_profile = target_manager.active_endpoint();
         let source_profile = self.panes[source].manager(parent).active_endpoint();
         let paths = crate::file_ops::reduced_paths(
@@ -1215,10 +1466,20 @@ impl Commander {
                 {
                     bail!(crate::file_ops::LocalizedFileError("msg.523524b28a56f8af"));
                 }
-                let temporary = tempfile::Builder::new()
-                    .prefix("qzartec-endpoint-copy-")
-                    .tempdir()?;
-                let staged = local_child(temporary.path(), &entry.name)?;
+                let direct_download = source_side == Side::Remote
+                    && target_side == Side::Local
+                    && (!moving || !entry.directory);
+                let direct_upload =
+                    source_side == Side::Local && target_side == Side::Remote && !moving;
+                let (temporary, staged) = if direct_download || direct_upload {
+                    (None, PathBuf::new())
+                } else {
+                    let temporary = tempfile::Builder::new()
+                        .prefix("qzartec-endpoint-copy-")
+                        .tempdir()?;
+                    let staged = local_child(temporary.path(), &entry.name)?;
+                    (Some(temporary), staged)
+                };
                 Ok(Transfer {
                     source,
                     source_side,
@@ -1232,7 +1493,11 @@ impl Commander {
                     moving,
                     options,
                     cancel: Arc::new(AtomicBool::new(false)),
-                    phase: Phase::Read,
+                    phase: if direct_upload {
+                        Phase::Write
+                    } else {
+                        Phase::Read
+                    },
                     read_progress: Default::default(),
                     publish_progress: Default::default(),
                     batch_done: batch_done.clone(),
@@ -1304,7 +1569,7 @@ impl Commander {
                 continue;
             }
             self.clear_error();
-            self.enqueue(
+            self.enqueue_or_confirm_ftp(
                 parent,
                 source,
                 drag.side,
@@ -1511,6 +1776,7 @@ impl Commander {
             );
             return;
         }
+        let target_side = self.panes[transfer.target].side();
         let result = (|| -> Result<bool> {
             match &transfer.phase {
                 Phase::Read => {
@@ -1519,7 +1785,7 @@ impl Commander {
                         let destination = transfer.staged.clone();
                         let cancel = transfer.cancel.clone();
                         let read_progress = transfer.read_progress.clone();
-                        let local_target = if self.panes[transfer.target].side() == Side::Local {
+                        let local_target = if target_side == Side::Local {
                             Some(PathBuf::from(&transfer.destination))
                         } else {
                             None
@@ -1558,18 +1824,27 @@ impl Commander {
                         })?)
                     } else {
                         let manager = self.panes[transfer.source].manager(parent);
+                        let direct = transfer.direct_download(target_side);
+                        let (local, options) = if direct {
+                            (PathBuf::from(&transfer.destination), transfer.options)
+                        } else {
+                            (
+                                transfer.staged.clone(),
+                                Options {
+                                    resume: false,
+                                    overwrite: false,
+                                    ..transfer.options
+                                },
+                            )
+                        };
                         Self::queue_remote(
                             manager,
                             transfer.source,
                             Operation::Download {
                                 remote: transfer.entry.path.clone(),
-                                local: transfer.staged.clone(),
+                                local,
                                 directory: transfer.entry.directory,
-                                options: Options {
-                                    resume: false,
-                                    overwrite: false,
-                                    ..transfer.options
-                                },
+                                options,
                                 protocol: manager.file_protocol,
                             },
                             crate::tr_format!("msg.a3601a485efc96cd", transfer.entry.name),
@@ -1582,14 +1857,27 @@ impl Commander {
                 Phase::Reading(work) => {
                     if let Some(result) = self.work_result(parent, work, &transfer.cancel) {
                         result?;
-                        if cancelled {
-                            bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+                        if transfer.direct_download(target_side) {
+                            let (bytes, _, _, _) =
+                                Self::publish_amounts(&mut self.panes, parent, &transfer);
+                            transfer.published_bytes = bytes;
+                            if cancelled {
+                                bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+                            }
+                            if transfer.moving {
+                                transfer.phase = Phase::Remove;
+                            } else {
+                                return Ok(true);
+                            }
+                        } else {
+                            if cancelled {
+                                bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+                            }
+                            transfer.phase = Phase::Write;
                         }
-                        transfer.phase = Phase::Write;
                     }
                 }
                 Phase::Write => {
-                    let target_side = self.panes[transfer.target].side();
                     let work = if target_side == Side::Local {
                         let source = transfer.staged.clone();
                         let destination = PathBuf::from(&transfer.destination);
@@ -1612,17 +1900,26 @@ impl Commander {
                         })?)
                     } else {
                         let manager = self.panes[transfer.target].manager(parent);
+                        let direct = transfer.direct_upload(target_side);
+                        let (local, options) = if direct {
+                            (PathBuf::from(&transfer.entry.path), transfer.options)
+                        } else {
+                            (
+                                transfer.staged.clone(),
+                                Options {
+                                    resume: false,
+                                    ..transfer.options
+                                },
+                            )
+                        };
                         Self::queue_remote(
                             manager,
                             transfer.target,
                             Operation::Upload {
-                                local: transfer.staged.clone(),
+                                local,
                                 remote: transfer.destination.clone(),
                                 directory: transfer.entry.directory,
-                                options: Options {
-                                    resume: false,
-                                    ..transfer.options
-                                },
+                                options,
                                 protocol: manager.file_protocol,
                             },
                             crate::tr_format!("msg.d74e77c1082fdef9", transfer.entry.name),
@@ -1657,12 +1954,17 @@ impl Commander {
                         })?)
                     } else {
                         let manager = self.panes[transfer.source].manager(parent);
+                        let staged = if transfer.direct_download(target_side) {
+                            PathBuf::from(&transfer.destination)
+                        } else {
+                            transfer.staged.clone()
+                        };
                         Self::queue_remote(
                             manager,
                             transfer.source,
                             Operation::RemoveVerified {
                                 path: transfer.entry.path.clone(),
-                                staged: transfer.staged.clone(),
+                                staged,
                                 directory: transfer.entry.directory,
                             },
                             crate::tr_format!("msg.5bb26f9ca3f786f1", transfer.entry.name),

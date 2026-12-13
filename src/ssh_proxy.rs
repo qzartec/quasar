@@ -78,6 +78,8 @@ pub struct Proxy {
     pub ssh_command: String,
     #[serde(default = "default_telnet_command")]
     pub telnet_command: String,
+    #[serde(default)]
+    pub username: String,
 }
 
 fn default_telnet_command() -> String {
@@ -96,6 +98,7 @@ impl Default for Proxy {
             ssh_key: String::new(),
             ssh_command: String::new(),
             telnet_command: default_telnet_command(),
+            username: String::new(),
         }
     }
 }
@@ -162,16 +165,27 @@ impl Proxy {
     }
 
     pub fn negotiate(&self, stream: &mut TcpStream, host: &str, port: u16) -> Result<()> {
+        self.negotiate_with_credentials(stream, host, port, None)
+    }
+
+    pub fn negotiate_with_credentials(
+        &self,
+        stream: &mut TcpStream,
+        host: &str,
+        port: u16,
+        password: Option<&str>,
+    ) -> Result<()> {
         let host = validate_host(host).context(ProxyFailure::Phrase("msg.a64717deecaf0021"))?;
         let mut io = ProxyIo {
             stream,
             deadline: Instant::now() + Duration::from_secs(10),
         };
+        let auth = (!self.username.is_empty()).then(|| (self.username.as_str(), password.unwrap_or("")));
         match self.kind {
-            Kind::Http => http_connect(&mut io, host, port)?,
+            Kind::Http => http_connect(&mut io, host, port, auth)?,
             Kind::Socks4 => socks4_connect(&mut io, host, port, false)?,
             Kind::Socks4a => socks4_connect(&mut io, host, port, true)?,
-            Kind::Socks5 => socks5_connect(&mut io, host, port)?,
+            Kind::Socks5 => socks5_connect(&mut io, host, port, auth)?,
             Kind::Telnet => {
                 let command = render_telnet_command(&self.telnet_command, host, port)?;
                 io.write_all(&command)
@@ -240,7 +254,9 @@ impl Proxy {
             "TCPKeepAlive=yes",
         ]);
         if !self.ssh_key.is_empty() {
-            command.arg("-i").arg(&self.ssh_key);
+            command
+                .arg("-i")
+                .arg(crate::ssh_session_info::expand_user_path(&self.ssh_key));
         }
         command.arg("-o").arg(format!("HostName={gateway}"));
         if self.kind == Kind::SshForward {
@@ -312,7 +328,7 @@ impl Proxy {
                 user: profile.user,
             })
             .collect();
-        let global_proxy = if !self.kind.uses_stdio() {
+        let global_proxy = if self.kind != Kind::LocalCommand {
             let gateway_host = self.host.trim().trim_matches(['[', ']']);
             crate::network_proxy::current_connection_route()?.and_then(|(route, password)| {
                 if route.bypasses(gateway_host) {
@@ -497,6 +513,20 @@ pub fn run_stdio(token: &str) -> Result<()> {
     if proxy.kind.uses_stdio() {
         use std::process::Stdio;
         let mut command = proxy.stdio_command(&host, port)?;
+        let mut temp_proxy_file = None;
+        if proxy.kind.is_ssh() {
+            if let Some(global) = global_proxy.as_ref() {
+                let gateway = validate_host(&proxy.host)?;
+                let (option, path) = crate::network_proxy::ssh_option_for_route(
+                    &global.route,
+                    &global.password,
+                    gateway,
+                    proxy.port,
+                )?;
+                command.args(["-o", "ProxyUseFdpass=no", "-o", &option]);
+                temp_proxy_file = Some(path);
+            }
+        }
         command
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -509,11 +539,21 @@ pub fn run_stdio(token: &str) -> Result<()> {
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
-            return Err(command.exec()).context(ProxyFailure::Phrase("msg.b3a267650b82c173"));
+            let err = command.exec();
+            if let Some(path) = temp_proxy_file {
+                let _ = std::fs::remove_file(path);
+            }
+            return Err(err).context(ProxyFailure::Phrase("msg.b3a267650b82c173"));
         }
         #[cfg(not(unix))]
         {
-            return crate::process_tree::run_stdio_child(command);
+            let res = crate::process_tree::run_stdio_child(command);
+            if res.is_err() {
+                if let Some(path) = temp_proxy_file {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            return res;
         }
     }
     let proxy_host = validate_host(&proxy.host)?;
@@ -649,16 +689,32 @@ impl Write for ProxyIo<'_> {
     }
 }
 
-fn http_connect(io: &mut ProxyIo<'_>, host: &str, port: u16) -> Result<()> {
+fn http_connect(
+    io: &mut ProxyIo<'_>,
+    host: &str,
+    port: u16,
+    auth: Option<(&str, &str)>,
+) -> Result<()> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
     let authority = if host.contains(':') {
         format!("[{host}]:{port}")
     } else {
         format!("{host}:{port}")
     };
-    write!(
-        io,
-        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
-    )?;
+    if let Some((user, pass)) = auth {
+        let raw = Zeroizing::new(format!("{user}:{pass}"));
+        let encoded = Zeroizing::new(STANDARD.encode(raw.as_bytes()));
+        write!(
+            io,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Authorization: Basic {}\r\n\r\n",
+            encoded.as_str()
+        )?;
+    } else {
+        write!(
+            io,
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\n\r\n"
+        )?;
+    }
     for _ in 0..4 {
         let mut header = Vec::new();
         while !header.ends_with(b"\r\n\r\n") {
@@ -728,14 +784,49 @@ fn socks4_connect(io: &mut ProxyIo<'_>, host: &str, port: u16, proxy_dns: bool) 
     Ok(())
 }
 
-fn socks5_connect(io: &mut ProxyIo<'_>, host: &str, port: u16) -> Result<()> {
-    io.write_all(&[5, 1, 0])?;
-    let mut method = [0; 2];
-    io.read_exact(&mut method)?;
-    ensure!(
-        method == [5, 0],
-        ProxyFailure::Phrase("msg.082e6e1ff9db793d")
-    );
+fn socks5_connect(
+    io: &mut ProxyIo<'_>,
+    host: &str,
+    port: u16,
+    auth: Option<(&str, &str)>,
+) -> Result<()> {
+    if let Some((user, pass)) = auth {
+        io.write_all(&[5, 2, 0, 2])?;
+        let mut method = [0; 2];
+        io.read_exact(&mut method)?;
+        ensure!(method[0] == 5, ProxyFailure::Phrase("msg.082e6e1ff9db793d"));
+        match method[1] {
+            0 => {}
+            2 => {
+                ensure!(
+                    user.len() <= 255 && pass.len() <= 255,
+                    ProxyFailure::Phrase("msg.082e6e1ff9db793d")
+                );
+                let mut auth_req = Zeroizing::new(Vec::with_capacity(3 + user.len() + pass.len()));
+                auth_req.push(1);
+                auth_req.push(user.len() as u8);
+                auth_req.extend_from_slice(user.as_bytes());
+                auth_req.push(pass.len() as u8);
+                auth_req.extend_from_slice(pass.as_bytes());
+                io.write_all(&auth_req)?;
+                let mut auth_resp = [0; 2];
+                io.read_exact(&mut auth_resp)?;
+                ensure!(
+                    auth_resp == [1, 0],
+                    ProxyFailure::Phrase("msg.082e6e1ff9db793d")
+                );
+            }
+            _ => bail!(ProxyFailure::Phrase("msg.082e6e1ff9db793d")),
+        }
+    } else {
+        io.write_all(&[5, 1, 0])?;
+        let mut method = [0; 2];
+        io.read_exact(&mut method)?;
+        ensure!(
+            method == [5, 0],
+            ProxyFailure::Phrase("msg.082e6e1ff9db793d")
+        );
+    }
     let mut request = vec![5, 1, 0];
     match host.parse::<IpAddr>() {
         Ok(IpAddr::V4(addr)) => {

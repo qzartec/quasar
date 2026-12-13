@@ -1,12 +1,34 @@
-param([Parameter(Mandatory=$true)][ValidateSet('Prepare','Install')][string]$Mode)
+param(
+    [Parameter(Mandatory=$true)][ValidateSet('Prepare','Install')][string]$Mode,
+    [string]$Stage = ''
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 try { [Console]::OutputEncoding = [Text.UTF8Encoding]::new($false) } catch {}
-$plan = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'plan.json') -Raw -Encoding UTF8 | ConvertFrom-Json
-$payload = Join-Path $PSScriptRoot 'payload'
+try {
+    [Threading.Thread]::CurrentThread.CurrentUICulture = [Globalization.CultureInfo]::InvariantCulture
+    [Threading.Thread]::CurrentThread.CurrentCulture = [Globalization.CultureInfo]::InvariantCulture
+} catch {}
+try {
+    Add-Type -Namespace 'QuasarWin32' -Name 'Locale' -MemberDefinition '[DllImport("kernel32.dll")] public static extern ushort SetThreadUILanguage(ushort langId);' -ErrorAction SilentlyContinue
+    [void][QuasarWin32.Locale]::SetThreadUILanguage(0x0409)
+} catch {}
+$stageDir = if ($Stage) { $Stage } elseif ($PSScriptRoot) { $PSScriptRoot } else { (Get-Location).Path }
+$plan = Get-Content -LiteralPath (Join-Path $stageDir 'plan.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+$payload = Join-Path $stageDir 'payload'
 $install = [IO.Path]::GetDirectoryName($plan.exe)
 $legacyExe = "QUASAR-$($plan.version).exe"
 $script:newExe = 'QUASAR.exe'
+$script:protocolLog = if ($plan.PSObject.Properties['protocol_log'] -and -not [string]::IsNullOrWhiteSpace([string]$plan.protocol_log)) { [string]$plan.protocol_log } else { '' }
+
+function Write-ProtocolLog([string]$message) {
+    if (-not $script:protocolLog) { return }
+    try {
+        $ts = [DateTimeOffset]::Now.ToString('yyyy-MM-dd HH:mm:ss.fff zzz', [Globalization.CultureInfo]::InvariantCulture)
+        $line = "[$ts] [PS:$Mode] $message`n"
+        [IO.File]::AppendAllText($script:protocolLog, $line, [Text.UTF8Encoding]::new($false))
+    } catch {}
+}
 
 function Set-PackageExecutable($paths) {
     $matches = @($paths | Where-Object { $_ -ceq 'QUASAR.exe' -or $_ -ceq $legacyExe })
@@ -92,7 +114,7 @@ function Open-ExclusiveGuard([string]$path) {
 function Expand-Release {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [void][IO.Directory]::CreateDirectory($payload)
-    $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $PSScriptRoot 'package.zip'))
+    $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $stageDir 'package.zip'))
     $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     try {
         if ($archive.Entries.Count -gt 20000) { throw 'Too many ZIP entries' }
@@ -180,10 +202,17 @@ function Expand-Release {
     $stream.Dispose()
 }
 
-function Invoke-FileReplaceWithRetry([string]$source, [string]$destination) {
+function Invoke-FileReplaceWithRetry([string]$source, [string]$destination, [string]$backupPath) {
     for ($attempt = 1; $attempt -le 12; $attempt++) {
         try {
-            [IO.File]::Replace($source, $destination, [NullString]::Value, $true)
+            if ($backupPath -and [IO.File]::Exists($backupPath)) {
+                [IO.File]::Delete($backupPath)
+            }
+            if ($backupPath) {
+                [IO.File]::Replace($source, $destination, $backupPath, $true)
+            } else {
+                [IO.File]::Replace($source, $destination, [NullString]::Value, $true)
+            }
             return
         } catch [IO.IOException], [UnauthorizedAccessException] {
             if ($attempt -ge 12) { throw }
@@ -245,13 +274,16 @@ function Show-UpdateError([string]$message) {
 }
 
 if ($Mode -eq 'Prepare') {
+    Write-ProtocolLog "Prepare started: stage='$stageDir' install='$install' exe='$($plan.exe)' version='$($plan.current_version)' -> '$($plan.version)' ps='$($PSVersionTable.PSVersion)'"
     try {
         Assert-PlainPath $install
         Assert-PlainPath $plan.exe
         Expand-Release
+        Write-ProtocolLog "Prepare succeeded: newExe='$newExe' payload='$payload'"
         exit 0
     } catch {
         $msg = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { "$_" }
+        Write-ProtocolLog "Prepare FAILED: $msg"
         [Console]::Error.WriteLine($msg)
         exit 1
     }
@@ -261,16 +293,36 @@ $transaction = $null
 $lock = $null
 $rollbackFailed = $false
 $changes = [Collections.Generic.List[object]]::new()
+Write-ProtocolLog "Install started: pid=$PID parent_pid=$($plan.pid) stage='$stageDir' install='$install' exe='$($plan.exe)' version='$($plan.current_version)' -> '$($plan.version)' portable=$($plan.portable)"
 try {
+    $deadline = [DateTime]::UtcNow.AddSeconds(60)
     $parent = Get-Process -Id $plan.pid -ErrorAction SilentlyContinue
     if ($parent) {
+        Write-ProtocolLog "Waiting for parent PID $($plan.pid) to exit..."
         try {
             $parentPath = $null
             try { $parentPath = $parent.Path } catch {}
             if ([string]::IsNullOrEmpty($parentPath) -or $parentPath -ieq $plan.exe) {
-                if (-not $parent.WaitForExit(60000)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
+                $remainingMs = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                if (-not $parent.WaitForExit($remainingMs)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
             }
         } finally { $parent.Dispose() }
+        Write-ProtocolLog "Parent PID $($plan.pid) exited."
+    }
+    $exeName = [IO.Path]::GetFileNameWithoutExtension($plan.exe)
+    $siblings = @(Get-Process -Name $exeName -ErrorAction SilentlyContinue)
+    foreach ($proc in $siblings) {
+        try {
+            if ($proc.Id -eq $PID) { continue }
+            $procPath = $null
+            try { $procPath = $proc.Path } catch {}
+            if ($procPath -and $procPath -ieq $plan.exe) {
+                $remainingMs = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
+                if (-not $proc.WaitForExit($remainingMs)) {
+                    throw "Another QUASAR instance (PID $($proc.Id)) did not exit within 60 seconds"
+                }
+            }
+        } finally { $proc.Dispose() }
     }
     Assert-PlainPath $install
     Assert-PlainPath $plan.exe
@@ -322,6 +374,23 @@ try {
         }
     }
     $paths = @($manifest.files | ForEach-Object { $_.path } | Where-Object { $_ -cne $newExe })
+    $newPathSet = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($p in $paths) { [void]$newPathSet.Add($p) }
+    [void]$newPathSet.Add('manifest.json')
+    [void]$newPathSet.Add($newExe)
+    [void]$newPathSet.Add([IO.Path]::GetFileName($plan.exe))
+    foreach ($oldPath in $installedPaths) {
+        if (-not $newPathSet.Contains($oldPath)) {
+            Assert-ReleasePath $oldPath
+            $oldDest = Join-Path $install $oldPath
+            Assert-PlainPath $oldDest
+            if ([IO.File]::Exists($oldDest)) {
+                $backup = Join-Path $transaction ("backup-" + $changes.Count)
+                Invoke-FileMoveWithRetry $oldDest $backup
+                $changes.Add(@{ Target = $oldDest; Backup = $backup; Existed = $true })
+            }
+        }
+    }
     # Replace the executable last. Keep the installed filename so existing shortcuts work.
     foreach ($path in ($paths + @('manifest.json', $newExe))) {
         Assert-ReleasePath $path
@@ -338,35 +407,43 @@ try {
         }
         $existed = [IO.File]::Exists($destination)
         if ($existed) {
-            [IO.File]::Copy($destination, $backup)
+            Invoke-FileReplaceWithRetry $incoming $destination $backup
             $changes.Add(@{ Target = $destination; Backup = $backup; Existed = $true })
-            Invoke-FileReplaceWithRetry $incoming $destination
         } else {
             Invoke-FileMoveWithRetry $incoming $destination
             $changes.Add(@{ Target = $destination; Backup = $backup; Existed = $false })
         }
     }
+    Write-ProtocolLog "Replaced $($changes.Count) files cleanly; launching updated QUASAR..."
+    Write-ProtocolLog "=== END OF UPDATE PROTOCOL (STATUS=SUCCESS_LAUNCHING) ==="
     Start-Quasar
 } catch {
+    $reason = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { "$_" }
+    Write-ProtocolLog "Install FAILED: $reason (changes applied=$($changes.Count); starting rollback)"
     for ($index = $changes.Count - 1; $index -ge 0; $index--) {
         $change = $changes[$index]
         try {
             if ($change.Existed -and [IO.File]::Exists($change.Target)) {
                 if ((Get-FileHash -LiteralPath $change.Backup).Hash -cne (Get-FileHash -LiteralPath $change.Target).Hash) {
-                    Invoke-FileReplaceWithRetry $change.Backup $change.Target
+                    $discard = Join-Path $transaction ("rollback-discard-" + $index)
+                    Invoke-FileReplaceWithRetry $change.Backup $change.Target $discard
                 }
             } elseif ($change.Existed) {
                 Invoke-FileMoveWithRetry $change.Backup $change.Target
             } else {
                 Invoke-FileDeleteWithRetry $change.Target
             }
-        } catch { $rollbackFailed = $true }
+        } catch {
+            $rollbackFailed = $true
+            Write-ProtocolLog "Rollback error for '$($change.Target)': $($_.Exception.Message)"
+        }
     }
+    Write-ProtocolLog "Rollback complete (rollbackFailed=$rollbackFailed)."
+    Write-ProtocolLog "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ==="
     # A second updater may own this installation. Leave its restart to it.
     if ($lock -and -not $rollbackFailed) {
         try { Start-Quasar } catch {}
     }
-    $reason = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { '' }
     if ($rollbackFailed) {
         $msg = $plan.rollback_error + [Environment]::NewLine + $transaction
         if ($reason) { $msg += [Environment]::NewLine + [Environment]::NewLine + $reason }
@@ -379,10 +456,14 @@ try {
     exit 1
 } finally {
     if ($transaction -and -not $rollbackFailed) {
-        Remove-Item -LiteralPath $transaction -Recurse -Force -ErrorAction SilentlyContinue
+        for ($cleanAttempt = 1; $cleanAttempt -le 8; $cleanAttempt++) {
+            Remove-Item -LiteralPath $transaction -Recurse -Force -ErrorAction SilentlyContinue
+            if (-not [IO.Directory]::Exists($transaction)) { break }
+            Start-Sleep -Milliseconds 250
+        }
     }
     if ($lock) { $lock.Dispose() }
     Set-Location -LiteralPath ([IO.Path]::GetTempPath())
     [Environment]::CurrentDirectory = (Get-Location).Path
-    Remove-Item -LiteralPath $PSScriptRoot -Recurse -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $stageDir -Recurse -Force -ErrorAction SilentlyContinue
 }

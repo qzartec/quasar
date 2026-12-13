@@ -6,6 +6,8 @@ use std::sync::mpsc;
 
 const FILE: &str = "connection-error-log.json";
 const LIMIT: usize = 512;
+const DETAILS_LIMIT: usize = 4096;
+const UPDATE_DETAILS_LIMIT: usize = 65_536;
 const DETAILS_ZOOM_KEY: &str = "connection-error-log-details";
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
@@ -18,10 +20,11 @@ pub(crate) enum Protocol {
     Smb,
     Nfs,
     S3,
+    Update,
 }
 
 impl Protocol {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Ssh,
         Self::Rdp,
         Self::Vnc,
@@ -30,6 +33,7 @@ impl Protocol {
         Self::Smb,
         Self::Nfs,
         Self::S3,
+        Self::Update,
     ];
 
     fn label(self) -> &'static str {
@@ -42,6 +46,7 @@ impl Protocol {
             Self::Smb => "SMB",
             Self::Nfs => "NFS",
             Self::S3 => "S3",
+            Self::Update => "UPDATE",
         }
     }
 }
@@ -64,13 +69,18 @@ impl Entry {
                 .take(limit)
                 .collect::<String>()
         };
+        let details_limit = if matches!(protocol, Protocol::Update) {
+            UPDATE_DETAILS_LIMIT
+        } else {
+            DETAILS_LIMIT
+        };
         Self {
             id: 0,
             at: chrono::Utc::now().timestamp_millis(),
             protocol,
             profile: scrub(profile, 256),
             endpoint: scrub(endpoint, 256),
-            details: scrub(details, 4096),
+            details: scrub(details, details_limit),
         }
     }
 
@@ -147,6 +157,10 @@ impl Period {
 enum Change {
     Refresh,
     Push(Entry),
+    PushAndRemove {
+        entry: Entry,
+        cleanup: std::path::PathBuf,
+    },
     Clear { from: i64, through: i64 },
     ActiveRdp(Vec<Entry>),
     ExitRdp,
@@ -196,7 +210,9 @@ impl History {
         for change in changes {
             match change {
                 Change::Refresh => {}
-                Change::Push(entry) => self.append(entry.clone()),
+                Change::Push(entry) | Change::PushAndRemove { entry, .. } => {
+                    self.append(entry.clone())
+                }
                 Change::ActiveRdp(entries) if !entries.is_empty() => {
                     let pid = std::process::id();
                     self.active_rdp.insert(pid, entries.clone());
@@ -407,6 +423,11 @@ impl Journal {
                     changes.extend(queue.try_iter());
                     let failed = match stored(&changes) {
                         Ok((history, notice)) => {
+                            for change in &changes {
+                                if let Change::PushAndRemove { cleanup, .. } = change {
+                                    let _ = std::fs::remove_file(cleanup);
+                                }
+                            }
                             memory = history;
                             notice
                         }
@@ -414,7 +435,9 @@ impl Journal {
                             changes[waiting..]
                                 .iter()
                                 .filter_map(|change| match change {
-                                    Change::Push(entry) => Some(Change::Push(entry.clone())),
+                                    Change::Push(entry) | Change::PushAndRemove { entry, .. } => {
+                                        Some(Change::Push(entry.clone()))
+                                    }
                                     Change::Clear { from, through } => Some(Change::Clear {
                                         from: *from,
                                         through: *through,
@@ -429,7 +452,9 @@ impl Journal {
                             changes.retain(|change| {
                                 let keep = matches!(
                                     change,
-                                    Change::Push(_) | Change::Clear { .. }
+                                    Change::Push(_)
+                                        | Change::PushAndRemove { .. }
+                                        | Change::Clear { .. }
                                 ) || checkpoint == Some(index);
                                 index += 1;
                                 keep
@@ -446,7 +471,15 @@ impl Journal {
                 }
                 if let Ok(ack) = exit_request.try_recv() {
                     pending.push(Change::ExitRdp);
-                    let _ = ack.send(stored(&pending).is_ok());
+                    let saved = stored(&pending).is_ok();
+                    if saved {
+                        for change in &pending {
+                            if let Change::PushAndRemove { cleanup, .. } = change {
+                                let _ = std::fs::remove_file(cleanup);
+                            }
+                        }
+                    }
+                    let _ = ack.send(saved);
                 }
             });
         let mut journal = Self {
@@ -570,6 +603,37 @@ impl Journal {
         )));
     }
 
+    pub(crate) fn record_raw(
+        &mut self,
+        protocol: Protocol,
+        profile: &str,
+        endpoint: &str,
+        details: &str,
+    ) {
+        if details.trim().is_empty() {
+            return;
+        }
+        self.submit(Change::Push(Entry::new(protocol, profile, endpoint, details)));
+    }
+
+    pub(crate) fn record_raw_and_remove(
+        &mut self,
+        protocol: Protocol,
+        profile: &str,
+        endpoint: &str,
+        details: &str,
+        cleanup: std::path::PathBuf,
+    ) {
+        if details.trim().is_empty() {
+            let _ = std::fs::remove_file(cleanup);
+            return;
+        }
+        self.submit(Change::PushAndRemove {
+            entry: Entry::new(protocol, profile, endpoint, details),
+            cleanup,
+        });
+    }
+
     pub(crate) fn show(&mut self, ctx: &egui::Context) {
         self.observed.retain(|_, (_, frame)| *frame == self.frame);
         self.frame = self.frame.wrapping_add(1);
@@ -654,6 +718,8 @@ impl Journal {
     }
 
     fn render_contents(&mut self, ui: &mut egui::Ui, from: i64, search: &str) {
+        let mut copy_clicked = false;
+        let has_entries = !self.history.entries.is_empty();
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("error-log-protocol")
                 .selected_text(
@@ -673,13 +739,24 @@ impl Journal {
             period_picker(ui, "error-log-period", &mut self.filter);
             if ui
                 .add_enabled(
-                    !self.history.entries.is_empty(),
+                    has_entries,
                     egui::Button::new(crate::i18n::text("msg.2362f548ebe00eaa")),
                 )
                 .clicked()
             {
                 self.clear = self.filter;
                 self.confirm = true;
+            }
+            if crate::ui_widgets::icon_button(
+                ui,
+                crate::ui_widgets::Icon::Copy,
+                crate::i18n::text("msg.1ecddf40bfeb28ab"),
+                false,
+                has_entries,
+            )
+            .clicked()
+            {
+                copy_clicked = true;
             }
         });
         if let Some(detail) = &self.disk_error {
@@ -695,6 +772,27 @@ impl Journal {
             .is_none_or(|id| !rows.iter().any(|entry| entry.id == id))
         {
             self.selected = rows.first().map(|entry| entry.id);
+        }
+        if copy_clicked {
+            if let Some(entry) = rows.iter().find(|entry| self.selected == Some(entry.id)) {
+                let full = format!(
+                    "{} · {} · {} · {} {}\n{}",
+                    entry.protocol.label(),
+                    entry_name(entry),
+                    entry_ip(entry),
+                    format_date_eu(entry.at),
+                    format_time(entry.at),
+                    entry.details
+                );
+                ui.ctx().copy_text(full);
+                let cursor = ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+                crate::ui_widgets::cursor_toast_with_fade(
+                    ui.ctx(),
+                    "msg.cfe5de1fa143a9e5",
+                    cursor,
+                    2.5,
+                );
+            }
         }
         crate::ui_widgets::resizable_columns(ui, "connection-error-log", 2, |panels| {
             self.render_left_table(&mut panels[0], from, search, &mut rows);

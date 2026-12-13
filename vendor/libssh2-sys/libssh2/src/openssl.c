@@ -3598,12 +3598,18 @@ int ssh2_pub_privkey(LIBSSH2_SESSION *session, char **method,
     BIO_free(bp);
 
     if(!pk) {
+        int openssh_rc;
         /* Try OpenSSH format */
-        if(!ossl_key_from_openssh(session, NULL, NULL, method,
-                                  pubkeydata, pubkeydata_len,
-                                  privkeyfile, privkeyblob, privkeyblob_len,
-                                  passphrase))
+        openssh_rc = ossl_key_from_openssh(session, NULL, NULL, method,
+                                           pubkeydata, pubkeydata_len,
+                                           privkeyfile, privkeyblob,
+                                           privkeyblob_len, passphrase);
+        if(!openssh_rc)
             return 0;
+        if(openssh_rc == LIBSSH2_ERROR_KEYFILE_AUTH_FAILED ||
+           openssh_rc == LIBSSH2_ERROR_DECRYPT)
+            return ssh2_err(session, LIBSSH2_ERROR_KEYFILE_AUTH_FAILED,
+                            "Wrong passphrase for private key");
 
 #ifdef HAVE_SSLERROR_BAD_DECRYPT
         if((ERR_GET_LIB(sslError) == ERR_LIB_PEM &&

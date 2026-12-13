@@ -25,6 +25,10 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
         "код:",
         "code ",
         "code:",
+        "código ",
+        "código:",
+        "代码 ",
+        "代码:",
         "os error ",
         "reply ",
         "status ",
@@ -41,6 +45,28 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 .and_then(|s| s.parse::<u32>().ok())
             {
                 numbers.push(number);
+            }
+        }
+    }
+    for sep in [": ", "："] {
+        for (idx, _) in text.match_indices(sep) {
+            let prefix = &text[..idx];
+            let segment = prefix.rsplit([':', '：']).next().unwrap_or(prefix);
+            let has_keyword = segment.contains("code")
+                || segment.contains("код")
+                || segment.contains("código")
+                || segment.contains("代码");
+            if has_keyword && !segment.bytes().any(|b| b.is_ascii_digit()) {
+                let suffix = text[idx + sep.len()..].trim_start_matches([' ', ':', '=']);
+                let digits_len = suffix.bytes().take_while(|b| b.is_ascii_digit()).count();
+                let next_char = suffix[digits_len..].chars().next();
+                let word_boundary =
+                    next_char.is_none_or(|ch| ch != '_' && !ch.is_alphanumeric());
+                if digits_len > 0 && word_boundary {
+                    if let Ok(number) = suffix[..digits_len].parse::<u32>() {
+                        numbers.push(number);
+                    }
+                }
             }
         }
     }
@@ -79,13 +105,58 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 );
             }
         }
-        if text.contains("failed getting banner")
-            || text.contains("session(-13)")
-            || text.contains("session(-2)")
-        {
+        if text.contains("failed getting banner") || text.contains("session(-2)") {
             return crate::tr_format!(
                 "msg.1c374a2fda904bbc",
                 hint = crate::i18n::text("msg.07df6e382d222d43"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-13)") {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.11f8dfcd1b50d76f"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-15)") {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.156bece3200ebdb9"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-20)")
+            || text.contains("session(-21)")
+            || text.contains("session(-22)")
+            || text.contains("session(-23)")
+            || text.contains("session(-24)")
+            || text.contains("session(-25)")
+            || text.contains("session(-26)")
+            || text.contains("session(-27)")
+        {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.5d517a149198f3a8"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-30)") {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.6f11bebcbcb1829e"),
+                original = original,
+                protocol = protocol
+            );
+        }
+        if text.contains("session(-36)") {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = crate::i18n::text("msg.e3b09224739cb983"),
                 original = original,
                 protocol = protocol
             );
@@ -94,8 +165,6 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
             || text.contains("session(-17)")
             || text.contains("session(-18)")
             || text.contains("session(-19)")
-            || text.contains("session(-20)")
-            || text.contains("session(-21)")
             || text.contains("session(-48)")
         {
             return crate::tr_format!(
@@ -137,28 +206,28 @@ pub(crate) fn describe(protocol: &str, original: &str) -> String {
                 protocol = protocol
             );
         }
-        if text.contains("socks") {
-            let socks_hint = if text.contains("not allowed") || code(2) {
-                Some(crate::i18n::text("msg.fa87926df4f46ec5"))
-            } else if text.contains("unreachable") || code(3) || code(4) {
-                Some(crate::i18n::text("msg.67d062fb6e2ca308"))
-            } else if text.contains("refused") || code(5) {
-                Some(crate::i18n::text("msg.d3821ec49dec9aac"))
-            } else if text.contains("ttl expired") || code(6) {
-                Some(crate::i18n::text("msg.277eca5b1057d762"))
-            } else if text.contains("auth") || code(407) {
-                Some(crate::i18n::text("msg.93b26e8ce8569c2e"))
-            } else {
-                None
-            };
-            if let Some(hint) = socks_hint {
-                return crate::tr_format!(
-                    "msg.1c374a2fda904bbc",
-                    hint = hint,
-                    original = original,
-                    protocol = protocol
-                );
-            }
+    }
+    if text.contains("socks") {
+        let socks_hint = if text.contains("not allowed") || code(2) {
+            Some(crate::i18n::text("msg.fa87926df4f46ec5"))
+        } else if text.contains("unreachable") || code(3) || code(4) {
+            Some(crate::i18n::text("msg.67d062fb6e2ca308"))
+        } else if text.contains("refused") || code(5) {
+            Some(crate::i18n::text("msg.d3821ec49dec9aac"))
+        } else if text.contains("ttl expired") || code(6) {
+            Some(crate::i18n::text("msg.277eca5b1057d762"))
+        } else if text.contains("auth") || code(407) {
+            Some(crate::i18n::text("msg.93b26e8ce8569c2e"))
+        } else {
+            None
+        };
+        if let Some(hint) = socks_hint {
+            return crate::tr_format!(
+                "msg.1c374a2fda904bbc",
+                hint = hint,
+                original = original,
+                protocol = protocol
+            );
         }
     }
     if matches!(protocol, "SMB / NFS" | "SMB" | "NFS") {

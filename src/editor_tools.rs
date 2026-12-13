@@ -571,18 +571,22 @@ fn toggle_comments(text: &str, selection: &Range<usize>, prefix: &str) -> String
     let replacement = text[range.clone()]
         .split_inclusive('\n')
         .map(|line| {
-            let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+            let trimmed = line.trim_start();
+            let indent = line.len() - trimmed.len();
             if line.trim().is_empty() {
                 line.to_owned()
             } else if remove {
-                let rest = line[indent..].strip_prefix(prefix).unwrap();
-                format!(
-                    "{}{}",
-                    &line[..indent],
-                    rest.strip_prefix(' ').unwrap_or(rest)
-                )
+                if let Some(rest) = trimmed.strip_prefix(prefix) {
+                    format!(
+                        "{}{}",
+                        &line[..indent],
+                        rest.strip_prefix(' ').unwrap_or(rest)
+                    )
+                } else {
+                    line.to_owned()
+                }
             } else {
-                format!("{}{prefix} {}", &line[..indent], &line[indent..])
+                format!("{}{prefix} {}", &line[..indent], trimmed)
             }
         })
         .collect::<String>();
@@ -1010,6 +1014,34 @@ pub(super) fn show_text_with_actions(
             tools.navigate(text, false);
         }
     }
+    if tools.search_open && ui.memory(|m| m.has_focus(id.with("find"))) {
+        let find_enter = ui.input_mut(|i| {
+            let shift_held = i.modifiers.shift;
+            let mut found = None;
+            i.events.retain(|event| {
+                if found.is_none() {
+                    if let egui::Event::Key {
+                        key: egui::Key::Enter,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } = event
+                    {
+                        if !modifiers.ctrl && !modifiers.alt && !modifiers.command {
+                            found = Some(modifiers.shift || shift_held);
+                            return false;
+                        }
+                    }
+                }
+                true
+            });
+            found
+        });
+        if let Some(backwards) = find_enter {
+            tools.navigate(text, backwards);
+            ui.ctx().request_repaint();
+        }
+    }
     let find_or_goto_escaped = ui.memory(|m| {
         m.focused().is_none()
             && (m.had_focus_last_frame(id.with("find"))
@@ -1020,6 +1052,8 @@ pub(super) fn show_text_with_actions(
         && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
     {
         tools.close_search();
+        ui.ctx()
+            .data_mut(|d| d.remove::<egui::Pos2>(id.with("find-paste-bubble")));
         ui.memory_mut(|m| m.request_focus(id));
     }
     let mut goto_focus_requested = false;
@@ -1149,7 +1183,7 @@ pub(super) fn show_text_with_actions(
                 }
                 if icon_button(
                     ui,
-                    Icon::Download,
+                    Icon::Paste,
                     crate::i18n::text("msg.aebd1a8bf3ae212c"),
                     false,
                     true,
@@ -1283,6 +1317,8 @@ pub(super) fn show_text_with_actions(
                 if response.clicked() {
                     if tools.search_open {
                         tools.close_search();
+                        ui.ctx()
+                            .data_mut(|d| d.remove::<egui::Pos2>(id.with("find-paste-bubble")));
                     } else {
                         tools.open_search();
                         tools.focus_find = true;
@@ -1917,38 +1953,6 @@ pub(super) fn show_text_with_actions(
                                 }
                                 bubble_keep_find_focus = true;
                             }
-                            if find_input.has_focus() {
-                                let find_enter = ui.input_mut(|i| {
-                                    let shift_held = i.modifiers.shift;
-                                    let mut found = None;
-                                    i.events.retain(|event| {
-                                        if found.is_none() {
-                                            if let egui::Event::Key {
-                                                key: egui::Key::Enter,
-                                                pressed: true,
-                                                modifiers,
-                                                ..
-                                            } = event
-                                            {
-                                                if !modifiers.ctrl
-                                                    && !modifiers.alt
-                                                    && !modifiers.command
-                                                {
-                                                    found = Some(modifiers.shift || shift_held);
-                                                    return false;
-                                                }
-                                            }
-                                        }
-                                        true
-                                    });
-                                    found
-                                });
-                                if let Some(backwards) = find_enter {
-                                    tools.navigate(text, backwards);
-                                    bubble_mutated = true;
-                                    bubble_keep_find_focus = true;
-                                }
-                            }
                             
                             tools.ensure_search_cache(text);
                             let (above_count, below_count) = {
@@ -1994,8 +1998,12 @@ pub(super) fn show_text_with_actions(
                             let find_next = ui
                                 .add_enabled(
                                     below_count > 0,
-                                    crate::ui_widgets::primary_button(ui, "↓")
-                                        .min_size(egui::vec2(36.0, paste_h)),
+                                    if below_count > 0 {
+                                        crate::ui_widgets::primary_button(ui, "↓")
+                                            .min_size(egui::vec2(36.0, paste_h))
+                                    } else {
+                                        egui::Button::new("↓").min_size(egui::vec2(36.0, paste_h))
+                                    },
                                 )
                                 .on_hover_text(crate::i18n::text("msg.74d0adde062f3ecf"));
                             paint_dir_badge(ui, find_next.rect, below_count);
@@ -2014,8 +2022,7 @@ pub(super) fn show_text_with_actions(
                                         crate::i18n::text("msg.9c3cae5b8eebb90b"),
                                         false,
                                         true,
-                                    )
-                                    .on_hover_text(crate::i18n::text("msg.9c3cae5b8eebb90b"));
+                                    );
                                     
                                     if close_search.clicked()
                                         || (enabled
@@ -2215,6 +2222,8 @@ pub(super) fn show_text_with_actions(
             });
         if bubble_close {
             tools.close_search();
+            ui.ctx()
+                .data_mut(|d| d.remove::<egui::Pos2>(id.with("find-paste-bubble")));
             ui.ctx().request_repaint();
         }
         if bubble_keep_find_focus {

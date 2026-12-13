@@ -1,8 +1,19 @@
 use crate::transfer_stage::{self as stage, Checkpoint, Slot, Stamp};
 use anyhow::{bail, Context, Result};
-use rustls::{pki_types::ServerName, ClientConfig, ClientConnection, RootCertStore, StreamOwned};
+use rustls::{
+    client::{
+        danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
+        ClientSessionStore, Resumption, Tls12ClientSessionValue, Tls13ClientSessionValue,
+        WebPkiServerVerifier,
+    },
+    crypto::WebPkiSupportedAlgorithms,
+    pki_types::{CertificateDer, ServerName, UnixTime},
+    ClientConfig, ClientConnection, DigitallySignedStruct, NamedGroup, RootCertStore,
+    SignatureScheme, StreamOwned,
+};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::VecDeque,
     fs::{self, File},
     io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     net::{IpAddr, Shutdown, TcpListener, TcpStream},
@@ -17,7 +28,7 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Security {
     Plain,
     #[default]
@@ -73,11 +84,24 @@ pub enum Action {
         from: String,
         to: String,
     },
+    RenamePath {
+        from: String,
+        to: String,
+    },
+    Size(String),
 }
 
 pub enum Event {
+    Trust {
+        host: String,
+        fingerprint: String,
+        previous_fingerprint: Option<String>,
+        answer: Sender<crate::sftp::Trust>,
+    },
     Ready,
+    Home(String),
     Listed(String, Vec<Entry>),
+    Size(Option<u64>),
     Progress(u64),
     Item(String),
     Finished,
@@ -161,6 +185,26 @@ impl std::fmt::Display for FtpDetail {
 }
 impl std::error::Error for FtpDetail {}
 
+pub(crate) fn is_auth_failure(error: &anyhow::Error) -> bool {
+    error
+        .chain()
+        .any(|cause| matches!(cause.downcast_ref::<FtpDetail>(), Some(FtpDetail::Reply(530, _))))
+}
+
+pub(crate) fn is_rename_unsupported(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<FtpDetail>(),
+            Some(FtpDetail::Reply(550 | 553, _))
+        )
+    })
+}
+
+pub(crate) fn is_anonymous_user(user: &str) -> bool {
+    let trimmed = user.trim();
+    trimmed.eq_ignore_ascii_case("anonymous") || trimmed.eq_ignore_ascii_case("ftp")
+}
+
 pub struct Connection {
     pub requests: SyncSender<Action>,
     pub events: Receiver<Event>,
@@ -198,6 +242,32 @@ impl Connection {
         active: bool,
         keepalive_secs: u16,
     ) -> Self {
+        Self::start_internal(host, port, user, password, security, active, keepalive_secs, true)
+    }
+
+    pub(crate) fn start_for_adapter(
+        host: String,
+        port: u16,
+        user: String,
+        password: Zeroizing<String>,
+        security: Security,
+        active: bool,
+        keepalive_secs: u16,
+    ) -> Self {
+        Self::start_internal(host, port, user, password, security, active, keepalive_secs, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn start_internal(
+        host: String,
+        port: u16,
+        user: String,
+        password: Zeroizing<String>,
+        security: Security,
+        active: bool,
+        keepalive_secs: u16,
+        initial_list: bool,
+    ) -> Self {
         let (requests, receive) = mpsc::sync_channel(1);
         let (send, events) = mpsc::channel();
         let stop = Arc::new(AtomicBool::new(false));
@@ -215,7 +285,7 @@ impl Connection {
         };
         let worker = thread::spawn(move || {
             let run = || -> Result<()> {
-                let mut ftp = Client::connect(
+                let mut ftp = Client::connect_with_trust(
                     &host,
                     port,
                     &user,
@@ -225,19 +295,25 @@ impl Connection {
                     &worker_stop,
                     &worker_cancel,
                     &worker_sockets,
+                    Some((send.clone(), worker_stop.clone())),
                 )?;
                 drop(password);
                 send.send(Event::Ready)?;
-                match ftp.list() {
-                    Ok((cwd, entries)) => send.send(Event::Listed(cwd, entries))?,
-                    Err(error) => {
-                        let error = Arc::new(error);
-                        send.send(Event::FailureDetail(error.clone()))?;
-                        send.send(Event::Failed(crate::connection_errors::describe(
-                            "FTP",
-                            &format!("{error:#}"),
-                        )))?;
+                if initial_list {
+                    match ftp.list() {
+                        Ok((cwd, entries)) => send.send(Event::Listed(cwd, entries))?,
+                        Err(error) => {
+                            let error = Arc::new(error);
+                            send.send(Event::FailureDetail(error.clone()))?;
+                            send.send(Event::Failed(crate::connection_errors::describe(
+                                "FTP",
+                                &format!("{error:#}"),
+                            )))?;
+                        }
                     }
+                } else {
+                    let home = ftp.current_directory()?;
+                    send.send(Event::Home(home))?;
                 }
                 let mut last_activity = Instant::now();
                 while !worker_stop.load(Ordering::Relaxed) {
@@ -249,10 +325,25 @@ impl Connection {
                         Err(mpsc::RecvTimeoutError::Timeout) => {
                             if let Some(interval) = keepalive {
                                 if last_activity.elapsed() >= interval {
-                                    if ftp.noop().is_err() || ftp.unsynchronized {
-                                        break;
+                                    match ftp.noop() {
+                                        Ok(()) if !ftp.unsynchronized => {
+                                            last_activity = Instant::now();
+                                        }
+                                        Ok(()) => {
+                                            if !worker_stop.load(Ordering::Relaxed) {
+                                                bail!(crate::file_ops::LocalizedFileError(
+                                                    "msg.8d389fb153a3682e"
+                                                ));
+                                            }
+                                            break;
+                                        }
+                                        Err(error) => {
+                                            if !worker_stop.load(Ordering::Relaxed) {
+                                                return Err(error);
+                                            }
+                                            break;
+                                        }
                                     }
-                                    last_activity = Instant::now();
                                 }
                             }
                             continue;
@@ -331,7 +422,7 @@ impl Connection {
         self.stop.load(Ordering::Acquire) || self.closed.load(Ordering::Acquire)
     }
 
-    pub(crate) fn shutdown_and_wait(mut self) {
+    pub(crate) fn shutdown_and_wait(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
         if let Ok(sockets) = self.sockets.lock() {
             for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
@@ -371,26 +462,462 @@ impl Reply {
     }
 }
 
+const FTPS_CERTIFICATES: &str = "ftps-certificates.json";
+const FTPS_CERTIFICATES_LOCK: &str = "ftps-certificates.lock";
+const FTPS_TRUST_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_FTPS_TLS13_TICKETS: usize = 64;
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct FtpsPin {
+    endpoint: String,
+    fingerprint: String,
+}
+
+fn ftps_pin_key(host: &str, port: u16) -> String {
+    let server_name = host
+        .trim()
+        .strip_prefix('[')
+        .and_then(|value| value.strip_suffix(']'))
+        .unwrap_or(host.trim())
+        .to_ascii_lowercase();
+    if server_name.contains(':') {
+        format!("[{server_name}]:{port}")
+    } else {
+        format!("{server_name}:{port}")
+    }
+}
+
+fn ftps_fingerprint(certificate: &CertificateDer<'_>) -> String {
+    format!("SHA256:{:x}", Sha256::digest(certificate.as_ref()))
+}
+
+fn pinned_ftps_certificate(endpoint: &str) -> Result<Option<String>> {
+    let target = endpoint.trim().to_ascii_lowercase();
+    let pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
+    Ok(pins
+        .into_iter()
+        .find(|pin| pin.endpoint.trim().to_ascii_lowercase() == target)
+        .map(|pin| pin.fingerprint))
+}
+
+fn remember_ftps_certificate(endpoint: &str, fingerprint: &str) -> Result<()> {
+    let lock_path = crate::storage::path(FTPS_CERTIFICATES_LOCK)?;
+    fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::file_ops::LocalizedFileError("msg.099324a086f31214"))?,
+    )?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+    let normalized = endpoint.trim().to_ascii_lowercase();
+    let mut pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
+    pins.retain(|pin| pin.endpoint.trim().to_ascii_lowercase() != normalized);
+    pins.push(FtpsPin {
+        endpoint: normalized,
+        fingerprint: fingerprint.into(),
+    });
+    crate::storage::save(FTPS_CERTIFICATES, &pins)
+}
+
+struct FtpsCertInfo {
+    subject: String,
+    issuer: String,
+    san: String,
+    valid_from: String,
+    valid_to: String,
+    within_validity: bool,
+}
+
+fn inspect_ftps_certificate(der: &[u8], now: UnixTime) -> Option<FtpsCertInfo> {
+    use x509_cert::{
+        der::Decode as _,
+        ext::pkix::{name::GeneralName, SubjectAltName},
+        Certificate,
+    };
+    let cert = Certificate::from_der(der).ok()?;
+    let tbs = cert.tbs_certificate();
+    let validity = tbs.validity();
+    let san = tbs
+        .get_extension::<SubjectAltName>()
+        .ok()
+        .flatten()
+        .map(|(_, san)| {
+            san.0
+                .into_iter()
+                .filter_map(|name| match name {
+                    GeneralName::DnsName(name) => Some(name.to_string()),
+                    GeneralName::IpAddress(address) => match address.as_bytes() {
+                        bytes if bytes.len() == 4 => <[u8; 4]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::Ipv4Addr::from(ip).to_string()),
+                        bytes if bytes.len() == 16 => <[u8; 16]>::try_from(bytes)
+                            .ok()
+                            .map(|ip| std::net::Ipv6Addr::from(ip).to_string()),
+                        _ => None,
+                    },
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        })
+        .unwrap_or_default();
+    let now_dur = Duration::from_secs(now.as_secs());
+    let within_validity = now_dur >= validity.not_before.to_unix_duration()
+        && now_dur <= validity.not_after.to_unix_duration();
+    Some(FtpsCertInfo {
+        subject: tbs.subject().to_string(),
+        issuer: tbs.issuer().to_string(),
+        san,
+        valid_from: validity.not_before.to_string(),
+        valid_to: validity.not_after.to_string(),
+        within_validity,
+    })
+}
+
+fn format_ftps_trust_details(
+    fingerprint: &str,
+    info: Option<&FtpsCertInfo>,
+    reason: &str,
+) -> String {
+    let mut lines = vec![fingerprint.to_owned()];
+    if let Some(info) = info {
+        if !info.subject.is_empty() {
+            lines.push(crate::tr_format!(
+                "msg.98156fe8ca63e4d7",
+                subject = info.subject
+            ));
+        }
+        if !info.issuer.is_empty() {
+            lines.push(crate::tr_format!(
+                "msg.a08822a3c9886a07",
+                issuer = info.issuer
+            ));
+        }
+        if !info.san.is_empty() {
+            lines.push(format!("SAN · {}", info.san));
+        }
+        lines.push(crate::tr_format!(
+            "msg.76cca24cfb8f9268",
+            from = info.valid_from,
+            to = info.valid_to
+        ));
+    }
+    if !reason.is_empty() {
+        lines.push(reason.to_owned());
+    }
+    lines.join("\n")
+}
+
+fn wait_for_ftps_trust(
+    receive: &mpsc::Receiver<crate::sftp::Trust>,
+    stop: &AtomicBool,
+    timeout: Duration,
+) -> Option<crate::sftp::Trust> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Acquire) {
+            return None;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match receive.recv_timeout(remaining.min(Duration::from_millis(200))) {
+            Ok(decision) => return Some(decision),
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn ftps_save_error(error: anyhow::Error) -> rustls::Error {
+    rustls::Error::General(crate::tr_format!(
+        "msg.dc1052b1985619e6",
+        error = format!("{error:#}")
+    ))
+}
+
+struct FtpsVerifier {
+    inner: Arc<WebPkiServerVerifier>,
+    algorithms: WebPkiSupportedAlgorithms,
+    display_host: String,
+    pin_key: String,
+    previous: Option<String>,
+    trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
+    control_leaf: Mutex<Option<(Vec<u8>, String)>>,
+}
+
+impl std::fmt::Debug for FtpsVerifier {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("FtpsVerifier")
+    }
+}
+
+impl ServerCertVerifier for FtpsVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> std::result::Result<ServerCertVerified, rustls::Error> {
+        let fingerprint = ftps_fingerprint(end_entity);
+        if let Ok(guard) = self.control_leaf.lock() {
+            if let Some((expected_der, expected_fp)) = guard.as_ref() {
+                if end_entity.as_ref() == expected_der.as_slice() && fingerprint == *expected_fp {
+                    return Ok(ServerCertVerified::assertion());
+                }
+                return Err(rustls::Error::General(
+                    crate::i18n::text("msg.082ae0729da706f8").into(),
+                ));
+            }
+        }
+        let info = inspect_ftps_certificate(end_entity.as_ref(), now);
+        if self.previous.as_deref() == Some(fingerprint.as_str())
+            && info.as_ref().is_some_and(|detail| detail.within_validity)
+        {
+            if let Ok(mut guard) = self.control_leaf.lock() {
+                *guard = Some((end_entity.as_ref().to_vec(), fingerprint));
+            }
+            return Ok(ServerCertVerified::assertion());
+        }
+        match self.inner.verify_server_cert(
+            end_entity,
+            intermediates,
+            server_name,
+            ocsp_response,
+            now,
+        ) {
+            Ok(verified) => {
+                if let Ok(mut guard) = self.control_leaf.lock() {
+                    *guard = Some((end_entity.as_ref().to_vec(), fingerprint));
+                }
+                Ok(verified)
+            }
+            Err(error) => {
+                let Some((events, stop)) = &self.trust_events else {
+                    return Err(error);
+                };
+                let (answer, receive) = mpsc::channel();
+                let changed = self
+                    .previous
+                    .as_deref()
+                    .is_some_and(|previous| previous != fingerprint.as_str());
+                let expired_pin = self.previous.as_deref() == Some(fingerprint.as_str())
+                    && !info.as_ref().is_some_and(|detail| detail.within_validity);
+                let reason = if changed {
+                    format!("{} ({error})", crate::i18n::text("msg.2c63660a6a136f48"))
+                } else if expired_pin {
+                    format!("{} ({error})", crate::i18n::text("msg.9b58e9f297e4f227"))
+                } else {
+                    format!("{error}")
+                };
+                let display_fingerprint =
+                    format_ftps_trust_details(&fingerprint, info.as_ref(), &reason);
+                if events
+                    .send(Event::Trust {
+                        host: self.display_host.clone(),
+                        fingerprint: display_fingerprint.clone(),
+                        previous_fingerprint: changed.then(|| self.previous.clone()).flatten(),
+                        answer,
+                    })
+                    .is_err()
+                {
+                    return Err(error);
+                }
+                match wait_for_ftps_trust(&receive, stop, FTPS_TRUST_TIMEOUT) {
+                    Some(crate::sftp::Trust::Once) => {
+                        if let Ok(mut guard) = self.control_leaf.lock() {
+                            *guard = Some((end_entity.as_ref().to_vec(), fingerprint));
+                        }
+                        Ok(ServerCertVerified::assertion())
+                    }
+                    Some(crate::sftp::Trust::Remember) => {
+                        remember_ftps_certificate(&self.pin_key, &fingerprint)
+                            .map_err(ftps_save_error)?;
+                        if let Ok(mut guard) = self.control_leaf.lock() {
+                            *guard = Some((end_entity.as_ref().to_vec(), fingerprint));
+                        }
+                        Ok(ServerCertVerified::assertion())
+                    }
+                    Some(crate::sftp::Trust::Replace(confirmed))
+                        if confirmed == display_fingerprint || confirmed == fingerprint =>
+                    {
+                        remember_ftps_certificate(&self.pin_key, &fingerprint)
+                            .map_err(ftps_save_error)?;
+                        if let Ok(mut guard) = self.control_leaf.lock() {
+                            *guard = Some((end_entity.as_ref().to_vec(), fingerprint));
+                        }
+                        Ok(ServerCertVerified::assertion())
+                    }
+                    _ => Err(rustls::Error::General(
+                        crate::i18n::text("msg.07fd2a11912bf5ae").into(),
+                    )),
+                }
+            }
+        }
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        certificate: &CertificateDer<'_>,
+        signature: &DigitallySignedStruct,
+    ) -> std::result::Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(message, certificate, signature, &self.algorithms)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.algorithms.supported_schemes()
+    }
+}
+
+#[derive(Debug, Default)]
+struct FtpsSessionStoreState {
+    kx_hint: Option<(ServerName<'static>, NamedGroup)>,
+    tls12: Option<(ServerName<'static>, Tls12ClientSessionValue)>,
+    tls13: VecDeque<(ServerName<'static>, Tls13ClientSessionValue)>,
+}
+
+#[derive(Debug, Default)]
+struct FtpsSessionStore {
+    state: Mutex<FtpsSessionStoreState>,
+}
+
+impl ClientSessionStore for FtpsSessionStore {
+    fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
+        if let Ok(mut state) = self.state.lock() {
+            state.kx_hint = Some((server_name, group));
+        }
+    }
+
+    fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .kx_hint
+                .as_ref()
+                .filter(|(name, _)| name == server_name)
+                .map(|(_, group)| *group)
+        })
+    }
+
+    fn set_tls12_session(
+        &self,
+        server_name: ServerName<'static>,
+        value: Tls12ClientSessionValue,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            state.tls12 = Some((server_name, value));
+        }
+    }
+
+    fn tls12_session(
+        &self,
+        server_name: &ServerName<'_>,
+    ) -> Option<Tls12ClientSessionValue> {
+        self.state.lock().ok().and_then(|state| {
+            state
+                .tls12
+                .as_ref()
+                .filter(|(name, _)| name == server_name)
+                .map(|(_, value)| value.clone())
+        })
+    }
+
+    fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
+        if let Ok(mut state) = self.state.lock() {
+            if state
+                .tls12
+                .as_ref()
+                .is_some_and(|(name, _)| name == server_name)
+            {
+                state.tls12 = None;
+            }
+        }
+    }
+
+    fn insert_tls13_ticket(
+        &self,
+        server_name: ServerName<'static>,
+        value: Tls13ClientSessionValue,
+    ) {
+        if let Ok(mut state) = self.state.lock() {
+            while state.tls13.len() >= MAX_FTPS_TLS13_TICKETS {
+                state.tls13.pop_front();
+            }
+            state.tls13.push_back((server_name, value));
+        }
+    }
+
+    fn take_tls13_ticket(
+        &self,
+        server_name: &ServerName<'_>,
+    ) -> Option<Tls13ClientSessionValue> {
+        let mut state = self.state.lock().ok()?;
+        let index = state
+            .tls13
+            .iter()
+            .rposition(|(name, _)| name == server_name)?;
+        state.tls13.remove(index).map(|(_, value)| value)
+    }
+}
+
 struct Tls {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
 }
 
 impl Tls {
-    fn new(host: &str) -> Result<Self> {
+    fn new(
+        host: &str,
+        port: u16,
+        trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
+    ) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned())
             .context(crate::file_ops::LocalizedFileError("msg.d5b92661074e35dd"))?;
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
         let mut roots = RootCertStore::empty();
         let (loaded, _) =
             roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         if loaded == 0 {
             bail!(crate::file_ops::LocalizedFileError("msg.a17e256195ed0b27"));
         }
-        let config =
-            ClientConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-                .with_safe_default_protocol_versions()?
-                .with_root_certificates(roots)
-                .with_no_client_auth();
+        let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+            .build()
+            .map_err(|error| anyhow::anyhow!(error.to_string()))?;
+        let pin_key = ftps_pin_key(host, port);
+        let previous = pinned_ftps_certificate(&pin_key)?;
+        let verifier = Arc::new(FtpsVerifier {
+            inner,
+            algorithms: provider.signature_verification_algorithms,
+            display_host: format!("{pin_key} (FTPS)"),
+            pin_key,
+            previous,
+            trust_events,
+            control_leaf: Mutex::new(None),
+        });
+        let session_store = Arc::new(FtpsSessionStore::default());
+        let mut config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()?
+            .dangerous()
+            .with_custom_certificate_verifier(verifier)
+            .with_no_client_auth();
+        config.resumption = Resumption::store(session_store);
         Ok(Self {
             config: Arc::new(config),
             name,
@@ -420,25 +947,36 @@ impl Stream {
         }
     }
 
-    fn finish_upload(&mut self) -> io::Result<()> {
+    fn finish_transfer(&mut self, upload: bool) -> io::Result<()> {
         if let Self::Encrypted(tls) = self {
             tls.conn.send_close_notify();
-            tls.flush()?;
+            if upload {
+                tls.flush()?;
+            } else {
+                let _ = tls.flush();
+            }
             let _ = tls.sock.shutdown(Shutdown::Write);
-            // Drain incoming peer close_notify and TLS 1.3 NewSessionTicket messages
-            // so subsequent data transfers can reuse the TLS session cleanly.
-            let _ = tls.sock.set_read_timeout(Some(Duration::from_millis(500)));
+            let deadline = Instant::now() + Duration::from_millis(500);
             let mut drain = [0u8; 256];
-            loop {
+            let mut total = 0usize;
+            const MAX_DRAIN_BYTES: usize = 64 * 1024;
+            while total < MAX_DRAIN_BYTES {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                if remaining < Duration::from_millis(1) {
+                    break;
+                }
+                let _ = tls.sock.set_read_timeout(Some(remaining));
                 match tls.read(&mut drain) {
                     Ok(0) => break,
-                    Ok(_) => continue,
+                    Ok(n) => total = total.saturating_add(n),
                     Err(_) => break,
                 }
             }
             Ok(())
-        } else {
+        } else if upload {
             self.socket().shutdown(Shutdown::Write)
+        } else {
+            Ok(())
         }
     }
 }
@@ -478,7 +1016,10 @@ struct Client<'a> {
     endpoint: String,
     active: bool,
     host: String,
+    uses_proxy: bool,
+    proxy_route: Option<(crate::network_proxy::Route, Zeroizing<String>)>,
     supports_rest: bool,
+    supports_rang_stream: bool,
     supports_hash_sha256: bool,
     supports_xsha256: bool,
 }
@@ -493,6 +1034,8 @@ impl<'a> Client<'a> {
         self.stop.load(Ordering::Relaxed) || self.cancel.load(Ordering::Acquire)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    #[allow(clippy::too_many_arguments)]
     fn connect(
         host: &str,
         port: u16,
@@ -504,17 +1047,33 @@ impl<'a> Client<'a> {
         cancel: &'a AtomicBool,
         sockets: &'a Mutex<Sockets>,
     ) -> Result<Self> {
+        Self::connect_with_trust(
+            host, port, user, password, security, active, stop, cancel, sockets, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with_trust(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        security: Security,
+        active: bool,
+        stop: &'a AtomicBool,
+        cancel: &'a AtomicBool,
+        sockets: &'a Mutex<Sockets>,
+        trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
+    ) -> Result<Self> {
         validate_arg(user)?;
         validate_arg(password)?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
         if stop.load(Ordering::Relaxed) {
             bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
         }
-        let stream = configure_socket(crate::network_proxy::connect(
-            host,
-            port,
-            Duration::from_secs(8),
-        )?)?;
+        let (uses_proxy, proxy_route, stream) =
+            crate::network_proxy::connect_snapshot_route(host, port, Duration::from_secs(8));
+        let stream = configure_socket(stream?)?;
         sockets
             .lock()
             .map_err(|_| {
@@ -524,7 +1083,7 @@ impl<'a> Client<'a> {
         let tls = if security == Security::Plain {
             None
         } else {
-            Some(Tls::new(host)?)
+            Some(Tls::new(host, port, trust_events)?)
         };
         let stream = if security == Security::Implicit {
             tls.as_ref()
@@ -544,7 +1103,10 @@ impl<'a> Client<'a> {
             endpoint,
             active,
             host: host.to_owned(),
+            uses_proxy,
+            proxy_route,
             supports_rest: false,
+            supports_rang_stream: false,
             supports_hash_sha256: false,
             supports_xsha256: false,
         };
@@ -570,9 +1132,15 @@ impl<'a> Client<'a> {
                     .connect(socket)?,
             );
         }
-        let user = ftp.command("USER", Some(user))?.require(&[230, 331])?;
-        if user.code == 331 {
-            ftp.command("PASS", Some(password))?.require(&[230, 202])?;
+        let user_reply = ftp.command("USER", Some(user))?.require(&[230, 331])?;
+        if user_reply.code == 331 {
+            let pass_to_send = if password.is_empty() && is_anonymous_user(user) {
+                "anonymous@"
+            } else {
+                password
+            };
+            ftp.command("PASS", Some(pass_to_send))?
+                .require(&[230, 202])?;
         }
         if security != Security::Plain {
             ftp.command("PBSZ", Some("0"))?.require(&[200])?;
@@ -580,11 +1148,9 @@ impl<'a> Client<'a> {
                 .require(&[200])
                 .context(crate::file_ops::LocalizedFileError("msg.a722e68192d2cba4"))?;
         }
-        // Negotiate UTF-8 and probe FEAT capabilities (best-effort; ignore 500/501/502/504).
-        if let Ok(reply) = ftp.command("OPTS", Some("UTF8 ON")) {
-            if reply.code == 421 {
-                bail!(FtpDetail::Reply(reply.code, sanitize_reply_text(&reply.line)));
-            }
+        let utf8 = ftp.command("OPTS", Some("UTF8 ON"))?;
+        if utf8.code == 421 {
+            bail!(FtpDetail::Reply(utf8.code, sanitize_reply_text(&utf8.line)));
         }
         ftp.probe_features()?;
         ftp.command("TYPE", Some("I"))?.require(&[200])?;
@@ -601,6 +1167,8 @@ impl<'a> Client<'a> {
                 let feat = raw.trim().to_ascii_uppercase();
                 if feat == "REST STREAM" {
                     self.supports_rest = true;
+                } else if feat == "RANG STREAM" {
+                    self.supports_rang_stream = true;
                 } else if feat == "XSHA256" || feat.starts_with("XSHA256 ") {
                     self.supports_xsha256 = true;
                 } else if feat.starts_with("HASH ") && feat.contains("SHA-256") {
@@ -673,7 +1241,7 @@ impl<'a> Client<'a> {
 
     fn passive(&mut self) -> Result<TcpStream> {
         let peer = self.control.get_ref().socket().peer_addr()?;
-        let uses_proxy = crate::network_proxy::connection_uses_proxy(&self.host);
+        let uses_proxy = self.uses_proxy;
         let reply = self.command("EPSV", None)?;
         let port = if reply.code == 229 {
             epsv_port(&reply.line)?
@@ -691,17 +1259,23 @@ impl<'a> Client<'a> {
         if port == 0 {
             bail!(crate::file_ops::LocalizedFileError("msg.e3ef2c498b1cd4f0"));
         }
-        let destination = if uses_proxy {
-            self.host.clone()
+        let stream = if uses_proxy {
+            if let Some((route, password)) = &self.proxy_route {
+                crate::network_proxy::connect_explicit_route(
+                    route,
+                    password,
+                    &self.host,
+                    port,
+                    Duration::from_secs(8),
+                )?
+            } else {
+                crate::network_proxy::connect(&self.host, port, Duration::from_secs(8))?
+            }
         } else {
-            peer.ip().to_string()
+            crate::network_proxy::direct(&peer.ip().to_string(), port, Duration::from_secs(8))?
         };
-        configure_socket(crate::network_proxy::connect(
-            &destination,
-            port,
-            Duration::from_secs(8),
-        )?)
-        .context(crate::file_ops::LocalizedFileError("msg.6d695a8e340e6e13"))
+        configure_socket(stream)
+            .context(crate::file_ops::LocalizedFileError("msg.6d695a8e340e6e13"))
     }
 
     fn active_listener(&mut self) -> Result<DataConnection> {
@@ -745,8 +1319,7 @@ impl<'a> Client<'a> {
         rest_offset: Option<u64>,
         work: impl FnOnce(&mut Stream) -> Result<T>,
     ) -> Result<Option<T>> {
-        let connection = if self.active && !crate::network_proxy::connection_uses_proxy(&self.host)
-        {
+        let connection = if self.active && !self.uses_proxy {
             self.active_listener()?
         } else {
             DataConnection::Passive(self.passive()?)
@@ -877,9 +1450,7 @@ impl<'a> Client<'a> {
         };
         match work(&mut data) {
             Ok(value) => {
-                if matches!(verb, "STOR" | "APPE") {
-                    data.finish_upload()?;
-                }
+                data.finish_transfer(matches!(verb, "STOR" | "APPE"))?;
                 let _ = data.socket().shutdown(Shutdown::Both);
                 drop(data);
                 self.reply()?.require(&[226, 250])?;
@@ -904,11 +1475,11 @@ impl<'a> Client<'a> {
         let mut entries = if let Some(bytes) =
             self.transfer("MLSD", None, |data| read_listing(data, stop, cancel))?
         {
-            parse_mlsd_checked(&bytes)?
+            parse_mlsd_browse(&bytes)?
         } else if let Some(bytes) =
             self.transfer("LIST", None, |data| read_listing(data, stop, cancel))?
         {
-            parse_list(&bytes)?
+            parse_list_browse(&bytes)?
         } else {
             let bytes = self
                 .transfer("NLST", None, |data| read_listing(data, stop, cancel))?
@@ -997,6 +1568,7 @@ impl<'a> Client<'a> {
                 } else {
                     self.upload(&local, &remote, overwrite, resume, send)?;
                 }
+                return Ok(());
             }
             Action::Mkdir(name) => {
                 validate_name(&name)?;
@@ -1011,6 +1583,16 @@ impl<'a> Client<'a> {
             }
             Action::Rename { from, to } => {
                 self.rename(&from, &to)?;
+                return Ok(());
+            }
+            Action::RenamePath { from, to } => {
+                self.rename_path(&from, &to)?;
+                return Ok(());
+            }
+            Action::Size(remote) => {
+                validate_arg(&remote)?;
+                let size = self.remote_size(&remote)?;
+                send.send(Event::Size(size))?;
                 return Ok(());
             }
         }
@@ -1175,7 +1757,8 @@ impl<'a> Client<'a> {
             bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
         }
         let parent = self.current_directory()?;
-        let expected = format!("{}/{}", parent.trim_end_matches('/'), name);
+        let parent_norm = parent.replace('\\', "/");
+        let expected = format!("{}/{}", parent_norm.trim_end_matches('/'), name);
         let mut entered = self.command("CWD", Some(name))?;
         if create && entered.code == 550 {
             self.command("MKD", Some(name))?.require(&[257])?;
@@ -1183,7 +1766,8 @@ impl<'a> Client<'a> {
         }
         entered.require(&[250])?;
         let result = self.current_directory().and_then(|actual| {
-            if actual.trim_end_matches('/') != expected {
+            let actual_norm = actual.replace('\\', "/");
+            if actual_norm.trim_end_matches('/') != expected {
                 bail!(FtpDetail::Redirected(expected));
             }
             work(self)
@@ -1234,6 +1818,14 @@ impl<'a> Client<'a> {
     fn rename(&mut self, from: &str, to: &str) -> Result<()> {
         validate_name(from)?;
         validate_name(to)?;
+        self.command("RNFR", Some(from))?.require(&[350])?;
+        self.command("RNTO", Some(to))?.require(&[250])?;
+        Ok(())
+    }
+
+    fn rename_path(&mut self, from: &str, to: &str) -> Result<()> {
+        validate_absolute_path(from)?;
+        validate_absolute_path(to)?;
         self.command("RNFR", Some(from))?.require(&[350])?;
         self.command("RNTO", Some(to))?.require(&[250])?;
         Ok(())
@@ -1335,8 +1927,6 @@ impl<'a> Client<'a> {
                             Some(FtpDetail::Reply(550 | 553, _))
                         ) =>
                 {
-                    // Safe backup swap for no-replace RNTO servers (e.g., Windows IIS FTP)
-                    // without ever deleting the original remote file before replacement.
                     let backup_cp = Checkpoint::new(stamp)?;
                     let backup = format!("{}.bak", upload_part(&backup_cp));
                     if self.rename(remote, &backup).is_err() {
@@ -1399,8 +1989,11 @@ impl<'a> Client<'a> {
         let stop = self.stop;
         let cancel = self.cancel;
         let mut fast_resumed = false;
-        if offset > 0 && self.supports_rest && (self.supports_xsha256 || self.supports_hash_sha256) {
-            if let Ok(Some(remote_hex)) = self.remote_prefix_sha256(remote, offset) {
+        if offset > 0
+            && self.supports_rest
+            && (self.supports_xsha256 || (self.supports_hash_sha256 && self.supports_rang_stream))
+        {
+            if let Some(remote_hex) = self.remote_prefix_sha256(remote, offset)? {
                 let local_hex = sha256_prefix(&mut output, offset, send, stop, cancel)?;
                 if !remote_hex.eq_ignore_ascii_case(&local_hex) {
                     bail!(crate::file_ops::LocalizedFileError("msg.b36b176f75f7ef4d"));
@@ -1462,27 +2055,80 @@ impl<'a> Client<'a> {
     }
 
     fn remote_prefix_sha256(&mut self, remote: &str, length: u64) -> Result<Option<String>> {
-        if self.supports_xsha256 {
-            let arg = format!("{remote} 0 {length}");
-            let reply = self.command("XSHA256", Some(&arg))?;
-            if reply.code == 250 || reply.code == 213 {
-                if let Some(hex) = extract_sha256_hex(&reply.line) {
-                    return Ok(Some(hex));
+        if length == 0 {
+            return Ok(None);
+        }
+        let _ = self
+            .control
+            .get_ref()
+            .socket()
+            .set_read_timeout(Some(Duration::from_secs(120)));
+        let result = (|| -> Result<Option<String>> {
+            if self.supports_xsha256 && !remote.contains('"') {
+                let arg = if remote.chars().any(char::is_whitespace) {
+                    format!("\"{remote}\" 0 {length}")
+                } else {
+                    format!("{remote} 0 {length}")
+                };
+                let reply = self.command("XSHA256", Some(&arg))?;
+                if reply.code == 421 {
+                    bail!(FtpDetail::Reply(
+                        reply.code,
+                        sanitize_reply_text(&reply.line)
+                    ));
+                }
+                if reply.code == 250 || reply.code == 213 {
+                    if let Some(hex) = extract_sha256_hex(&reply.line) {
+                        return Ok(Some(hex));
+                    }
                 }
             }
-        }
-        if self.supports_hash_sha256 {
-            let _ = self.command("OPTS", Some("HASH SHA-256"));
-            let _ = self.command("RANG", Some(&format!("0 {}", length.saturating_sub(1))));
-            let reply = self.command("HASH", Some(remote))?;
-            let _ = self.command("RANG", Some("1 0"));
-            if reply.code == 213 {
-                if let Some(hex) = extract_sha256_hex(&reply.line) {
-                    return Ok(Some(hex));
+            if self.supports_hash_sha256 && self.supports_rang_stream {
+                let opts = self.command("OPTS", Some("HASH SHA-256"))?;
+                if opts.code == 421 {
+                    bail!(FtpDetail::Reply(opts.code, sanitize_reply_text(&opts.line)));
+                }
+                if opts.code != 200 {
+                    return Ok(None);
+                }
+                let end = length - 1;
+                let rang = self.command("RANG", Some(&format!("0 {end}")))?;
+                if rang.code == 421 {
+                    bail!(FtpDetail::Reply(rang.code, sanitize_reply_text(&rang.line)));
+                }
+                if rang.code != 350 {
+                    return Ok(None);
+                }
+                let reply = self.command("HASH", Some(remote))?;
+                if reply.code == 421 {
+                    bail!(FtpDetail::Reply(
+                        reply.code,
+                        sanitize_reply_text(&reply.line)
+                    ));
+                }
+                if !self.unsynchronized {
+                    let reset = self.command("RANG", Some("1 0"))?;
+                    if reset.code == 421 {
+                        bail!(FtpDetail::Reply(
+                            reset.code,
+                            sanitize_reply_text(&reset.line)
+                        ));
+                    }
+                }
+                if reply.code == 213 {
+                    if let Some(hex) = extract_hash_213_sha256(&reply.line, 0, end) {
+                        return Ok(Some(hex));
+                    }
                 }
             }
-        }
-        Ok(None)
+            Ok(None)
+        })();
+        let _ = self
+            .control
+            .get_ref()
+            .socket()
+            .set_read_timeout(Some(Duration::from_secs(15)));
+        result
     }
 
     fn remote_size(&mut self, remote: &str) -> Result<Option<u64>> {
@@ -1518,35 +2164,7 @@ fn configure_socket(socket: TcpStream) -> io::Result<TcpStream> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.set_write_timeout(Some(Duration::from_secs(15)))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        let enable: libc::c_int = 1;
-        let _ = unsafe {
-            libc::setsockopt(
-                socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_KEEPALIVE,
-                (&enable as *const libc::c_int).cast(),
-                std::mem::size_of::<libc::c_int>() as libc::socklen_t,
-            )
-        };
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::io::AsRawSocket;
-        use windows_sys::Win32::Networking::WinSock::{setsockopt, SOL_SOCKET, SO_KEEPALIVE};
-        let enable: i32 = 1;
-        let _ = unsafe {
-            setsockopt(
-                socket.as_raw_socket() as usize,
-                SOL_SOCKET as i32,
-                SO_KEEPALIVE as i32,
-                (&enable as *const i32).cast(),
-                std::mem::size_of::<i32>() as i32,
-            )
-        };
-    }
+    let _ = crate::sftp::enable_tcp_keepalive(&socket, 60);
     Ok(socket)
 }
 
@@ -1616,35 +2234,104 @@ fn epsv_port(line: &str) -> Result<u16> {
     Ok(std::str::from_utf8(&value[3..value.len() - 1])?.parse()?)
 }
 
-fn pasv_port(line: &str) -> Result<u16> {
-    let bytes = parentheses(line)?
+fn parse_pasv_tuple(candidate: &str) -> Option<u16> {
+    let bytes = candidate
         .split(',')
         .map(|byte| byte.trim().parse::<u8>())
-        .collect::<std::result::Result<Vec<_>, _>>()?;
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .ok()?;
     let [_, _, _, _, high, low] = bytes.as_slice() else {
-        bail!(crate::file_ops::LocalizedFileError("msg.06c3e29be2588350"));
+        return None;
     };
-    Ok(u16::from_be_bytes([*high, *low]))
+    Some(u16::from_be_bytes([*high, *low]))
+}
+
+fn pasv_port(line: &str) -> Result<u16> {
+    let mut paren_groups = Vec::new();
+    let mut rest = line;
+    while let Some((_, after_open)) = rest.split_once('(') {
+        if let Some((inner, after_close)) = after_open.split_once(')') {
+            paren_groups.push(inner);
+            rest = after_close;
+        } else {
+            break;
+        }
+    }
+    for group in paren_groups.into_iter().rev() {
+        if let Some(port) = parse_pasv_tuple(group) {
+            return Ok(port);
+        }
+    }
+    let bytes = line.as_bytes();
+    let mut idx = 0usize;
+    let mut last_valid = None;
+    while idx < bytes.len() {
+        if bytes[idx].is_ascii_digit() {
+            let start = idx;
+            let mut end = idx;
+            while end < bytes.len() {
+                if bytes[end].is_ascii_digit() || bytes[end] == b',' {
+                    end += 1;
+                } else if bytes[end] == b' ' {
+                    let prev_comma = end > start && bytes[end - 1] == b',';
+                    let mut next = end + 1;
+                    while next < bytes.len() && bytes[next] == b' ' {
+                        next += 1;
+                    }
+                    if prev_comma || (next < bytes.len() && bytes[next] == b',') {
+                        end = next;
+                    } else {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+            let candidate = line[start..end].trim_end_matches([' ', ',']);
+            if candidate.contains(',') {
+                if let Some(port) = parse_pasv_tuple(candidate) {
+                    last_valid = Some(port);
+                }
+            }
+            idx = end.max(start + 1);
+        } else {
+            idx += 1;
+        }
+    }
+    last_valid.context(crate::file_ops::LocalizedFileError("msg.06c3e29be2588350"))
+}
+
+fn is_windows_drive_path(token: &str) -> bool {
+    let bytes = token.as_bytes();
+    bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'/' | b'\\'))
 }
 
 fn pwd(line: &str) -> Result<String> {
-    let mut chars = line
-        .strip_prefix('"')
-        .context(crate::file_ops::LocalizedFileError("msg.199c22a715b46b97"))?
-        .chars()
-        .peekable();
-    let mut path = String::new();
-    while let Some(ch) = chars.next() {
-        if ch == '"' {
-            if chars.peek() == Some(&'"') {
-                chars.next();
-            } else {
-                return Ok(path);
+    let trimmed = line.trim_start();
+    if let Some(quoted) = trimmed.strip_prefix('"') {
+        let mut chars = quoted.chars().peekable();
+        let mut path = String::new();
+        while let Some(ch) = chars.next() {
+            if ch == '"' {
+                if chars.peek() == Some(&'"') {
+                    chars.next();
+                } else {
+                    return Ok(path);
+                }
             }
+            path.push(ch);
         }
-        path.push(ch);
+        bail!(crate::file_ops::LocalizedFileError("msg.5c83977c844334a0"));
     }
-    bail!(crate::file_ops::LocalizedFileError("msg.5c83977c844334a0"))
+    if let Some(token) = trimmed.split_whitespace().next() {
+        if token.starts_with('/') || is_windows_drive_path(token) {
+            return Ok(token.to_owned());
+        }
+    }
+    bail!(crate::file_ops::LocalizedFileError("msg.199c22a715b46b97"))
 }
 
 pub fn validate_arg(value: &str) -> Result<()> {
@@ -1694,6 +2381,39 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+fn validate_absolute_path(path: &str) -> Result<()> {
+    validate_arg(path)?;
+    let valid_root = (path.starts_with('/') && path.len() > 1)
+        || (is_windows_drive_path(path)
+            && path.as_bytes().get(2) == Some(&b'/')
+            && path.len() > 3);
+    if !valid_root
+        || path.contains('\\')
+        || path.split('/').any(|segment| matches!(segment, "." | ".."))
+    {
+        bail!(crate::file_ops::LocalizedFileError("msg.1d758251cfa13c78"));
+    }
+    Ok(())
+}
+
+fn decode_browse_line(raw: &[u8]) -> String {
+    let stripped = raw.strip_suffix(b"\r").unwrap_or(raw);
+    if let Ok(utf8) = std::str::from_utf8(stripped) {
+        return utf8.to_owned();
+    }
+    if let Some(decoded) =
+        encoding_rs::WINDOWS_1251.decode_without_bom_handling_and_without_replacement(stripped)
+    {
+        return decoded.into_owned();
+    }
+    if let Some(decoded) =
+        encoding_rs::WINDOWS_1252.decode_without_bom_handling_and_without_replacement(stripped)
+    {
+        return decoded.into_owned();
+    }
+    String::from_utf8_lossy(stripped).into_owned()
+}
+
 fn read_listing(data: &mut Stream, stop: &AtomicBool, cancel: &AtomicBool) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 8192];
@@ -1710,6 +2430,34 @@ fn read_listing(data: &mut Stream, stop: &AtomicBool, cancel: &AtomicBool) -> Re
         }
         bytes.extend_from_slice(&buffer[..n]);
     }
+}
+
+fn parse_mlsd_line_entry(line: &str) -> Option<Entry> {
+    let (facts, name) = line.split_once(' ')?;
+    if matches!(name, "." | "..") {
+        return None;
+    }
+    validate_name(name).ok()?;
+    let mut directory = None;
+    let mut size = None;
+    for (key, value) in facts.split(';').filter_map(|fact| fact.split_once('=')) {
+        if key.eq_ignore_ascii_case("type") {
+            if value.eq_ignore_ascii_case("dir") {
+                directory = Some(true);
+            } else if value.eq_ignore_ascii_case("file") {
+                directory = Some(false);
+            } else if value.eq_ignore_ascii_case("cdir") || value.eq_ignore_ascii_case("pdir") {
+                return None;
+            }
+        } else if key.eq_ignore_ascii_case("size") {
+            size = value.parse().ok();
+        }
+    }
+    Some(Entry {
+        name: name.into(),
+        directory,
+        size,
+    })
 }
 
 fn parse_mlsd_checked(data: &[u8]) -> Result<Vec<Entry>> {
@@ -1744,7 +2492,10 @@ fn parse_mlsd_checked(data: &[u8]) -> Result<Vec<Entry>> {
             }
         }
         let kind = kind.context(crate::file_ops::LocalizedFileError("msg.f5a6a0348d9e69a8"))?;
-        if kind.eq_ignore_ascii_case("cdir") || kind.eq_ignore_ascii_case("pdir") {
+        if kind.eq_ignore_ascii_case("cdir")
+            || kind.eq_ignore_ascii_case("pdir")
+            || matches!(name, "." | "..")
+        {
             continue;
         }
         validate_name(name)?;
@@ -1755,36 +2506,84 @@ fn parse_mlsd_checked(data: &[u8]) -> Result<Vec<Entry>> {
     Ok(parse_mlsd(data))
 }
 
+fn parse_mlsd_browse(data: &[u8]) -> Result<Vec<Entry>> {
+    if let Ok(entries) = parse_mlsd_checked(data) {
+        return Ok(entries);
+    }
+    let mut entries = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for raw in data
+        .split(|&byte| byte == b'\n')
+        .filter(|raw| !raw.is_empty())
+    {
+        let line = decode_browse_line(raw);
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(entry) = parse_mlsd_line_entry(&line) {
+            if names.insert(entry.name.clone()) {
+                entries.push(entry);
+            }
+        }
+    }
+    Ok(entries)
+}
+
 fn parse_mlsd(data: &[u8]) -> Vec<Entry> {
     data.split(|&byte| byte == b'\n')
         .filter_map(|line| {
             let line = std::str::from_utf8(line.strip_suffix(b"\r").unwrap_or(line)).ok()?;
-            let (facts, name) = line.split_once(' ')?;
-            validate_name(name).ok()?;
-            let mut directory = None;
-            let mut size = None;
-            for (key, value) in facts.split(';').filter_map(|fact| fact.split_once('=')) {
-                if key.eq_ignore_ascii_case("type") {
-                    if value.eq_ignore_ascii_case("dir") {
-                        directory = Some(true);
-                    } else if value.eq_ignore_ascii_case("file") {
-                        directory = Some(false);
-                    } else if value.eq_ignore_ascii_case("cdir")
-                        || value.eq_ignore_ascii_case("pdir")
-                    {
-                        return None;
-                    }
-                } else if key.eq_ignore_ascii_case("size") {
-                    size = value.parse().ok();
-                }
-            }
-            Some(Entry {
-                name: name.into(),
-                directory,
-                size,
-            })
+            parse_mlsd_line_entry(line)
         })
         .collect()
+}
+
+fn is_month_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "jan" | "feb" | "mar" | "apr" | "may" | "jun" | "jul" | "aug" | "sep" | "oct" | "nov" | "dec"
+    )
+}
+
+fn is_day_token(token: &str) -> bool {
+    (1..=2).contains(&token.len())
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && token.parse::<u8>().is_ok_and(|d| (1..=31).contains(&d))
+}
+
+fn is_year_token(token: &str) -> bool {
+    token.len() == 4
+        && token.bytes().all(|b| b.is_ascii_digit())
+        && token.parse::<u16>().is_ok_and(|y| (1900..=2999).contains(&y))
+}
+
+fn is_unix_time_token(token: &str) -> bool {
+    let mut parts = token.split(':');
+    let Some(h) = parts.next() else { return false };
+    let Some(m) = parts.next() else { return false };
+    let sec_ok = match parts.next() {
+        None => true,
+        Some(s) => {
+            parts.next().is_none()
+                && (1..=2).contains(&s.len())
+                && s.bytes().all(|b| b.is_ascii_digit())
+        }
+    };
+    (1..=2).contains(&h.len())
+        && h.bytes().all(|b| b.is_ascii_digit())
+        && m.len() == 2
+        && m.bytes().all(|b| b.is_ascii_digit())
+        && sec_ok
+}
+
+fn is_iso_date_token(token: &str) -> bool {
+    let b = token.as_bytes();
+    b.len() == 10
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[8..10].iter().all(u8::is_ascii_digit)
 }
 
 fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
@@ -1802,41 +2601,77 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     {
         return None;
     }
-    let mut rest = line;
-    let mut fields = [""; 8];
-    for idx in 0..8 {
-        rest = rest.trim_start_matches([' ', '\t']);
-        let end = rest.find([' ', '\t'])?;
-        fields[idx] = &rest[..end];
-        rest = &rest[end..];
-        // Support 7-field ISO date format: `YYYY-MM-DD HH:MM filename`
-        if idx == 6
-            && fields[5].len() == 10
-            && fields[5].as_bytes()[4] == b'-'
-            && fields[5].as_bytes()[7] == b'-'
-            && fields[6].contains(':')
-        {
+    let perm_end = line.find([' ', '\t'])?;
+    let mut tokens: Vec<(usize, usize, &str)> = Vec::new();
+    let mut pos = perm_end;
+    while pos < bytes.len() {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let start = pos;
+        while pos < bytes.len() && !matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        tokens.push((start, pos, &line[start..pos]));
+        if tokens.len() >= 16 {
             break;
         }
     }
-    let size = if matches!(kind, b'b' | b'c') && fields[4].ends_with(',') {
-        let major = fields[4].strip_suffix(',')?;
-        if major.parse::<u64>().is_err() || fields[5].parse::<u64>().is_err() {
-            return None;
+    let mut anchor: Option<(Option<u64>, usize)> = None;
+    for date_idx in 2..tokens.len() {
+        let name_end_token = if is_iso_date_token(tokens[date_idx].2)
+            && date_idx + 1 < tokens.len()
+            && is_unix_time_token(tokens[date_idx + 1].2)
+        {
+            Some(date_idx + 1)
+        } else if is_month_token(tokens[date_idx].2)
+            && date_idx + 2 < tokens.len()
+            && is_day_token(tokens[date_idx + 1].2)
+            && (is_unix_time_token(tokens[date_idx + 2].2)
+                || is_year_token(tokens[date_idx + 2].2))
+        {
+            Some(date_idx + 2)
+        } else if is_day_token(tokens[date_idx].2)
+            && date_idx + 2 < tokens.len()
+            && is_month_token(tokens[date_idx + 1].2)
+            && (is_unix_time_token(tokens[date_idx + 2].2)
+                || is_year_token(tokens[date_idx + 2].2))
+        {
+            Some(date_idx + 2)
+        } else {
+            None
+        };
+        let Some(last_date_tok) = name_end_token else {
+            continue;
+        };
+        let prev = tokens[date_idx - 1].2;
+        let parsed_size = if matches!(kind, b'b' | b'c')
+            && date_idx >= 3
+            && tokens[date_idx - 2].2.ends_with(',')
+        {
+            let major = tokens[date_idx - 2].2.strip_suffix(',')?;
+            if major.parse::<u64>().is_ok() && prev.parse::<u64>().is_ok() {
+                Some(None)
+            } else {
+                None
+            }
+        } else if matches!(kind, b'b' | b'c') && prev.contains(',') {
+            prev.split_once(',')
+                .filter(|(maj, min)| maj.parse::<u64>().is_ok() && min.parse::<u64>().is_ok())
+                .map(|_| None)
+        } else {
+            prev.parse::<u64>().ok().map(Some)
+        };
+        if let Some(size) = parsed_size {
+            anchor = Some((size, tokens[last_date_tok].1));
+            break;
         }
-        rest = rest.trim_start_matches([' ', '\t']);
-        let end = rest.find([' ', '\t'])?;
-        rest = &rest[end..];
-        None
-    } else if matches!(kind, b'b' | b'c') && fields[4].contains(',') {
-        let (major, minor) = fields[4].split_once(',')?;
-        if major.parse::<u64>().is_err() || minor.parse::<u64>().is_err() {
-            return None;
-        }
-        None
-    } else {
-        Some(fields[4].parse::<u64>().ok()?)
-    };
+    }
+    let (size, after_date) = anchor?;
+    let rest = &line[after_date..];
     let name_raw = rest
         .strip_prefix(' ')
         .unwrap_or(rest.trim_start_matches([' ', '\t']));
@@ -1844,7 +2679,10 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
         return None;
     }
     let name = if kind == b'l' {
-        name_raw.split_once(" -> ").map(|(left, _)| left).unwrap_or(name_raw)
+        name_raw
+            .split_once(" -> ")
+            .map(|(left, _)| left)
+            .unwrap_or(name_raw)
     } else {
         name_raw
     };
@@ -1866,22 +2704,44 @@ fn parse_unix_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     })))
 }
 
+fn is_windows_date_token(date: &str) -> bool {
+    for sep in ['-', '/', '.'] {
+        let parts: Vec<_> = date.split(sep).collect();
+        if parts.len() == 3
+            && parts
+                .iter()
+                .all(|p| !p.is_empty() && p.len() <= 4 && p.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn parse_windows_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     let mut rest = line.trim_start_matches([' ', '\t']);
     let date_end = rest.find([' ', '\t'])?;
     let date = &rest[..date_end];
-    if date.split('-').count() != 3
-        || !date.bytes().all(|b| b.is_ascii_digit() || b == b'-')
-    {
+    if !is_windows_date_token(date) {
         return None;
     }
     rest = rest[date_end..].trim_start_matches([' ', '\t']);
     let time_end = rest.find([' ', '\t'])?;
     let time = &rest[..time_end];
-    if !time.contains(':') {
+    if !time.contains(':')
+        || !time
+            .bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b':' | b'A' | b'P' | b'M' | b'a' | b'p' | b'm'))
+    {
         return None;
     }
     rest = rest[time_end..].trim_start_matches([' ', '\t']);
+    if let Some(meridiem_end) = rest.find([' ', '\t']) {
+        let maybe_meridiem = &rest[..meridiem_end];
+        if maybe_meridiem.eq_ignore_ascii_case("AM") || maybe_meridiem.eq_ignore_ascii_case("PM") {
+            rest = rest[meridiem_end..].trim_start_matches([' ', '\t']);
+        }
+    }
     let kind_end = rest.find([' ', '\t'])?;
     let kind_or_size = &rest[..kind_end];
     let name = rest[kind_end..].trim_start_matches([' ', '\t']);
@@ -1893,6 +2753,11 @@ fn parse_windows_list_line(line: &str) -> Option<Result<Option<Entry>>> {
     }
     let (directory, size) = if kind_or_size.eq_ignore_ascii_case("<DIR>") {
         (Some(true), None)
+    } else if kind_or_size.eq_ignore_ascii_case("<JUNCTION>")
+        || kind_or_size.eq_ignore_ascii_case("<SYMLINK>")
+        || kind_or_size.eq_ignore_ascii_case("<SYMLINKD>")
+    {
+        (None, None)
     } else {
         (Some(false), Some(kind_or_size.parse::<u64>().ok()?))
     };
@@ -1922,7 +2787,10 @@ fn parse_list(data: &[u8]) -> Result<Vec<Entry>> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Some(rest) = trimmed.strip_prefix("total ").or_else(|| trimmed.strip_prefix("TOTAL ")) {
+        if let Some(rest) = trimmed
+            .strip_prefix("total ")
+            .or_else(|| trimmed.strip_prefix("TOTAL "))
+        {
             if rest.trim().bytes().all(|b| b.is_ascii_digit()) {
                 continue;
             }
@@ -1935,6 +2803,40 @@ fn parse_list(data: &[u8]) -> Result<Vec<Entry>> {
                 bail!(crate::file_ops::LocalizedFileError("msg.585e481c22772371"));
             }
             entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+fn parse_list_browse(data: &[u8]) -> Result<Vec<Entry>> {
+    if let Ok(entries) = parse_list(data) {
+        return Ok(entries);
+    }
+    let mut entries = Vec::new();
+    let mut names = std::collections::BTreeSet::new();
+    for raw in data
+        .split(|&byte| byte == b'\n')
+        .filter(|raw| !raw.is_empty())
+    {
+        let line = decode_browse_line(raw);
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("total ")
+            .or_else(|| trimmed.strip_prefix("TOTAL "))
+        {
+            if rest.trim().bytes().all(|b| b.is_ascii_digit()) {
+                continue;
+            }
+        }
+        if let Some(Ok(Some(entry))) =
+            parse_unix_list_line(&line).or_else(|| parse_windows_list_line(&line))
+        {
+            if names.insert(entry.name.clone()) {
+                entries.push(entry);
+            }
         }
     }
     Ok(entries)
@@ -2009,6 +2911,25 @@ fn extract_sha256_hex(line: &str) -> Option<String> {
         .map(|s| s.to_ascii_lowercase())
 }
 
+fn extract_hash_213_sha256(line: &str, start: u64, end: u64) -> Option<String> {
+    let expected_range = format!("{start}-{end}");
+    let mut tokens = line.split_whitespace();
+    let algo = tokens.next()?;
+    if !algo.eq_ignore_ascii_case("SHA-256") {
+        return None;
+    }
+    let range = tokens.next()?;
+    if range != expected_range {
+        return None;
+    }
+    let hash = tokens.next()?;
+    if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(hash.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 fn sha256_prefix(
     saved: &mut File,
     mut remaining: u64,
@@ -2077,6 +2998,8 @@ fn verify_prefix(
     }
     Ok(())
 }
+
+
 
 
 

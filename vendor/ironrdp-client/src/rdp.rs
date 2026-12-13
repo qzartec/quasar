@@ -115,7 +115,7 @@ use crate::rail::{RailClient, RailControlEvent, RailEvent, RailSvcMessages};
 pub use crate::rail::RailInputEvent;
 use ironrdp_rail::pdu::{ExecutePdu, ExecuteResultPdu};
 
-type AuthNetworkGate = fn() -> Result<(), &'static str>;
+type AuthNetworkGate = fn(&str) -> Result<(), &'static str>;
 static QZARTEC_AUTH_NETWORK_GATE: OnceLock<AuthNetworkGate> = OnceLock::new();
 
 /// Install the process-wide application's network policy before starting an RDP connection.
@@ -123,11 +123,15 @@ static QZARTEC_AUTH_NETWORK_GATE: OnceLock<AuthNetworkGate> = OnceLock::new();
 pub fn install_qzartec_auth_network_gate(gate: AuthNetworkGate) {
     let _ = QZARTEC_AUTH_NETWORK_GATE.set(gate);
     #[cfg(feature = "gateway")]
-    ironrdp_mstsgu::set_auth_network_gate(check_auth_network_policy);
+    ironrdp_mstsgu::set_auth_network_gate(check_auth_network_policy_for_host);
 }
 
 pub fn check_auth_network_policy() -> Result<(), &'static str> {
-    QZARTEC_AUTH_NETWORK_GATE.get().map_or(Ok(()), |gate| gate())
+    check_auth_network_policy_for_host("login.microsoftonline.com")
+}
+
+pub fn check_auth_network_policy_for_host(host: &str) -> Result<(), &'static str> {
+    QZARTEC_AUTH_NETWORK_GATE.get().map_or(Ok(()), |gate| gate(host))
 }
 
 #[derive(Default)]
@@ -138,7 +142,8 @@ impl ironrdp_tokio::NetworkClient for AuthNetworkClient {
         &mut self,
         request: &ironrdp_connector::sspi::generator::NetworkRequest,
     ) -> ConnectorResult<Vec<u8>> {
-        check_auth_network_policy()
+        let host = request.url.host_str().unwrap_or("");
+        check_auth_network_policy_for_host(host)
             .map_err(|reason| ironrdp_connector::reason_err!("RDP authentication network policy", "{reason}"))?;
         self.0.send_request(request).await
     }

@@ -31,6 +31,8 @@ pub(crate) struct Profile {
     pub(crate) key: String,
     #[serde(default)]
     pub(crate) keepalive: u16,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) keepalive_disabled: bool,
     #[serde(default)]
     pub(crate) compression: bool,
 }
@@ -46,20 +48,147 @@ impl Default for Profile {
             active: false,
             protocol: Protocol::Ftp,
             key: String::new(),
-            keepalive: 0,
+            keepalive: 60,
+            keepalive_disabled: false,
             compression: false,
         }
     }
 }
+
+fn credential_key_for(
+    protocol: Protocol,
+    host: &str,
+    port: u16,
+    user: &str,
+    key: &str,
+    security: Security,
+) -> String {
+    let normalized_host = host.trim().to_ascii_lowercase();
+    let user = user.trim();
+    if protocol == Protocol::Sftp {
+        crate::saved_connections::credential_key("sftp", (normalized_host, port, user, key.trim()))
+    } else {
+        crate::saved_connections::credential_key("ftp", (normalized_host, port, user, security))
+    }
+}
+
+fn legacy_credential_key_for(
+    protocol: Protocol,
+    host: &str,
+    port: u16,
+    user: &str,
+    key: &str,
+    security: Security,
+) -> String {
+    crate::saved_connections::credential_key(
+        if protocol == Protocol::Sftp {
+            "sftp"
+        } else {
+            "ftp"
+        },
+        (host.trim(), port, user.trim(), key.trim(), security),
+    )
+}
+
+fn normalize_ftp_host(
+    raw_host: &str,
+    current_port: u16,
+    security: Security,
+) -> Result<(String, u16, Security), &'static str> {
+    let trimmed = raw_host.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|ch| ch.is_whitespace() || ch.is_control()) {
+        return Err("msg.e8f0ff14410b62b3");
+    }
+    let mut next_security = security;
+    let mut rest = trimmed;
+    if let Some(scheme_pos) = trimmed.find("://") {
+        let scheme = &trimmed[..scheme_pos];
+        if scheme.eq_ignore_ascii_case("ftp") {
+            rest = &trimmed[scheme_pos + 3..];
+        } else if scheme.eq_ignore_ascii_case("ftps") {
+            rest = &trimmed[scheme_pos + 3..];
+            if next_security == Security::Plain {
+                next_security = Security::Explicit;
+            }
+        } else {
+            return Err("msg.8837c7cfcbbe259f");
+        }
+        rest = rest.trim_end_matches('/');
+    }
+    if rest.is_empty()
+        || rest
+            .chars()
+            .any(|ch| matches!(ch, '/' | '?' | '#' | '@' | '\\'))
+    {
+        return Err("msg.8837c7cfcbbe259f");
+    }
+    let (host, port) = if let Some(after_open) = rest.strip_prefix('[') {
+        let Some((ipv6, tail)) = after_open.split_once(']') else {
+            return Err("msg.8837c7cfcbbe259f");
+        };
+        if ipv6.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err("msg.8837c7cfcbbe259f");
+        }
+        if tail.is_empty() {
+            (ipv6.to_owned(), current_port)
+        } else if let Some(port_str) = tail.strip_prefix(':') {
+            let parsed = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port > 0)
+                .ok_or("msg.024e67a8536439c4")?;
+            (ipv6.to_owned(), parsed)
+        } else {
+            return Err("msg.8837c7cfcbbe259f");
+        }
+    } else if rest.contains(':') {
+        if rest.parse::<std::net::Ipv6Addr>().is_ok() {
+            (rest.to_owned(), current_port)
+        } else {
+            let Some((h, port_str)) = rest.rsplit_once(':') else {
+                return Err("msg.8837c7cfcbbe259f");
+            };
+            if h.is_empty() || h.contains(':') || h.contains('[') || h.contains(']') {
+                return Err("msg.8837c7cfcbbe259f");
+            }
+            let parsed = port_str
+                .parse::<u16>()
+                .ok()
+                .filter(|&port| port > 0)
+                .ok_or("msg.024e67a8536439c4")?;
+            (h.to_owned(), parsed)
+        }
+    } else {
+        if rest.contains('[') || rest.contains(']') {
+            return Err("msg.8837c7cfcbbe259f");
+        }
+        (rest.to_owned(), current_port)
+    };
+    if host.is_empty() || ftp::validate_arg(&host).is_err() {
+        return Err("msg.8837c7cfcbbe259f");
+    }
+    Ok((host, port, next_security))
+}
+
 impl Profile {
     pub(crate) fn credential_key(&self) -> String {
-        crate::saved_connections::credential_key(
-            if self.protocol == Protocol::Sftp {
-                "sftp"
-            } else {
-                "ftp"
-            },
-            (&self.host, self.port, &self.user, &self.key, self.security),
+        credential_key_for(
+            self.protocol,
+            &self.host,
+            self.port,
+            &self.user,
+            &self.key,
+            self.security,
+        )
+    }
+    pub(crate) fn legacy_credential_key(&self) -> String {
+        legacy_credential_key_for(
+            self.protocol,
+            &self.host,
+            self.port,
+            &self.user,
+            &self.key,
+            self.security,
         )
     }
     pub(crate) fn ssh_profile(&self) -> crate::session::Session {
@@ -82,6 +211,26 @@ impl Profile {
             security_label(self.security)
         }
     }
+    pub(crate) fn effective_ftp_keepalive(&self) -> u16 {
+        if self.keepalive == 0 {
+            if self.keepalive_disabled {
+                0
+            } else {
+                60
+            }
+        } else {
+            self.keepalive
+        }
+    }
+}
+
+struct PendingKeyMigration {
+    old_key: String,
+    old_legacy_key: String,
+    new_key: String,
+    label: String,
+    clone_source: bool,
+    legacy_clone_source: bool,
 }
 pub(crate) struct OpenRequest {
     pub(crate) profile: Profile,
@@ -115,8 +264,11 @@ pub struct Manager {
     selected_profile: Option<usize>,
     profile_error: String,
     password: Zeroizing<String>,
+    pending_key_migration: Option<PendingKeyMigration>,
+    pending_legacy_migration: Option<PendingKeyMigration>,
     error: String,
     error_phrase: Option<(&'static str, String)>,
+    error_is_local: bool,
 }
 
 impl Default for Manager {
@@ -140,7 +292,7 @@ impl Default for Manager {
             profile_group: String::new(),
             protocol: Protocol::Ftp,
             key: String::new(),
-            keepalive: 0,
+            keepalive: 60,
             compression: false,
             open_request: None,
             key_picker: None,
@@ -149,8 +301,11 @@ impl Default for Manager {
             selected_profile: None,
             profile_error,
             password: Zeroizing::new(String::new()),
+            pending_key_migration: None,
+            pending_legacy_migration: None,
             error: String::new(),
             error_phrase: None,
+            error_is_local: false,
         }
     }
 }
@@ -174,6 +329,14 @@ impl Manager {
 }
 
 impl Manager {
+    pub(crate) fn open_new_connection_form(&mut self) {
+        self.select_profile(None);
+        self.error.clear();
+        self.error_phrase = None;
+        self.error_is_local = false;
+        self.visible = true;
+    }
+
     pub(crate) fn collect_errors(&self, journal: &mut crate::connection_error_log::Journal) {
         use crate::connection_error_log::Protocol as Log;
         let protocol = if matches!(self.protocol, Protocol::Sftp) {
@@ -181,7 +344,7 @@ impl Manager {
         } else {
             Log::Ftp
         };
-        if !self.host.is_empty() {
+        if !self.host.is_empty() && self.error_phrase.is_none() && !self.error_is_local {
             journal.observe(
                 protocol,
                 0,
@@ -195,6 +358,10 @@ impl Manager {
     fn set_phrase_error(&mut self, key: &'static str) {
         self.error = crate::i18n::text(key).to_owned();
         self.error_phrase = Some((key, self.error.clone()));
+        self.error_is_local = true;
+    }
+    fn uses_key_passphrase(&self) -> bool {
+        self.protocol == Protocol::Sftp && !self.key.trim().is_empty()
     }
     pub(crate) fn saved_launch_pending(&self) -> bool {
         self.credentials.connect
@@ -204,44 +371,129 @@ impl Manager {
         self.credentials.arm_connect();
     }
     fn credential_key(&self) -> String {
-        crate::saved_connections::credential_key(
-            if self.protocol == Protocol::Sftp {
-                "sftp"
-            } else {
-                "ftp"
-            },
-            (&self.host, self.port, &self.user, &self.key, self.security),
+        credential_key_for(
+            self.protocol,
+            &self.host,
+            self.port,
+            &self.user,
+            &self.key,
+            self.security,
         )
     }
+    fn legacy_credential_key(&self) -> String {
+        legacy_credential_key_for(
+            self.protocol,
+            &self.host,
+            self.port,
+            &self.user,
+            &self.key,
+            self.security,
+        )
+    }
+    fn flush_key_migrations(&mut self, vault: &mut crate::vault::Manager) {
+        if let Some(migration) = self.pending_key_migration.take() {
+            if vault.is_unlocked() {
+                if migration.old_key != migration.new_key && vault.has_key(&migration.old_key) {
+                    vault.offer_key_migration(
+                        migration.old_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.clone_source,
+                    );
+                } else if migration.old_legacy_key != migration.new_key
+                    && vault.has_key(&migration.old_legacy_key)
+                {
+                    vault.offer_key_migration(
+                        migration.old_legacy_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.legacy_clone_source,
+                    );
+                }
+            } else if vault.may_have_vault() {
+                if migration.old_key != migration.new_key {
+                    vault.offer_key_migration(
+                        migration.old_key.clone(),
+                        migration.new_key.clone(),
+                        migration.label.clone(),
+                        migration.clone_source,
+                    );
+                }
+                if migration.old_legacy_key != migration.old_key
+                    && migration.old_legacy_key != migration.new_key
+                {
+                    self.pending_legacy_migration = Some(migration);
+                }
+            }
+        }
+        if vault.is_unlocked() && !vault.is_busy() && !vault.has_pending_writes() {
+            if let Some(migration) = self.pending_legacy_migration.take() {
+                if !vault.has_key(&migration.new_key)
+                    && !vault.has_key(&migration.old_key)
+                    && vault.has_key(&migration.old_legacy_key)
+                {
+                    vault.offer_key_migration(
+                        migration.old_legacy_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.legacy_clone_source,
+                    );
+                }
+            }
+        }
+    }
     pub(crate) fn process_vault(&mut self, vault: &mut crate::vault::Manager) {
+        self.flush_key_migrations(vault);
         if self.credentials.connect && !self.save_profile() {
             self.credentials.connect = false;
             return;
         }
-        let key = self.credential_key();
-        if self.credentials.prepare(
+        self.flush_key_migrations(vault);
+        let new_key = self.credential_key();
+        let legacy_key = self.legacy_credential_key();
+        let label = format!(
+            "{} · {} · {}@{}",
+            if self.protocol == Protocol::Sftp {
+                "SFTP"
+            } else {
+                "FTP"
+            },
+            self.profile_name,
+            self.user,
+            self.host
+        );
+        let save_clicked = self.credentials.save;
+        let ready_to_open = self.credentials.prepare_without_store_with_fallback(
             vault,
             self.visible,
-            key,
-            format!(
-                "{} · {} · {}@{}",
-                if self.protocol == Protocol::Sftp {
-                    "SFTP"
-                } else {
-                    "FTP"
-                },
-                self.profile_name,
-                self.user,
-                self.host
-            ),
+            new_key.clone(),
+            Some(legacy_key.as_str()),
             &mut self.password,
-        ) {
+        );
+        if self.visible && (save_clicked || ready_to_open) && !self.password.is_empty() {
+            let credentials = if self.uses_key_passphrase() {
+                crate::vault::Credentials {
+                    password: String::new(),
+                    passphrase: (*self.password).clone(),
+                    gateway_password: String::new(),
+                }
+            } else {
+                crate::vault::Credentials::password_only((*self.password).clone())
+            };
+            vault.store(new_key, label, credentials);
+        }
+        if ready_to_open {
             self.request_open();
         }
     }
     pub(crate) fn fill_saved(&mut self, key: &str, credentials: &crate::vault::Credentials) {
-        if self.visible && self.credential_key() == key {
-            self.credentials.fill(key, credentials, &mut self.password);
+        if self.visible && (self.credential_key() == key || self.legacy_credential_key() == key) {
+            if self.uses_key_passphrase() && !credentials.passphrase.is_empty() {
+                let adapted = crate::vault::Credentials::password_only(credentials.passphrase.clone());
+                self.credentials.fill(key, &adapted, &mut self.password);
+            } else {
+                self.credentials.fill(key, credentials, &mut self.password);
+            }
         }
     }
     fn select_profile(&mut self, index: Option<usize>) {
@@ -249,6 +501,9 @@ impl Manager {
         self.key_picker_request = None;
         self.credentials = Default::default();
         self.selected_profile = index;
+        self.error.clear();
+        self.error_phrase = None;
+        self.error_is_local = false;
 
         self.password.zeroize();
         if let Some(profile) = index.and_then(|index| self.profiles.get(index)) {
@@ -261,7 +516,11 @@ impl Manager {
             self.active = profile.active;
             self.protocol = profile.protocol;
             self.key = profile.key.clone();
-            self.keepalive = profile.keepalive;
+            self.keepalive = if profile.protocol == Protocol::Ftp {
+                profile.effective_ftp_keepalive()
+            } else {
+                profile.keepalive
+            };
             self.compression = profile.compression;
         } else {
             self.profile_name.clear();
@@ -273,48 +532,97 @@ impl Manager {
             self.port = self.security.port();
             self.protocol = Protocol::Ftp;
             self.key.clear();
-            self.keepalive = 0;
+            self.keepalive = 60;
             self.compression = false;
         }
     }
 
     fn save_profile(&mut self) -> bool {
-        let name = self.profile_name.trim();
-        let host = self.host.trim();
-        if name.is_empty() || host.is_empty() || self.user.is_empty() || self.port == 0 {
+        let name = self.profile_name.trim().to_owned();
+        let mut host = self.host.trim().to_owned();
+        let mut port = self.port;
+        let mut security = self.security;
+        let user = self.user.trim().to_owned();
+        let key_path = self.key.trim().to_owned();
+        if name.is_empty() || host.is_empty() || user.is_empty() || port == 0 {
             self.set_phrase_error("msg.5921c753abdc633f");
             return false;
         }
         if host.chars().any(|ch| ch.is_whitespace() || ch.is_control())
-            || ftp::validate_arg(&self.user).is_err()
+            || ftp::validate_arg(&user).is_err()
         {
             self.set_phrase_error("msg.e8f0ff14410b62b3");
             return false;
         }
+        if self.protocol == Protocol::Ftp {
+            match normalize_ftp_host(&host, port, security) {
+                Ok((normalized_host, normalized_port, normalized_security)) => {
+                    host = normalized_host;
+                    port = normalized_port;
+                    security = normalized_security;
+                }
+                Err(key) => {
+                    self.set_phrase_error(key);
+                    return false;
+                }
+            }
+        }
         let mut profiles = self.profiles.clone();
         let profile = Profile {
-            name: name.into(),
-            group: self.profile_group.clone(),
-            host: host.into(),
-            port: self.port,
-            user: self.user.clone(),
-            security: self.security,
+            name: name.clone(),
+            group: self.profile_group.trim().to_owned(),
+            host: host.clone(),
+            port,
+            user: user.clone(),
+            security,
             active: self.active,
             protocol: self.protocol,
-            key: self.key.clone(),
+            key: key_path.clone(),
             keepalive: self.keepalive,
+            keepalive_disabled: self.protocol == Protocol::Ftp && self.keepalive == 0,
             compression: self.compression,
         };
         if self.protocol == Protocol::Sftp {
             if let Err(error) = profile.ssh_profile().validate_endpoint() {
                 self.error = error.to_string();
+                self.error_phrase = None;
+                self.error_is_local = true;
                 return false;
             }
-            if self.key.contains('\0') {
+            if key_path.contains('\0') {
                 self.set_phrase_error("msg.aa9ced64635f1e34");
                 return false;
             }
         }
+        let old_profile = self
+            .selected_profile
+            .and_then(|idx| profiles.get(idx).cloned());
+        if old_profile.as_ref() == Some(&profile) {
+            self.profile_name = name;
+            self.profile_group = profile.group;
+            self.host = host;
+            self.port = port;
+            self.security = security;
+            self.user = user;
+            self.key = key_path;
+            self.error.clear();
+            self.error_phrase = None;
+            self.error_is_local = false;
+            return true;
+        }
+        let new_key = profile.credential_key();
+        let new_legacy_key = profile.legacy_credential_key();
+        let label = format!(
+            "{} · {} · {}@{}",
+            if profile.protocol == Protocol::Sftp {
+                "SFTP"
+            } else {
+                "FTP"
+            },
+            profile.name,
+            profile.user,
+            profile.host
+        );
         let index = if let Some(index) = self.selected_profile {
             profiles[index] = profile;
             index
@@ -324,7 +632,39 @@ impl Manager {
         };
         if self.write_profiles(profiles) {
             self.selected_profile = Some(index);
-
+            self.profile_name = name;
+            self.profile_group = self.profile_group.trim().to_owned();
+            self.host = host;
+            self.port = port;
+            self.security = security;
+            self.user = user;
+            self.key = key_path;
+            if let Some(old) = old_profile {
+                let old_key = old.credential_key();
+                let old_legacy_key = old.legacy_credential_key();
+                if (old_key != new_key || old_legacy_key != new_legacy_key)
+                    && self.password.is_empty()
+                {
+                    let clone_source = self
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| i != index && p.credential_key() == old_key);
+                    let legacy_clone_source = self
+                        .profiles
+                        .iter()
+                        .enumerate()
+                        .any(|(i, p)| i != index && p.legacy_credential_key() == old_legacy_key);
+                    self.pending_key_migration = Some(PendingKeyMigration {
+                        old_key,
+                        old_legacy_key,
+                        new_key,
+                        label,
+                        clone_source,
+                        legacy_clone_source,
+                    });
+                }
+            }
             true
         } else {
             false
@@ -342,10 +682,14 @@ impl Manager {
             Ok(()) => {
                 self.profiles = profiles;
                 self.error.clear();
+                self.error_phrase = None;
+                self.error_is_local = false;
                 true
             }
             Err(error) => {
                 self.error = crate::tr_format!("msg.1dc44e117c315292", error = error);
+                self.error_phrase = None;
+                self.error_is_local = true;
                 false
             }
         }
@@ -363,6 +707,10 @@ impl Manager {
             } else {
                 self.security.port()
             };
+        }
+        let old_keepalive = if self.protocol == Protocol::Sftp { 0 } else { 60 };
+        if self.keepalive == old_keepalive {
+            self.keepalive = if protocol == Protocol::Sftp { 0 } else { 60 };
         }
         self.protocol = protocol;
     }
@@ -386,6 +734,8 @@ impl Manager {
     pub(crate) fn restore_open_password(&mut self, password: Zeroizing<String>, error: String) {
         self.password = password;
         self.error = error;
+        self.error_phrase = None;
+        self.error_is_local = false;
         self.visible = true;
     }
     fn connection_form(&mut self, ui: &mut egui::Ui) {
@@ -485,6 +835,14 @@ impl Manager {
             {
                 self.active = !passive;
             }
+            form_field(ui, "Keepalive", false, |ui| {
+                ui.add(
+                    egui::DragValue::new(&mut self.keepalive)
+                        .range(0..=65535)
+                        .suffix(crate::i18n::text("msg.ddae8eb8bf21eb5d")),
+                )
+                .on_hover_text(crate::i18n::text("msg.ee4ed869bc818643"));
+            });
             if self.security == Security::Plain {
                 ui.weak(crate::i18n::text("msg.4b535d923326e807"));
             }
@@ -551,7 +909,9 @@ impl Manager {
                             self.error = crate::i18n::phrase(
                                 "msg.c6b9df78c0d73c03",
                                 &[("error", error.to_string())],
-                            )
+                            );
+                            self.error_phrase = None;
+                            self.error_is_local = true;
                         }
                         crate::file_picker_broker::Reply::Cancelled => {}
                     }
@@ -574,17 +934,19 @@ impl Manager {
                     .filter(|(_, original)| original == &self.error)
                     .map(|(key, _)| crate::i18n::text(key))
                     .unwrap_or(&self.error);
-                crate::ui_widgets::error_notification(
-                    ui,
-                    &crate::connection_errors::describe(
+                let displayed_error = if self.error_phrase.is_some() || self.error_is_local {
+                    shown_error.to_owned()
+                } else {
+                    crate::connection_errors::describe(
                         if self.protocol == Protocol::Sftp {
                             "SSH / SFTP"
                         } else {
                             "FTP"
                         },
                         shown_error,
-                    ),
-                );
+                    )
+                };
+                crate::ui_widgets::error_notification(ui, &displayed_error);
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     if ui
                         .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -646,10 +1008,10 @@ impl Manager {
                             self.key.clone(),
                         ))
                     }
-                    Err(_) => self.error = crate::i18n::text("msg.cc993a7d4be5ccd4").into(),
+                    Err(_) => self.set_phrase_error("msg.cc993a7d4be5ccd4"),
                 }
             } else {
-                self.error = crate::i18n::text("msg.cc993a7d4be5ccd4").into();
+                self.set_phrase_error("msg.cc993a7d4be5ccd4");
             }
         }
     }
@@ -697,7 +1059,11 @@ impl Manager {
         if !self.write_profiles(profiles) {
             anyhow::bail!("{}", self.error);
         }
-        self.selected_profile = None;
+        self.selected_profile = match self.selected_profile {
+            Some(selected) if selected == entry.index => None,
+            Some(selected) if selected > entry.index => Some(selected - 1),
+            other => other,
+        };
         Ok(())
     }
 }

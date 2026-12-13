@@ -73,9 +73,11 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
             })
             .context(crate::i18n::text("msg.8d48215c49e3cc10"))?;
         if user.is_empty()
+            || user.starts_with('-')
+            || user.chars().any(|c| c.is_control() || c.is_whitespace())
             || user
-                .chars()
-                .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '\\'))
+                .bytes()
+                .any(|b| !b.is_ascii_alphanumeric() && !b"._-@\\+=".contains(&b))
         {
             bail!(crate::i18n::text("msg.8aab2b670387708a"));
         }
@@ -86,10 +88,31 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
         if port == 0 {
             bail!(crate::i18n::text("msg.eef4fa2c27a4924d"));
         }
+        let normalized_hop_host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let saved_key = crate::session::load().ok().and_then(|sessions| {
+            sessions
+                .into_iter()
+                .find(|s| {
+                    s.host.trim().trim_matches(['[', ']']).eq_ignore_ascii_case(&normalized_hop_host)
+                        && s.port == port
+                        && s.user == user
+                        && !s.key.is_empty()
+                })
+                .map(|s| s.key)
+        });
+        let key = saved_key.unwrap_or_else(|| {
+            config
+                .identity_files
+                .iter()
+                .find(|p| p.is_file())
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_default()
+        });
         hops.push(Session {
             host,
             user,
             port,
+            key,
             ..Session::default()
         });
     }
@@ -378,6 +401,45 @@ fn relay_channel(
             }
         }
         if to_client.eof && !client_eof_sent {
+            if diagnostics {
+                let drain_deadline = Instant::now() + Duration::from_millis(1500);
+                while Instant::now() < drain_deadline && !stop.load(Ordering::Relaxed) {
+                    let mut buffer = [0u8; 4096];
+                    match stderr.read(&mut buffer) {
+                        Ok(count) if count > 0 => {
+                            error_tail.extend(&buffer[..count]);
+                            let excess = error_tail.len().saturating_sub(4096);
+                            error_tail.drain(..excess);
+                            continue;
+                        }
+                        Ok(_) => break,
+                        Err(error) if pending(&error) => break,
+                        Err(_) => break,
+                    }
+                }
+                let status = wait_channel_exit_status(
+                    stop,
+                    Instant::now() + Duration::from_millis(1500),
+                    &mut channel,
+                    |channel| match channel.wait_close() {
+                        Ok(()) => WaitCloseStep::Closed,
+                        Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                            WaitCloseStep::WouldBlock
+                        }
+                        Err(error) => WaitCloseStep::Failed(error.into()),
+                    },
+                    |channel| Ok(channel.exit_status()?),
+                )?;
+                if let Some(status) = status.filter(|&code| code != 0) {
+                    let bytes: Vec<u8> = error_tail.into_iter().collect();
+                    let _ = socket.shutdown(Shutdown::Both);
+                    bail!(crate::tr_format!(
+                        "msg.5f7a3795700fa1c4",
+                        String::from_utf8_lossy(&bytes).trim(),
+                        status = status
+                    ));
+                }
+            }
             socket.shutdown(Shutdown::Write)?;
             client_eof_sent = true;
         }

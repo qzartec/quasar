@@ -216,6 +216,7 @@ struct Client {
     connected: bool,
     password: Zeroizing<String>,
     vault_password: bool,
+    auto_requested_key: Option<(String, u64)>,
     tiles: Vec<ScreenTile>,
     cursor: Option<Cursor>,
     width: u16,
@@ -273,6 +274,7 @@ impl Client {
             connected: false,
             password: Zeroizing::new(String::new()),
             vault_password: false,
+            auto_requested_key: None,
             tiles: Vec::new(),
             cursor: None,
             width: 0,
@@ -329,6 +331,7 @@ impl Client {
             .map(|profile| format!("{}@{}:{}", profile.user, profile.host, profile.port));
         let password = std::mem::take(&mut self.password);
         self.vault_password = false;
+        self.auto_requested_key = None;
         self.connection = Some(Connection::start(
             crate::rfb::Options {
                 host: self.profile.host.clone(),
@@ -940,6 +943,9 @@ impl Client {
                 {
                     self.password.zeroize();
                     self.vault_password = false;
+                    let key = lookup_vault_key(&self.profile, vault)
+                        .unwrap_or_else(|| credential_key(&self.profile));
+                    self.auto_requested_key = Some((key, vault.unlock_epoch()));
                 }
                 if crate::ui_widgets::primary_action(
                     ui,
@@ -962,6 +968,7 @@ impl Client {
                     self.vault_password = false;
                     let key = lookup_vault_key(&self.profile, vault)
                         .unwrap_or_else(|| credential_key(&self.profile));
+                    self.auto_requested_key = Some((key.clone(), vault.unlock_epoch()));
                     vault.request_key(key);
                 }
                 if ui
@@ -974,6 +981,11 @@ impl Client {
                     .changed()
                 {
                     self.vault_password = false;
+                    if self.password.is_empty() {
+                        let key = lookup_vault_key(&self.profile, vault)
+                            .unwrap_or_else(|| credential_key(&self.profile));
+                        self.auto_requested_key = Some((key, vault.unlock_epoch()));
+                    }
                 }
             });
             if let Some(ssh) = &self.profile.ssh {
@@ -1213,6 +1225,7 @@ pub struct Manager {
     profile: usize,
     password: String,
     vault_password: bool,
+    auto_requested_key: Option<(String, u64)>,
     credential_save: vault::CredentialSaveDraft,
     connect_saved_requested: bool,
     connect_saved_key: String,
@@ -1315,6 +1328,7 @@ impl Manager {
             profile: 0,
             password: String::new(),
             vault_password: false,
+            auto_requested_key: None,
             credential_save: Default::default(),
             connect_saved_requested: false,
             saved_waiting: false,
@@ -1552,7 +1566,25 @@ impl Manager {
     }
 
     fn save_profile_with_credentials(&mut self, vault: &mut vault::Manager) -> Result<()> {
-        self.save_named_profile()?;
+        let previous = self.save_named_profile_with_previous()?;
+        if let Some(old_profile) = previous {
+            let old_key = lookup_vault_key(&old_profile, vault)
+                .unwrap_or_else(|| credential_key(&old_profile));
+            let new_key = self.credential_key();
+            if old_key != new_key && self.password.is_empty() {
+                let clone_source = self
+                    .profiles
+                    .iter()
+                    .enumerate()
+                    .any(|(i, p)| i != self.profile && matches_credential_key(p, &old_key));
+                vault.offer_key_migration(
+                    old_key,
+                    new_key,
+                    format!("VNC · {}", self.draft.name),
+                    clone_source,
+                );
+            }
+        }
         if !self.password.is_empty() {
             self.credential_save.request(
                 vault,
@@ -1575,12 +1607,18 @@ impl Manager {
         self.saved_epoch = vault.cancellation_epoch();
         self.connect_saved_requested = true;
         self.connect_saved_key = self.credential_key();
-        let request_key = lookup_vault_key(&self.draft, vault);
-        self.saved_waiting = vault.is_unlocked() && request_key.is_some();
-        if let Some(key) = request_key {
-            if self.saved_waiting {
+        if vault.is_unlocked() {
+            let request_key = lookup_vault_key(&self.draft, vault);
+            self.saved_waiting = request_key.is_some();
+            if let Some(key) = request_key {
+                self.connect_saved_key = key.clone();
+                self.auto_requested_key = Some((key.clone(), vault.unlock_epoch()));
                 vault.request_key(key);
             }
+        } else if vault.may_have_vault() && self.password.is_empty() {
+            self.saved_waiting = vault.request_key(self.connect_saved_key.clone());
+        } else {
+            self.saved_waiting = false;
         }
     }
     pub fn fill_saved(&mut self, key: &str, credentials: &mut vault::Credentials) {
@@ -1613,12 +1651,14 @@ impl Manager {
     }
 
     pub fn clear_saved_credentials(&mut self) {
+        self.auto_requested_key = None;
         if self.vault_password {
             self.password.zeroize();
             self.vault_password = false;
             self.credential_save.changed();
         }
         for client in &mut self.clients {
+            client.auto_requested_key = None;
             if client.vault_password {
                 client.password.zeroize();
                 client.vault_password = false;
@@ -1664,22 +1704,39 @@ impl Manager {
             self.saved_waiting = false;
             return;
         }
-        if self.password.is_empty() && vault.available() {
-            if let Some(key) = lookup_vault_key(&self.draft, vault) {
-                vault.request_key(key);
-            }
-        }
+        let unlock_epoch = vault.unlock_epoch();
         if vault.available() {
-            if let Some(client) = self.clients.get(self.selected) {
-                if client.connection.is_none() && client.password.is_empty() {
-                    if let Some(key) = lookup_vault_key(&client.profile, vault) {
+            if self.password.is_empty() {
+                if let Some(key) = lookup_vault_key(&self.draft, vault) {
+                    let stamp = (key.clone(), unlock_epoch);
+                    if self.auto_requested_key.as_ref() != Some(&stamp) {
+                        self.auto_requested_key = Some(stamp);
                         vault.request_key(key);
                     }
                 }
             }
+            if let Some(client) = self.clients.get_mut(self.selected) {
+                if client.connection.is_none() && client.password.is_empty() {
+                    if let Some(key) = lookup_vault_key(&client.profile, vault) {
+                        let stamp = (key.clone(), unlock_epoch);
+                        if client.auto_requested_key.as_ref() != Some(&stamp) {
+                            client.auto_requested_key = Some(stamp);
+                            vault.request_key(key);
+                        }
+                    }
+                }
+            }
         }
-        if self.saved_waiting && vault.available() && lookup_vault_key(&self.draft, vault).is_none() {
-            self.saved_waiting = false;
+        if self.saved_waiting && vault.available() {
+            if let Some(key) = lookup_vault_key(&self.draft, vault) {
+                if !vault.has_key(&self.connect_saved_key) && key != self.connect_saved_key {
+                    self.connect_saved_key = key.clone();
+                    self.auto_requested_key = Some((key.clone(), unlock_epoch));
+                    vault.request_key(key);
+                }
+            } else {
+                self.saved_waiting = false;
+            }
         }
         if self.saved_waiting && self.saved_epoch != vault.cancellation_epoch() {
             self.saved_waiting = false;
@@ -1746,6 +1803,7 @@ impl Manager {
                                     self.draft = profile.clone();
                                     self.password.zeroize();
                                     self.vault_password = false;
+                                    self.auto_requested_key = None;
                                     self.credential_save.changed();
                                 }
                             }
@@ -1770,6 +1828,7 @@ impl Manager {
                         if ui.text_edit_singleline(&mut self.draft.host).changed() {
                             self.password.zeroize();
                             self.vault_password = false;
+                            self.auto_requested_key = None;
                             self.credential_save.changed();
                         }
                         ui.end_row();
@@ -1783,6 +1842,7 @@ impl Manager {
                         {
                             self.password.zeroize();
                             self.vault_password = false;
+                            self.auto_requested_key = None;
                             self.credential_save.changed();
                         }
                         ui.end_row();
@@ -1795,6 +1855,11 @@ impl Manager {
                                 .id(egui::Id::new(Self::PASSWORD_INPUT_ID))
                                 .password(true)).changed() {
                                 self.vault_password = false;
+                                if self.password.is_empty() {
+                                    let key = lookup_vault_key(&self.draft, vault)
+                                        .unwrap_or_else(|| self.credential_key());
+                                    self.auto_requested_key = Some((key, vault.unlock_epoch()));
+                                }
                                 self.credential_save.field_changed(vault::CredentialField::Password);
                             }
                             if crate::ui_widgets::icon_button(
@@ -1811,6 +1876,7 @@ impl Manager {
                                 self.credential_save.changed();
                                 let key = lookup_vault_key(&self.draft, vault)
                                     .unwrap_or_else(|| self.credential_key());
+                                self.auto_requested_key = Some((key.clone(), vault.unlock_epoch()));
                                 vault.request_key(key);
                             }
                         });
@@ -1828,6 +1894,7 @@ impl Manager {
                         {
                             self.password.zeroize();
                             self.vault_password = false;
+                            self.auto_requested_key = None;
                             self.credential_save.changed();
                         }
                         ui.end_row();
@@ -1943,6 +2010,7 @@ impl Manager {
                     if previous_route != self.credential_key() {
                         self.password.zeroize();
                         self.vault_password = false;
+                        self.auto_requested_key = None;
                         self.credential_save.changed();
                     }
                     ui.horizontal(|ui| {
@@ -1959,6 +2027,7 @@ impl Manager {
                             self.credential_save.changed();
                             let key = lookup_vault_key(&self.draft, vault)
                                 .unwrap_or_else(|| self.credential_key());
+                            self.auto_requested_key = Some((key.clone(), vault.unlock_epoch()));
                             vault.request_key(key);
                         }
                         if crate::ui_widgets::save_button(
@@ -1994,7 +2063,7 @@ impl Manager {
                         }
 
                         if self.connect_saved_requested
-                            && self.connect_saved_key != self.credential_key()
+                            && !matches_credential_key(&self.draft, &self.connect_saved_key)
                         {
                             self.connect_saved_requested = false;
                             self.saved_waiting = false;
@@ -2123,6 +2192,7 @@ impl Manager {
         if !open {
             self.password.zeroize();
             self.vault_password = false;
+            self.auto_requested_key = None;
             self.outgoing.zeroize();
             for client in &mut self.clients {
                 client.release();
@@ -2249,6 +2319,7 @@ crate::saved_profile_manager!(
         m.draft = p;
         m.password.zeroize();
         m.vault_password = false;
+        m.auto_requested_key = None;
         m.credential_save.changed();
     }
 );

@@ -1900,6 +1900,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("已选地址：{count}" $(, $($args)*)?),
         }
     };
+    ("Выбрано: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.5010b1caf95ccde9" $(, $($args)*)?)
+    };
+    ("msg.5010b1caf95ccde9" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Selected: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Выбрано: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Ausgewählt: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Seleccionados: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Sélectionnés : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("已选择：{count}" $(, $($args)*)?),
+        }
+    };
     ("Вывод файловой команды превышает {budget} байт" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.27efa53b31824ba9" $(, $($args)*)?)
     };
@@ -2106,6 +2119,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Acceso SFTP: {state}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Accès SFTP : {state}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("SFTP 访问：{state}" $(, $($args)*)?),
+        }
+    };
+    ("Доступен откат до версии {version}\nНажмите, чтобы посмотреть изменения" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.53a751ea87d5058e" $(, $($args)*)?)
+    };
+    ("msg.53a751ea87d5058e" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Downgrade available to version {version}\nClick to see details" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Доступен откат до версии {version}\nНажмите, чтобы посмотреть изменения" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Downgrade auf Version {version} verfügbar\nKlicken für Details" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Degradación disponible a la versión {version}\nHaz clic para ver los cambios" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Rétrogradation disponible vers la version {version}\nCliquez pour voir les changements" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("可降级至版本 {version}\n点击查看更新说明" $(, $($args)*)?),
         }
     };
     ("Доступна новая версия {version}\nНажмите, чтобы посмотреть изменения" $(, $($args:tt)*)?) => {
@@ -2977,6 +3003,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Ruta: {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Route : {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("路由：{}" $(, $($args)*)?),
+        }
+    };
+    ("Мастер-пароль хранилища изменён, но обновить сохранённую копию в системном менеджере секретов не удалось: {error}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.40edec8be517960c" $(, $($args)*)?)
+    };
+    ("msg.40edec8be517960c" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Vault master password was changed, but updating the saved copy in the system credential manager failed: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Мастер-пароль хранилища изменён, но обновить сохранённую копию в системном менеджере секретов не удалось: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Das Master-Passwort des Tresors wurde geändert, aber die gespeicherte Kopie im System-Anmeldeinformationsmanager konnte nicht aktualisiert werden: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La contraseña maestra del almacén se cambió, pero no se pudo actualizar la copia guardada en el gestor de credenciales del sistema: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Le mot de passe maître du coffre a été modifié, mais la mise à jour de la copie enregistrée dans le gestionnaire d’identifiants système a échoué : {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("密码库主密码已更改，但更新系统凭据管理器中的已保存副本失败：{error}" $(, $($args)*)?),
         }
     };
     ("Метаданные моделей: {}" $(, $($args:tt)*)?) => {
@@ -4071,6 +4110,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("无法创建浏览器面板：{error}" $(, $($args)*)?),
         }
     };
+    ("Не удалось создать папку: {error}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.77ef8a783068ad89" $(, $($args)*)?)
+    };
+    ("msg.77ef8a783068ad89" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Could not create folder: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось создать папку: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Ordner konnte nicht erstellt werden: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("No se pudo crear la carpeta: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Impossible de créer le dossier : {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("无法创建文件夹：{error}" $(, $($args)*)?),
+        }
+    };
     ("Не удалось создать поток RDP: {error}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.446592e3db1e9dc6" $(, $($args)*)?)
     };
@@ -4225,6 +4277,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("No se pudieron guardar los perfiles FTP: {error:#}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Échec d’enregistrement des profils FTP : {error:#}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("无法保存 FTP 配置：{error:#}" $(, $($args)*)?),
+        }
+    };
+    ("Не удалось сохранить сертификат FTPS: {error}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.dc1052b1985619e6" $(, $($args)*)?)
+    };
+    ("msg.dc1052b1985619e6" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Failed to save FTPS certificate: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось сохранить сертификат FTPS: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("FTPS-Zertifikat konnte nicht gespeichert werden: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("No se pudo guardar el certificado FTPS: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Impossible d’enregistrer le certificat FTPS : {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("无法保存 FTPS 证书：{error}" $(, $($args)*)?),
         }
     };
     ("Не удалось сохранить сертификат VNC: {error:#}" $(, $($args:tt)*)?) => {
@@ -4838,6 +4903,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("拒绝未保存：{error}" $(, $($args)*)?),
         }
     };
+    ("Откат до версии {version}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.59c14fad31c0853d" $(, $($args)*)?)
+    };
+    ("msg.59c14fad31c0853d" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Downgrade to {version}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Откат до версии {version}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Downgrade auf {version}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Volver a la versión {version}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Rétrograder vers {version}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("降级至版本 {version}" $(, $($args)*)?),
+        }
+    };
     ("Открыто TCP-портов: {count}. Доступность служб; уязвимость не установлена" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.d3de4ffa8c98187f" $(, $($args)*)?)
     };
@@ -5005,6 +5083,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Memoria {percent} %" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Mémoire {percent} %" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("内存 {percent}%" $(, $($args)*)?),
+        }
+    };
+    ("Пароль с подсказкой «{hint}» уже существует для этого подключения. Перезаписать сохранённый пароль?" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.0e21a7bbd96d100d" $(, $($args)*)?)
+    };
+    ("msg.0e21a7bbd96d100d" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("A password with hint \"{hint}\" already exists for this connection. Overwrite the saved password?" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Пароль с подсказкой «{hint}» уже существует для этого подключения. Перезаписать сохранённый пароль?" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Ein Passwort mit dem Hinweis „{hint}“ existiert für diese Verbindung bereits. Gespeichertes Passwort überschreiben?" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Ya existe una contraseña con la pista «{hint}» para esta conexión. ¿Sobrescribir la contraseña guardada?" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Un mot de passe avec l’indice « {hint} » existe déjà pour cette connexion. Écraser le mot de passe enregistré ?" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("此连接已存在提示为“{hint}”的密码。是否覆盖已保存的密码？" $(, $($args)*)?),
         }
     };
     ("Пассивный канал FTP недоступен, код {}" $(, $($args:tt)*)?) => {
@@ -6760,6 +6851,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Novedades de la versión {version}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Nouveautés de la version {version}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("{version} 版本更新内容" $(, $($args)*)?),
+        }
+    };
+    ("Элементов: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.6e698153260426b5" $(, $($args)*)?)
+    };
+    ("msg.6e698153260426b5" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Items: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Элементов: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Elemente: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Elementos: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Éléments : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("项目数：{count}" $(, $($args)*)?),
         }
     };
     ("Этап: {stage}\nКадр: {width} × {height}\nNLA: {nla} · RDPGFX: {graphics} · CLIPRDR: {clipboard}" $(, $($args:tt)*)?) => {

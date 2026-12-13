@@ -7,6 +7,7 @@ pub struct HostConfig {
     pub hostname: Option<String>,
     pub user: Option<String>,
     pub port: Option<u16>,
+    pub identity_files: Vec<PathBuf>,
 }
 
 pub fn lookup(alias: &str) -> HostConfig {
@@ -76,7 +77,7 @@ fn apply_file(
             "match" => active = false,
             "hostname" if active && !*hostname => {
                 if let Some(value) = first_value(value) {
-                    config.hostname = Some(value);
+                    config.hostname = Some(expand_hostname_tokens(&value, alias));
                     *hostname = true;
                 }
             }
@@ -95,9 +96,40 @@ fn apply_file(
                     }
                 }
             }
+            "identityfile" if active => {
+                if let Some(value) = first_value(value) {
+                    let expanded = crate::ssh_session_info::expand_user_path(&expand_hostname_tokens(
+                        &value, alias,
+                    ));
+                    if !config.identity_files.contains(&expanded) {
+                        config.identity_files.push(expanded);
+                    }
+                }
+            }
             _ => {}
         }
     }
+}
+
+fn expand_hostname_tokens(template: &str, alias: &str) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut chars = template.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '%' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('h') => out.push_str(alias),
+            Some('%') => out.push('%'),
+            Some(other) => {
+                out.push('%');
+                out.push(other);
+            }
+            None => out.push('%'),
+        }
+    }
+    out
 }
 
 fn strip_comment(line: &str) -> &str {

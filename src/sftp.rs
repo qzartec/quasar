@@ -284,6 +284,7 @@ pub enum Event {
         home: String,
     },
     ConnectMethodResolved(crate::ssh_options::ConnectMethod),
+    HostMetrics(crate::terminal_io::HostMetrics),
     TerminalOnly,
     Listed {
         id: u64,
@@ -360,8 +361,11 @@ struct Interactive<'a> {
     source: AuthSource,
     send: &'a EventSender,
     stop: &'a AtomicBool,
+    log: Option<&'a crate::terminal_io::Output>,
     failure: Option<&'static str>,
     rounds: usize,
+    single_secret: Option<Zeroizing<String>>,
+    secret_ineligible: bool,
 }
 
 impl ssh2::KeyboardInteractivePrompt for Interactive<'_> {
@@ -379,7 +383,17 @@ impl ssh2::KeyboardInteractivePrompt for Interactive<'_> {
             self.failure = Some(crate::i18n::text("msg.7b7b86c9b9f18474"));
             return Vec::new();
         }
-        if prompts.is_empty() && instructions.is_empty() {
+        if prompts.is_empty() {
+            if !instructions.is_empty() {
+                log_connect(
+                    self.log,
+                    instructions
+                        .chars()
+                        .filter(|c| !c.is_control() || *c == '\n')
+                        .take(512)
+                        .collect::<String>(),
+                );
+            }
             return Vec::new();
         }
         let (answer, receive) = mpsc::channel();
@@ -405,6 +419,17 @@ impl ssh2::KeyboardInteractivePrompt for Interactive<'_> {
         while !self.stop.load(Ordering::Relaxed) && Instant::now() < deadline {
             match receive.recv_timeout(Duration::from_millis(200)) {
                 Ok(Some(mut answers)) if answers.len() == prompts.len() => {
+                    if !self.secret_ineligible
+                        && self.rounds == 1
+                        && prompts.len() == 1
+                        && !prompts[0].echo
+                        && !answers[0].is_empty()
+                    {
+                        self.single_secret = Some(answers[0].clone());
+                    } else {
+                        self.single_secret = None;
+                        self.secret_ineligible = true;
+                    }
                     return answers
                         .iter_mut()
                         .map(|answer| std::mem::take(&mut **answer))
@@ -538,16 +563,146 @@ fn host_key_preference_list(saved_types: &[String], supported: &[&str]) -> Optio
     Some(ordered.join(","))
 }
 
+fn known_hosts_token_matches(token: &str, normalized_host: &str, port: u16) -> bool {
+    if token.starts_with('!') || token.starts_with("|1|") {
+        return false;
+    }
+    if let Some(rest) = token.strip_prefix('[') {
+        if let Some((host_part, port_part)) = rest.split_once("]:") {
+            return port_part.parse::<u16>().ok() == Some(port)
+                && normalize_host(host_part) == normalized_host;
+        }
+        return false;
+    }
+    port == 22 && normalize_host(token) == normalized_host
+}
+
+fn known_hosts_key_types(text: &str, normalized_host: &str, port: u16) -> Vec<String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut types = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hosts_field), Some(alg), Some(_)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        if hosts_field
+            .split(',')
+            .any(|token| known_hosts_token_matches(token, normalized_host, port))
+            && !types.iter().any(|existing: &String| existing == alg)
+        {
+            types.push(alg.to_owned());
+        }
+    }
+    types
+}
+
+enum KnownHostCheck {
+    Match,
+    Mismatch(String),
+    NotFound,
+}
+
+fn check_known_hosts_entries(
+    text: &str,
+    normalized_host: &str,
+    port: u16,
+    key: &[u8],
+    key_type: Option<&str>,
+    session: &ssh2::Session,
+) -> Result<KnownHostCheck> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let mut mismatch_fp: Option<String> = None;
+    let mut hashed_lines = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim_end_matches('\r').trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('@') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let (Some(hosts_field), Some(alg), Some(b64)) = (parts.next(), parts.next(), parts.next())
+        else {
+            continue;
+        };
+        let Ok(entry_key) = base64::engine::general_purpose::STANDARD.decode(b64) else {
+            continue;
+        };
+        if hosts_field.starts_with("|1|") {
+            hashed_lines.push((line, alg, entry_key));
+            continue;
+        }
+        if hosts_field
+            .split(',')
+            .any(|token| known_hosts_token_matches(token, normalized_host, port))
+        {
+            if entry_key.as_slice() == key {
+                return Ok(KnownHostCheck::Match);
+            }
+            if key_type.is_none() || key_type == Some(alg) {
+                if mismatch_fp.is_none() {
+                    mismatch_fp = Some(key_fingerprint(&entry_key));
+                }
+            }
+        }
+    }
+    if !hashed_lines.is_empty() {
+        let lookup_host = if port == 22 {
+            normalized_host.to_owned()
+        } else {
+            format!("[{normalized_host}]:{port}")
+        };
+        for (line, alg, entry_key) in hashed_lines {
+            let mut known = session.known_hosts()?;
+            if known.read_str(line, ssh2::KnownHostFileKind::OpenSSH).is_err() {
+                continue;
+            }
+            match known.check(&lookup_host, key) {
+                ssh2::CheckResult::Match => return Ok(KnownHostCheck::Match),
+                ssh2::CheckResult::Mismatch => {
+                    if key_type.is_none() || key_type == Some(alg) {
+                        if mismatch_fp.is_none() {
+                            mismatch_fp = Some(key_fingerprint(&entry_key));
+                        }
+                    }
+                }
+                ssh2::CheckResult::NotFound | ssh2::CheckResult::Failure => {}
+            }
+        }
+    }
+    if let Some(old_fp) = mismatch_fp {
+        return Ok(KnownHostCheck::Mismatch(old_fp));
+    }
+    Ok(KnownHostCheck::NotFound)
+}
+
 fn prioritize_saved_host_keys(profile: &Session, session: &ssh2::Session) {
-    let Ok(hosts) = storage::load::<Vec<HostKey>>("sftp-hostkeys.json") else {
-        return;
-    };
     let normalized = normalize_host(&profile.host);
-    let saved_types: Vec<String> = hosts
-        .iter()
-        .filter(|host| normalize_host(&host.host) == normalized && host.port == profile.port)
-        .filter_map(HostKey::effective_key_type)
-        .collect();
+    let mut saved_types: Vec<String> = storage::load::<Vec<HostKey>>("sftp-hostkeys.json")
+        .ok()
+        .map(|hosts| {
+            hosts
+                .iter()
+                .filter(|host| normalize_host(&host.host) == normalized && host.port == profile.port)
+                .filter_map(HostKey::effective_key_type)
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(known_file) = directories::BaseDirs::new()
+        .map(|base| base.home_dir().join(".ssh").join("known_hosts"))
+    {
+        if let Ok(raw) = std::fs::read(&known_file) {
+            let text = String::from_utf8_lossy(&raw);
+            for alg in known_hosts_key_types(&text, &normalized, profile.port) {
+                if !saved_types.contains(&alg) {
+                    saved_types.push(alg);
+                }
+            }
+        }
+    }
     if saved_types.is_empty() {
         return;
     }
@@ -594,6 +749,16 @@ impl Connection {
         agent_socket: Option<PathBuf>,
         password: Zeroizing<String>,
     ) -> (Self, crate::terminal_io::Connection) {
+        let allow_openssh_fallback = profile.can_auto_fallback_to_openssh();
+        Self::workspace_with_options(profile, agent_socket, password, allow_openssh_fallback)
+    }
+
+    pub fn workspace_with_options(
+        profile: Session,
+        agent_socket: Option<PathBuf>,
+        password: Zeroizing<String>,
+        allow_openssh_fallback: bool,
+    ) -> (Self, crate::terminal_io::Connection) {
         let (requests, receive) = mpsc::sync_channel(32);
         let (send, events) = mpsc::channel();
         let send = EventSender::new(send);
@@ -617,8 +782,9 @@ impl Connection {
                 cached_passwords: HashMap::new(),
                 cached_passphrases: HashMap::new(),
                 compatibility: profile.options.browser == crate::ssh_options::Browser::Scp,
-                prompt_password: password.is_empty(),
-                allow_openssh_fallback: profile.can_auto_fallback_to_openssh(),
+                prompt_password: true,
+                allow_openssh_fallback,
+                collect_metrics: true,
             };
             match worker.serve_workspace(&receive, &mut port) {
                 Ok(()) => {}
@@ -656,6 +822,24 @@ impl Connection {
         compatibility: bool,
         agent_socket: Option<PathBuf>,
     ) -> Self {
+        Self::start_with_metrics(
+            profile,
+            password,
+            passphrase,
+            compatibility,
+            agent_socket,
+            true,
+        )
+    }
+
+    pub fn start_with_metrics(
+        profile: Session,
+        password: Zeroizing<String>,
+        passphrase: Zeroizing<String>,
+        compatibility: bool,
+        agent_socket: Option<PathBuf>,
+        collect_metrics: bool,
+    ) -> Self {
         let (requests, receive) = mpsc::sync_channel(32);
         let (send, events) = mpsc::channel();
         let send = EventSender::new(send);
@@ -677,8 +861,9 @@ impl Connection {
                 cached_passwords: HashMap::new(),
                 cached_passphrases: HashMap::new(),
                 compatibility,
-                prompt_password: password.is_empty(),
+                prompt_password: true,
                 allow_openssh_fallback: false,
+                collect_metrics,
             };
             if let Err(error) = worker.serve(&receive) {
                 if !thread_stop.load(Ordering::Relaxed) {
@@ -777,32 +962,38 @@ fn verify_host_key(
             .iter()
             .find(|host| host.matches_endpoint(&normalized_host, profile.port, None))
     });
+    let mut known_hosts_previous_fp: Option<String> = None;
     if previous.is_none() {
         if let Some(file) = known_hosts_file {
             if file.try_exists()? {
-                let mut known = session.known_hosts()?;
                 let raw = std::fs::read(file)?;
                 let text = String::from_utf8_lossy(&raw);
-                load_known_hosts_text(&mut known, &text);
-                match known.check_port(&normalized_host, profile.port, key) {
-                    ssh2::CheckResult::Match => return Ok(()),
-                    ssh2::CheckResult::Mismatch => bail!(crate::tr_format!(
-                        "msg.55c25b489e9187ba",
-                        fingerprint = fingerprint
-                    )),
-                    ssh2::CheckResult::Failure => {
-                        bail!(crate::file_ops::LocalizedFileError("msg.f98b4cd65fd29548"))
+                match check_known_hosts_entries(
+                    &text,
+                    &normalized_host,
+                    profile.port,
+                    key,
+                    key_type.as_deref(),
+                    session,
+                )? {
+                    KnownHostCheck::Match => return Ok(()),
+                    KnownHostCheck::Mismatch(old_fp) => {
+                        known_hosts_previous_fp = Some(old_fp);
                     }
-                    ssh2::CheckResult::NotFound => {}
+                    KnownHostCheck::NotFound => {}
                 }
             }
         }
     }
+    let previous_fp = previous
+        .map(|host| key_fingerprint(&host.key))
+        .or(known_hosts_previous_fp);
+    let has_previous = previous_fp.is_some();
     let (answer, receive) = mpsc::channel();
     send.send(Event::Trust {
         host: format!("{}:{}", profile.host, profile.port),
         fingerprint: fingerprint.clone(),
-        previous_fingerprint: previous.map(|host| key_fingerprint(&host.key)),
+        previous_fingerprint: previous_fp,
         answer,
     })?;
     let deadline = Instant::now() + Duration::from_secs(180);
@@ -824,9 +1015,9 @@ fn verify_host_key(
     }
     match decision {
         Trust::Reject => bail!(crate::file_ops::LocalizedFileError("msg.139a94726b3f090f")),
-        Trust::Once if previous.is_none() => Ok(()),
-        Trust::Remember if previous.is_none() => save_host_key(profile, None, key),
-        Trust::Replace(confirmed) if previous.is_some() && confirmed.trim() == fingerprint => {
+        Trust::Once if !has_previous => Ok(()),
+        Trust::Remember if !has_previous => save_host_key(profile, None, key),
+        Trust::Replace(confirmed) if has_previous && confirmed.trim() == fingerprint => {
             save_host_key(profile, previous.map(|host| host.key.as_slice()), key)
         }
         _ => bail!(crate::file_ops::LocalizedFileError("msg.2032a1afb991ce4f")),
@@ -898,6 +1089,7 @@ fn save_host_key(profile: &Session, previous: Option<&[u8]>, key: &[u8]) -> Resu
 type HostKeys = HashMap<(String, u16), Vec<u8>>;
 type CachedSecrets = HashMap<(String, u16, String), Zeroizing<String>>;
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn load_known_hosts_text(known: &mut ssh2::KnownHosts, text: &str) {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     for raw_line in text.lines() {
@@ -947,6 +1139,7 @@ struct Worker<'a> {
     compatibility: bool,
     prompt_password: bool,
     allow_openssh_fallback: bool,
+    collect_metrics: bool,
 }
 
 #[derive(Debug)]
@@ -994,6 +1187,7 @@ pub(crate) fn forward(
         compatibility: true,
         prompt_password: true,
         allow_openssh_fallback: false,
+        collect_metrics: false,
     };
     let transport = worker.connect(false, false)?;
     let mut route = transport._route;
@@ -1169,19 +1363,6 @@ pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) ->
                 (&probe_count as *const libc::c_int).cast(),
                 std::mem::size_of::<libc::c_int>() as libc::socklen_t,
             );
-            #[cfg(any(target_os = "linux", target_os = "android"))]
-            {
-                let user_timeout_ms: libc::c_uint = u32::from(interval_seconds.max(2))
-                    .saturating_mul(3_000)
-                    .clamp(6_000, 180_000);
-                let _ = libc::setsockopt(
-                    fd,
-                    libc::IPPROTO_TCP,
-                    libc::TCP_USER_TIMEOUT,
-                    (&user_timeout_ms as *const libc::c_uint).cast(),
-                    std::mem::size_of::<libc::c_uint>() as libc::socklen_t,
-                );
-            }
         }
     }
     Ok(())
@@ -1239,6 +1420,21 @@ impl Worker<'_> {
                     .unwrap_or_else(|| Zeroizing::new(String::new()))
             }
         };
+        let resolved_config = crate::ssh_config::lookup(
+            profile.host.trim().trim_matches(['[', ']']),
+        );
+        let mut effective_profile_owned = profile.clone();
+        if let Some(hostname) = resolved_config.hostname.as_deref() {
+            if !hostname.is_empty() && !hostname.starts_with('-') {
+                effective_profile_owned.host = hostname.to_owned();
+            }
+        }
+        if effective_profile_owned.user.is_empty() {
+            if let Some(user) = resolved_config.user.as_deref() {
+                effective_profile_owned.user = user.to_owned();
+            }
+        }
+        let profile = &effective_profile_owned;
         profile.validate_endpoint()?;
         profile.validate_file_proxy()?;
         if profile.vault_certificate.is_some() {
@@ -1259,9 +1455,12 @@ impl Worker<'_> {
         let first = hops.first().unwrap_or(profile);
         let mut command_proxy = None;
         let mut resolved_method = None;
+        let uses_global_proxy = crate::network_proxy::connection_uses_proxy(
+            first.host.trim().trim_matches(['[', ']']),
+        );
         let outcome = if profile.file_proxy.is_none()
             && hops.is_empty()
-            && !crate::network_proxy::connection_enabled()
+            && !uses_global_proxy
         {
             let (session, method) = match adaptive_handshake(profile, stop, socket, log) {
                 Ok(pair) => pair,
@@ -1297,7 +1496,7 @@ impl Worker<'_> {
             out
         } else if profile.file_proxy.is_none()
             && hops.is_empty()
-            && crate::network_proxy::connection_enabled()
+            && uses_global_proxy
         {
             let mut last_error: Option<anyhow::Error> = None;
             let mut established = None;
@@ -1543,25 +1742,27 @@ impl Worker<'_> {
 }
 
 fn direct_socket(host: &str, port: u16, stop: &AtomicBool) -> Result<TcpStream> {
-    if crate::network_proxy::connection_enabled() {
-        return crate::network_proxy::connect(host, port, Duration::from_secs(10));
-    }
-    let host = host
+    let bare = host
         .strip_prefix('[')
         .and_then(|host| host.strip_suffix(']'))
         .unwrap_or(host);
-    crate::network_proxy::dial_addresses((host, port).to_socket_addrs()?, Duration::from_secs(10), || {
+    if crate::network_proxy::connection_uses_proxy(bare) {
+        return crate::network_proxy::connect(host, port, Duration::from_secs(10));
+    }
+    crate::network_proxy::dial_addresses((bare, port).to_socket_addrs()?, Duration::from_secs(10), || {
         if stop.load(Ordering::Relaxed) {
             bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
         }
         Ok(())
-    }).with_context(|| crate::tr_format!("msg.fda28e8396cf3484", host = host, port = port))
+    }).with_context(|| crate::tr_format!("msg.fda28e8396cf3484", host = bare, port = port))
 }
 
 const DEFAULT_SESSION_TIMEOUT_MS: u32 = 20_000;
 const PROBE_SESSION_TIMEOUT_MS: u32 = 8_000;
 const INTERACTIVE_AUTH_TIMEOUT_MS: u32 = 180_000;
-const MAX_AUTH_ROUNDS: usize = 4;
+const MAX_AUTH_ROUNDS: usize = 8;
+const MAX_INTERACTIVE_AUTH_ATTEMPTS: u8 = 3;
+const MAX_AUTO_AGENT_KEYS: usize = 4;
 const MAX_HANDSHAKE_ATTEMPTS: usize = 4;
 
 fn log_connect(log: Option<&crate::terminal_io::Output>, line: impl Into<String>) {
@@ -1694,6 +1895,7 @@ fn handshake_stream_configured(
         apply_compat_kex_preferences(&session);
     }
     prioritize_saved_host_keys(profile, &session);
+    apply_profile_algorithms(&profile.algorithms, &session);
     session.set_tcp_stream(stream);
     log_connect(log, "Exchanging SSH banner and keys...");
     if let Err(error) = session.handshake() {
@@ -2232,7 +2434,15 @@ fn adaptive_handshake(
                 return Err((error, false));
             }
             log_connect(log, format!("Retrying SSH handshake ({}/3)...", attempt + 2));
+            let retry_method = if profile.options.connect_method == ConnectMethod::DirectIpv4 {
+                ConnectMethod::DirectIpv4
+            } else {
+                ConnectMethod::Direct
+            };
             for addr in &addresses {
+                if retry_method == ConnectMethod::DirectIpv4 && !addr.is_ipv4() {
+                    continue;
+                }
                 let remaining = total_deadline.saturating_duration_since(Instant::now());
                 if remaining.is_zero() || stop.load(Ordering::Relaxed) {
                     break;
@@ -2249,7 +2459,7 @@ fn adaptive_handshake(
                         DEFAULT_SESSION_TIMEOUT_MS,
                         false,
                     ) {
-                        Ok(session) => return Ok((session, ConnectMethod::Direct)),
+                        Ok(session) => return Ok((session, retry_method)),
                         Err((error, _)) => last_error = Some(error),
                     }
                 }
@@ -2257,7 +2467,12 @@ fn adaptive_handshake(
         }
     }
 
-    let transport_only = !stop.load(Ordering::Relaxed);
+    let dns_only_nxdomain = addresses.is_empty()
+        && dns_error.is_some()
+        && !uplink_state.vpn_active
+        && system_proxies.is_empty()
+        && crate::ssh_config::lookup(host).hostname.is_none();
+    let transport_only = !stop.load(Ordering::Relaxed) && !dns_only_nxdomain;
     Err((
         last_error.unwrap_or_else(|| {
             anyhow::anyhow!(crate::tr_format!(
@@ -2431,12 +2646,23 @@ fn authenticate_session(
     );
     let mut accepted_password: Option<Zeroizing<String>> = None;
     let mut accepted_passphrase: Option<Zeroizing<String>> = None;
+    let mut supplied_password_rejected = false;
+    let initial_methods = session
+        .auth_methods(&profile.user)
+        .ok()
+        .map(str::to_owned);
+    let server_offers = |method: &str, methods: Option<&str>| -> bool {
+        methods
+            .map(|list| list.split(',').any(|item| item.trim() == method))
+            .unwrap_or(true)
+    };
     let initial = if !profile.key.is_empty() {
+        let key_path = crate::ssh_session_info::expand_user_path(&profile.key);
         let mut current_passphrase = Zeroizing::new(key_passphrase.to_owned());
         let mut attempt_result = session.userauth_pubkey_file(
             &profile.user,
             None,
-            Path::new(&profile.key),
+            &key_path,
             if current_passphrase.is_empty() {
                 None
             } else {
@@ -2449,12 +2675,12 @@ fn authenticate_session(
                 || stop.load(Ordering::Relaxed)
                 || !matches!(
                     attempt_result.as_ref().err().map(ssh2::Error::code),
-                    Some(ssh2::ErrorCode::Session(-48))
+                    Some(ssh2::ErrorCode::Session(-48 | -15))
                 )
             {
                 break;
             }
-            let next_prompt = key_prompt::request(profile, "", false, send, stop)?;
+            let next_prompt = key_prompt::request_with_retry(profile, "", false, true, send, stop)?;
             let Some(next_value) = next_prompt else {
                 break;
             };
@@ -2462,7 +2688,7 @@ fn authenticate_session(
             attempt_result = session.userauth_pubkey_file(
                 &profile.user,
                 None,
-                Path::new(&profile.key),
+                &key_path,
                 if current_passphrase.is_empty() {
                     None
                 } else {
@@ -2472,18 +2698,63 @@ fn authenticate_session(
         }
         if session.authenticated() && !current_passphrase.is_empty() {
             accepted_passphrase = Some(current_passphrase);
+        } else if !session.authenticated() && !password.is_empty() {
+            let after_key_methods = session
+                .auth_methods(&profile.user)
+                .ok()
+                .map(str::to_owned);
+            if server_offers("password", after_key_methods.as_deref()) {
+                authentication = Authentication::Password;
+                match session.userauth_password(&profile.user, password) {
+                    Ok(()) if session.authenticated() => {
+                        let pw = Zeroizing::new(password.to_owned());
+                        accepted_password = Some(pw.clone());
+                        let _ = send.send(Event::PasswordAccepted {
+                            profile: profile.clone(),
+                            password: pw,
+                        });
+                        attempt_result = Ok(());
+                    }
+                    Ok(()) => {
+                        attempt_result = Ok(());
+                    }
+                    Err(error) => {
+                        supplied_password_rejected = true;
+                        attempt_result = Err(error);
+                    }
+                }
+            }
         }
         attempt_result
     } else if !password.is_empty() {
         let res = session.userauth_password(&profile.user, password);
         if res.is_ok() && session.authenticated() {
-            accepted_password = Some(Zeroizing::new(password.to_owned()));
+            let pw = Zeroizing::new(password.to_owned());
+            accepted_password = Some(pw.clone());
+            let _ = send.send(Event::PasswordAccepted {
+                profile: profile.clone(),
+                password: pw,
+            });
+        } else if res.is_err() {
+            supplied_password_rejected = true;
         }
         res
-    } else if let Some(path) = agent_socket {
-        authenticate_agent(&session, &profile.user, path)
+    } else if server_offers("publickey", initial_methods.as_deref()) {
+        let mut res = authenticate_agent_capped(
+            &session,
+            &profile.user,
+            agent_socket,
+            MAX_AUTO_AGENT_KEYS,
+        );
+        if !session.authenticated() && !res.as_ref().err().is_some_and(transient_ssh) {
+            if let Some(key_res) = try_default_pubkey_files(&session, profile) {
+                authentication = Authentication::Key;
+                res = key_res;
+            }
+        }
+        res
     } else {
-        session.userauth_agent(&profile.user)
+        Ok(())
     };
     drop(prompted_passphrase);
     if !session.authenticated() {
@@ -2497,8 +2768,8 @@ fn authenticate_session(
                 profile.port
             ));
         }
-        let mut tried_password = false;
-        let mut tried_interactive = false;
+        let mut password_attempts: u8 = 0;
+        let mut interactive_attempts: u8 = 0;
         let mut previous_methods = String::new();
         let mut last_error: Option<anyhow::Error> = None;
         for _round in 0..MAX_AUTH_ROUNDS {
@@ -2514,11 +2785,16 @@ fn authenticate_session(
                 Err(_) => "",
             };
             if !previous_methods.is_empty() && methods != previous_methods {
-                tried_password = false;
-                tried_interactive = false;
+                password_attempts = 0;
+                interactive_attempts = 0;
             }
             previous_methods = methods.to_string();
-            match next_auth_step(&methods, hop, tried_password, tried_interactive) {
+            match next_auth_step(
+                &methods,
+                hop,
+                password_attempts >= MAX_INTERACTIVE_AUTH_ATTEMPTS,
+                interactive_attempts >= MAX_INTERACTIVE_AUTH_ATTEMPTS,
+            ) {
                 AuthStep::KeyboardInteractive => {
                     authentication = Authentication::Interactive;
                     let mut prompt = Interactive {
@@ -2526,8 +2802,11 @@ fn authenticate_session(
                         host: format!("{}:{}", profile.host, profile.port),
                         send,
                         stop,
+                        log,
                         failure: None,
                         rounds: 0,
+                        single_secret: None,
+                        secret_ineligible: false,
                     };
                     let outcome = {
                         let _timeout = SessionTimeoutGuard::new(
@@ -2540,16 +2819,33 @@ fn authenticate_session(
                     if let Some(message) = prompt.failure {
                         bail!("{message}");
                     }
-                    if let Err(error) = outcome {
-                        if transient_ssh(&error) {
-                            return Err(error)
-                                .context(crate::file_ops::LocalizedFileError("msg.2b2fc1f4ae1a5c4c"));
+                    match outcome {
+                        Ok(()) => {
+                            if session.authenticated() {
+                                if let Some(secret) = prompt.single_secret.take() {
+                                    accepted_password = Some(secret.clone());
+                                    let _ = send.send(Event::PasswordAccepted {
+                                        profile: profile.clone(),
+                                        password: secret,
+                                    });
+                                }
+                            } else {
+                                interactive_attempts = interactive_attempts.saturating_add(1);
+                            }
                         }
-                        tried_interactive = true;
-                        last_error = Some(
-                            anyhow::Error::new(error)
-                                .context(crate::file_ops::LocalizedFileError("msg.2b2fc1f4ae1a5c4c")),
-                        );
+                        Err(error) => {
+                            if transient_ssh(&error) {
+                                return Err(error).context(crate::file_ops::LocalizedFileError(
+                                    "msg.2b2fc1f4ae1a5c4c",
+                                ));
+                            }
+                            interactive_attempts = interactive_attempts.saturating_add(1);
+                            last_error = Some(
+                                anyhow::Error::new(error).context(
+                                    crate::file_ops::LocalizedFileError("msg.2b2fc1f4ae1a5c4c"),
+                                ),
+                            );
+                        }
                     }
                 }
                 AuthStep::PasswordPrompt => {
@@ -2560,12 +2856,20 @@ fn authenticate_session(
                         host: format!("{}:{}", profile.host, profile.port),
                         send,
                         stop,
+                        log,
                         failure: None,
                         rounds: 0,
+                        single_secret: None,
+                        secret_ineligible: false,
+                    };
+                    let instructions = if password_attempts > 0 || supplied_password_rejected {
+                        crate::i18n::text("msg.80fa428cb9f34ae4")
+                    } else {
+                        crate::i18n::text("msg.761b074a58b74faf")
                     };
                     let mut answers = prompt.prompt(
                         &profile.user,
-                        crate::i18n::text("msg.761b074a58b74faf"),
+                        instructions,
                         &[ssh2::Prompt {
                             text: crate::i18n::text("msg.cb1a2074b3a027ff").into(),
                             echo: false,
@@ -2591,7 +2895,7 @@ fn authenticate_session(
                             if transient_ssh(&error) {
                                 return Err(error.into());
                             }
-                            tried_password = true;
+                            password_attempts = password_attempts.saturating_add(1);
                             last_error = Some(error.into());
                         }
                     }
@@ -2625,20 +2929,138 @@ fn authenticate_session(
     })
 }
 
-fn authenticate_agent(
+fn resolve_method_pref(configured: &str, supported: &[&str]) -> Option<String> {
+    let configured = configured.trim();
+    if configured.is_empty() || supported.is_empty() {
+        return None;
+    }
+    let (prefix, list) = match configured.chars().next() {
+        Some(ch @ ('+' | '-' | '^')) => (Some(ch), &configured[1..]),
+        _ => (None, configured),
+    };
+    let names: Vec<&str> = list
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if names.is_empty() {
+        return None;
+    }
+    let ordered: Vec<&str> = match prefix {
+        Some('+') => {
+            let mut out: Vec<&str> = supported.to_vec();
+            for name in names {
+                if supported.contains(&name) && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            out
+        }
+        Some('^') => {
+            let mut out = Vec::new();
+            for name in names {
+                if supported.contains(&name) && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+            for &alg in supported {
+                if !out.contains(&alg) {
+                    out.push(alg);
+                }
+            }
+            out
+        }
+        Some('-') => supported
+            .iter()
+            .copied()
+            .filter(|alg| !names.contains(alg))
+            .collect(),
+        _ => names
+            .into_iter()
+            .filter(|name| supported.contains(name))
+            .collect(),
+    };
+    (!ordered.is_empty()).then(|| ordered.join(","))
+}
+
+fn apply_profile_algorithms(algorithms: &crate::session::Algorithms, session: &ssh2::Session) {
+    for (methods, configured) in [
+        (
+            [ssh2::MethodType::CryptCs, ssh2::MethodType::CryptSc].as_slice(),
+            &algorithms.ciphers,
+        ),
+        ([ssh2::MethodType::Kex].as_slice(), &algorithms.key_exchange),
+        (
+            [ssh2::MethodType::MacCs, ssh2::MethodType::MacSc].as_slice(),
+            &algorithms.macs,
+        ),
+        (
+            [ssh2::MethodType::HostKey].as_slice(),
+            &algorithms.host_keys,
+        ),
+    ] {
+        if configured.trim().is_empty() {
+            continue;
+        }
+        for &method in methods {
+            if let Ok(supported) = session.supported_algs(method) {
+                if let Some(prefs) = resolve_method_pref(configured, &supported) {
+                    let _ = session.method_pref(method, &prefs);
+                }
+            }
+        }
+    }
+}
+
+fn try_default_pubkey_files(
+    session: &ssh2::Session,
+    profile: &Session,
+) -> Option<std::result::Result<(), ssh2::Error>> {
+    let mut candidates: Vec<PathBuf> = crate::ssh_config::lookup(
+        profile.host.trim().trim_matches(['[', ']']),
+    )
+    .identity_files;
+    if let Some(base) = directories::BaseDirs::new() {
+        let ssh_dir = base.home_dir().join(".ssh");
+        for name in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let path = ssh_dir.join(name);
+            if !candidates.contains(&path) {
+                candidates.push(path);
+            }
+        }
+    }
+    let mut last_result = None;
+    for path in candidates.into_iter().filter(|p| p.is_file()).take(3) {
+        if key_prompt::is_encrypted(&path).ok() != Some(false) {
+            continue;
+        }
+        match session.userauth_pubkey_file(&profile.user, None, &path, None) {
+            Ok(()) if session.authenticated() => return Some(Ok(())),
+            Ok(()) => last_result = Some(Ok(())),
+            Err(error) if transient_ssh(&error) => return Some(Err(error)),
+            Err(error) => last_result = Some(Err(error)),
+        }
+    }
+    last_result
+}
+
+fn authenticate_agent_capped(
     session: &ssh2::Session,
     username: &str,
-    path: &Path,
+    path: Option<&Path>,
+    max_keys: usize,
 ) -> std::result::Result<(), ssh2::Error> {
     let mut agent = session.agent()?;
-    agent.set_identity_path(path)?;
+    if let Some(path) = path {
+        agent.set_identity_path(path)?;
+    }
     agent.connect()?;
     agent.list_identities()?;
     let mut last_error = ssh2::Error::new(
         ssh2::ErrorCode::Session(-18),
         crate::i18n::text("msg.ad39ee5715d9a0e0"),
     );
-    for identity in agent.identities()? {
+    for identity in agent.identities()?.into_iter().take(max_keys) {
         match agent.userauth(username, &identity) {
             Ok(()) => return Ok(()),
             Err(error) if transient_ssh(&error) => return Err(error),
@@ -2687,6 +3109,14 @@ impl Worker<'_> {
             }
         }
         let mut transport = Some(initial);
+        let mut proc_poller = workspace::ProcMetricsPoller::new();
+        if self.collect_metrics {
+            if let Some(sftp) = transport.as_ref().and_then(|active| active.sftp.as_ref()) {
+                if let Some(metrics) = proc_poller.poll_if_due(sftp, self.stop, false) {
+                    let _ = self.send.send(Event::HostMetrics(metrics));
+                }
+            }
+        }
         while !self.stop.load(Ordering::Relaxed) {
             let request = match receive.recv_timeout(Duration::from_millis(200)) {
                 Ok(request) => request,
@@ -2694,6 +3124,14 @@ impl Worker<'_> {
                     if let Some(active) = &mut transport {
                         if active.keepalive_if_due().is_err() {
                             self.close_broken(&mut transport);
+                        } else if self.collect_metrics {
+                            if let Some(sftp) = active.sftp.as_ref() {
+                                if let Some(metrics) =
+                                    proc_poller.poll_if_due(sftp, self.stop, false)
+                                {
+                                    let _ = self.send.send(Event::HostMetrics(metrics));
+                                }
+                            }
                         }
                     }
                     continue;
@@ -2701,7 +3139,11 @@ impl Worker<'_> {
                 Err(_) => break,
             };
             self.send.send(Event::Started(request.id))?;
-            let result = self.run(&mut transport, &identity, &request);
+            let mut reconnected = false;
+            let result = self.run(&mut transport, &identity, &request, &mut reconnected);
+            if reconnected {
+                proc_poller.reset();
+            }
             let event = match result {
                 Ok(()) => Event::Finished { id: request.id },
                 Err(error) => {
@@ -2726,6 +3168,7 @@ impl Worker<'_> {
         transport: &mut Option<Transport>,
         identity: &str,
         request: &Request,
+        reconnected: &mut bool,
     ) -> Result<()> {
         for attempt in 0..=2u8 {
             check_cancel(self.stop, &request.cancel)?;
@@ -2744,7 +3187,10 @@ impl Worker<'_> {
                     }
                 }
                 match self.connect(true, true) {
-                    Ok(connected) => *transport = Some(connected),
+                    Ok(connected) => {
+                        *transport = Some(connected);
+                        *reconnected = true;
+                    }
                     Err(error) if attempt < 2 && transient(&error) => continue,
                     Err(error) => {
                         return Err(error

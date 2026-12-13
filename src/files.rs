@@ -135,29 +135,89 @@ struct Authentication {
     confirm_username: bool,
 }
 
+struct PendingVaultStore {
+    key: String,
+    label: String,
+    secret: Zeroizing<String>,
+    is_passphrase: bool,
+}
+
 fn auth_vault_key(
     active_profile: Option<&Session>,
     credential_scope: Option<&str>,
+    legacy_credential_scope: Option<&str>,
     username: &str,
     vault: &vault::Manager,
 ) -> Option<String> {
     let profile = active_profile?;
     let mut requested = profile.clone();
     requested.user = username.to_owned();
-    let legacy = vault::profile_key(&requested);
-    let scoped = credential_scope
-        .filter(|_| username == profile.user)
-        .filter(|key| vault.has_key(key) || !vault.has_key(&legacy));
-    Some(scoped.map(str::to_owned).unwrap_or(legacy))
+    let profile_legacy = vault::profile_key(&requested);
+    let same_user = username == profile.user;
+    if same_user {
+        if let Some(key) = credential_scope.filter(|key| vault.has_key(key)) {
+            return Some(key.to_owned());
+        }
+        if let Some(key) = legacy_credential_scope.filter(|key| vault.has_key(key)) {
+            return Some(key.to_owned());
+        }
+    }
+    if vault.has_key(&profile_legacy) {
+        return Some(profile_legacy);
+    }
+    if same_user {
+        if let Some(key) = credential_scope {
+            return Some(key.to_owned());
+        }
+    }
+    Some(profile_legacy)
 }
+fn auth_vault_key_for_host(
+    active_profile: Option<&Session>,
+    credential_scope: Option<&str>,
+    legacy_credential_scope: Option<&str>,
+    auth_host: &str,
+    username: &str,
+    vault: &vault::Manager,
+) -> Option<String> {
+    if let Some(profile) = active_profile {
+        if auth_host == format!("{}:{}", profile.host, profile.port) {
+            return auth_vault_key(
+                Some(profile),
+                credential_scope,
+                legacy_credential_scope,
+                username,
+                vault,
+            );
+        }
+    }
+    let (host, port_str) = auth_host.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    let hop_profile = Session {
+        host: host.trim_matches(['[', ']']).to_owned(),
+        port,
+        user: username.to_owned(),
+        ..Session::default()
+    };
+    let key = vault::profile_key(&hop_profile);
+    vault.has_key(&key).then_some(key)
+}
+
 impl Authentication {
+    fn is_retry(&self) -> bool {
+        self.instructions
+            .contains(crate::i18n::text("msg.80fa428cb9f34ae4"))
+            || self
+                .instructions
+                .contains(crate::i18n::text("msg.bdb4db3b943eb9ef"))
+    }
+
     fn accepts_password(&self) -> bool {
         match self.source {
             sftp::AuthSource::Password => true,
-            sftp::AuthSource::Server => {
+            sftp::AuthSource::Server | sftp::AuthSource::PrivateKey => {
                 self.prompts.len() == 1 && !self.prompts.first().is_some_and(|prompt| prompt.echo)
             }
-            sftp::AuthSource::PrivateKey => false,
         }
     }
 
@@ -294,6 +354,9 @@ pub struct Manager {
     ui_namespace: &'static str,
     ftp_mode: bool,
     credential_scope: Option<String>,
+    legacy_credential_scope: Option<String>,
+    pending_vault_store: Option<PendingVaultStore>,
+    ready_vault_store: Option<PendingVaultStore>,
     panels: panel::State,
     local_editor: crate::text_editor::Editor,
     active_terminal: Option<u64>,
@@ -344,6 +407,7 @@ pub struct Manager {
     follow_request: Option<u64>,
     sync_terminal_on_list: Option<(u64, u64)>,
     pending_terminal_cd: Option<(u64, String)>,
+    pending_host_metrics: Vec<(u64, crate::terminal_io::HostMetrics)>,
     next_job: u64,
     jobs: Vec<Job>,
     journal: Option<Journal>,
@@ -352,15 +416,13 @@ pub struct Manager {
     transfer_options: Options,
     file_protocol: FileProtocol,
     compatibility: bool,
-    compatibility_local: String,
-    compatibility_remote: String,
-    compatibility_directory: bool,
     edit: Option<Edit>,
     error: String,
     error_phrase: Option<(&'static str, String)>,
     error_detail: Option<(String, FileError)>,
     pending_failures: std::collections::HashMap<u64, Arc<anyhow::Error>>,
     pending_connection_failure: Option<Arc<anyhow::Error>>,
+    pending_connection_errors: Vec<(crate::connection_error_log::Protocol, String, String, String)>,
     pending_notice: Option<(sftp::NoticeKind, Arc<anyhow::Error>, String)>,
     pending_resolved_connect_method: Option<(Session, crate::ssh_options::ConnectMethod)>,
     status: FileStatus,
@@ -415,6 +477,37 @@ impl FileStatus {
     }
 }
 
+fn is_local_non_transport_remote_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<crate::file_ops::LocalizedFileError>()
+            .is_some_and(|localized| {
+                matches!(
+                    localized.0,
+                    "msg.00cbde2e74dd1cfc"
+                        | "msg.efdfb28539c04e04"
+                        | "msg.16a549eb1277b86f"
+                        | "msg.d815ab723d838080"
+                        | "msg.30deccce21ce231a"
+                        | "msg.f973d790624e1a63"
+                        | "msg.8a84d0fca0ad8a6c"
+                        | "msg.dbacfd4ba0355676"
+                        | "msg.ed82a130456c56a9"
+                        | "msg.5c83977c844334a0"
+                        | "msg.1d758251cfa13c78"
+                        | "msg.1c9315d9c85cc6fa"
+                        | "msg.3253e91a2f498ec7"
+                        | "msg.9c2939b961b3a547"
+                        | "msg.545c6de56b891d13"
+                        | "msg.23a2a9bfcf74c4a1"
+                        | "msg.523524b28a56f8af"
+                        | "msg.50675c6dc6af8d45"
+                        | "msg.a4158a9a7f9da8fc"
+                )
+            })
+    })
+}
+
 impl Manager {
     fn clear_file_error(&mut self) {
         self.error.clear();
@@ -443,6 +536,46 @@ impl Manager {
                     .map(|(key, _)| crate::i18n::text(key).to_owned())
             })
             .unwrap_or_else(|| self.error.clone())
+    }
+    pub(in crate::files) fn display_described_file_error(&self) -> String {
+        let message = self.display_file_error();
+        if message.is_empty() {
+            return message;
+        }
+        if self
+            .error_phrase
+            .as_ref()
+            .is_some_and(|(_, original)| *original == self.error)
+        {
+            return message;
+        }
+        let mut remote_detail = false;
+        if let Some((_, detail)) = self
+            .error_detail
+            .as_ref()
+            .filter(|(original, _)| *original == self.error)
+        {
+            match detail {
+                FileError::QueueSave(_)
+                | FileError::QueueAdd(_)
+                | FileError::TransferSettings(_)
+                | FileError::LocalDirectory(_)
+                | FileError::LocalOperation(_) => return message,
+                FileError::RemoteOperation(error) if is_local_non_transport_remote_error(error) => {
+                    return message;
+                }
+                FileError::RemoteOperation(_) => {
+                    remote_detail = true;
+                }
+            }
+        }
+        if self.active_profile.is_none() && !remote_detail && !self.ftp_mode {
+            return message;
+        }
+        crate::connection_errors::describe(
+            if self.ftp_mode { "FTP" } else { "SSH / SFTP" },
+            &message,
+        )
     }
     
     pub fn new() -> Self {
@@ -474,6 +607,7 @@ impl Manager {
             error_detail: None,
             pending_failures: Default::default(),
             pending_connection_failure: None,
+            pending_connection_errors: Vec::new(),
             pending_notice: None,
             pending_resolved_connect_method: None,
             journal_warning_detail,
@@ -490,6 +624,9 @@ impl Manager {
             ui_namespace: "files-main",
             ftp_mode: false,
             credential_scope: None,
+            legacy_credential_scope: None,
+            pending_vault_store: None,
+            ready_vault_store: None,
             panels: Default::default(),
             local_editor: crate::text_editor::Editor::for_files(),
             active_terminal: None,
@@ -540,6 +677,7 @@ impl Manager {
             follow_request: None,
             sync_terminal_on_list: None,
             pending_terminal_cd: None,
+            pending_host_metrics: Vec::new(),
             next_job,
             jobs,
             journal,
@@ -547,9 +685,6 @@ impl Manager {
             transfer_options: Options::default(),
             file_protocol: FileProtocol::default(),
             compatibility: false,
-            compatibility_local: String::new(),
-            compatibility_remote: String::new(),
-            compatibility_directory: false,
             edit: None,
             error: String::new(),
             status: FileStatus::Phrase("msg.09caf6618138041e"),
@@ -615,6 +750,8 @@ impl Manager {
         self.editor.password.zeroize();
         self.saved_credentials = false;
         self.credential_profile = None;
+        self.pending_vault_store = None;
+        self.ready_vault_store = None;
     }
 
     pub fn ssh_terminal(
@@ -623,7 +760,44 @@ impl Manager {
         socket: Option<&Path>,
     ) -> Result<crate::terminal::Terminal> {
         let password = self.login_password(&profile);
-        self.start_ssh_terminal(profile, socket, password)
+        let allow_openssh_fallback = profile.can_auto_fallback_to_openssh();
+        self.start_ssh_terminal_with_options(profile, socket, password, allow_openssh_fallback)
+    }
+
+    pub fn ssh_terminal_with_options(
+        &mut self,
+        profile: Session,
+        socket: Option<&Path>,
+        explicit_password: Option<Zeroizing<String>>,
+        allow_openssh_fallback: bool,
+    ) -> Result<crate::terminal::Terminal> {
+        let password = explicit_password.unwrap_or_else(|| self.login_password(&profile));
+        self.start_ssh_terminal_with_options(profile, socket, password, allow_openssh_fallback)
+    }
+
+    pub fn terminal_password(&self, tab_id: u64) -> Option<Zeroizing<String>> {
+        self.terminal_passwords.get(&tab_id).cloned()
+    }
+
+    pub fn set_terminal_password(&mut self, tab_id: u64, password: Zeroizing<String>) {
+        if !password.is_empty() {
+            self.terminal_passwords.insert(tab_id, password);
+        }
+    }
+
+    pub fn parked_needs_attention(&self, tab_id: u64) -> bool {
+        self.parked
+            .get(&tab_id)
+            .is_some_and(|saved| saved.challenge.is_some() || saved.authentication.is_some())
+    }
+
+    pub fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
+        for (protocol, name, endpoint, error) in self.pending_connection_errors.drain(..) {
+            journal.record(protocol, &name, &endpoint, &error);
+        }
+        if let Some(commander) = &mut self.commander {
+            commander.collect_errors(journal);
+        }
     }
 
     pub fn duplicate_native_ssh(
@@ -633,29 +807,37 @@ impl Manager {
         socket: Option<&Path>,
     ) -> Option<Result<crate::terminal::Terminal>> {
         let password = self.terminal_passwords.get(&source)?.clone();
-        let result = self.start_ssh_terminal(profile, socket, password.clone());
+        let allow_openssh_fallback = profile.can_auto_fallback_to_openssh();
+        let result = self.start_ssh_terminal_with_options(
+            profile,
+            socket,
+            password.clone(),
+            allow_openssh_fallback,
+        );
         if let Ok(terminal) = &result {
             self.terminal_passwords.insert(terminal.id, password);
         }
         Some(result)
     }
 
-    fn start_ssh_terminal(
+    fn start_ssh_terminal_with_options(
         &mut self,
         profile: Session,
         socket: Option<&Path>,
         password: Zeroizing<String>,
+        allow_openssh_fallback: bool,
     ) -> Result<crate::terminal::Terminal> {
         profile.validate_endpoint()?;
-        if self.editor.saving.is_some() || self.editor.opening.is_some() {
-            bail!(crate::i18n::text("msg.ad89b034311b5e67"));
-        }
         let mut terminal_profile = profile.clone();
         if profile.separate_explorer() {
             terminal_profile.options.browser = crate::ssh_options::Browser::Disabled;
         }
-        let (connection, io) =
-            Connection::workspace_with_password(terminal_profile, socket.map(Path::to_owned), password);
+        let (connection, io) = Connection::workspace_with_options(
+            terminal_profile,
+            socket.map(Path::to_owned),
+            password,
+            allow_openssh_fallback,
+        );
         let mut terminal = crate::terminal::Terminal::from_io(profile.name.clone(), io, None);
         terminal.set_encoding(profile.encoding)?;
         terminal.track_ssh_directory(profile.clone());
@@ -709,7 +891,9 @@ impl Manager {
         socket: Option<&Path>,
         attach_explorer: bool,
     ) {
-        if self.native_terminals.contains(&tab) && !(attach_explorer && profile.separate_explorer()) {
+        let use_native_slot =
+            self.native_terminals.contains(&tab) && !(attach_explorer && profile.separate_explorer());
+        if use_native_slot || self.parked.contains_key(&tab) {
             if self.active_terminal == Some(tab) {
                 return;
             }
@@ -749,17 +933,49 @@ impl Manager {
         if profile.options.browser == crate::ssh_options::Browser::Disabled {
             return;
         }
-        if self.active_terminal.is_some() {
-            self.park_workspace();
+        if profile.vault_certificate.is_some()
+            || !profile.certificate.is_empty()
+            || (profile.gssapi && profile.key.is_empty())
+        {
+            if self.active_terminal == Some(tab) {
+                return;
+            }
+            if self.active_terminal.is_some() {
+                self.park_workspace();
+            } else if self.connection.is_some() {
+                self.disconnect();
+            }
+            self.active_terminal = Some(tab);
+            self.active_profile = Some(profile.clone());
+            self.transport_endpoint = Some(Endpoint::from_profile(profile));
+            self.connected = false;
+            self.connecting = false;
+            self.status = FileStatus::Phrase("msg.4a4d396ebc14c5de");
+            return;
         }
         let profile = profile.explorer_profile();
         let endpoint = Endpoint::from_profile(profile.as_ref());
-        if self.active_endpoint().as_ref() == Some(&endpoint)
+        if self.active_terminal == Some(tab)
+            && self.active_endpoint().as_ref() == Some(&endpoint)
             && self.active_profile.as_ref().is_some_and(|active| {
                 active.options.browser == profile.options.browser
             })
         {
             return;
+        }
+        if self.active_terminal.is_some_and(|active| {
+            active != tab && !self.native_terminals.contains(&active)
+        }) && self.active_endpoint().as_ref() == Some(&endpoint)
+            && self.active_profile.as_ref().is_some_and(|active| {
+                active.options.browser == profile.options.browser
+            })
+        {
+            self.active_terminal = Some(tab);
+            self.auto_profile = Some((tab, endpoint, profile.options.browser));
+            return;
+        }
+        if self.active_terminal.is_some_and(|active| self.native_terminals.contains(&active)) {
+            self.park_workspace();
         }
         if self.connection.is_none()
             && self.auto_profile.as_ref().is_some_and(|(last_tab, last_endpoint, last_browser)| {
@@ -768,18 +984,12 @@ impl Manager {
         {
             return;
         }
-        if self.editor.saving.is_some()
-            || self.editor.opening.is_some()
-            || self.editor.text != self.editor.original
-        {
-            self.set_file_error_phrase("msg.ea263ae6f1d8979f");
-            return;
-        }
         self.disconnect();
         self.profile = profiles
             .iter()
             .position(|item| Endpoint::from_profile(item.explorer_profile().as_ref()) == endpoint)
             .unwrap_or(self.profile);
+        self.active_terminal = Some(tab);
         self.active_profile = Some(profile.as_ref().clone());
         self.transport_endpoint = Some(endpoint.clone());
         self.auto_profile = Some((tab, endpoint, profile.options.browser));
@@ -1044,13 +1254,7 @@ impl Manager {
                 &self.editor.path,
                 self.editor.generation,
             ));
-            crate::ui_widgets::error_notification(
-                ui,
-                &crate::connection_errors::describe(
-                    if self.ftp_mode { "FTP" } else { "SSH / SFTP" },
-                    &self.display_file_error(),
-                ),
-            );
+            crate::ui_widgets::error_notification(ui, &self.display_described_file_error());
             let has_structural_footer = ui.ctx().data(|data| {
                 data.get_temp::<egui::Rect>(egui::Id::new((
                     "dialog-footer-rect",
@@ -1088,14 +1292,17 @@ impl Manager {
             {
                 save = true;
             }
+            let editor_target_ready = (self.connected
+                && self.editor.endpoint == self.active_endpoint())
+                || self.editor.owner_tab.is_some_and(|tab| {
+                    self.parked.get(&tab).is_some_and(|saved| {
+                        saved.connected && saved.transport_endpoint == self.editor.endpoint
+                    })
+                });
             let mut footer_height = crate::ui_widgets::CONTROL;
             crate::ui_widgets::bottom_actions(ui, |ui| {
                 let response = ui.add_enabled(
-                    !read_only
-                        && modified
-                        && !busy
-                        && self.connected
-                        && self.editor.endpoint == self.active_endpoint(),
+                    !read_only && modified && !busy && editor_target_ready,
                     crate::ui_widgets::primary_button(
                         ui,
                         crate::i18n::text("msg.f21674a331ddcf69"),
@@ -1106,7 +1313,14 @@ impl Manager {
             });
             ctx.data_mut(|data| data.insert_temp(document_id.with("footer-height"), footer_height));
         });
-        if save && self.editor.endpoint != self.active_endpoint() {
+        let editor_target_ready = (self.connected
+            && self.editor.endpoint == self.active_endpoint())
+            || self.editor.owner_tab.is_some_and(|tab| {
+                self.parked.get(&tab).is_some_and(|saved| {
+                    saved.connected && saved.transport_endpoint == self.editor.endpoint
+                })
+            });
+        if save && !editor_target_ready {
             self.set_file_error_phrase("msg.3b564401d6083146");
             save = false;
         }
@@ -1185,7 +1399,7 @@ impl Manager {
                         && (!admin
                             || (!self.editor.password.is_empty()
                                 && sftp::valid_save_account(self.editor.admin_account.trim())))
-                        && self.editor.endpoint == self.active_endpoint();
+                        && editor_target_ready;
                     let enter_pressed = ui.input(|i| i.key_pressed(egui::Key::Enter))
                         || account_response.as_ref().is_some_and(|r| {
                             r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
@@ -1258,13 +1472,31 @@ impl Manager {
                     self.editor.admin_attempt_sent = has_password;
                     self.editor.admin_error.clear();
                     self.editor.pending_saved_text = Some((saved_normalized, saved_encoded));
-                    self.editor.saving = self.queue(
-                        operation,
-                        crate::i18n::text("msg.69024748c0a9f52b").into(),
-                        true,
-                    );
-                    if self.editor.saving.is_some() {
-                        self.editor.owner_tab = self.active_terminal;
+                    let save_label: String = crate::i18n::text("msg.69024748c0a9f52b").into();
+                    if self.connected && self.editor.endpoint == self.active_endpoint() {
+                        self.editor.saving = self.queue(operation, save_label, true);
+                        if self.editor.saving.is_some() {
+                            self.editor.owner_tab = self.active_terminal;
+                        }
+                    } else if let Some(owner_tab) = self.editor.owner_tab {
+                        if let Some(saved) = self.parked.get(&owner_tab) {
+                            if saved.connected && saved.transport_endpoint == self.editor.endpoint {
+                                let id = self.next_job;
+                                self.next_job += 1;
+                                let request = Request {
+                                    id,
+                                    operation,
+                                    cancel: Arc::new(AtomicBool::new(false)),
+                                    completion: None,
+                                };
+                                if saved.connection.requests.try_send(request).is_ok() {
+                                    self.editor.saving = Some(id);
+                                } else {
+                                    self.editor.pending_saved_text = None;
+                                    self.set_file_error_phrase("msg.f60fc92b2f4245b3");
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1571,6 +1803,10 @@ impl Manager {
         self.pending_terminal_cd.take()
     }
 
+    pub fn take_host_metrics(&mut self) -> Vec<(u64, crate::terminal_io::HostMetrics)> {
+        std::mem::take(&mut self.pending_host_metrics)
+    }
+
     fn navigate_recent(&mut self, path: String) {
         self.follow_terminal = false;
         self.followed = None;
@@ -1701,6 +1937,8 @@ impl Manager {
         self.connecting = false;
         self.challenge = None;
         self.authentication = None;
+        self.pending_vault_store = None;
+        self.ready_vault_store = None;
         self.followed = None;
         self.follow_request = None;
         self.sync_terminal_on_list = None;
@@ -1774,108 +2012,227 @@ impl Manager {
                 }
             }
         }
-        if (self.editor.saving.is_some() || self.editor.opening.is_some())
-            && self.editor.owner_tab.is_some()
-            && self.editor.owner_tab != self.active_terminal
-        {
-            if let Some(owner_tab) = self.editor.owner_tab {
-                let parked_events: Vec<_> = self
-                    .parked
-                    .get(&owner_tab)
-                    .map(|saved| saved.connection.events.try_iter().take(64).collect())
-                    .unwrap_or_default();
-                for event in parked_events {
-                    match event {
-                        Event::Text { path, text } if self.editor.opening.is_some() => {
-                            self.editor.opening = None;
-                            self.editor.owner_tab = None;
-                            let (normalized, bom, crlf) = normalize_remote_text(&text);
-                            self.editor.tools.reset();
+        let parked_ids: Vec<u64> = self.parked.keys().copied().collect();
+        for tab_id in parked_ids {
+            let parked_events: Vec<_> = self
+                .parked
+                .get(&tab_id)
+                .map(|saved| saved.connection.events.try_iter().take(64).collect())
+                .unwrap_or_default();
+            if parked_events.is_empty() {
+                continue;
+            }
+            let is_editor_owner = self.editor.owner_tab == Some(tab_id);
+            for event in parked_events {
+                match event {
+                    Event::Trust {
+                        host,
+                        fingerprint,
+                        previous_fingerprint,
+                        answer,
+                    } => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.status = FileStatus::Phrase("msg.f265fc6b57b15a22");
+                            saved.challenge = Some(Challenge {
+                                host,
+                                fingerprint,
+                                previous_fingerprint,
+                                answer,
+                            });
+                        }
+                    }
+                    Event::Authentication {
+                        source,
+                        host,
+                        username,
+                        instructions,
+                        prompts,
+                        answer,
+                    } => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.status = FileStatus::Phrase(
+                                if source == sftp::AuthSource::PrivateKey {
+                                    "msg.c62ccf52390239df"
+                                } else {
+                                    "msg.44fcf062434a42bc"
+                                },
+                            );
+                            let responses = (0..prompts.len())
+                                .map(|_| Zeroizing::new(String::new()))
+                                .collect();
+                            saved.authentication = Some(Authentication {
+                                source,
+                                focus_prompt: true,
+                                host,
+                                username,
+                                instructions,
+                                prompts,
+                                responses,
+                                answer,
+                                saved_requested: false,
+                                vault_unlock_epoch: None,
+                                vault_fetching: false,
+                                confirm_username: false,
+                            });
+                        }
+                    }
+                    Event::PasswordAccepted { profile, password } => {
+                        let matches = self.parked.get(&tab_id).is_some_and(|saved| {
+                            vault::profile_key(&saved.profile) == vault::profile_key(&profile)
+                        });
+                        if matches {
+                            self.terminal_passwords.insert(tab_id, password);
+                        }
+                    }
+                    Event::ConnectMethodResolved(method) => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            let origin = saved.profile.clone();
+                            saved.profile.options.connect_method = method;
+                            self.pending_resolved_connect_method = Some((origin, method));
+                        }
+                    }
+                    Event::Connected { home } => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.connected = true;
+                            saved.connecting = false;
+                            saved.status = FileStatus::External(format!(
+                                "SSH · {}@{}:{}",
+                                saved.profile.user, saved.profile.host, saved.profile.port
+                            ));
+                            saved.explorer_root = home.clone();
+                            saved.panel_view.address = home.clone();
+                            saved.terminal_path = Some(home.clone());
+                            saved.reveal_path = Some(home.clone());
+                            saved.cwd = home;
+                        }
+                    }
+                    Event::HostMetrics(metrics) => {
+                        self.pending_host_metrics.push((tab_id, metrics));
+                    }
+                    Event::Listed { id, path, entries } => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            if let Some(requested) = saved.tree_requests.remove(&id) {
+                                saved.tree_loading.remove(&requested);
+                                saved.tree.insert(requested, entries.clone());
+                            }
+                            if id == 0 || id >= saved.latest_list {
+                                saved.latest_list = id;
+                                saved.cwd = path.clone();
+                                saved.panel_view.address = path.clone();
+                                saved.entries = entries.clone();
+                                saved.tree.insert(path, entries);
+                            }
+                        }
+                    }
+                    Event::TerminalOnly => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.connecting = false;
+                            saved.connected = false;
+                        }
+                    }
+                    Event::Text { path, text } if is_editor_owner && self.editor.opening.is_some() => {
+                        self.editor.opening = None;
+                        let (normalized, bom, crlf) = normalize_remote_text(&text);
+                        self.editor.tools.reset();
+                        self.editor.admin = false;
+                        self.editor.admin_attempt_sent = false;
+                        self.editor.admin_error.clear();
+                        self.editor.read_only = self.ftp_mode;
+                        self.editor.path = path;
+                        self.editor.original_raw = text;
+                        self.editor.text = normalized.clone();
+                        self.editor.original = normalized;
+                        self.editor.bom = bom;
+                        self.editor.crlf = crlf;
+                        self.editor.generation = self.editor.generation.wrapping_add(1);
+                        self.editor.saved_at = None;
+                        self.editor.just_saved = false;
+                        self.editor.confirm_save = false;
+                        self.editor.confirm_close = false;
+                        self.editor.confirm_exit = false;
+                        self.editor.pending_saved_text = None;
+                        self.editor.visible = true;
+                    }
+                    Event::TextSaved(path) if is_editor_owner && self.editor.saving.is_some() => {
+                        if self.editor.path == path {
+                            if let Some((norm, raw)) = self.editor.pending_saved_text.take() {
+                                self.editor.original = norm;
+                                self.editor.original_raw = raw;
+                            } else {
+                                self.editor.original.clone_from(&self.editor.text);
+                                self.editor.original_raw = format_remote_text(
+                                    &self.editor.text,
+                                    self.editor.bom,
+                                    self.editor.crlf,
+                                );
+                            }
                             self.editor.admin = false;
                             self.editor.admin_attempt_sent = false;
                             self.editor.admin_error.clear();
-                            self.editor.read_only = self.ftp_mode;
-                            self.editor.path = path;
-                            self.editor.original_raw = text;
-                            self.editor.text = normalized.clone();
-                            self.editor.original = normalized;
-                            self.editor.bom = bom;
-                            self.editor.crlf = crlf;
-                            self.editor.generation = self.editor.generation.wrapping_add(1);
-                            self.editor.saved_at = None;
-                            self.editor.just_saved = false;
-                            self.editor.confirm_save = false;
-                            self.editor.confirm_close = false;
-                            self.editor.confirm_exit = false;
+                            self.editor.just_saved = true;
+                        }
+                    }
+                    Event::AdminRequired { id } if is_editor_owner && self.editor.saving == Some(id) => {
+                        self.editor.admin = true;
+                        if self.editor.admin_account.is_empty() {
+                            self.editor.admin_account = "root".into();
+                        }
+                        self.editor.password.zeroize();
+                        self.editor.password_focus = true;
+                        self.editor.visible = true;
+                    }
+                    Event::Finished { id } if is_editor_owner => {
+                        if self.editor.saving == Some(id) {
+                            self.editor.saving = None;
+                        }
+                    }
+                    Event::Failed { id, message } if is_editor_owner => {
+                        let waiting_for_account =
+                            self.editor.saving == Some(id) && self.editor.admin;
+                        if self.editor.opening == Some(id) {
+                            self.editor.opening = None;
+                        }
+                        if self.editor.saving == Some(id) {
+                            self.editor.saving = None;
                             self.editor.pending_saved_text = None;
-                            self.editor.visible = true;
+                            if waiting_for_account && self.editor.admin_attempt_sent {
+                                self.editor.admin_error = message.clone();
+                            }
+                            self.editor.admin_attempt_sent = false;
                         }
-                        Event::TextSaved(path) if self.editor.saving.is_some() => {
-                            if self.editor.path == path {
-                                if let Some((norm, raw)) = self.editor.pending_saved_text.take() {
-                                    self.editor.original = norm;
-                                    self.editor.original_raw = raw;
-                                } else {
-                                    self.editor.original.clone_from(&self.editor.text);
-                                    self.editor.original_raw = format_remote_text(
-                                        &self.editor.text,
-                                        self.editor.bom,
-                                        self.editor.crlf,
-                                    );
-                                }
-                                self.editor.admin = false;
-                                self.editor.admin_attempt_sent = false;
-                                self.editor.admin_error.clear();
-                                self.editor.just_saved = true;
-                            }
+                        if !waiting_for_account {
+                            self.error = message;
                         }
-                        Event::AdminRequired { id } if self.editor.saving == Some(id) => {
-                            self.editor.admin = true;
-                            if self.editor.admin_account.is_empty() {
-                                self.editor.admin_account = "root".into();
-                            }
-                            self.editor.password.zeroize();
-                            self.editor.password_focus = true;
-                            self.editor.visible = true;
+                    }
+                    Event::ConnectionFailed(message) => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.connecting = false;
+                            saved.challenge = None;
+                            saved.authentication = None;
+                            saved.error = message;
+                            saved.status = FileStatus::Phrase("msg.119f4ad16eeb9188");
                         }
-                        Event::Finished { id } => {
-                            if self.editor.saving == Some(id) {
-                                self.editor.saving = None;
-                                self.editor.owner_tab = None;
-                            }
+                    }
+                    Event::Disconnected => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.connected = false;
+                            saved.connecting = false;
+                            saved.challenge = None;
+                            saved.authentication = None;
                         }
-                        Event::Failed { id, message } => {
-                            let waiting_for_account =
-                                self.editor.saving == Some(id) && self.editor.admin;
-                            if self.editor.opening == Some(id) {
-                                self.editor.opening = None;
-                                self.editor.owner_tab = None;
-                            }
-                            if self.editor.saving == Some(id) {
-                                self.editor.saving = None;
-                                self.editor.owner_tab = None;
-                                self.editor.pending_saved_text = None;
-                                if waiting_for_account && self.editor.admin_attempt_sent {
-                                    self.editor.admin_error = message.clone();
-                                }
-                                self.editor.admin_attempt_sent = false;
-                            }
-                            if !waiting_for_account {
-                                self.error = message;
-                            }
-                        }
-                        Event::Disconnected => {
+                        if is_editor_owner
+                            && (self.editor.saving.is_some() || self.editor.opening.is_some())
+                        {
                             self.editor.saving = None;
                             self.editor.opening = None;
-                            self.editor.owner_tab = None;
                             self.editor.pending_saved_text = None;
                             self.editor.admin = false;
                             self.editor.admin_attempt_sent = false;
                             self.editor.admin_error.clear();
                             self.set_file_error_phrase("msg.f60fc92b2f4245b3");
                         }
-                        _ => {}
                     }
+                    _ => {}
                 }
             }
         }
@@ -1911,6 +2268,7 @@ impl Manager {
                     prompts,
                     answer,
                 } => {
+                    self.pending_vault_store = None;
                     self.status = FileStatus::Phrase(if source == sftp::AuthSource::PrivateKey {
                         "msg.c62ccf52390239df"
                     } else {
@@ -1955,8 +2313,13 @@ impl Manager {
                 Event::Connected { home } => {
                     self.connected = true;
                     self.connecting = false;
+                    if let Some(pending) = self.pending_vault_store.take() {
+                        self.ready_vault_store = Some(pending);
+                    }
                     let protocol = if self.active_terminal.is_some() {
                         "SSH"
+                    } else if self.ftp_mode {
+                        "FTP"
                     } else if self.compatibility {
                         "SCP"
                     } else {
@@ -1993,6 +2356,11 @@ impl Manager {
                         self.navigate_recent(path);
                     }
                 }
+                Event::HostMetrics(metrics) => {
+                    if let Some(tab_id) = self.active_terminal {
+                        self.pending_host_metrics.push((tab_id, metrics));
+                    }
+                }
                 Event::TerminalOnly => {
                     self.connecting = false;
                     self.connected = false;
@@ -2004,7 +2372,7 @@ impl Manager {
                 }
                 Event::Text { path, text } => {
                     self.editor.opening = None;
-                    self.editor.owner_tab = None;
+                    self.editor.owner_tab = self.active_terminal;
                     let new_endpoint = self.active_endpoint();
                     if self.editor.endpoint != new_endpoint {
                         self.editor.password.zeroize();
@@ -2257,6 +2625,30 @@ impl Manager {
                     self.connecting = false;
                     self.challenge = None;
                     self.authentication = None;
+                    self.pending_vault_store = None;
+                    self.ready_vault_store = None;
+                    let is_native_terminal = self
+                        .active_terminal
+                        .is_some_and(|tab| self.native_terminals.contains(&tab));
+                    if !is_native_terminal {
+                        let protocol = if self.ftp_mode {
+                            crate::connection_error_log::Protocol::Ftp
+                        } else {
+                            crate::connection_error_log::Protocol::Sftp
+                        };
+                        let (name, endpoint) = self
+                            .active_profile
+                            .as_ref()
+                            .map(|p| {
+                                (
+                                    p.name.clone(),
+                                    format!("{}@{}:{}", p.user, p.host, p.port),
+                                )
+                            })
+                            .unwrap_or_else(|| (String::new(), String::new()));
+                        self.pending_connection_errors
+                            .push((protocol, name, endpoint, message.clone()));
+                    }
                     self.error = message;
                     self.error_phrase = None;
                     self.error_detail = self
@@ -2321,37 +2713,109 @@ impl Manager {
         if let Some(commander) = &mut self.commander {
             commander.fill_saved(key, credentials, profiles);
         }
+        for saved in self.parked.values_mut() {
+            let Some(auth) = &mut saved.authentication else {
+                continue;
+            };
+            if !auth.accepts_password() || auth.is_retry() {
+                continue;
+            }
+            let auth_key_matches = if auth.host == format!("{}:{}", saved.profile.host, saved.profile.port) {
+                let mut requested = saved.profile.clone();
+                requested.user = auth.username.clone();
+                vault::profile_key(&requested) == key
+            } else if let Some((h, p_str)) = auth.host.rsplit_once(':') {
+                p_str.parse::<u16>().ok().is_some_and(|port| {
+                    let hop = Session {
+                        host: h.trim_matches(['[', ']']).to_owned(),
+                        port,
+                        user: auth.username.clone(),
+                        ..Session::default()
+                    };
+                    vault::profile_key(&hop) == key
+                })
+            } else {
+                false
+            };
+            if auth_key_matches && auth.responses.iter().all(|r| r.is_empty()) {
+                let secret = if auth.source == sftp::AuthSource::PrivateKey {
+                    credentials.passphrase.clone()
+                } else {
+                    credentials.password.clone()
+                };
+                if auth.responses.len() == 1
+                    && auth.prompts.len() == 1
+                    && !auth.prompts[0].echo
+                    && !secret.is_empty()
+                {
+                    if let Some(authentication) = saved.authentication.take() {
+                        let _ = authentication
+                            .answer
+                            .send(Some(vec![Zeroizing::new(secret)]));
+                        saved.status = FileStatus::Phrase("msg.ce62c108cf9a39c1");
+                    }
+                }
+            }
+        }
         if let (Some(profile), Some(auth)) = (&self.active_profile, &mut self.authentication) {
-            let mut requested = profile.clone();
-            requested.user = auth.username.clone();
-            if auth.accepts_password()
-                && auth.host == format!("{}:{}", profile.host, profile.port)
-                && (self.credential_scope.as_deref() == Some(key)
-                    || vault::profile_key(&requested) == key)
-            {
+            let main_matches = auth.host == format!("{}:{}", profile.host, profile.port) && {
+                let mut requested = profile.clone();
+                requested.user = auth.username.clone();
+                self.credential_scope.as_deref() == Some(key)
+                    || self.legacy_credential_scope.as_deref() == Some(key)
+                    || vault::profile_key(&requested) == key
+            };
+            let jump_matches = !main_matches
+                && auth.host.rsplit_once(':').is_some_and(|(h, p_str)| {
+                    p_str.parse::<u16>().ok().is_some_and(|port| {
+                        let hop = Session {
+                            host: h.trim_matches(['[', ']']).to_owned(),
+                            port,
+                            user: auth.username.clone(),
+                            ..Session::default()
+                        };
+                        vault::profile_key(&hop) == key
+                    })
+                });
+            if auth.accepts_password() && !auth.is_retry() && (main_matches || jump_matches) {
                 if auth.responses.iter().any(|response| !response.is_empty()) {
                     return;
                 }
-                if auth.username == profile.user
+                let secret_field = if auth.source == sftp::AuthSource::PrivateKey {
+                    if !credentials.passphrase.is_empty() {
+                        &mut credentials.passphrase
+                    } else if self.credential_scope.is_some() {
+                        &mut credentials.password
+                    } else {
+                        &mut credentials.passphrase
+                    }
+                } else {
+                    &mut credentials.password
+                };
+                if (jump_matches || auth.username == profile.user)
                     && auth.responses.len() == 1
                     && auth.prompts.len() == 1
                     && !auth.prompts[0].echo
-                    && !credentials.password.is_empty()
+                    && !secret_field.is_empty()
                 {
-                    let password = Zeroizing::new(std::mem::take(&mut credentials.password));
+                    let secret = Zeroizing::new(std::mem::take(secret_field));
                     if let Some(authentication) = self.authentication.take() {
-                        self.saved_credentials = true;
-                        self.credential_profile = Some(key.to_owned());
-                        let _ = authentication.answer.send(Some(vec![password]));
+                        if main_matches {
+                            self.saved_credentials = true;
+                            self.credential_profile = Some(key.to_owned());
+                        }
+                        let _ = authentication.answer.send(Some(vec![secret]));
                         self.status = FileStatus::Phrase("msg.ce62c108cf9a39c1");
                     }
                     return;
                 }
                 if let Some(response) = auth.responses.first_mut() {
-                    **response = std::mem::take(&mut credentials.password);
+                    if !secret_field.is_empty() {
+                        **response = std::mem::take(secret_field);
+                    }
                     auth.vault_fetching = false;
                     auth.focus_prompt = true;
-                    if auth.username == profile.user {
+                    if main_matches && auth.username == profile.user {
                         self.saved_credentials = true;
                         self.credential_profile = Some(key.to_owned());
                     }
@@ -2359,26 +2823,36 @@ impl Manager {
                 return;
             }
         }
-        if self
-            .active_profile
-            .as_ref()
-            .is_some_and(|profile| vault::profile_key(profile) == key)
-            && self
-                .authentication
-                .as_ref()
-                .zip(self.active_profile.as_ref())
-                .is_some_and(|(auth, profile)| auth.matches_profile(profile))
+        if let (Some(profile), Some(authentication)) = (&self.active_profile, &mut self.authentication)
         {
-            if !credentials.password.is_empty() {
-                if let Some(authentication) = &mut self.authentication {
+            let key_matches = self.credential_scope.as_deref() == Some(key)
+                || self.legacy_credential_scope.as_deref() == Some(key)
+                || vault::profile_key(profile) == key;
+            if key_matches && authentication.matches_profile(profile) {
+                let secret_field = if authentication.source == sftp::AuthSource::PrivateKey {
+                    if !credentials.passphrase.is_empty() {
+                        &mut credentials.passphrase
+                    } else if self.credential_scope.is_some()
+                        || self.legacy_credential_scope.is_some()
+                    {
+                        &mut credentials.password
+                    } else {
+                        &mut credentials.passphrase
+                    }
+                } else {
+                    &mut credentials.password
+                };
+                if !secret_field.is_empty()
+                    && authentication.responses.iter().all(|r| r.is_empty())
+                {
                     if let Some(response) = authentication.responses.first_mut() {
-                        **response = std::mem::take(&mut credentials.password);
+                        **response = std::mem::take(secret_field);
                         authentication.vault_fetching = false;
                         authentication.focus_prompt = true;
                     }
                 }
+                return;
             }
-            return;
         }
         if self.connecting || self.connected {
             return;
@@ -2501,76 +2975,33 @@ impl Manager {
                 }
             }
         }
-        if let (Some(profile), Some(authentication)) =
-            (&self.active_profile, &mut self.authentication)
-        {
-            if authentication.matches_profile(profile)
-                && !authentication.saved_requested
-                && self.auth_prefill.is_none()
-            {
-                if vault.is_unlocked() {
-                    let key = auth_vault_key(
-                        Some(profile),
-                        self.credential_scope.as_deref(),
-                        &authentication.username,
-                        vault,
-                    );
-                    if let Some(key) = key.filter(|k| vault.has_key(k)) {
-                        authentication.saved_requested = vault.request_key(key);
-                        if authentication.saved_requested {
-                            authentication.vault_fetching = true;
-                            ctx.request_repaint_after(Duration::from_millis(16));
-                        }
-                    } else {
-                        authentication.saved_requested = true;
-                    }
-                } else if vault.may_have_vault() {
-                    vault.visible = true;
-                    authentication.saved_requested = true;
-                    authentication.vault_unlock_epoch = Some(vault.cancellation_epoch());
-                } else {
-                    authentication.saved_requested = true;
-                }
-            }
-        }
-        if let Some(authentication) = &mut self.authentication {
-            if let Some(epoch) = authentication.vault_unlock_epoch {
-                if vault.is_unlocked() {
-                    authentication.vault_unlock_epoch = None;
-                    let key = auth_vault_key(
-                        self.active_profile.as_ref(),
-                        self.credential_scope.as_deref(),
-                        &authentication.username,
-                        vault,
-                    );
-                    if let Some(key) = key.filter(|k| vault.has_key(k)) {
-                        if vault.request_key(key) {
-                            authentication.vault_fetching = true;
-                            ctx.request_repaint_after(Duration::from_millis(16));
+        if vault.is_unlocked() {
+            for saved in self.parked.values_mut() {
+                if let Some(auth) = &mut saved.authentication {
+                    if auth.accepts_password() && !auth.is_retry() && !auth.saved_requested {
+                        if let Some(key) = auth_vault_key_for_host(
+                            Some(&saved.profile),
+                            None,
+                            None,
+                            &auth.host,
+                            &auth.username,
+                            vault,
+                        )
+                        .filter(|k| vault.has_key(k))
+                        {
+                            if vault.request_key(key) {
+                                auth.saved_requested = true;
+                                auth.vault_fetching = true;
+                                ctx.request_repaint_after(Duration::from_millis(16));
+                            }
                         } else {
-                            authentication.focus_prompt = true;
+                            auth.saved_requested = true;
                         }
-                    } else {
-                        authentication.focus_prompt = true;
                     }
-                } else if epoch != vault.cancellation_epoch()
-                    || (!vault.visible && !vault.is_busy())
-                {
-                    authentication.vault_unlock_epoch = None;
-                    authentication.vault_fetching = false;
-                    authentication.focus_prompt = true;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(33));
-                }
-            } else if authentication.vault_fetching {
-                if !vault.is_unlocked() || !vault.is_busy() {
-                    authentication.vault_fetching = false;
-                    authentication.focus_prompt = true;
-                } else {
-                    ctx.request_repaint_after(Duration::from_millis(16));
                 }
             }
         }
+        self.poll_authentication_vault(ctx, vault);
         let auth_waiting_for_vault = self
             .authentication
             .as_ref()
@@ -2628,23 +3059,19 @@ impl Manager {
                     None => self.journal_warning.clone(),
                 };
                 crate::ui_widgets::error_notification(ui, &journal_warning);
-                crate::ui_widgets::error_notification(
-                    ui,
-                    &crate::connection_errors::describe(
-                        if self.ftp_mode { "FTP" } else { "SSH / SFTP" },
-                        &self.display_file_error(),
-                    ),
-                );
+                crate::ui_widgets::error_notification(ui, &self.display_described_file_error());
             });
         if !open {
             if let Some(commander) = &mut self.commander {
                 commander.cancel_comparison();
             }
-            if let Some(challenge) = self.challenge.take() {
-                let _ = challenge.answer.send(Trust::Reject);
-            }
-            if let Some(authentication) = self.authentication.take() {
-                let _ = authentication.answer.send(None);
+            if self.active_terminal.is_none() {
+                if let Some(challenge) = self.challenge.take() {
+                    let _ = challenge.answer.send(Trust::Reject);
+                }
+                if let Some(authentication) = self.authentication.take() {
+                    let _ = authentication.answer.send(None);
+                }
             }
         }
         self.visible = open;
@@ -2655,137 +3082,99 @@ impl Manager {
         self.panel_dialogs(ctx);
     }
 
-    fn compatibility_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if ui
-                .add_enabled(self.connected, egui::Button::new("↑"))
-                .clicked()
+    pub(in crate::files) fn poll_authentication_vault(
+        &mut self,
+        ctx: &egui::Context,
+        vault: &mut vault::Manager,
+    ) {
+        if let Some(mut store) = self.ready_vault_store.take() {
+            let secret = std::mem::take(&mut *store.secret);
+            let credentials = if store.is_passphrase {
+                crate::vault::Credentials {
+                    password: String::new(),
+                    passphrase: secret,
+                    gateway_password: String::new(),
+                }
+            } else {
+                crate::vault::Credentials::password_only(secret)
+            };
+            let _ = vault.request_store(store.key, store.label, credentials);
+        }
+        if let (Some(profile), Some(authentication)) =
+            (&self.active_profile, &mut self.authentication)
+        {
+            if authentication.accepts_password()
+                && !authentication.is_retry()
+                && !authentication.saved_requested
+                && self.auth_prefill.is_none()
             {
-                self.remote_list(remote_parent(&self.remote_cwd));
-            }
-            let directory = ui.add_enabled(
-                self.connected,
-                egui::TextEdit::singleline(&mut self.remote_edit)
-                    .hint_text(crate::i18n::text("msg.d84b0e6529b374a4")),
-            );
-            let entered =
-                directory.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
-            if self.connected
-                && (ui
-                    .button(crate::i18n::text("msg.979f6e08d295cd53"))
-                    .clicked()
-                    || entered)
-            {
-                self.remote_list(self.remote_edit.clone());
-            }
-        });
-        let mut navigate = None;
-        let mut select = None;
-        egui::ScrollArea::vertical()
-            .id_salt("scp-compat-list")
-            .max_height(220.0)
-            .show(ui, |ui| {
-                for entry in &self.remote_entries {
-                    let marker = if entry.directory { "▸" } else { "·" };
-                    let response = ui.selectable_label(
-                        self.remote_selected.as_ref() == Some(&entry.path),
-                        format!("{marker} {}", entry.name),
+                if vault.is_unlocked() {
+                    let key = auth_vault_key_for_host(
+                        Some(profile),
+                        self.credential_scope.as_deref(),
+                        self.legacy_credential_scope.as_deref(),
+                        &authentication.host,
+                        &authentication.username,
+                        vault,
                     );
-                    if entry.directory && response.double_clicked() {
-                        navigate = Some(entry.path.clone());
-                    } else if (entry.regular || entry.directory) && response.clicked() {
-                        select = Some((entry.path.clone(), entry.name.clone(), entry.directory));
+                    if let Some(key) = key.filter(|k| vault.has_key(k)) {
+                        authentication.saved_requested = vault.request_key(key);
+                        if authentication.saved_requested {
+                            authentication.vault_fetching = true;
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        }
+                    } else {
+                        authentication.saved_requested = true;
                     }
+                } else if vault.may_have_vault() {
+                    vault.visible = true;
+                    authentication.saved_requested = true;
+                    authentication.vault_unlock_epoch = Some(vault.cancellation_epoch());
+                } else {
+                    authentication.saved_requested = true;
                 }
-            });
-        if let Some(path) = navigate {
-            self.remote_list(path);
-        }
-        if let Some((path, name, directory)) = select {
-            let previous_name = self
-                .compatibility_remote
-                .rsplit('/')
-                .next()
-                .unwrap_or_default();
-            let used_suggestion = local_child(&self.local_cwd, previous_name)
-                .ok()
-                .is_some_and(|previous| {
-                    previous.to_string_lossy() == self.compatibility_local.as_str()
-                });
-            self.remote_selected = Some(path.clone());
-            self.compatibility_remote = path;
-            self.compatibility_directory = directory;
-            if self.compatibility_local.is_empty() || used_suggestion {
-                self.compatibility_local = local_child(&self.local_cwd, &name)
-                    .map(|local| local.to_string_lossy().into_owned())
-                    .unwrap_or_default();
             }
         }
-        crate::ui_widgets::field_label(ui, crate::i18n::text("msg.571e4e656e3148ed"));
-        ui.text_edit_singleline(&mut self.compatibility_local);
-        crate::ui_widgets::field_label(ui, crate::i18n::text("msg.f4a89c76ae00e2d2"));
-        ui.text_edit_singleline(&mut self.compatibility_remote);
-        ui.horizontal_wrapped(|ui| {
-            ui.checkbox(
-                &mut self.compatibility_directory,
-                crate::i18n::text("msg.a91f10732829b1a7"),
-            );
-            ui.checkbox(
-                &mut self.transfer_options.preserve_time,
-                crate::i18n::text("msg.2e254a9153e56718"),
-            );
-            ui.checkbox(
-                &mut self.transfer_options.overwrite,
-                crate::i18n::text("msg.9d944a463a3a5379"),
-            );
-            let upload = ui
-                .add_enabled(
-                    self.connected,
-                    egui::Button::new(crate::i18n::text("msg.b26e2e4d9a8b3d9f")),
-                )
-                .clicked();
-            let download = ui
-                .add_enabled(
-                    self.connected,
-                    egui::Button::new(crate::i18n::text("msg.9f7aaa1bccf63def")),
-                )
-                .clicked();
-            if !upload && !download {
-                return;
-            }
-            let local = PathBuf::from(&self.compatibility_local);
-            let directory = self.compatibility_directory;
-            let remote = if directory {
-                self.compatibility_remote.trim_end_matches('/').to_owned()
-            } else {
-                self.compatibility_remote.clone()
-            };
-            if !local.is_absolute() || !remote.starts_with('/') || remote.ends_with('/') {
-                self.set_file_error_phrase("msg.56631a9b4ed20f25");
-                return;
-            }
-            let options = self.transfer_options;
-            let protocol = FileProtocol::ScpCompatibility;
-            let label = transfer_label(if upload { "↑" } else { "↓" }, &remote, protocol);
-            let operation = if upload {
-                Operation::Upload {
-                    local,
-                    remote,
-                    directory,
-                    options,
-                    protocol,
+        if let Some(authentication) = &mut self.authentication {
+            if let Some(epoch) = authentication.vault_unlock_epoch {
+                if vault.is_unlocked() {
+                    authentication.vault_unlock_epoch = None;
+                    let key = auth_vault_key_for_host(
+                        self.active_profile.as_ref(),
+                        self.credential_scope.as_deref(),
+                        self.legacy_credential_scope.as_deref(),
+                        &authentication.host,
+                        &authentication.username,
+                        vault,
+                    );
+                    if let Some(key) = key.filter(|k| vault.has_key(k)) {
+                        if vault.request_key(key) {
+                            authentication.vault_fetching = true;
+                            ctx.request_repaint_after(Duration::from_millis(16));
+                        } else {
+                            authentication.focus_prompt = true;
+                        }
+                    } else {
+                        authentication.focus_prompt = true;
+                    }
+                } else if epoch != vault.cancellation_epoch()
+                    || (!vault.visible && !vault.is_busy())
+                {
+                    authentication.vault_unlock_epoch = None;
+                    authentication.vault_fetching = false;
+                    authentication.focus_prompt = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(33));
                 }
-            } else {
-                Operation::Download {
-                    local,
-                    remote,
-                    directory,
-                    options,
-                    protocol,
+            } else if authentication.vault_fetching {
+                if !vault.is_unlocked() || !vault.is_busy() {
+                    authentication.vault_fetching = false;
+                    authentication.focus_prompt = true;
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(16));
                 }
-            };
-            self.queue(operation, label, true);
-        });
+            }
+        }
     }
 
     fn trust_ui(&mut self, ui: &mut egui::Ui) {
@@ -2847,6 +3236,11 @@ impl Manager {
                     });
                 }
             });
+            if trust.is_none()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+            {
+                trust = Some(Trust::Reject);
+            }
         }
         if let Some(decision) = trust {
             if let Some(challenge) = self.challenge.take() {
@@ -2861,25 +3255,28 @@ impl Manager {
     }
 
     fn authentication_ui(&mut self, ui: &mut egui::Ui, vault: &mut vault::Manager) {
-        let auth_key = self.active_profile.as_ref().map(|profile| {
-            let legacy = vault::profile_key(profile);
-            self.credential_scope
-                .as_ref()
-                .filter(|key| vault.has_key(key) || !vault.has_key(&legacy))
-                .cloned()
-                .unwrap_or(legacy)
-        });
-        if let (Some(key), Some(authentication)) = (&auth_key, &mut self.authentication) {
+        if let Some(authentication) = &mut self.authentication {
             if authentication.accepts_password()
+                && !authentication.is_retry()
                 && authentication
                     .responses
                     .iter()
                     .all(|response| response.is_empty())
                 && !authentication.saved_requested
                 && vault.is_unlocked()
-                && vault.has_key(key)
             {
-                authentication.saved_requested = vault.request_key(key.clone());
+                if let Some(key) = auth_vault_key_for_host(
+                    self.active_profile.as_ref(),
+                    self.credential_scope.as_deref(),
+                    self.legacy_credential_scope.as_deref(),
+                    &authentication.host,
+                    &authentication.username,
+                    vault,
+                )
+                .filter(|key| vault.has_key(key))
+                {
+                    authentication.saved_requested = vault.request_key(key);
+                }
             }
         }
 
@@ -2909,7 +3306,6 @@ impl Manager {
         let mut submitted = None;
         let mut update_identity = false;
         let mut enter = false;
-        let mut authentication_focused = false;
         ui.group(|ui| {
             let title = if authentication.source == sftp::AuthSource::PrivateKey {
                 crate::i18n::text("msg.8d10596ba7cc98fe")
@@ -2938,11 +3334,16 @@ impl Manager {
             } else {
                 ui.label(&authentication.username);
             }
-            if authentication.source != sftp::AuthSource::Password
+            if (authentication.source != sftp::AuthSource::Password || authentication.is_retry())
                 && !authentication.instructions.is_empty()
             {
-                ui.label(&authentication.instructions);
+                if authentication.is_retry() {
+                    ui.colored_label(Color32::LIGHT_RED, &authentication.instructions);
+                } else {
+                    ui.label(&authentication.instructions);
+                }
             }
+            let mut next_focus: Option<usize> = None;
             egui::ScrollArea::vertical()
                 .id_salt("ssh-auth-prompts")
                 .max_height(200.0)
@@ -2988,9 +3389,11 @@ impl Manager {
                                     );
                                     
                                     if button.clicked() {
-                                        if let Some(key) = auth_vault_key(
+                                        if let Some(key) = auth_vault_key_for_host(
                                             self.active_profile.as_ref(),
                                             self.credential_scope.as_deref(),
+                                            self.legacy_credential_scope.as_deref(),
+                                            &authentication.host,
                                             &authentication.username,
                                             vault,
                                         ) {
@@ -3015,18 +3418,25 @@ impl Manager {
                                 field
                             })
                             .inner;
-                        authentication_focused |= field.has_focus() || field.lost_focus();
-                        if index == 0 && authentication.focus_prompt {
+                        if (index == 0 && authentication.focus_prompt) || next_focus == Some(index) {
                             field.request_focus();
                         }
-                        if index + 1 == count
-                            && field.lost_focus()
+                        if field.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
                         {
-                            enter = true;
+                            if index + 1 < count {
+                                next_focus = Some(index + 1);
+                            } else {
+                                enter = true;
+                            }
                         }
                     }
                 });
+            if authentication.prompts.is_empty()
+                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+            {
+                enter = true;
+            }
             authentication.focus_prompt = false;
             crate::ui_widgets::dialog_actions(ui, |ui| {
                 let cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
@@ -3036,7 +3446,6 @@ impl Manager {
                     crate::i18n::text("msg.a42aee58d60a7d2a"),
                 );
 
-                authentication_focused |= proceed.has_focus() || cancel.has_focus();
                 if (proceed.clicked() || enter) && !authentication.username.trim().is_empty() {
                     if identity_editable
                         && authentication.source == sftp::AuthSource::Password
@@ -3081,7 +3490,7 @@ impl Manager {
                 });
             }
         });
-        if authentication_focused
+        if submitted.is_none()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             submitted = Some(false);
@@ -3110,30 +3519,38 @@ impl Manager {
                         }
                     }
                 }
+                self.pending_vault_store = None;
                 if submit
-                    && authentication.source == sftp::AuthSource::Password
+                    && matches!(
+                        authentication.source,
+                        sftp::AuthSource::Password | sftp::AuthSource::PrivateKey
+                    )
                     && authentication.responses.len() == 1
                 {
                     if let Some(key) = &self.credential_scope {
-                        let mut password = authentication.responses[0].clone();
-                        if !password.is_empty() {
-                            let _ = vault.request_store(
-                                key.clone(),
-                                self.active_profile
-                                    .as_ref()
-                                    .map(|p| {
-                                        crate::tr_format!(
-                                            "msg.7b4da790bd535a1c",
-                                            p.name,
-                                            p.user,
-                                            p.host
-                                        )
-                                    })
-                                    .unwrap_or_else(|| {
-                                        crate::i18n::text("msg.e4d9656cf0492122").into()
-                                    }),
-                                crate::vault::Credentials::password_only(std::mem::take(&mut *password)),
-                            );
+                        let secret = authentication.responses[0].clone();
+                        if !secret.is_empty() {
+                            let label = self
+                                .active_profile
+                                .as_ref()
+                                .map(|p| {
+                                    crate::tr_format!(
+                                        "msg.7b4da790bd535a1c",
+                                        p.name,
+                                        p.user,
+                                        p.host
+                                    )
+                                })
+                                .unwrap_or_else(|| {
+                                    crate::i18n::text("msg.e4d9656cf0492122").into()
+                                });
+                            self.pending_vault_store = Some(PendingVaultStore {
+                                key: key.clone(),
+                                label,
+                                secret,
+                                is_passphrase: authentication.source
+                                    == sftp::AuthSource::PrivateKey,
+                            });
                         }
                     }
                 }
@@ -3284,15 +3701,7 @@ fn bytes(value: u64) -> String {
     }
 }
 
-fn transfer_label(direction: &str, name: &str, protocol: FileProtocol) -> String {
-    match protocol {
-        FileProtocol::Sftp => format!("{direction} {name}"),
-        FileProtocol::Scp => format!("{direction} {name} · SCP"),
-        FileProtocol::ScpCompatibility => {
-            crate::tr_format!("msg.df4e06c8c7a3e5e4", direction = direction, name = name)
-        }
-    }
-}
+
 
 pub(crate) fn remote_parent(path: &str) -> String {
     path.trim_end_matches('/')

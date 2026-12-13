@@ -571,6 +571,15 @@ enum Dialog {
         readonly: bool,
         endpoint: String,
     },
+    ConfirmFtpOverwrite {
+        side: Side,
+        endpoint: String,
+        source: Side,
+        entries: Vec<Entry>,
+        target: Side,
+        directory: String,
+        source_endpoint: String,
+    },
 }
 type SearchResult = std::result::Result<(Vec<Entry>, Vec<String>), String>;
 struct Search {
@@ -3439,12 +3448,51 @@ impl Manager {
             return;
         }
         self.clear_file_error();
+        if target == Side::Remote && self.ftp_mode && !self.transfer_options.overwrite {
+            self.panels.dialog = Some(Dialog::ConfirmFtpOverwrite {
+                side: target,
+                endpoint: self.endpoint(),
+                source,
+                entries,
+                target,
+                directory: directory.into(),
+                source_endpoint: endpoint.into(),
+            });
+            return;
+        }
+        self.copy_items_with_overwrite(
+            source,
+            entries,
+            target,
+            directory,
+            endpoint,
+            self.transfer_options.overwrite,
+        );
+    }
+    fn copy_items_with_overwrite(
+        &mut self,
+        source: Side,
+        entries: Vec<Entry>,
+        target: Side,
+        directory: &str,
+        endpoint: &str,
+        overwrite: bool,
+    ) {
+        if source == Side::Remote && endpoint != self.endpoint() {
+            self.set_file_error_phrase("msg.bca925b7dbe3fe92");
+            return;
+        }
+        if target == Side::Remote && !self.connected {
+            self.set_file_error_phrase("msg.eb004ffc691a631f");
+            return;
+        }
+        self.clear_file_error();
         if source == Side::Remote && target == Side::Remote {
             self.queue(
                 Operation::CopyRemote {
                     paths: entries.into_iter().map(|entry| entry.path).collect(),
                     directory: directory.into(),
-                    overwrite: self.transfer_options.overwrite,
+                    overwrite,
                 },
                 crate::i18n::text("msg.f84f84f6966067e4").into(),
                 true,
@@ -3520,7 +3568,10 @@ impl Manager {
                         local: PathBuf::from(entry.path),
                         remote: destination,
                         directory: entry.directory,
-                        options: self.transfer_options,
+                        options: Options {
+                            overwrite,
+                            ..self.transfer_options
+                        },
                         protocol: self.file_protocol,
                     }
                 } else {
@@ -3528,7 +3579,10 @@ impl Manager {
                         remote: entry.path,
                         local: PathBuf::from(destination),
                         directory: entry.directory,
-                        options: self.transfer_options,
+                        options: Options {
+                            overwrite,
+                            ..self.transfer_options
+                        },
                         protocol: self.file_protocol,
                     }
                 };
@@ -4186,7 +4240,8 @@ impl Manager {
             | Dialog::Delete { side, endpoint, .. }
             | Dialog::Archive { side, endpoint, .. }
             | Dialog::Rename { side, endpoint, .. }
-            | Dialog::Permissions { side, endpoint, .. } => (*side, endpoint.clone()),
+            | Dialog::Permissions { side, endpoint, .. }
+            | Dialog::ConfirmFtpOverwrite { side, endpoint, .. } => (*side, endpoint.clone()),
         };
         let valid = (side == Side::Local || self.connected && endpoint == self.endpoint())
             && match &dialog {
@@ -4205,6 +4260,7 @@ impl Manager {
             Dialog::Archive { .. } => crate::i18n::text("msg.496db7ede2f81e13"),
             Dialog::Rename { .. } => crate::i18n::text("msg.194306e20807e8a7"),
             Dialog::Permissions { .. } => crate::i18n::text("msg.94cb2e28c3d22d94"),
+            Dialog::ConfirmFtpOverwrite { .. } => crate::i18n::text("msg.190e2d85be75a4a4"),
         };
         let mut dialog_open = true;
         let owner = self.panels.dialog_owner.unwrap_or(egui::ViewportId::ROOT);
@@ -4266,6 +4322,12 @@ impl Manager {
                             ui.checkbox(readonly, crate::i18n::text("msg.50cee3d628b17475"));
                         }
                     }
+                    Dialog::ConfirmFtpOverwrite { entries, .. } => {
+                        ui.label(crate::i18n::text("msg.bc2865e70abb3352"));
+                        for entry in entries.iter().take(6) {
+                            ui.label(&entry.name);
+                        }
+                    }
                 }
                 crate::ui_widgets::error_notification(ui, &self.error);
                 crate::ui_widgets::dialog_actions(ui, |ui| {
@@ -4278,10 +4340,14 @@ impl Manager {
                             valid,
                             crate::ui_widgets::primary_button(
                                 ui,
-                                if matches!(dialog, Dialog::Delete { .. }) {
-                                    crate::i18n::text("msg.be99b13612015a48")
-                                } else {
-                                    crate::i18n::text("msg.e15f960d93eb4ee8")
+                                match dialog {
+                                    Dialog::Delete { .. } => {
+                                        crate::i18n::text("msg.be99b13612015a48")
+                                    }
+                                    Dialog::ConfirmFtpOverwrite { .. } => {
+                                        crate::i18n::text("msg.c20163fda1931290")
+                                    }
+                                    _ => crate::i18n::text("msg.e15f960d93eb4ee8"),
                                 },
                             ),
                         )
@@ -4293,6 +4359,7 @@ impl Manager {
                         | Dialog::Create { .. }
                         | Dialog::Rename { .. }
                         | Dialog::Archive { .. }
+                        | Dialog::ConfirmFtpOverwrite { .. }
                 ) && valid
                     && !cancel
                     && ui.input_mut(|input| {
@@ -4388,6 +4455,23 @@ impl Manager {
                                 rename_local_entry(Path::new(&path), Path::new(&destination))
                             });
                         }
+                    }
+                    Dialog::ConfirmFtpOverwrite {
+                        source,
+                        entries,
+                        target,
+                        directory,
+                        source_endpoint,
+                        ..
+                    } => {
+                        self.copy_items_with_overwrite(
+                            *source,
+                            entries.clone(),
+                            *target,
+                            directory,
+                            source_endpoint,
+                            true,
+                        );
                     }
                     Dialog::Permissions {
                         items,

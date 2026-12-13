@@ -26,7 +26,7 @@ impl Reachability {
         use crate::ssh_reachability::Probe;
         match probe {
             Some(Probe::Replied) => Self::Replied,
-            Some(Probe::NoReply | Probe::NoIpv4) => Self::Unanswered,
+            Some(Probe::NoReply | Probe::NoIpv4 | Probe::SkippedProxy) => Self::Unanswered,
             None => Self::Waiting,
         }
     }

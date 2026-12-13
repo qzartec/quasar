@@ -1121,6 +1121,7 @@ async fn authenticated_rdg_request(
 ) -> Result<AuthenticatedRdgResponse, Error> {
     let mut http_auth: Option<GatewayHttpAuth> = None;
     let mut session_authentication = requested_session_authentication.unwrap_or_default();
+    let mut tried_sspi_ntlm = session_authentication == GwSessionAuthentication::NtlmSspi;
     let mut authorization =
         (session_authentication == GwSessionAuthentication::NtlmSspi).then(|| "SSPI_NTLM".to_owned());
     let mut use_basic = false;
@@ -1184,12 +1185,14 @@ async fn authenticated_rdg_request(
         let smart_card = context.target.smart_card.clone();
         let target_name = spn.to_owned();
         let step = if requested_session_authentication.is_none()
+            && !tried_sspi_ntlm
             && http_auth.is_none()
             && smart_card.is_none()
             && challenges
                 .iter()
                 .any(|challenge| split_auth_challenge(challenge, "SSPI_NTLM").is_some())
         {
+            tried_sspi_ntlm = true;
             session_authentication = GwSessionAuthentication::NtlmSspi;
             AuthStep::Continue("SSPI_NTLM".to_owned())
         } else if let Some(mut auth) = http_auth.take() {
@@ -1202,6 +1205,7 @@ async fn authenticated_rdg_request(
             http_auth = Some(auth);
             step
         } else {
+            session_authentication = GwSessionAuthentication::default();
             let (auth, step) = run_http_auth(move || {
                 let refs: Vec<&str> = challenges.iter().map(String::as_str).collect();
                 GatewayHttpAuth::from_challenges(&user, &pass, smart_card.as_deref(), Some(target_name), &refs)

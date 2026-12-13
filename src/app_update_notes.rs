@@ -602,7 +602,7 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
-fn paint_hero_emblem(painter: &egui::Painter, rect: Rect, accent: Color32) {
+fn paint_hero_emblem(painter: &egui::Painter, rect: Rect, accent: Color32, is_downgrade: bool) {
     let rounding = Rounding::same((rect.width() * 0.24).clamp(7.0, 12.0));
     painter.rect_stroke(
         rect.expand(2.5),
@@ -622,20 +622,37 @@ fn paint_hero_emblem(painter: &egui::Painter, rect: Rect, accent: Color32) {
         [Pos2::new(c.x, c.y + r * 0.85), Pos2::new(c.x, c.y - r * 0.85)],
         arrow,
     );
-    painter.line_segment(
-        [
-            Pos2::new(c.x - r * 0.7, c.y - r * 0.12),
-            Pos2::new(c.x, c.y - r * 0.88),
-        ],
-        arrow,
-    );
-    painter.line_segment(
-        [
-            Pos2::new(c.x + r * 0.7, c.y - r * 0.12),
-            Pos2::new(c.x, c.y - r * 0.88),
-        ],
-        arrow,
-    );
+    if is_downgrade {
+        painter.line_segment(
+            [
+                Pos2::new(c.x - r * 0.7, c.y + r * 0.12),
+                Pos2::new(c.x, c.y + r * 0.88),
+            ],
+            arrow,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x + r * 0.7, c.y + r * 0.12),
+                Pos2::new(c.x, c.y + r * 0.88),
+            ],
+            arrow,
+        );
+    } else {
+        painter.line_segment(
+            [
+                Pos2::new(c.x - r * 0.7, c.y - r * 0.12),
+                Pos2::new(c.x, c.y - r * 0.88),
+            ],
+            arrow,
+        );
+        painter.line_segment(
+            [
+                Pos2::new(c.x + r * 0.7, c.y - r * 0.12),
+                Pos2::new(c.x, c.y - r * 0.88),
+            ],
+            arrow,
+        );
+    }
     let spark = Pos2::new(c.x + r * 0.92, c.y - r * 0.82);
     let sr = (rect.width() * 0.08).clamp(2.2, 4.0);
     let spark_stroke = Stroke::new(1.4_f32, Color32::from_rgb(240, 255, 224));
@@ -842,6 +859,7 @@ fn show_hero_card(
     release_count: usize,
     accent: Color32,
     compact: bool,
+    is_downgrade: bool,
 ) {
     let radius = 12.0;
     let rounding = Rounding::same(radius);
@@ -864,7 +882,7 @@ fn show_hero_card(
                 if show_emblem {
                     let (emblem_rect, _) =
                         ui.allocate_exact_size(Vec2::splat(emblem_size), Sense::hover());
-                    paint_hero_emblem(ui.painter(), emblem_rect, accent);
+                    paint_hero_emblem(ui.painter(), emblem_rect, accent, is_downgrade);
                 }
                 ui.vertical(|ui| {
                     ui.set_width(ui.available_width());
@@ -873,9 +891,14 @@ fn show_hero_card(
                     ui.spacing_mut().interact_size.y = 16.0;
                     ui.horizontal_wrapped(|ui| {
                         ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+                        let pill_key = if is_downgrade {
+                            "msg.1cd2d2a632c0290c"
+                        } else {
+                            "msg.0983ea89cf163dd4"
+                        };
                         pill_chip(
                             ui,
-                            crate::i18n::text("msg.0983ea89cf163dd4"),
+                            crate::i18n::text(pill_key),
                             accent,
                             accent.gamma_multiply(0.14),
                             accent.gamma_multiply(0.48),
@@ -900,14 +923,16 @@ fn show_hero_card(
                     });
 
                     let title_size = if compact { 17.5 } else { 20.5 };
+                    let heading = if is_downgrade {
+                        crate::tr_format!("msg.59c14fad31c0853d", version = target_version)
+                    } else {
+                        crate::tr_format!("msg.46ca806fb2b8ea75", version = target_version)
+                    };
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(crate::tr_format!(
-                                "msg.46ca806fb2b8ea75",
-                                version = target_version
-                            ))
-                            .font(FontId::new(title_size, FontFamily::Proportional))
-                            .color(Color32::from_rgb(245, 252, 246)),
+                            egui::RichText::new(heading)
+                                .font(FontId::new(title_size, FontFamily::Proportional))
+                                .color(Color32::from_rgb(245, 252, 246)),
                         )
                         .wrap(),
                     );
@@ -1358,8 +1383,13 @@ pub(super) fn show_release_notes_view(
     size_bytes: u64,
     notes: &str,
     footer_reserve: f32,
+    is_downgrade: bool,
 ) {
-    let accent = ui.visuals().hyperlink_color;
+    let accent = if is_downgrade {
+        Color32::from_rgb(255, 168, 58)
+    } else {
+        ui.visuals().hyperlink_color
+    };
     let parsed = parse_release_notes(notes);
     let release_count = parsed
         .sections
@@ -1377,6 +1407,7 @@ pub(super) fn show_release_notes_view(
         release_count,
         accent,
         compact_hero,
+        is_downgrade,
     );
     ui.add_space(10.0);
 
