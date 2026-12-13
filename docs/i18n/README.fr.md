@@ -79,11 +79,24 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
   ```bash
   sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
   ```
+- **Debian / Ubuntu x86_64 (paquet `.deb`) :**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  ```
 - **Linux x86_64 (AppImage universel — Ubuntu, Debian, Mint, Arch, Fedora) :**
   ```bash
   curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
   chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.35.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  ```
+- **Linux x86_64 (Homebrew) :**
+  ```bash
+  brew tap qzartec/tap && brew install quasar-terminal
+  ```
+- **Nix / NixOS (Flake) :**
+  ```bash
+  nix run github:qzartec/quasar
   ```
 - **Linux (Flatpak / Flathub — manifeste prêt, en attente de validation) :** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 
