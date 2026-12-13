@@ -1,16 +1,255 @@
 # QUASAR — история выпусков
 
-## 6.36.0-1.fc45
+## 6.37.0-1.fc45
 
-Fixes in-app Fedora RPM updates on Russian and non-English locales and introduces a web-style What's New dialog.
+Major reliability, security, and ergonomics release introducing a borderless pulsing update indicator, full Fedora update protocol logging and RPM 6.x fixes, automated password vault backups with Linux SmartCard PIN UI, live SSH CPU telemetry, and rebuilt desktop file and image dialogs.
 
-### Bug Fixes
-- **Locale-Independent Fedora RPM Verification**: Replaced fragile text-matching of localized `rpm -K --nosignature` output (such as localized status and digest labels on Russian, German, Spanish, French, and Chinese systems) with strict exit-code verification plus structured `%{SHA256HEADER}` and package identity `--queryformat` checks (with `LC_ALL=C` retained for uniform diagnostics), while keeping the user's desktop locale intact when relaunching QUASAR.
-- **Resilient Fedora Update Script & Rollback**: Added a 30-second timeout for optional `recovery.rpm` backup downloads, extended parent-exit waiting in `app_update.sh` to 30 seconds, flushed downloaded packages before verification, and passed relaunch status variables cleanly via `/usr/bin/env`.
+### Updates & Platform
+- **Borderless Pulsing Update Swarm & Restart Confirmation**: Replaced the framed update banner with a dense, organically pulsating cloud of faintly orange mutating symbols and bright foreground lettering (`0` boxes or borders), paired with a swirling progress vortex and a mandatory pre-restart confirmation dialog before closing QUASAR and upgrading packages.
+- **Full Fedora Update Protocol Logging (`UPDATE`) & One-Click Copy**: Recorded the entire Fedora update lifecycle — `/etc/os-release`, RPM/DNF5/pkexec versions, polkit and `loginctl` session checks, download progress milestones, `rpm -K` / `rpm -qp` / `rpm -V` outputs, full `dnf5` logs, rollbacks, and worker diagnostics — in the Error Logs window under `UPDATE` with 64 KiB retention and a toolbar **Copy** button.
+- **Fedora 45 RPM 6.x & Tokio Runtime Fixes**: Fixed the Tokio runtime context panic in `prepare_fedora` after RPM verification, verified candidate RPMs with `_pkgverify_level digest` and `POSIXLY_CORRECT` option ordering, added `-downgrade` (`dnf downgrade`), `SIGHUP` protection, `LC_ALL=C` `dnf5` diagnostics, and `rustls` crypto provider initialization.
+
+### Security
+- **Automatic Vault Backup (`credentials.vault.bak`) & Lost-Carrier Recovery**: Automatically saves a verified backup before overwriting `credentials.vault.json`, adds a confirmed **Restore from backup** workflow, hardens key-file factor replacement, and allows recovering or switching to password-only mode when a removable USB key carrier is lost.
+- **Linux SmartCard GUI PIN & Secret Service Resilience**: Added a masked **SmartCard PIN** input in the locked vault dialog on Linux (passed directly to `pkcs11-tool` without disk storage), resolved Secret Service `Ambiguous` duplicate errors, and moved slow hardware/Argon2id factor setup out of the vault file lock.
+- **Encrypted Vault Transfer, Multi-Field Editing & Credential Migration**: Rebuilt Import & Export Connections dialogs (75–250% DPI across all 6 languages) with optional encrypted vault backup, added multi-field secret copy/edit in Vault, guaranteed flush-on-exit, added unlock-on-connect for S3/FTP/SFTP/SMB/VNC, zeroized RD Gateway secrets, and prevented proxy modal loops.
+
+### Terminal
+- **Live SSH CPU Telemetry**: Added lightweight idle-time `/proc/*` polling over the active SFTP channel with automatic recovery so the expandable SSH CPU chart populates quickly and continues updating while idle or inside full-screen tools.
+- **SSH Emulation, PTY Modes & Quick-Menu Hints**: Configured POSIX PTY modes (`IUTF8`, `VERASE`, and fallback) with accurate initial viewport sizing, refined `vt100` cursor/wrap/mode handling (`xenl`, `DECAWM`, `IRM`, `1047`/`1048`), improved `Shift+Enter` and combining-character input, and added instant `1`–`9` hint bubbles when holding `Alt` / `Shift`.
 
 ### Interface
-- **Web-Style What's New Modal**: Rebuilt the update announcement window with a dark emerald gradient hero header, QUASAR emblem, version transition badge, package size and platform chips, color-coded vector category icons, elevated feature cards, and readable typography with styled inline `code` pills across all 6 interface languages and 75–250% DPI scaling.
-- Synchronized with Windows `6.36.0.1` from the same source tree.
+- **Standard Desktop File Picker & Image Viewer**: Rebuilt built-in file and folder dialogs with a Quick Access & Drives sidebar, clickable path breadcrumbs, Back/Forward/Up/Refresh/New Folder/Show Hidden controls, inline search, natural-sorted multi-column tables, and standard shortcuts; added Back/Forward, Places, search, and sortable columns to Image Viewer.
+- **Linux RDP, FTP/SFTP & Editor Refinements**: Added Linux RDP relative-mouse `Escape` release, X11 lock-key synchronization, single-row Server/Port layout, clean `Tab` traversal, and async monitor detection; fixed FTP/SFTP direct resume and FTPS expiry diagnostics; fixed instant scroll on `Enter`/`Shift+Enter` in Editor `Ctrl+F` Find and refreshed Sort A–Z / Paste icons.
+- Synchronized with Windows `6.37.0.1` from the same source tree.
+
+## 6.37.0.1
+
+Major reliability, security, and ergonomics release introducing a borderless pulsing update indicator, full end-to-end update protocol logging, automated password vault backups and encrypted connection transfer, live SSH CPU telemetry, and rebuilt desktop file and image dialogs.
+
+### Updates & Platform
+- **Borderless Pulsing Update Swarm & Restart Confirmation**: Replaced the framed update banner with a dense, organically pulsating cloud of faintly orange mutating symbols and bright foreground lettering (`0` boxes or borders), paired with a swirling progress vortex and a mandatory pre-restart confirmation dialog before closing QUASAR and replacing files.
+- **Full Update Protocol Logging (`UPDATE`) & One-Click Copy**: Recorded the entire update lifecycle — platform checks, GitHub discovery, HTTP attempts, download progress milestones, SHA-256 verification, PowerShell `Prepare`/`Install` steps, rollbacks, and worker diagnostics — in the Error Logs window under the `UPDATE` protocol with 64 KiB retention and a toolbar **Copy** button.
+- **Downgrade Support (`-downgrade`) & Updater Hardening**: Added the `-downgrade` / `--downgrade` startup flag with an amber rollback header in What's New, fixed PowerShell `ExecutionPolicy` blocks and `*~RF*.TMP` leftovers, added HTTP `416` recovery, ensured `rustls` crypto provider initialization, and unified updater diagnostics in English.
+
+### Security
+- **Automatic Vault Backup (`credentials.vault.bak`) & Lost-Carrier Recovery**: Automatically saves a verified backup before overwriting `credentials.vault.json`, adds a confirmed **Restore from backup** workflow, hardens key-file factor replacement against failed rollbacks, and allows recovering or switching to password-only mode when a removable USB key carrier is lost.
+- **Encrypted Vault Transfer & Multi-Field Secret Editing**: Rebuilt Import & Export Connections dialogs (compact 75–250% DPI layouts across all 6 languages) with an optional **Include encrypted password vault backup** mode and pre-import validation; added multi-field copy/edit for secondary secrets (`Passphrase`, `RD Gateway`, AWS `Access Key ID`, `Session Token`) and key-file picker buttons in Vault.
+- **Credential Migration, Flush-on-Exit & Secret Hardening**: Guaranteed queued vault writes flush cleanly on exit and lock, added automatic vault unlock prompts when launching saved S3, FTP/SFTP, SMB, or VNC sessions, migrated credentials cleanly when connection parameters or profile folders change, zeroized RD Gateway secrets, and prevented proxy unlock modal loops.
+
+### Terminal
+- **Live SSH CPU Telemetry**: Added lightweight idle-time `/proc/*` polling over the active SFTP channel with automatic recovery so the expandable SSH CPU chart populates quickly and continues updating while idle or inside full-screen tools.
+- **SSH Emulation, PTY Modes & Quick-Menu Hints**: Configured POSIX PTY modes (`IUTF8`, `VERASE`, and fallback) with accurate initial viewport sizing, refined `vt100` cursor/wrap/mode handling (`xenl`, `DECAWM`, `IRM`, `1047`/`1048`), improved `Shift+Enter` and combining-character input, and added instant `1`–`9` hint bubbles when holding `Alt` / `Shift`.
+
+### Interface
+- **Standard Desktop File Picker & Image Viewer**: Rebuilt built-in file and folder dialogs with a Quick Access & Drives sidebar, clickable path breadcrumbs, Back/Forward/Up/Refresh/New Folder/Show Hidden controls, inline search, natural-sorted multi-column tables, and standard shortcuts; added Back/Forward, Places, search, and sortable columns to Image Viewer.
+- **RDP Form, FTP/SFTP & Editor Refinements**: Combined RDP Server and Port on one row with clean `Tab` traversal, smart Save/Connect behavior, and async monitor detection; fixed FTP/SFTP direct `Local↔Remote` resume, Windows drive-letter paths, and FTPS expiry diagnostics; fixed instant scroll on `Enter`/`Shift+Enter` in Editor `Ctrl+F` Find and refreshed Sort A–Z / Paste icons.
+- Synchronized with Fedora `6.37.0-1.fc45` from the same source tree.
+
+## 6.36.6.1
+
+Fixed a Tokio runtime context panic during Fedora RPM update preparation and synchronized both platform releases from the same verified source tree.
+
+### Updates & Platform
+- **Safe Runtime Timeout Handling in Updater**: Wrapped updater timeout futures inside an `async` block entered by `Runtime::block_on` (`block_on_timeout`) with regression test coverage so `tokio::time::timeout` never panics outside an active Tokio reactor context.
+- Synchronized with Fedora `6.36.6-1.fc45` from the same source tree.
+
+## 6.36.6-1.fc45
+
+Fixed the Fedora in-app update/downgrade failure caused by a Tokio runtime panic after RPM verification.
+
+### Updates & Platform
+- **Fixed Fedora RPM Update Preparation Panic**: Resolved the `there is no reactor running` panic in `prepare_fedora` right after `candidate.rpm` SHA-256 and `rpm -K` verification when querying and downloading the optional `recovery.rpm` package, by entering the Tokio runtime via `async` blocks before constructing `tokio::time::timeout` timers.
+- Synchronized with Windows `6.36.6.1` from the same source tree.
+
+## 6.36.5.1
+
+Denser, more vividly pulsating orange-chaos update indicator and hardened updater worker panic capture with full live download/extraction logging.
+
+### Interface
+- **Denser Pulsating Orange Chaos Swarm**: Increased the floating update symbol cloud density (`320` symbols) and added synchronized global breathing, radial pulse waves, and warm text-glow pulsation while keeping the indicator completely borderless with zero plaques or boxes.
+
+### Updates & Platform
+- **Resilient Updater Worker & Full Panic Diagnostics**: Ensured the default `rustls` crypto provider is initialized before updater HTTP requests, shared the live update protocol trace across worker boundaries so download progress milestones and extraction/verification logs are never lost, and added `catch_unwind` panic capture with exact location and backtrace in the `UPDATE` Error Log.
+- Synchronized with Fedora `6.36.5-1.fc45` from the same source tree.
+
+## 6.36.5-1.fc45
+
+Denser, more vividly pulsating orange-chaos update indicator and hardened Fedora updater worker with `rustls` crypto provider initialization and full live panic/download/extraction logging.
+
+### Interface
+- **Denser Pulsating Orange Chaos Swarm**: Increased the floating update symbol cloud density (`320` symbols) and added synchronized global breathing, radial pulse waves, and warm text-glow pulsation while keeping the indicator completely borderless with zero plaques or boxes.
+
+### Updates & Platform
+- **Resilient Fedora Updater Worker & Full Panic Diagnostics**: Ensured the default `rustls` crypto provider is initialized before updater HTTP requests, shared the live update protocol trace across worker boundaries so download progress milestones, `rpm -K` / `rpm -qp` verification, and extraction steps are never lost, and added `catch_unwind` panic capture with exact `file:line` location and backtrace in the `UPDATE` Error Log.
+- Synchronized with Windows `6.36.5.1` from the same source tree.
+
+## 6.36.4.2
+
+Redesigned plaqueless orange-chaos update indicator with bright foreground lettering and full end-to-end update protocol logging in the Error Logs window.
+
+### Interface
+- **Plaqueless Orange Chaos Update Indicator**: Replaced the rectangular update card with an organic borderless cloud of faintly orange dynamically mutating symbols and bright high-contrast text floating directly on top (with zero boxes, pills, or borders across idle and download progress states).
+- **One-Click Copy in Error Logs**: Added a toolbar **Copy** button in the Error Logs window so full protocol transcripts can be copied to the clipboard in a single click.
+
+### Updates & Platform
+- **Full Update Protocol Logging (`UPDATE`)**: Recorded the entire update lifecycle — platform checks, GitHub Releases discovery, HTTP attempts, download and SHA-256 verification, PowerShell `Prepare`/`Install` steps, rollbacks, and restart handoff — into the Error Logs window under the `UPDATE` protocol with expanded 64 KiB log retention and crash-safe cross-process handoff (`update-protocol.log`).
+- Synchronized with Fedora `6.36.4-1.fc45` from the same source tree.
+
+## 6.36.4-1.fc45
+
+Redesigned plaqueless orange-chaos update indicator with bright foreground lettering and full cross-process Fedora update protocol logging in the Error Logs window.
+
+### Interface
+- **Plaqueless Orange Chaos Update Indicator**: Replaced the rectangular update card with an organic borderless cloud of faintly orange dynamically mutating symbols and bright high-contrast text floating directly on top (with zero boxes, pills, or borders across idle and download progress states).
+- **One-Click Copy in Error Logs**: Added a toolbar **Copy** button in the Error Logs window so full protocol transcripts can be copied to the clipboard in a single click.
+
+### Updates & Platform
+- **Full Fedora Update Protocol Logging (`UPDATE`)**: Recorded the entire Fedora update lifecycle — `/etc/os-release`, RPM/DNF5/pkexec versions, polkit agent and `loginctl` session checks, GitHub discovery, download and SHA-256 verification, `rpm -K` / `rpm -qp` / `rpm -V` outputs, full `dnf5` logs, rollback attempts, and restart handoff — directly into the Error Logs window under the `UPDATE` protocol with expanded 64 KiB log retention (`update-protocol.log`).
+- Synchronized with Windows `6.36.4.2` from the same source tree.
+
+## 6.36.3.1
+
+Redesigned borderless update indicator with pre-restart confirmation, compact desktop Import & Export Connections dialogs, and broad stability, security, and ergonomics fixes across Vault, RDP, FTP/SFTP, SSH, File Picker, Image Viewer, Text Editor, and Network Proxy.
+
+### Updates & Platform
+- **Borderless Pulsing Update Badge & Restart Confirmation**: Replaced the framed update indicator with a soft borderless pulsing orange badge and added a mandatory pre-restart confirmation dialog before closing QUASAR, replacing files, and relaunching.
+
+### Interface
+- **Redesigned Import & Export Connections Dialogs**: Rebuilt the connection transfer password, group selection, and confirmation dialogs with compact 75–250% DPI layouts across all 6 languages, secure password field handling, and pre-import profile validation before writing to the password vault.
+- **File Picker, Image Viewer & Editor Find**: Improved File Picker and Image Viewer navigation/column behavior and fixed `Ctrl+F` Find-field `Enter`/`Shift+Enter` navigation in the text editor so the viewport scrolls immediately to the next or previous match.
+
+### Security
+- **Vault, RD Gateway & Proxy Secret Hardening**: Zeroized RD Gateway secrets cleanly, hardened vault backup/restore and migration state handling, cleared unsaved Network Proxy drafts and passwords when closing without saving, and ensured proxy bridge diagnostics keep credentials out of CLI environments.
+
+### Bug Fixes
+- **RDP, FTP/SFTP & SSH Reliability**: Added async RDP monitor detection, fixed FTP/SFTP direct resume/cleanup, Windows drive-letter paths, FTPS certificate expiry handling, and reconnect diagnostics, and refined SSH terminal/Bash/Zsh hook behavior.
+- Synchronized with Fedora `6.36.3-1.fc45` from the same source tree.
+
+## 6.36.3-1.fc45
+
+Redesigned borderless update indicator with pre-restart confirmation, Fedora 45 RPM 6.x updater hardening, compact desktop Import & Export Connections dialogs, and cross-platform stability and security fixes.
+
+### Updates & Platform
+- **Borderless Pulsing Update Badge & Restart Confirmation**: Replaced the framed update indicator with a soft borderless pulsing orange badge and added a mandatory pre-restart confirmation dialog before closing QUASAR, replacing packages, and relaunching.
+- **Fedora 45 RPM 6.x Updater Hardening**: Verified downloaded RPM packages with `_pkgverify_level digest`, enforced `POSIXLY_CORRECT` option ordering for `dnf5`/`rpm`, added resilient recovery package copying and `SIGHUP` protection during handoff, and unified technical updater diagnostics in English.
+
+### Interface
+- **Redesigned Import & Export Connections Dialogs**: Rebuilt the connection transfer password, group selection, and confirmation dialogs with compact 75–250% DPI layouts across all 6 languages, secure password field handling, and pre-import profile validation before writing to the password vault.
+- **File Picker, Image Viewer & Editor Find**: Improved File Picker and Image Viewer navigation/column behavior and fixed `Ctrl+F` Find-field `Enter`/`Shift+Enter` navigation in the text editor so the viewport scrolls immediately to the next or previous match.
+
+### Security
+- **Vault, RD Gateway & Proxy Secret Hardening**: Zeroized RD Gateway secrets cleanly, hardened vault backup/restore and migration state handling, cleared unsaved Network Proxy drafts and passwords when closing without saving, and ensured proxy bridge diagnostics keep credentials out of CLI environments.
+
+### Bug Fixes
+- **Linux RDP, FTP/SFTP & SSH Reliability**: Added Linux relative-mouse `Escape` release, X11 lock-key synchronization, and async monitor detection for RDP; fixed FTP/SFTP direct resume/cleanup, FTPS expiry handling, and reconnect diagnostics; and refined SSH terminal/Bash/Zsh hook behavior.
+- Synchronized with Windows `6.36.3.1` from the same source tree.
+
+## 6.36.2.1
+
+Comprehensive password vault reliability, backup/recovery, and multi-protocol credential migration, alongside SSH terminal emulation/telemetry polish, desktop file and image dialogs, RDP form ergonomics, and updater rollback hardening.
+
+### Security
+- **Rollback-Safe Key-File Replacement & Lost-Carrier Recovery**: Hardened `credentials.vault.json` key-file factor replacement with Windows file-lock retries and strict SHA-256 verification before cleanup so newly created factor files are never deleted on a failed rollback. Replacing factors or switching back to password-only mode now succeeds even when a previously used removable USB drive is permanently lost, with a confirmed **Forget unavailable carrier** option in the vault banner.
+- **Automatic Vault Backup (`credentials.vault.bak`) & Restore**: Automatically saves a verified backup of the previous encrypted vault envelope before overwriting `credentials.vault.json` and adds a confirmed **Restore from backup** workflow (preserving corrupted files as `.corrupt-*` for diagnostics) when a vault cannot be read.
+- **Encrypted Vault Backup in Connection Transfer**: Added an explicit notice that standard JSON connection export excludes secrets, an optional **Include encrypted password vault backup** mode that preserves key/certificate bindings without writing plaintext secrets, and confirmation-based export/import when no vault has been created yet.
+- **Non-Blocking Factor Provisioning & Cleaner Access Diagnostics**: Moved slow hardware key wrapping (`PIV / YubiKey` / `TPM`) and Argon2id derivation outside the `credentials.vault.lock` critical section, allowed `BUILTIN\Administrators` access on Windows recovery key files for OS reinstall recovery, and separated `NotFound`, `PermissionDenied`, and invalid-format factor errors.
+
+### Bug Fixes
+- **Flush Pending Vault Writes on Exit & Lock**: `App::on_exit` now drains queued proxy and vault writes via `flush_and_lock` and joins the worker thread cleanly; queued writes are no longer dropped by out-of-band lock requests, and write failures surface with a **Retry** button in the vault error banner.
+- **Proxy Queue & Modal Loop Prevention**: Disabled proxy password saving when password, host, or user is empty, dropped empty queue items safely, and tied queued proxy saves to the vault cancellation epoch so closing the unlock modal never triggers an infinite popup loop.
+- **Accurate Master Password Change Feedback**: Updating a remembered master password in the system credential manager now reports a clear post-commit warning instead of a false failure when the vault envelope on disk has already been re-encrypted.
+- **Multi-Protocol Credential Migration & Whitespace Trimming**: Normalized leading/trailing whitespace in FTP/SFTP, S3, and SMB credential keys, fixed S3 in-place profile editing on rename/regroup, and added confirmed vault secret migration when connection parameters change across RDP, AWS S3, VNC, FTP/SFTP, SMB, and Proxy.
+- **AI Key Sync & Concurrent OAuth Slot Merging**: Trimmed pasted AI API keys, propagated storage errors, prevented older or deleted vault keys from overwriting newer local AI key changes after unlock, and added lock timeouts with disjoint-slot merging in `ai-credentials-v2.json`.
+- **Profile Folder Switch & Keyring Migration**: Migrated saved vault master passwords in the system credential manager alongside profile directory moves, warned before switching to an empty data folder without migrating an existing vault, skipped ephemeral `*.lock` files during profile migration, and fixed `--portable` override detection.
+- **Unlock-on-Connect for S3, FTP/SFTP, SMB & VNC**: Launching saved S3, FTP/SFTP, SMB, or VNC cards while the vault starts locked now prompts to unlock the vault and fills saved credentials automatically (including legacy VNC keys).
+
+### Terminal
+- **SSH Emulation, PTY Modes & Live CPU Metrics**: Hardened `vt100` cursor clamping and terminal mode handling (`DECAWM`, `1047`/`1048`, `IND`/`NEL`/`CHT`/`CBT`/`HPR`/`VPR`), extended POSIX PTY mode encoding with two-step `IUTF8` fallback, refined `Shift+Enter` and combining-character input, added automatic `/proc` CPU metrics polling recovery, and improved `Alt`/`Shift` quick-menu hint bubbles.
+
+### Updates & Platform
+- **Downgrade Dialog & Transactional Updater Hardening**: Added a dedicated amber rollback emblem and titles in the What's New dialog for `-downgrade`, bounded the Matrix/vortex progress animation, added HTTP `416` range-error recovery and English diagnostics, and hardened Windows replacement retries with sibling process waits and obsolete-file cleanup.
+
+### Interface
+- **Multi-Field Copy & Edit in Vault**: Added field selectors for copying and editing secondary secrets (`Passphrase`, `RD Gateway`, AWS `Access Key ID`, and `Session Token`) directly in the vault record list and context menu without removing the primary password.
+- **Key-File Picker & SSH Terminal Password Safeguards**: Added desktop file picker buttons next to vault key-file path fields, preserved SSH terminal password hints reliably even when profile names contain `  ·  `, and added overwrite confirmation for duplicate hints plus unlock-required notices when saving while locked.
+- **Desktop File Picker, Image Viewer & RDP Ergonomics**: Added background Places/folder creation and Windows hidden-file handling in the file picker, added Back/Forward navigation, Places sidebar, search, and sortable columns to Image Viewer, refined RDP Server/Port layout, `Tab` traversal, and Save state, updated Sort A–Z / Paste icons, and preserved active SSH Explorer workspaces.
+- Synchronized with Fedora `6.36.2-1.fc45` from the same source tree.
+
+## 6.36.2-1.fc45
+
+Comprehensive password vault reliability, backup/recovery, Linux SmartCard PIN UI, and Secret Service resilience, alongside SSH terminal emulation/telemetry polish, desktop file and image dialogs, RDP form ergonomics, and updater rollback hardening.
+
+### Security
+- **Rollback-Safe Key-File Replacement & Lost-Carrier Recovery**: Hardened `credentials.vault.json` key-file factor replacement with strict SHA-256 verification before cleanup so newly created factor files are never deleted on a failed rollback. Replacing factors or switching back to password-only mode now succeeds even when a previously used removable USB drive is permanently lost, with a confirmed **Forget unavailable carrier** option in the vault banner.
+- **Automatic Vault Backup (`credentials.vault.bak`) & Restore**: Automatically saves a verified backup of the previous encrypted vault envelope before overwriting `credentials.vault.json` and adds a confirmed **Restore from backup** workflow (preserving corrupted files as `.corrupt-*` for diagnostics) when a vault cannot be read.
+- **Encrypted Vault Backup in Connection Transfer**: Added an explicit notice that standard JSON connection export excludes secrets, an optional **Include encrypted password vault backup** mode that preserves key/certificate bindings without writing plaintext secrets, and confirmation-based export/import when no vault has been created yet.
+- **Linux SmartCard GUI PIN & Secret Service Hardening**: Added a masked **SmartCard PIN** input in the locked vault dialog on Linux (passed directly to `pkcs11-tool` child environments without writing to disk), resolved `Error::Ambiguous` Secret Service duplicates in Linux `dpapi`, and moved slow hardware/Argon2id factor setup outside `credentials.vault.lock`.
+
+### Bug Fixes
+- **Flush Pending Vault Writes on Exit & Lock**: `App::on_exit` now drains queued proxy and vault writes via `flush_and_lock` and joins the worker thread cleanly; queued writes are no longer dropped by out-of-band lock requests, and write failures surface with a **Retry** button in the vault error banner.
+- **Proxy Queue & Modal Loop Prevention**: Disabled proxy password saving when password, host, or user is empty, dropped empty queue items safely, and tied queued proxy saves to the vault cancellation epoch so closing the unlock modal never triggers an infinite popup loop.
+- **Accurate Master Password Change Feedback**: Updating a remembered master password in Secret Service now reports a clear post-commit warning instead of a false failure when the vault envelope on disk has already been re-encrypted.
+- **Multi-Protocol Credential Migration & Whitespace Trimming**: Normalized leading/trailing whitespace in FTP/SFTP, S3, and SMB credential keys, fixed S3 in-place profile editing on rename/regroup, and added confirmed vault secret migration when connection parameters change across RDP, AWS S3, VNC, FTP/SFTP, SMB, and Proxy.
+- **AI Key Sync & Concurrent OAuth Slot Merging**: Trimmed pasted AI API keys, propagated storage errors, prevented older or deleted vault keys from overwriting newer local AI key changes after unlock, and added lock timeouts with disjoint-slot merging in `ai-credentials-v2.json`.
+- **Profile Folder Switch & Keyring Migration**: Migrated saved vault master passwords in Secret Service alongside profile directory moves, aligned canonicalized/legacy profile paths in Linux `dpapi`, warned before switching to an empty data folder without migrating an existing vault, skipped ephemeral `*.lock` files during profile migration, and fixed `--portable` override detection.
+- **Unlock-on-Connect for S3, FTP/SFTP, SMB & VNC**: Launching saved S3, FTP/SFTP, SMB, or VNC cards while the vault starts locked now prompts to unlock the vault and fills saved credentials automatically (including legacy VNC keys).
+
+### Terminal
+- **SSH Emulation, PTY Modes & Live CPU Metrics**: Hardened `vt100` cursor clamping and terminal mode handling (`DECAWM`, `1047`/`1048`, `IND`/`NEL`/`CHT`/`CBT`/`HPR`/`VPR`), extended POSIX PTY mode encoding with two-step `IUTF8` fallback, refined `Shift+Enter` and combining-character input, added automatic `/proc` CPU metrics polling recovery, and improved `Alt`/`Shift` quick-menu hint bubbles.
+
+### Updates & Platform
+- **Downgrade Dialog & Fedora Updater Hardening**: Added a dedicated amber rollback emblem and titles in the What's New dialog for `-downgrade`, bounded the Matrix/vortex progress animation, added HTTP `416` range-error recovery and English diagnostics, and enforced `LC_ALL=C` locale isolation for `dnf5` upgrade/downgrade diagnostics.
+
+### Interface
+- **Multi-Field Copy & Edit in Vault**: Added field selectors for copying and editing secondary secrets (`Passphrase`, `RD Gateway`, AWS `Access Key ID`, and `Session Token`) directly in the vault record list and context menu without removing the primary password.
+- **Key-File Picker & SSH Terminal Password Safeguards**: Added desktop file picker buttons next to vault key-file path fields, preserved SSH terminal password hints reliably even when profile names contain `  ·  `, and added overwrite confirmation for duplicate hints plus unlock-required notices when saving while locked.
+- **Desktop File Picker, Image Viewer & RDP Ergonomics**: Added background Places/folder creation in the file picker, added Back/Forward navigation, Places sidebar, search, and sortable columns to Image Viewer, refined RDP Server/Port layout, `Tab` traversal, and Save state, updated Sort A–Z / Paste icons, and preserved active SSH Explorer workspaces.
+- Synchronized with Windows `6.36.2.1` from the same source tree.
+
+## 6.36.1.1
+
+Redesigned Matrix/vortex update badge, resilient Windows updater with `-downgrade` testing support, live SSH CPU telemetry, SSH PTY input fixes, standard desktop file dialogs, and RDP form refinements.
+
+### New Features
+- **Downgrade Testing Flag (`-downgrade` / `--downgrade`)**: Added a startup CLI flag alongside `-setup` that locates the immediately previous release version (one version lower than the running build), displays the update banner, and performs a full download and rollback-safe downgrade.
+- **Matrix Swarm & Vortex Update Badge**: Redesigned the in-app update banner with a dense dim-orange Brownian-motion Matrix symbol swarm behind bright high-contrast version lettering and a swirling orange vortex indicator for download and extraction progress.
+
+### Terminal
+- **Live SSH CPU Telemetry**: Added lightweight idle-time `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, and `/proc/uptime` polling over the active SFTP channel (plus faster shell-hook cadence and `ZSH_HOOK` metrics) so the expandable SSH CPU chart populates within seconds and continues updating while idle or inside interactive programs.
+- **SSH PTY Input & Alignment Fixes**: Configured RFC 8160 `IUTF8` and `VERASE` PTY modes on built-in SSH connections, passed the real viewport dimensions before shell startup, fixed `vt100` pending-wrap (`xenl`) cursor math and `CSI 4 h` / `CSI 4 l` insert mode (IRM), and bounded local-echo backspace so typed backspaces can never erase server output.
+- **Quick-Menu Discoverability & Hint Bubbles**: Updated hover tooltips on the Command History toolbar button and the SSH context menu Passwords item to mention holding `Alt` / `Shift`, and added immediate adjacent hint bubbles when the `Alt` / `Shift` quick menus appear telling the user to press a number key (`1`–`9`).
+
+### Interface
+- **Standard Desktop File & Folder Dialogs**: Rebuilt the built-in file/folder picker with a Quick Access & Drives sidebar, clickable path breadcrumbs, Back/Forward/Up/Refresh/New Folder/Show Hidden toolbar controls, inline search, natural-sorted multi-column Details table (`Name`, `Modified`, `Size`), bottom file-type filter combo, and standard keyboard shortcuts; added clickable breadcrumbs to Image Viewer.
+- **RDP Form & Session Improvements**: Placed Server and Port on a single row, ensured clean `Tab` traversal across all controls without disabled-widget traps, disabled Save when a profile has no unsaved edits, skipped redundant re-saves/prompts on Connect when credentials are already stored, and disabled SSH Explorer while an RDP tab is active.
+- **Saved Connections & Editor Icons**: Renamed list transfer tooltips to **Export connection list** and **Import connection list**, removed the redundant **SSH import and export** and **Tab state** toolbar icons from Saved Connections, redrew the Sort A–Z / Z–A icon with clear `A`/`Z` letters and direction arrow, and updated the text editor Paste button to a standard clipboard+document icon.
+
+### Bug Fixes
+- **Windows Updater Reliability & English Diagnostics**: Fixed transient GitHub API HTTP/2 and proxy request errors with HTTP/1.1 keep-alive disabled plus system-proxy/direct retries, bypassed Windows PowerShell Group Policy `ExecutionPolicy` script-file blocks (`UnauthorizedAccess`) via an inline UTF-8 `[scriptblock]::Create` launcher with OEM/UTF-8 decoding, and unified technical updater error diagnostics in English.
+- Synchronized with Fedora `6.36.1-1.fc45` from the same source tree.
+
+## 6.36.1-1.fc45
+
+Redesigned Matrix/vortex update badge, `-downgrade` testing support with `dnf downgrade`, live SSH CPU telemetry, SSH PTY input fixes, standard desktop file dialogs, and RDP form refinements.
+
+### New Features
+- **Downgrade Testing Flag (`-downgrade` / `--downgrade`)**: Added a startup CLI flag alongside `-setup` that locates the immediately previous Fedora RPM release (one version lower than the running build), displays the update banner, and runs `dnf downgrade` with matching rollback support.
+- **Matrix Swarm & Vortex Update Badge**: Redesigned the in-app update banner with a dense dim-orange Brownian-motion Matrix symbol swarm behind bright high-contrast version lettering and a swirling orange vortex indicator for download and extraction progress.
+
+### Terminal
+- **Live SSH CPU Telemetry**: Added lightweight idle-time `/proc/stat`, `/proc/loadavg`, `/proc/meminfo`, and `/proc/uptime` polling over the active SFTP channel (plus faster shell-hook cadence and `ZSH_HOOK` metrics) so the expandable SSH CPU chart populates within seconds and stays updated while idle or running full-screen tools.
+- **SSH PTY Input & Alignment Fixes**: Configured RFC 8160 `IUTF8` and `VERASE` PTY modes on built-in SSH connections, passed the real viewport dimensions before shell startup, fixed `vt100` pending-wrap (`xenl`) cursor math and `CSI 4 h` / `CSI 4 l` insert mode (IRM), and bounded local-echo backspace so typed backspaces cannot erase server output.
+- **Quick-Menu Discoverability & Hint Bubbles**: Updated hover tooltips on the Command History toolbar button and the SSH context menu Passwords item to mention holding `Alt` / `Shift`, and added immediate adjacent hint bubbles when the `Alt` / `Shift` quick menus appear prompting the user to press a digit (`1`–`9`).
+
+### Interface
+- **Standard Desktop File & Folder Dialogs**: Rebuilt the built-in file/folder picker with a Quick Access & Drives sidebar, clickable path breadcrumbs, Back/Forward/Up/Refresh/New Folder/Show Hidden toolbar controls, inline search, natural-sorted multi-column Details table (`Name`, `Modified`, `Size`), bottom file-type filter combo, and standard keyboard shortcuts; added clickable breadcrumbs to Image Viewer.
+- **RDP Form & Session Improvements**: Placed Server and Port on a single row, ensured clean `Tab` traversal across all controls without disabled-widget traps, disabled Save when a profile has no unsaved edits, skipped redundant re-saves/prompts on Connect when credentials are already stored, and disabled SSH Explorer while an RDP tab is active.
+- **Saved Connections & Editor Icons**: Renamed list transfer tooltips to **Export connection list** and **Import connection list**, removed the redundant **SSH import and export** and **Tab state** toolbar icons from Saved Connections, redrew the Sort A–Z / Z–A icon with clear `A`/`Z` letters and direction arrow, and updated the text editor Paste button to a standard clipboard+document icon.
+
+### Bug Fixes
+- **Updater HTTP Reliability & English Diagnostics**: Added HTTP/1.1 connection hardening and proxy/direct retries for GitHub Releases API discovery and downloads, and unified technical updater diagnostics in English.
+- Synchronized with Windows `6.36.1.1` from the same source tree.
 
 ## 6.36.0.1
 
@@ -22,6 +261,18 @@ Reliable locale-independent updates and a redesigned web-style What's New dialog
 ### Bug Fixes
 - **Updater Staging & Handoff Hardening**: Ensured downloaded update archives are flushed before verification and enabled safe overwrite handling for staged incoming files in `app_update.ps1` during transactional replacement.
 - Synchronized with Fedora `6.36.0-1.fc45` from the same source tree.
+
+## 6.36.0-1.fc45
+
+Fixes in-app Fedora RPM updates on Russian and non-English locales and introduces a web-style What's New dialog.
+
+### Bug Fixes
+- **Locale-Independent Fedora RPM Verification**: Replaced fragile text-matching of localized `rpm -K --nosignature` output (such as localized status and digest labels on Russian, German, Spanish, French, and Chinese systems) with strict exit-code verification plus structured `%{SHA256HEADER}` and package identity `--queryformat` checks (with `LC_ALL=C` retained for uniform diagnostics), while keeping the user's desktop locale intact when relaunching QUASAR.
+- **Resilient Fedora Update Script & Rollback**: Added a 30-second timeout for optional `recovery.rpm` backup downloads, extended parent-exit waiting in `app_update.sh` to 30 seconds, flushed downloaded packages before verification, and passed relaunch status variables cleanly via `/usr/bin/env`.
+
+### Interface
+- **Web-Style What's New Modal**: Rebuilt the update announcement window with a dark emerald gradient hero header, QUASAR emblem, version transition badge, package size and platform chips, color-coded vector category icons, elevated feature cards, and readable typography with styled inline `code` pills across all 6 interface languages and 75–250% DPI scaling.
+- Synchronized with Windows `6.36.0.1` from the same source tree.
 
 ## 6.35.0.1
 
