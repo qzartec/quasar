@@ -159,8 +159,8 @@ pub struct TextTools {
     goto: String,
     selection: Range<usize>,
     pending_selection: Option<Range<usize>>,
-    undo: Vec<String>,
-    redo: Vec<String>,
+    undo: Vec<(String, Range<usize>)>,
+    redo: Vec<(String, Range<usize>)>,
     last: Option<String>,
     text_revision: u64,
     search_cache: Option<SearchCache>,
@@ -234,12 +234,12 @@ impl TextTools {
                 .clamp(MIN_FONT_SIZE, MAX_FONT_SIZE)
         }
     }
-    fn remember(&mut self, before: &str) {
-        if self.undo.last().is_none_or(|s| s != before) {
-            self.undo.push(before.to_owned());
+    fn remember(&mut self, before: &str, selection: Range<usize>) {
+        if self.undo.last().is_none_or(|(s, _)| s != before) {
+            self.undo.push((before.to_owned(), selection));
         }
         while self.undo.len() > 64
-            || self.undo.iter().map(String::len).sum::<usize>() > 32 * 1024 * 1024
+            || self.undo.iter().map(|(s, _)| s.len()).sum::<usize>() > 32 * 1024 * 1024
         {
             self.undo.remove(0);
         }
@@ -257,7 +257,7 @@ impl TextTools {
             return false;
         }
         if *text != value {
-            self.remember(text);
+            self.remember(text, self.selection.clone());
             *text = value;
             self.last = Some(text.clone());
             self.text_revision = self.text_revision.wrapping_add(1);
@@ -268,26 +268,47 @@ impl TextTools {
         true
     }
     fn history(&mut self, text: &mut String, redo: bool) -> bool {
-        let changed = if redo {
-            if let Some(previous) = self.redo.pop() {
-                self.undo.push(std::mem::replace(text, previous));
-                true
+        let current_selection = self.selection.clone();
+        let restored = if redo {
+            if let Some((previous, selection)) = self.redo.pop() {
+                self.undo
+                    .push((std::mem::replace(text, previous), current_selection));
+                Some(selection)
             } else {
-                false
+                None
             }
-        } else if let Some(previous) = self.undo.pop() {
-            self.redo.push(std::mem::replace(text, previous));
+        } else if let Some((previous, selection)) = self.undo.pop() {
+            self.redo
+                .push((std::mem::replace(text, previous), current_selection));
+            Some(selection)
+        } else {
+            None
+        };
+        if let Some(selection) = restored {
+            self.last = Some(text.clone());
+            self.text_revision = self.text_revision.wrapping_add(1);
+            let start = floor_char_boundary(text, selection.start.min(text.len()));
+            let end = floor_char_boundary(text, selection.end.min(text.len())).max(start);
+            self.selection = start..end;
+            self.pending_selection = Some(start..end);
             true
         } else {
             false
-        };
-        if changed {
-            self.last = Some(text.clone());
-            self.text_revision = self.text_revision.wrapping_add(1);
-            self.selection = 0..0;
-            self.pending_selection = Some(0..0);
         }
-        changed
+    }
+    fn prefill_find_from_selection(&mut self, text: &str) {
+        if self.selection.is_empty()
+            || self.selection.end > text.len()
+            || !text.is_char_boundary(self.selection.start)
+            || !text.is_char_boundary(self.selection.end)
+        {
+            return;
+        }
+        let slice = &text[self.selection.clone()];
+        if !slice.contains('\n') && !slice.contains('\r') && slice.len() <= 256 {
+            self.find = slice.to_owned();
+            self.reset_replace_progress();
+        }
     }
     fn expression(&self) -> Result<regex::Regex, regex::Error> {
         let pattern = if self.whole_word {
@@ -433,6 +454,10 @@ impl TextTools {
     }
 
     fn navigate(&mut self, text: &str, backwards: bool) {
+        self.navigate_wrap(text, backwards, false);
+    }
+
+    fn navigate_wrap(&mut self, text: &str, backwards: bool, wrap: bool) {
         self.ensure_search_cache(text);
         let matches = self
             .search_cache
@@ -443,11 +468,13 @@ impl TextTools {
                 .iter()
                 .rev()
                 .find(|r| r.start < self.selection.start)
+                .or_else(|| wrap.then(|| matches.last()).flatten())
                 .cloned()
         } else {
             matches
                 .iter()
                 .find(|r| r.start >= self.selection.end && **r != self.selection)
+                .or_else(|| wrap.then(|| matches.first()).flatten())
                 .cloned()
         };
         let count = matches.len();
@@ -546,6 +573,7 @@ fn format_for_path(path: &str) -> Option<bool> {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn comment_prefix(path: &str) -> Option<&'static str> {
     let extension = std::path::Path::new(path)
         .extension()?
@@ -562,6 +590,7 @@ fn comment_prefix(path: &str) -> Option<&'static str> {
         _ => None,
     }
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn toggle_comments(text: &str, selection: &Range<usize>, prefix: &str) -> String {
     let range = selected_lines(text, selection);
     let remove = text[range.clone()]
@@ -594,6 +623,7 @@ fn toggle_comments(text: &str, selection: &Range<usize>, prefix: &str) -> String
     result.replace_range(range, &replacement);
     result
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn reflow_paragraph(text: &str, selection: &Range<usize>) -> String {
     let range = if selection.is_empty() {
         let start = text[..selection.start]
@@ -808,15 +838,200 @@ fn mark_matches(
     job.sections = sections;
 }
 
-pub fn show_text(
+pub struct StatusBarInfo<'a> {
+    pub text: &'a str,
+    pub path: &'a str,
+    pub utf8_bom: bool,
+    pub crlf: bool,
+    pub editable: bool,
+    pub extra_status: Option<&'a str>,
+}
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StatusBarAction {
+    pub toggle_crlf: bool,
+    pub toggle_bom: bool,
+    pub focus_goto: bool,
+    pub reset_zoom: bool,
+}
+
+pub fn cursor_line_col(text: &str, byte_offset: usize) -> (usize, usize) {
+    let clamped = floor_char_boundary(text, byte_offset.min(text.len()));
+    let prefix = &text[..clamped];
+    let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+    let line_start = prefix.rfind('\n').map_or(0, |idx| idx + 1);
+    let col = prefix[line_start..].chars().count() + 1;
+    (line, col)
+}
+
+fn syntax_label(path: &str, override_lang: Option<&str>) -> &'static str {
+    let ext = override_lang.map(str::to_lowercase).unwrap_or_else(|| {
+        let p = std::path::Path::new(path);
+        p.extension()
+            .and_then(|s| s.to_str())
+            .map(str::to_lowercase)
+            .unwrap_or_else(|| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or_default()
+                    .to_lowercase()
+            })
+    });
+    match ext.as_str() {
+        "rs" => "Rust",
+        "json" | "jsonl" | "ndjson" => "JSON",
+        "yml" | "yaml" => "YAML",
+        "toml" => "TOML",
+        "sh" | "bash" | "zsh" => "Shell",
+        "ps1" | "psm1" => "PowerShell",
+        "py" => "Python",
+        "js" | "mjs" | "cjs" => "JavaScript",
+        "ts" | "tsx" => "TypeScript",
+        "xml" | "svg" => "XML",
+        "html" | "htm" => "HTML",
+        "css" => "CSS",
+        "sql" => "SQL",
+        "ini" | "cfg" | "conf" | "env" => "INI",
+        "md" | "markdown" => "Markdown",
+        "c" | "h" => "C",
+        "cc" | "cpp" | "cxx" | "hpp" => "C++",
+        "go" => "Go",
+        "dockerfile" => "Dockerfile",
+        "nginx" => "Nginx",
+        _ => crate::i18n::text("msg.7e3d6dafc9da6a05"),
+    }
+}
+
+pub fn render_status_bar(
+    ui: &mut egui::Ui,
+    id: egui::Id,
+    tools: &mut TextTools,
+    info: StatusBarInfo<'_>,
+) -> StatusBarAction {
+    let mut action = StatusBarAction::default();
+    let start = floor_char_boundary(info.text, tools.selection.start.min(info.text.len()));
+    let end = floor_char_boundary(info.text, tools.selection.end.min(info.text.len())).max(start);
+    let (line, col) = cursor_line_col(info.text, end);
+    let selected_chars = if end > start {
+        info.text[start..end].chars().count()
+    } else {
+        0
+    };
+    let cursor_text = if selected_chars > 0 {
+        crate::tr_format!(
+            "msg.d3404faca1ae24f7",
+            line = line,
+            col = col,
+            selected = selected_chars
+        )
+    } else {
+        crate::tr_format!("msg.38c7d89601a88706", line = line, col = col)
+    };
+    let zoom_pct = ((tools.effective_font_size() / DEFAULT_FONT_SIZE) * 100.0).round() as i32;
+    let syntax = syntax_label(info.path, tools.language.as_deref());
+    let eol = if info.crlf { "CRLF" } else { "LF" };
+    let encoding = if info.utf8_bom { "UTF-8 BOM" } else { "UTF-8" };
+    egui::Frame::none()
+        .fill(ui.visuals().faint_bg_color)
+        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .show(ui, |ui| {
+            ui.set_min_height(22.0);
+            ui.horizontal(|ui| {
+                if let Some(extra) = info.extra_status.filter(|s| !s.is_empty()) {
+                    ui.add(egui::Label::new(egui::RichText::new(extra).small()).truncate());
+                } else if !tools.status.is_error() {
+                    let status_text = tools.status.display();
+                    if !status_text.is_empty() {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(status_text).small()).truncate(),
+                        );
+                    }
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let zoom_tip = crate::ui_widgets::tooltip_with_shortcut(
+                        crate::i18n::text("msg.b40f0749a6635a64"),
+                        "Ctrl+0",
+                    );
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(format!("{zoom_pct}%")).small()).frame(false))
+                        .on_hover_text(zoom_tip)
+                        .clicked()
+                    {
+                        let zoom_key = if info.path.trim().is_empty() {
+                            "default"
+                        } else {
+                            info.path
+                        };
+                        tools.font_size = DEFAULT_FONT_SIZE;
+                        crate::ssh_view_zoom::record_editor_zoom(zoom_key, tools.font_size);
+                        action.reset_zoom = true;
+                    }
+                    ui.separator();
+                    ui.label(egui::RichText::new(syntax).small());
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            info.editable,
+                            egui::Button::new(egui::RichText::new(encoding).small()).frame(false),
+                        )
+                        .clicked()
+                    {
+                        action.toggle_bom = true;
+                    }
+                    ui.separator();
+                    if ui
+                        .add_enabled(
+                            info.editable,
+                            egui::Button::new(egui::RichText::new(eol).small()).frame(false),
+                        )
+                        .clicked()
+                    {
+                        action.toggle_crlf = true;
+                    }
+                    ui.separator();
+                    let goto_tip = crate::ui_widgets::tooltip_with_shortcut(
+                        crate::i18n::text("msg.dcaec07e489fbb90"),
+                        "Ctrl+G",
+                    );
+                    if ui
+                        .add(egui::Button::new(egui::RichText::new(cursor_text).small()).frame(false))
+                        .on_hover_text(goto_tip)
+                        .clicked()
+                    {
+                        ui.memory_mut(|m| m.request_focus(id.with("goto")));
+                        action.focus_goto = true;
+                    }
+                });
+            });
+        });
+    action
+}
+
+fn apply_toggle_comments(text: &mut String, tools: &mut TextTools, prefix: &str) {
+    let range = selected_lines(text, &tools.selection);
+    let result = toggle_comments(text, &tools.selection, prefix);
+    let delta = result.len() as isize - text.len() as isize;
+    if tools.change(text, result) {
+        let new_end = (range.end as isize + delta).max(range.start as isize) as usize;
+        let start = floor_char_boundary(text, range.start);
+        let end = floor_char_boundary(text, new_end).max(start);
+        tools.selection = start..end;
+        tools.pending_selection = Some(start..end);
+    }
+}
+
+
+
+pub fn show_text_readonly(
     ui: &mut egui::Ui,
     text: &mut String,
     path: &str,
     id: egui::Id,
-    enabled: bool,
+    interactive: bool,
+    editable: bool,
     tools: &mut TextTools,
 ) -> egui::Response {
-    show_text_with_actions(ui, text, path, id, enabled, tools, |_| {})
+    show_text_mode(ui, text, path, id, interactive, editable, tools, |_| {})
 }
 
 pub(super) fn show_text_with_actions(
@@ -826,8 +1041,22 @@ pub(super) fn show_text_with_actions(
     id: egui::Id,
     enabled: bool,
     tools: &mut TextTools,
+    document_actions: impl FnMut(&mut egui::Ui),
+) -> egui::Response {
+    show_text_mode(ui, text, path, id, enabled, enabled, tools, document_actions)
+}
+
+fn show_text_mode(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    path: &str,
+    id: egui::Id,
+    interactive: bool,
+    editable: bool,
+    tools: &mut TextTools,
     mut document_actions: impl FnMut(&mut egui::Ui),
 ) -> egui::Response {
+    let editable = interactive && editable;
     let initial_revision = tools.text_revision;
     let content_width = ui.available_width().min(ui.clip_rect().width()).max(40.0);
     let search_label_width = [
@@ -898,7 +1127,7 @@ pub(super) fn show_text_with_actions(
         (outer - 8.).max(24.)
     };
     ui.set_max_width(content_width);
-    if let Some((source, receiver)) = tools.formatting.as_ref().filter(|_| enabled) {
+    if let Some((source, receiver)) = tools.formatting.as_ref().filter(|_| editable) {
         match receiver.try_recv() {
             Ok(result) => {
                 let unchanged = source == text;
@@ -932,7 +1161,7 @@ pub(super) fn show_text_with_actions(
         tools.selection = 0..0;
     }
     let focused = ui.memory(|memory| memory.has_focus(id));
-    if enabled {
+    if interactive {
         let find_or_goto_focused = ui.memory(|m| {
             m.has_focus(id.with("find"))
                 || m.has_focus(id.with("replacement"))
@@ -998,20 +1227,27 @@ pub(super) fn show_text_with_actions(
             || m.has_focus(id.with("replacement"))
             || m.has_focus(id.with("goto"))
     });
-    if enabled && (focused || find_or_goto_focused || tools.search_open) {
+    if interactive && (focused || find_or_goto_focused || tools.search_open) {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            tools.prefill_find_from_selection(text);
             tools.open_search();
             tools.focus_find = true;
             ui.memory_mut(|m| m.request_focus(id.with("find")));
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::H)) {
+            tools.prefill_find_from_selection(text);
             tools.open_search();
-            ui.memory_mut(|m| m.request_focus(id.with("replacement")));
+            if editable {
+                ui.memory_mut(|m| m.request_focus(id.with("replacement")));
+            } else {
+                tools.focus_find = true;
+                ui.memory_mut(|m| m.request_focus(id.with("find")));
+            }
         }
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F3)) {
-            tools.navigate(text, true);
+            tools.navigate_wrap(text, true, true);
         } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3)) {
-            tools.navigate(text, false);
+            tools.navigate_wrap(text, false, true);
         }
     }
     if tools.search_open && ui.memory(|m| m.has_focus(id.with("find"))) {
@@ -1038,7 +1274,7 @@ pub(super) fn show_text_with_actions(
             found
         });
         if let Some(backwards) = find_enter {
-            tools.navigate(text, backwards);
+            tools.navigate_wrap(text, backwards, true);
             ui.ctx().request_repaint();
         }
     }
@@ -1057,7 +1293,7 @@ pub(super) fn show_text_with_actions(
         ui.memory_mut(|m| m.request_focus(id));
     }
     let mut goto_focus_requested = false;
-    if enabled && focused {
+    if editable && focused {
         if ui.input_mut(|i| {
             i.consume_key(
                 egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
@@ -1071,6 +1307,8 @@ pub(super) fn show_text_with_actions(
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::Y)) {
             tools.history(text, true);
         }
+    }
+    if interactive && focused {
         if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::G)) {
             ui.memory_mut(|m| m.request_focus(id.with("goto")));
             goto_focus_requested = true;
@@ -1085,10 +1323,14 @@ pub(super) fn show_text_with_actions(
         (ui.available_height() - footer_reserve - 40. - ui.spacing().item_spacing.y * 2.)
             .clamp(32., 112.);
     let shortcut = |ui: &mut egui::Ui, modifiers, key| {
-        enabled && focused && ui.input_mut(|input| input.consume_key(modifiers, key))
+        interactive && focused && ui.input_mut(|input| input.consume_key(modifiers, key))
+    };
+    let edit_shortcut = |ui: &mut egui::Ui, modifiers, key| {
+        editable && focused && ui.input_mut(|input| input.consume_key(modifiers, key))
     };
     let clipboard = |ui: &mut egui::Ui, cut: bool| {
-        if !enabled || !focused {
+        let allowed = if cut { editable } else { interactive };
+        if !allowed || !focused {
             return false;
         }
         ui.input_mut(|input| {
@@ -1109,8 +1351,9 @@ pub(super) fn show_text_with_actions(
     };
     let mut document_edge = None;
     let keep_find_focus = find_or_goto_focused;
+    let comment_prefix_str = comment_prefix(path);
     let mut toolbar = |ui: &mut egui::Ui| {
-        ui.add_enabled_ui(enabled, |ui| {
+        ui.add_enabled_ui(interactive, |ui| {
             ui.horizontal_wrapped(|ui| {
                 ui.set_max_width(
                     ui.available_width()
@@ -1124,7 +1367,7 @@ pub(super) fn show_text_with_actions(
                     Icon::Undo,
                     crate::i18n::text("msg.0273b95e0ee75ca8"),
                     false,
-                    !tools.undo.is_empty(),
+                    editable && !tools.undo.is_empty(),
                 );
                 
                 if undo.clicked() {
@@ -1135,7 +1378,7 @@ pub(super) fn show_text_with_actions(
                     Icon::Redo,
                     crate::i18n::text("msg.3a8599bd655fb873"),
                     false,
-                    !tools.redo.is_empty(),
+                    editable && !tools.redo.is_empty(),
                 );
                 
                 if response.clicked() {
@@ -1147,7 +1390,7 @@ pub(super) fn show_text_with_actions(
                     Icon::Cut,
                     crate::i18n::text("msg.e351b5508bd37292"),
                     false,
-                    !text.is_empty(),
+                    editable && !text.is_empty(),
                 )
                 .clicked()
                     || clipboard(ui, true)
@@ -1186,7 +1429,7 @@ pub(super) fn show_text_with_actions(
                     Icon::Paste,
                     crate::i18n::text("msg.aebd1a8bf3ae212c"),
                     false,
-                    true,
+                    editable,
                 )
                 .clicked()
                 {
@@ -1234,10 +1477,10 @@ pub(super) fn show_text_with_actions(
                         icon,
                         tip,
                         false,
-                        action < 4 || action == 6 || !tools.selection.is_empty(),
+                        editable && (action < 4 || action == 6 || !tools.selection.is_empty()),
                     )
                     .clicked()
-                        || shortcut(ui, key.0, key.1)
+                        || edit_shortcut(ui, key.0, key.1)
                     {
                         let line_index = if action == 6 {
                             Some(
@@ -1265,19 +1508,39 @@ pub(super) fn show_text_with_actions(
                         tools.pending_selection = Some(target..target);
                     }
                 }
+                let comment_tip = crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.58caf49efa3f485c"),
+                    "Ctrl+/",
+                );
+                let comment_button = ui
+                    .add_enabled(
+                        editable && comment_prefix_str.is_some(),
+                        egui::Button::new("//").min_size(egui::vec2(
+                            crate::ui_widgets::CONTROL,
+                            crate::ui_widgets::CONTROL,
+                        )),
+                    )
+                    .on_hover_text(comment_tip);
+                if let Some(prefix) = comment_prefix_str {
+                    if (editable && comment_button.clicked())
+                        || edit_shortcut(ui, egui::Modifiers::COMMAND, egui::Key::Slash)
+                    {
+                        apply_toggle_comments(text, tools, prefix);
+                    }
+                }
                 let format = format_for_path(path);
                 let format_button = icon_button(
                     ui,
                     Icon::Refresh,
                     crate::i18n::text("msg.daeae0a85b3d8d0c"),
                     false,
-                    format.is_some() && tools.formatting.is_none(),
+                    editable && format.is_some() && tools.formatting.is_none(),
                 );
                 
-                if format_button.clicked()
+                if (editable && format_button.clicked())
                     || (format.is_some()
                         && tools.formatting.is_none()
-                        && shortcut(
+                        && edit_shortcut(
                             ui,
                             egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
                             egui::Key::F,
@@ -1320,6 +1583,7 @@ pub(super) fn show_text_with_actions(
                         ui.ctx()
                             .data_mut(|d| d.remove::<egui::Pos2>(id.with("find-paste-bubble")));
                     } else {
+                        tools.prefill_find_from_selection(text);
                         tools.open_search();
                         tools.focus_find = true;
                         ui.memory_mut(|m| m.request_focus(id.with("find")));
@@ -1339,6 +1603,7 @@ pub(super) fn show_text_with_actions(
                         egui::Key::R,
                     )
                 {
+                    tools.prefill_find_from_selection(text);
                     tools.open_search();
                     tools.focus_find = true;
                     tools.regex = true;
@@ -1370,13 +1635,13 @@ pub(super) fn show_text_with_actions(
                     tools.pending_selection = Some(text.len()..text.len());
                     document_edge = Some(egui::Align::BOTTOM);
                 }
-                let goto = ui.add(
+                let goto = crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    id.with("goto"),
                     egui::TextEdit::singleline(&mut tools.goto)
-                        .id(id.with("goto"))
                         .hint_text(crate::i18n::text("msg.d06d15a8bb3233ac"))
                         .desired_width(55.0),
                 );
-                crate::ui_widgets::text_edit_context_menu(&goto, enabled);
                 if icon_button(
                     ui,
                     Icon::Play,
@@ -1454,6 +1719,8 @@ pub(super) fn show_text_with_actions(
             })
             .inner;
         
+        #[cfg(not(test))]
+        let _ = &controls;
     } else {
         toolbar(ui);
     }
@@ -1596,6 +1863,8 @@ pub(super) fn show_text_with_actions(
         }
     }
     let before = text.clone();
+    let before_selection = tools.selection.clone();
+    let mut context_toggle_comment = false;
     let editor_height =
         (ui.available_height() - footer_reserve - ui.spacing().item_spacing.y).max(32.);
     let editor_scroll = ui
@@ -1662,30 +1931,33 @@ pub(super) fn show_text_with_actions(
                                 ui.fonts(|fonts| fonts.layout_job(job))
                             };
                             let output = ui
-                                .add_enabled_ui(enabled, |ui| {
-                                    egui::TextEdit::multiline(text)
-                                        .id(id)
-                                        .code_editor()
-                                        .font(egui::FontId::monospace(font_size))
-                                        .layouter(&mut layouter)
-                                        .min_size(egui::vec2(0., (editor_height - 8.).max(16.)))
-                                        .desired_rows(1)
-                                        .desired_width(ui.available_width().max(40.0))
-                                        .show(ui)
+                                .add_enabled_ui(interactive, |ui| {
+                                    if editable {
+                                        egui::TextEdit::multiline(text)
+                                            .id(id)
+                                            .code_editor()
+                                            .font(egui::FontId::monospace(font_size))
+                                            .layouter(&mut layouter)
+                                            .min_size(egui::vec2(0., (editor_height - 8.).max(16.)))
+                                            .desired_rows(1)
+                                            .desired_width(ui.available_width().max(40.0))
+                                            .show(ui)
+                                    } else {
+                                        let mut readonly_text: &str = text.as_str();
+                                        egui::TextEdit::multiline(&mut readonly_text)
+                                            .id(id)
+                                            .code_editor()
+                                            .font(egui::FontId::monospace(font_size))
+                                            .layouter(&mut layouter)
+                                            .min_size(egui::vec2(0., (editor_height - 8.).max(16.)))
+                                            .desired_rows(1)
+                                            .desired_width(ui.available_width().max(40.0))
+                                            .show(ui)
+                                    }
                                 })
                                 .inner;
-                            if output.response.drag_stopped_by(egui::PointerButton::Primary) {
-                                if let Some(range) = output.cursor_range {
-                                    let selected = range.slice_str(text);
-                                    if !selected.is_empty() {
-                                        crate::ui_widgets::copy_text_with_toast(
-                                            ui.ctx(),
-                                            selected.to_owned(),
-                                        );
-                                    }
-                                }
-                            }
                             output.response.context_menu(|ui| {
+                                crate::ui_widgets::configure_singleline_menu(ui);
                                 for (key, shortcut, requires_edit, cmd) in [
                                     ("msg.1ea87aea0a4f1c25", "Ctrl+X", true, egui::ViewportCommand::RequestCut),
                                     ("msg.1ecddf40bfeb28ab", "Ctrl+C", false, egui::ViewportCommand::RequestCopy),
@@ -1693,7 +1965,7 @@ pub(super) fn show_text_with_actions(
                                 ] {
                                     if ui
                                         .add_enabled(
-                                            !requires_edit || enabled,
+                                            if requires_edit { editable } else { interactive },
                                             egui::Button::new(crate::i18n::text(key))
                                                 .shortcut_text(shortcut),
                                         )
@@ -1706,7 +1978,8 @@ pub(super) fn show_text_with_actions(
                                 }
                                 ui.separator();
                                 if ui
-                                    .add(
+                                    .add_enabled(
+                                        interactive,
                                         egui::Button::new(crate::i18n::text("msg.694df0097fdefe5a"))
                                             .shortcut_text("Ctrl+A"),
                                     )
@@ -1724,6 +1997,23 @@ pub(super) fn show_text_with_actions(
                                             ),
                                         ));
                                         state.store(ui.ctx(), output.response.id);
+                                    }
+                                }
+                                if comment_prefix_str.is_some() {
+                                    ui.separator();
+                                    if ui
+                                        .add_enabled(
+                                            editable,
+                                            egui::Button::new(crate::i18n::text(
+                                                "msg.58caf49efa3f485c",
+                                            ))
+                                            .shortcut_text("Ctrl+/"),
+                                        )
+                                        .clicked()
+                                    {
+                                        ui.close_menu();
+                                        output.response.request_focus();
+                                        context_toggle_comment = true;
                                     }
                                 }
                             });
@@ -1777,6 +2067,13 @@ pub(super) fn show_text_with_actions(
         let start = range.primary.index.min(range.secondary.index);
         let end = range.primary.index.max(range.secondary.index);
         tools.selection = byte_at(text, start)..byte_at(text, end);
+    }
+    if context_toggle_comment {
+        if let Some(prefix) = comment_prefix_str {
+            if editable {
+                apply_toggle_comments(text, tools, prefix);
+            }
+        }
     }
     if tools.search_open {
         let viewport = editor_scroll.inner_rect;
@@ -1849,16 +2146,20 @@ pub(super) fn show_text_with_actions(
                                     );
                                 },
                             );
-                            let find_input = ui.add(
-                                egui::TextEdit::singleline(&mut tools.find)
-                                    .id(id.with("find"))
-                                    .desired_width(find_width)
-                                    .return_key(None),
-                            );
+                            let find_input = ui
+                                .add_enabled_ui(interactive, |ui| {
+                                    crate::ui_widgets::pasteable_singleline_with_id(
+                                        ui,
+                                        id.with("find"),
+                                        egui::TextEdit::singleline(&mut tools.find)
+                                            .desired_width(find_width)
+                                            .return_key(None),
+                                    )
+                                })
+                                .inner;
                             if std::mem::take(&mut tools.focus_find) {
                                 find_input.request_focus();
                             }
-                            crate::ui_widgets::text_edit_context_menu(&find_input, enabled);
                             let find_paste_bubble_id = id.with("find-paste-bubble");
                             let mut opened_find_paste_this_frame = false;
                             if find_input.double_clicked_by(egui::PointerButton::Primary) {
@@ -1916,7 +2217,7 @@ pub(super) fn show_text_with_actions(
                                 crate::ui_widgets::Icon::Paste,
                                 crate::i18n::text("msg.051272a3fc9579ce"),
                                 false,
-                                enabled,
+                                interactive,
                                 paste_h,
                                 0.0,
                             )
@@ -1955,12 +2256,13 @@ pub(super) fn show_text_with_actions(
                             }
                             
                             tools.ensure_search_cache(text);
-                            let (above_count, below_count) = {
+                            let (above_count, below_count, total_matches) = {
                                 let current_matches = tools
                                     .search_cache
                                     .as_ref()
                                     .map_or(&[][..], |cache| cache.matches.as_slice());
-                                tools.directional_counts(current_matches)
+                                let (above, below) = tools.directional_counts(current_matches);
+                                (above, below, current_matches.len())
                             };
                             let paint_dir_badge = |ui: &egui::Ui, rect: egui::Rect, n: usize| {
                                 if n == 0 {
@@ -1979,9 +2281,10 @@ pub(super) fn show_text_with_actions(
                                     egui::Color32::BLACK,
                                 );
                             };
+                            let can_wrap_nav = interactive && total_matches > 0;
                             let find_prev = ui
                                 .add_enabled(
-                                    above_count > 0,
+                                    can_wrap_nav && (above_count > 0 || total_matches > 1),
                                     if above_count > 0 {
                                         crate::ui_widgets::primary_button(ui, "↑")
                                             .min_size(egui::vec2(36.0, paste_h))
@@ -1992,12 +2295,12 @@ pub(super) fn show_text_with_actions(
                                 .on_hover_text(crate::i18n::text("msg.0f8d28be6789178e"));
                             paint_dir_badge(ui, find_prev.rect, above_count);
                             if find_prev.clicked() {
-                                tools.navigate(text, true);
+                                tools.navigate_wrap(text, true, true);
                                 bubble_mutated = true;
                             }
                             let find_next = ui
                                 .add_enabled(
-                                    below_count > 0,
+                                    can_wrap_nav && (below_count > 0 || total_matches > 1),
                                     if below_count > 0 {
                                         crate::ui_widgets::primary_button(ui, "↓")
                                             .min_size(egui::vec2(36.0, paste_h))
@@ -2009,7 +2312,7 @@ pub(super) fn show_text_with_actions(
                             paint_dir_badge(ui, find_next.rect, below_count);
                             
                             if find_next.clicked() {
-                                tools.navigate(text, false);
+                                tools.navigate_wrap(text, false, true);
                                 bubble_mutated = true;
                             }
                             let _ = count_width;
@@ -2025,7 +2328,7 @@ pub(super) fn show_text_with_actions(
                                     );
                                     
                                     if close_search.clicked()
-                                        || (enabled
+                                        || (interactive
                                             && ui.input_mut(|input| {
                                                 input.consume_key(
                                                     egui::Modifiers::CTRL | egui::Modifiers::ALT,
@@ -2095,23 +2398,32 @@ pub(super) fn show_text_with_actions(
                                     );
                                 },
                             );
-                            let replacement_input = ui.add_enabled(
-                                enabled,
-                                egui::TextEdit::singleline(&mut tools.replacement)
-                                    .id(id.with("replacement"))
-                                    .desired_width(replacement_width),
-                            );
-                            crate::ui_widgets::text_edit_context_menu(&replacement_input, enabled);
+                            let replace_enter = editable
+                                && !tools.find.is_empty()
+                                && ui.memory(|m| m.has_focus(id.with("replacement")))
+                                && ui.input_mut(|i| {
+                                    i.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                                });
+                            let replacement_input = ui
+                                .add_enabled_ui(editable, |ui| {
+                                    crate::ui_widgets::pasteable_singleline_with_id(
+                                        ui,
+                                        id.with("replacement"),
+                                        egui::TextEdit::singleline(&mut tools.replacement)
+                                            .desired_width(replacement_width)
+                                            .return_key(None),
+                                    )
+                                })
+                                .inner;
                             
                             let has_query = !tools.find.is_empty();
-                            if ui
+                            let replace_clicked = ui
                                 .add_enabled(
-                                    enabled && has_query,
+                                    editable && has_query,
                                     egui::Button::new(crate::i18n::text("msg.c20163fda1931290")),
                                 )
-                                .clicked()
-                                && enabled
-                            {
+                                .clicked();
+                            if editable && has_query && (replace_clicked || replace_enter) {
                                 let before_count = tools.matches(text).len();
                                 if tools.replace_total == 0 && before_count > 0 {
                                     tools.replace_total = before_count;
@@ -2137,11 +2449,14 @@ pub(super) fn show_text_with_actions(
                                         }
                                         tools.navigate(text, false);
                                         bubble_mutated = true;
+                                        if replace_enter {
+                                            replacement_input.request_focus();
+                                        }
                                     }
                                     Err(error) => tools.status = error,
                                 }
                             }
-                            let replace_all_key = enabled
+                            let replace_all_key = editable
                                 && ui.memory(|m| {
                                     m.has_focus(id.with("find"))
                                         || m.has_focus(id.with("replacement"))
@@ -2154,13 +2469,13 @@ pub(super) fn show_text_with_actions(
                                 });
                             let replace_all = ui
                                 .add_enabled(
-                                    enabled && has_query,
+                                    editable && has_query,
                                     egui::Button::new(crate::i18n::text("msg.d3cf3aa773a3a05f")),
                                 )
                                 .on_hover_text(crate::i18n::text("msg.16bd54238967b080"));
                             
                             
-                            if enabled && has_query && (replace_all.clicked() || replace_all_key) {
+                            if editable && has_query && (replace_all.clicked() || replace_all_key) {
                                 match tools.replace_matches(text, true) {
                                     Ok((value, count)) => {
                                         tools.change(text, value);
@@ -2250,7 +2565,7 @@ pub(super) fn show_text_with_actions(
         response.request_focus();
     }
     if response.changed() {
-        tools.remember(&before);
+        tools.remember(&before, before_selection);
         tools.last = Some(text.clone());
         tools.text_revision = tools.text_revision.wrapping_add(1);
         tools.status = ToolStatus::Empty;

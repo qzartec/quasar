@@ -47,12 +47,12 @@
 
 ## Основные возможности
 
-- **SSH + SSH Explorer:** одна SSH-сессия для терминала и дерева файлов, автоматический heartbeat (20 с), адаптивный перебор маршрутов с обходом VPN и запоминанием рабочего способа в карточке, быстрые подменю по удержанию `Shift` (Пароли, `Shift+1..9`) и `Alt` (История команд, `Alt+1..9`) за 0,5 с, Drag & Drop (Windows, GNOME/Wayland, X11) с явным показом ошибок, синхронизация директорий, докачка, автопереподключение, jump-хосты и прокси.
-- **RDP и VNC (Windows и Linux):** несколько мониторов, управление буфером обмена, проброс дисков и USB, Entra ID, Touch и Relative Mouse, звук, смарт-карты, RD Gateway и импорт/экспорт `.rdp`.
+- **SSH + SSH Explorer:** высокоотзывчивый терминал и дерево файлов поверх одной SSH-сессии, быстрые подменю по удержанию `1 с` или быстрому двойному нажатию `Shift` (Пароли, `Shift+1..9`) и `Alt` (История команд, `Alt+1..9`), цветовой индикатор раскладки на курсоре и полях паролей/Vault (зелёный — английский, оранжевый — другие раскладки), быстрое создание подключений прямо в группе кнопкой `+`, реальная проверка подключения SSH и предложение сохранить пароль в Vault, глобальный переключатель мониторинга SSH в компактной нижней панели, Smart Paste Guard, метки окружений `PROD`/`STG`/`LAB`, подсветка вывода с редактором правил, ссылки `OSC 8` и `OSC 133`, встроенный `ZMODEM`, `ssh-copy-id`, пакетное выполнение `Run on N Hosts`, автологирование и экспорт HTML/TXT, открепление вкладок (`Tear-off`), палитра команд `Ctrl+K`, полноценный OpenSSH SFTP (`ssh -s sftp`), карточки конфликтов и Drag & Drop (Windows, GNOME/Wayland, X11).
+- **RDP и VNC (Windows и Linux):** живой терминал журнала подключения RDP (с выделением и копированием при ошибке), совместимость с TLS 1.2 при сбросе TLS 1.3, реальная проверка подключения и маркеры доступности (ping) на карточках RDP, диагностика ошибок и подтверждаемый повтор без NLA, несколько мониторов, управление буфером обмена, проброс дисков и USB, Entra ID, Touch и Relative Mouse, звук, смарт-карты, RD Gateway, импорт/экспорт `.rdp` и VNC (RFB) с синхронизацией буфера и полноэкранным режимом.
 - **Двухпанельный файловый менеджер:** независимые endpoints (локальный диск, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), межсерверное копирование, двухслойный индикатор прогресса, рекурсивный поиск и нативный Drag & Drop на Windows, GNOME/Wayland и X11.
 - **Встроенный редактор кода и логи ошибок:** подсветка синтаксиса (`syntect`/`two-face`), плавающий «Поиск и замена» с регулярными выражениями, форматирование JSON/XML, многоступенчатое сохранение удалённых файлов через `sudo`/`doas` и чтение `0600 root`, а также сортируемая таблица логов ошибок с поиском, зумом деталировки и копированием выделения.
 - **Сетевая топология, трассировка и серверы:** единая нативная 3D-топология на Windows и Linux с защитой от VPN-перехвата, цветовой индикацией открытых портов (оранжевый/красный) и подписями Имя + IP, трассировка на карте (нативный OpenStreetMap на Linux и WebView2 на Windows) с красной линией 5 pt, Ping-монитор с графиками RTT и CSV, сканер портов, Wake-on-LAN, IPv6 и локальные серверы SFTP/HTTP/TFTP/VNC/NFS.
-- **Удобные обновления, надёжный Vault и 6 языков интерфейса:** встроенные языконезависимые обновления (Windows ZIP и Fedora RPM, плюс ручная проверка и `-downgrade`) с безрамочным пульсирующим индикатором, веб-окном «Что нового» и полным протоколом `UPDATE` в «Логах ошибок» (копирование в один клик); автоматическое резервное копирование/восстановление Vault, зашифрованный перенос подключений, живой график ЦП по SSH и стандартные десктопные диалоги файлов/папок; English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–250%).
+- **Удобные обновления, надёжный Vault, политики и 6 языков интерфейса:** встроенные обновления (Windows ZIP, Fedora RPM, `.deb`, AppImage) с веб-окном «Что нового» и протоколом `UPDATE`; центр «Подтверждения и запомненные решения», именованные учётные данные Vault, менеджер `known_hosts`, корпоративный режим политик (read-only), импортёры сессий и `ssh_config`, режимы графики `LowPower`/`Software` (Direct3D 12 WARP)/`HighPerformance`, минималистичный режим (`0` холостых перерисовок), English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–175%).
 
 ## Установка
 
@@ -77,18 +77,18 @@
   ```
 - **Fedora Linux x86_64 (прямой RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (пакет `.deb`):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64 (универсальный AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

@@ -305,6 +305,7 @@ pub(crate) fn is_gnome() -> bool {
     false
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_dconf_number(raw: &str) -> Option<f32> {
     raw.trim()
         .trim_matches(|c: char| !c.is_ascii_digit() && c != '.')
@@ -313,6 +314,7 @@ fn parse_dconf_number(raw: &str) -> Option<f32> {
         .filter(|v| v.is_finite() && *v > 0.)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn parse_gnome_dock_margins(
     dock_fixed: Option<&str>,
     intellihide: Option<&str>,

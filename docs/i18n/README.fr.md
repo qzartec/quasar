@@ -47,12 +47,12 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
 
 ## Fonctionnalités clés
 
-- **SSH + SSH Explorer :** session SSH unique pour le terminal et l'explorateur de fichiers, keepalive automatique (20 s), routage adaptatif avec contournement VPN mémorisé par serveur, sous-menus rapides en maintenant `Shift` (Mots de passe, `Shift+1..9`) ou `Alt` (Historique des commandes, `Alt+1..9`) pendant 0,5 s, glisser-déposer (Windows, GNOME/Wayland, X11) avec retours d'erreur clairs, synchronisation de répertoire, hôtes de rebond et proxies.
-- **RDP & VNC (Windows & Linux) :** multi-écrans, contrôle du presse-papiers, redirection de lecteurs et USB, Entra ID, tactile et souris relative, audio, carte à puce, passerelle RD et import/export `.rdp`.
+- **SSH + SSH Explorer :** terminal à faible latence et explorateur de fichiers sur une seule session SSH, sous-menus rapides par maintien d'`1 s` ou double appui rapide sur `Shift` (Mots de passe, `Shift+1..9`) et `Alt` (Historique, `Alt+1..9`), indicateur de disposition clavier sur le curseur et les champs mot de passe/coffre-fort (vert pour l'anglais, orange pour les autres langues), bouton `+` par groupe pour ajouter rapidement une connexion, test de connexion SSH authentifié et sauvegarde proposée dans le coffre-fort, commutateur global de surveillance SSH dans la barre compacte, Smart Paste Guard, étiquettes `PROD`/`STG`/`LAB`, coloration de sortie par regex, `OSC 8`/`OSC 133`, `ZMODEM` intégré, `ssh-copy-id`, `Run on N Hosts`, journalisation automatique & export HTML/TXT, fenêtres détachables (`Tear-off`), palette de commandes `Ctrl+K`, SFTP complet sur OpenSSH (`ssh -s sftp`) et glisser-déposer natif (Windows, GNOME/Wayland, X11).
+- **RDP & VNC (Windows & Linux) :** terminal de journal de connexion RDP en direct (sélectionnable et copiable en cas d'erreur), bascule de compatibilité TLS 1.2, test de connexion authentifié et indicateurs ping sur les cartes RDP, diagnostic et nouvelle tentative sans NLA confirmée, multi-écrans, contrôle du presse-papiers, redirection de lecteurs et USB, Entra ID, tactile et souris relative, audio, carte à puce, passerelle RD, import/export `.rdp` et VNC (RFB) avec synchronisation du presse-papiers et plein écran.
 - **Gestionnaire de fichiers à double panneau :** endpoints indépendants (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copie serveur-à-serveur, progression à deux niveaux, recherche récursive et glisser-déposer natif sous Windows, GNOME/Wayland et X11.
 - **Éditeur de code & journal d'erreurs :** coloration syntaxique (`syntect`/`two-face`), Rechercher & Remplacer avec regex, formatage JSON/XML, sauvegarde distante multi-étapes avec `sudo`/`doas` et lecture `0600 root`, et tableau d'erreurs triable avec recherche, zoom persistant et copie à la sélection.
 - **Topologie réseau, Traceroute et serveurs locaux :** topologie 3D native unifiée sous Windows et Linux avec garde VPN/proxy, nœuds colorés selon la criticité des ports (orange/rouge) étiquetés Nom + IP, carte Traceroute en ligne rouge 5 pt (rendu natif Linux), moniteur Ping avec graphiques RTT et CSV, scanner de ports, Wake-on-LAN, IPv6 et serveurs locaux SFTP/HTTP/TFTP/VNC/NFS.
-- **Mises à jour intégrées, coffre-fort résilient et 6 langues :** mises à jour indépendantes de la locale (Windows ZIP et Fedora RPM, y compris `-downgrade`) avec indicateur pulsant sans bordure, fenêtre « Nouveautés » au style web et journal complet du protocole `UPDATE` dans les journaux d'erreurs (copie en un clic) ; sauvegarde/restauration automatique du coffre-fort, transfert chiffré des connexions, télémétrie CPU SSH en direct et sélecteurs de fichiers de bureau ; English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–250 %).
+- **Mises à jour, coffre-fort, politiques et 6 langues :** mises à jour intégrées (Windows ZIP, Fedora RPM, `.deb`, AppImage) avec fenêtre « Nouveautés » au style web et journal `UPDATE` ; centre « Confirmations et décisions mémorisées », identifiants nommés dans le coffre-fort, gestionnaire `known_hosts`, mode politique d'entreprise en lecture seule, importateurs de sessions & `ssh_config`, modes graphiques (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), mode minimaliste (`0` redessin au repos) ; English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–175 %).
 
 ## Installation
 
@@ -77,18 +77,18 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
   ```
 - **Fedora Linux x86_64 (RPM direct) :**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (paquet `.deb`) :**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64 (AppImage universel — Ubuntu, Debian, Mint, Arch, Fedora) :**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew) :**
   ```bash

@@ -4,7 +4,9 @@ pub(super) const MAGIC: &[u8; 8] = b"BATATHW1";
 const FILE_ERROR: &str = "msg.57e01695163fe00f";
 const KEY_POLICY_ERROR: &str = "msg.21321c79e3e18dd0";
 const HARDWARE_ERROR: &str = "msg.f004bc1a7612d6bb";
+#[allow(dead_code)]
 const TIMEOUT_ERROR: &str = "msg.87fac3cf2998037d";
+#[cfg_attr(not(test), allow(dead_code))]
 const MAX_HARDWARE_OUTPUT_BYTES: usize = 4096;
 
 #[cfg(windows)]

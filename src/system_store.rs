@@ -1,5 +1,7 @@
 
-use anyhow::{Context, Result};
+#![cfg_attr(not(test), allow(dead_code))]
+
+use anyhow::{ensure, Context, Result};
 use std::path::PathBuf;
 
 const MARKER: &str = "vault-auto.marker";
@@ -39,6 +41,11 @@ fn remove_marker() {
 }
 
 pub fn store(payload: &[u8]) -> Result<()> {
+    ensure!(
+        crate::enterprise_policy::current().allow_password_saving,
+        "{}",
+        crate::i18n::text("msg.fd9341dd73ff831d")
+    );
     imp::store(payload)?;
     if let Err(error) = write_marker() {
         let _ = imp::forget();
@@ -120,6 +127,12 @@ mod imp {
 
     pub fn forget() -> Result<()> {
         if let Ok(path) = path() {
+            match std::fs::symlink_metadata(&path) {
+                Ok(meta) if meta.file_type().is_dir() => return Ok(()),
+                Ok(_) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+                Err(error) => return Err(error.into()),
+            }
             match std::fs::remove_file(path) {
                 Ok(()) => {}
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}

@@ -66,6 +66,18 @@ fn host_port_severity(host: &Host) -> u8 {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum TopologySortColumn {
+    #[default]
+    Ip,
+    Mac,
+    Name,
+    Interface,
+    Latency,
+    Ports,
+    System,
+}
+
 pub(crate) struct NativeTopologyView {
     table_mode: bool,
     motion: bool,
@@ -73,6 +85,8 @@ pub(crate) struct NativeTopologyView {
     tilt: f32,
     zoom: f32,
     search: String,
+    sort_column: TopologySortColumn,
+    sort_descending: bool,
     selected_ip: Option<String>,
     dragged_node: Option<String>,
     nodes: BTreeMap<String, Node3D>,
@@ -88,6 +102,8 @@ impl Default for NativeTopologyView {
             tilt: 0.35,
             zoom: 1.0,
             search: String::new(),
+            sort_column: TopologySortColumn::Ip,
+            sort_descending: false,
             selected_ip: None,
             dragged_node: None,
             nodes: BTreeMap::new(),
@@ -328,7 +344,9 @@ impl NativeTopologyView {
             {
                 actions.push(TopologyAction::StopScan);
             }
-            ui.add(
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.make_persistent_id("topology-search"),
                 egui::TextEdit::singleline(&mut self.search)
                     .desired_width(180.0)
                     .hint_text(crate::i18n::text("msg.f859a812a1fdd863")),
@@ -404,6 +422,15 @@ impl NativeTopologyView {
                 .any(|p| p.port.to_string().contains(&q) || p.service.to_lowercase().contains(&q))
     }
 
+    fn toggle_sort(&mut self, column: TopologySortColumn) {
+        if self.sort_column == column {
+            self.sort_descending = !self.sort_descending;
+        } else {
+            self.sort_column = column;
+            self.sort_descending = false;
+        }
+    }
+
     fn show_table(
         &mut self,
         ui: &mut egui::Ui,
@@ -411,7 +438,7 @@ impl NativeTopologyView {
         height: f32,
         actions: &mut Vec<TopologyAction>,
     ) {
-        let filtered: Vec<&Host> = hosts.iter().filter(|h| self.matches_search(h)).collect();
+        let mut filtered: Vec<&Host> = hosts.iter().filter(|h| self.matches_search(h)).collect();
         if filtered.is_empty() {
             ui.allocate_ui(egui::vec2(ui.available_width(), height), |ui| {
                 ui.centered_and_justified(|ui| {
@@ -420,7 +447,49 @@ impl NativeTopologyView {
             });
             return;
         }
+        let sort_col = self.sort_column;
+        let sort_desc = self.sort_descending;
+        filtered.sort_by(|a, b| {
+            let ord = match sort_col {
+                TopologySortColumn::Ip => a
+                    .ip
+                    .parse::<std::net::IpAddr>()
+                    .ok()
+                    .cmp(&b.ip.parse::<std::net::IpAddr>().ok())
+                    .then_with(|| a.ip.cmp(&b.ip)),
+                TopologySortColumn::Mac => a.mac.cmp(&b.mac).then_with(|| a.ip.cmp(&b.ip)),
+                TopologySortColumn::Name => a
+                    .name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.ip.cmp(&b.ip)),
+                TopologySortColumn::Interface => a
+                    .interface
+                    .to_lowercase()
+                    .cmp(&b.interface.to_lowercase())
+                    .then_with(|| a.ip.cmp(&b.ip)),
+                TopologySortColumn::Latency => {
+                    a.latency_ms.cmp(&b.latency_ms).then_with(|| a.ip.cmp(&b.ip))
+                }
+                TopologySortColumn::Ports => a
+                    .ports
+                    .len()
+                    .cmp(&b.ports.len())
+                    .then_with(|| a.ip.cmp(&b.ip)),
+                TopologySortColumn::System => a
+                    .system
+                    .to_lowercase()
+                    .cmp(&b.system.to_lowercase())
+                    .then_with(|| a.ip.cmp(&b.ip)),
+            };
+            if sort_desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
 
+        let mut clicked_sort = None;
         egui::ScrollArea::both()
             .id_salt("native-topology-table")
             .max_height(height)
@@ -430,30 +499,62 @@ impl NativeTopologyView {
                     .striped(true)
                     .spacing([12.0, 6.0])
                     .show(ui, |ui| {
-                        ui.strong(crate::i18n::text("msg.da82e80563d75a61"));
-                        ui.strong("MAC");
-                        ui.strong(crate::i18n::text("msg.1da7e9372e2f45a2"));
-                        ui.strong(crate::i18n::text("msg.517c6d91fcdb0055"));
-                        ui.strong(crate::i18n::text("msg.38e0c13192b60a70"));
-                        ui.strong(crate::i18n::text("msg.773a69332e58c610"));
-                        ui.strong(crate::i18n::text("msg.33349ca745908b00"));
+                        for (col, title) in [
+                            (TopologySortColumn::Ip, crate::i18n::text("msg.da82e80563d75a61")),
+                            (TopologySortColumn::Mac, "MAC"),
+                            (TopologySortColumn::Name, crate::i18n::text("msg.1da7e9372e2f45a2")),
+                            (
+                                TopologySortColumn::Interface,
+                                crate::i18n::text("msg.517c6d91fcdb0055"),
+                            ),
+                            (
+                                TopologySortColumn::Latency,
+                                crate::i18n::text("msg.38e0c13192b60a70"),
+                            ),
+                            (
+                                TopologySortColumn::Ports,
+                                crate::i18n::text("msg.773a69332e58c610"),
+                            ),
+                            (
+                                TopologySortColumn::System,
+                                crate::i18n::text("msg.33349ca745908b00"),
+                            ),
+                        ] {
+                            let label = if sort_col == col {
+                                format!("{title} {}", if sort_desc { "▼" } else { "▲" })
+                            } else {
+                                title.to_owned()
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(egui::RichText::new(label).strong())
+                                        .frame(false),
+                                )
+                                .clicked()
+                            {
+                                clicked_sort = Some(col);
+                            }
+                        }
                         ui.strong("");
                         ui.end_row();
 
                         for host in filtered {
-                            ui.monospace(&host.ip);
-                            ui.monospace(&host.mac);
-                            ui.label(&host.name);
-                            ui.label(&host.interface);
-                            ui.label(
-                                host.latency_ms
-                                    .map(|ms| format!("{ms} ms"))
-                                    .unwrap_or_default(),
+                            crate::ui_widgets::copyable_table_cell(ui, &host.ip, &host.ip);
+                            crate::ui_widgets::copyable_table_cell(ui, &host.mac, &host.mac);
+                            crate::ui_widgets::copyable_table_cell(ui, &host.name, &host.name);
+                            crate::ui_widgets::copyable_table_cell(
+                                ui,
+                                &host.interface,
+                                &host.interface,
                             );
-                            let ports = host
+                            let latency = host
+                                .latency_ms
+                                .map(|ms| format!("{ms} ms"))
+                                .unwrap_or_default();
+                            crate::ui_widgets::copyable_table_cell(ui, &latency, &latency);
+                            let formatted_ports: Vec<String> = host
                                 .ports
                                 .iter()
-                                .take(8)
                                 .map(|p| {
                                     if p.service.is_empty()
                                         || p.service.eq_ignore_ascii_case("unknown")
@@ -463,10 +564,16 @@ impl NativeTopologyView {
                                         format!("{}/{}", p.port, p.service)
                                     }
                                 })
+                                .collect();
+                            let full_ports = formatted_ports.join(", ");
+                            let display_ports = formatted_ports
+                                .iter()
+                                .take(8)
+                                .cloned()
                                 .collect::<Vec<_>>()
                                 .join(", ");
-                            ui.label(ports);
-                            ui.label(&host.system);
+                            crate::ui_widgets::copyable_table_cell(ui, &full_ports, &display_ports);
+                            crate::ui_widgets::copyable_table_cell(ui, &host.system, &host.system);
                             ui.horizontal(|ui| {
                                 if ui
                                     .small_button(crate::i18n::text("msg.a8462b5f920646e2"))
@@ -491,6 +598,9 @@ impl NativeTopologyView {
                         }
                     });
             });
+        if let Some(col) = clicked_sort {
+            self.toggle_sort(col);
+        }
     }
 
     fn show_graph(
@@ -509,7 +619,7 @@ impl NativeTopologyView {
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(28, 64, 56)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)),
         );
 
         if hosts.is_empty() && self.nodes.is_empty() {
@@ -658,7 +768,7 @@ impl NativeTopologyView {
             {
                 painter.line_segment(
                     [a, b],
-                    egui::Stroke::new(1.5, egui::Color32::from_rgba_unmultiplied(245, 190, 90, 90)),
+                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(245, 190, 90, 90)),
                 );
             }
         }
@@ -670,7 +780,7 @@ impl NativeTopologyView {
             if let (Some(&a), Some(&b)) = (pos_map.get(&sub_key), pos_map.get(&node.key)) {
                 painter.line_segment(
                     [a, b],
-                    egui::Stroke::new(1.1, egui::Color32::from_rgba_unmultiplied(64, 180, 140, 110)),
+                    egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(64, 180, 140, 110)),
                 );
             }
         }
@@ -709,7 +819,7 @@ impl NativeTopologyView {
                     p.screen,
                     p.radius + 3.0,
                     egui::Stroke::new(
-                        2.0,
+                        2.0_f32,
                         if selected {
                             egui::Color32::from_rgb(255, 152, 56)
                         } else {
@@ -751,22 +861,27 @@ impl NativeTopologyView {
                 child.set_clip_rect(card_rect);
                 egui::Frame::none()
                     .fill(egui::Color32::from_rgba_unmultiplied(8, 24, 32, 238))
-                    .stroke(egui::Stroke::new(1.2, egui::Color32::from_rgb(41, 104, 78)))
+                    .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(41, 104, 78)))
                     .rounding(10.0)
                     .inner_margin(10.0)
                     .show(&mut child, |ui| {
                         ui.horizontal(|ui| {
-                            ui.strong(
-                                egui::RichText::new(&host.ip)
-                                    .color(egui::Color32::from_rgb(114, 242, 183))
-                                    .size(16.0),
-                            );
+                            ui.horizontal(|ui| {
+                                crate::ui_widgets::copyable_monospace(ui, &host.ip);
+                            });
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui
-                                        .small_button(crate::i18n::text("msg.a7a4033657e89fc9"))
-                                        .clicked()
+                                    if crate::ui_widgets::sized_icon_button(
+                                        ui,
+                                        crate::ui_widgets::Icon::Close,
+                                        crate::i18n::text("msg.a7a4033657e89fc9"),
+                                        false,
+                                        true,
+                                        22.0,
+                                        0.0,
+                                    )
+                                    .clicked()
                                     {
                                         self.selected_ip = None;
                                     }
@@ -785,7 +900,10 @@ impl NativeTopologyView {
                                     ));
                                 }
                                 if !host.mac.is_empty() {
-                                    ui.label(format!("MAC: {}", host.mac));
+                                    ui.horizontal(|ui| {
+                                        ui.label("MAC:");
+                                        crate::ui_widgets::copyable_monospace(ui, &host.mac);
+                                    });
                                 }
                                 if !host.interface.is_empty() {
                                     ui.label(format!(
@@ -1384,7 +1502,7 @@ impl NativeMapView {
                     painter.rect_stroke(
                         tile_rect,
                         0.0,
-                        egui::Stroke::new(0.5, egui::Color32::from_rgb(20, 48, 44)),
+                        egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(20, 48, 44)),
                     );
                     needed_tiles.push(key);
                 }
@@ -1444,7 +1562,7 @@ impl NativeMapView {
             painter.circle_stroke(
                 *pos,
                 8.5,
-                egui::Stroke::new(1.5, egui::Color32::from_rgb(8, 20, 26)),
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(8, 20, 26)),
             );
             painter.text(
                 *pos,
@@ -1502,7 +1620,7 @@ impl NativeMapView {
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(28, 64, 56)),
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)),
         );
 
         ui.horizontal(|ui| {

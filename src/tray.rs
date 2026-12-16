@@ -1,8 +1,253 @@
+#[cfg(target_os = "linux")]
+pub const I18N_SUMMON_HOTKEY_WAYLAND_HINT: &str = "msg.b9c8c0073f8b982e";
+#[cfg(target_os = "linux")]
+pub const I18N_SUMMON_HOTKEY_X11_HINT: &str = "msg.08a043619e40801a";
+#[cfg(not(any(windows, target_os = "linux")))]
+pub const I18N_SUMMON_HOTKEY_UNSUPPORTED_HINT: &str = "msg.c99694ab61484827";
+
+
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Action {
+pub enum TrayAction {
     Show,
     Hide,
+    NewLocalTerminal,
     Exit,
+    FocusTab(u64),
+}
+
+
+
+
+
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PrimaryTrayMenuItem {
+    command_id: usize,
+    label_key: &'static str,
+    enabled: bool,
+}
+
+#[cfg(any(windows, test))]
+fn resolve_primary_tray_menu_item(
+    window_visible: bool,
+    window_minimized: bool,
+    modal: bool,
+) -> PrimaryTrayMenuItem {
+    if !window_visible {
+        PrimaryTrayMenuItem {
+            command_id: 1,
+            label_key: "msg.c8fcbbc5490cf780",
+            enabled: true,
+        }
+    } else if window_minimized {
+        PrimaryTrayMenuItem {
+            command_id: 1,
+            label_key: "msg.76f55a988f8ada62",
+            enabled: true,
+        }
+    } else {
+        PrimaryTrayMenuItem {
+            command_id: 2,
+            label_key: "msg.9463fe32c14db81b",
+            enabled: !modal,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct SummonHotkey {
+    pub ctrl: bool,
+    pub alt: bool,
+    pub shift: bool,
+    pub super_key: bool,
+    pub key: String,
+}
+
+impl SummonHotkey {
+    pub fn has_modifier(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.super_key
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let Some(kind) = classify_summon_key(&self.key) else {
+            return false;
+        };
+        match kind {
+            SummonKeyKind::Standalone => true,
+            SummonKeyKind::ModifierRequired => self.has_modifier(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SummonKeyKind {
+    Standalone,
+    ModifierRequired,
+}
+
+fn classify_summon_key(raw: &str) -> Option<SummonKeyKind> {
+    let key = raw.trim();
+    if key.is_empty() {
+        return None;
+    }
+    let upper = key.to_ascii_uppercase();
+    if let Some(rest) = upper.strip_prefix('F') {
+        if let Ok(num) = rest.parse::<u8>() {
+            if (1..=12).contains(&num) {
+                return Some(SummonKeyKind::Standalone);
+            }
+        }
+    }
+    if upper == "PAUSE" {
+        return Some(SummonKeyKind::Standalone);
+    }
+    if upper.len() == 1 {
+        let ch = upper.as_bytes()[0];
+        if ch.is_ascii_uppercase() || ch.is_ascii_digit() {
+            return Some(SummonKeyKind::ModifierRequired);
+        }
+    }
+    match upper.as_str() {
+        "`" | "~" | "BACKQUOTE" | "GRAVE" | "TILDE" | "SPACE" | "TAB" | "ENTER" | "RETURN"
+        | "ESCAPE" | "ESC" | "INSERT" | "DELETE" | "HOME" | "END" | "PAGEUP" | "PAGEDOWN"
+        | "UP" | "DOWN" | "LEFT" | "RIGHT" | "-" | "MINUS" | "=" | "EQUAL" | "["
+        | "BRACKETLEFT" | "]" | "BRACKETRIGHT" | "\\" | "BACKSLASH" | ";" | "SEMICOLON" | "'"
+        | "QUOTE" | "," | "COMMA" | "." | "PERIOD" | "/" | "SLASH" => {
+            Some(SummonKeyKind::ModifierRequired)
+        }
+        _ => None,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn resolve_summon_tray_action(window_visible_and_focused: bool, modal: bool) -> TrayAction {
+    if window_visible_and_focused && !modal {
+        TrayAction::Hide
+    } else {
+        TrayAction::Show
+    }
+}
+
+
+
+pub fn summon_hotkey_supported_on_platform() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn apply_summon_hotkey_transition<Reg, Unreg>(
+    current: &mut Option<SummonHotkey>,
+    registered: &mut bool,
+    requested: Option<&SummonHotkey>,
+    mut unregister: Unreg,
+    mut register: Reg,
+) -> bool
+where
+    Unreg: FnMut(),
+    Reg: FnMut(&SummonHotkey) -> bool,
+{
+    let Some(next) = requested else {
+        if *registered {
+            unregister();
+            *registered = false;
+        }
+        *current = None;
+        return true;
+    };
+    if !next.is_valid() {
+        return false;
+    }
+    if *registered && current.as_ref() == Some(next) {
+        return true;
+    }
+    let previous = if *registered { current.clone() } else { None };
+    if *registered {
+        unregister();
+        *registered = false;
+        *current = None;
+    }
+    if register(next) {
+        *registered = true;
+        *current = Some(next.clone());
+        return true;
+    }
+    if let Some(prev) = previous {
+        if register(&prev) {
+            *registered = true;
+            *current = Some(prev);
+        }
+    }
+    false
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn sanitize_notification_field(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        if ch == '\0' {
+            continue;
+        }
+        if ch.is_control() {
+            out.push(' ');
+        } else {
+            out.push(ch);
+        }
+    }
+    out.trim().to_owned()
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_notification_urgency(severity: u8) -> (&'static str, u8) {
+    match severity {
+        2 => ("critical", 2),
+        _ => ("normal", 1),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn format_gvariant_string(text: &str) -> String {
+    let mut out = String::with_capacity(text.len() + 2);
+    out.push('\'');
+    for ch in text.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\'' => out.push_str("\\'"),
+            c if c.is_control() => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out.push('\'');
+    out
+}
+
+pub fn summon_hotkey_platform_hint() -> Option<&'static str> {
+    #[cfg(windows)]
+    {
+        None
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if supports_hide_to_tray() {
+            Some(I18N_SUMMON_HOTKEY_X11_HINT)
+        } else {
+            Some(I18N_SUMMON_HOTKEY_WAYLAND_HINT)
+        }
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Some(I18N_SUMMON_HOTKEY_UNSUPPORTED_HINT)
+    }
 }
 
 pub fn supports_hide_to_tray() -> bool {
@@ -21,26 +266,121 @@ pub fn supports_hide_to_tray() -> bool {
 }
 #[cfg(windows)]
 mod platform {
-    use super::Action;
+    
+    use super::{
+        resolve_primary_tray_menu_item, resolve_summon_tray_action, SummonHotkey, TrayAction,
+    };
     use eframe::egui;
     use std::{collections::VecDeque, ptr};
     use windows_sys::Win32::{
         Foundation::*,
         System::LibraryLoader::GetModuleHandleW,
-        UI::{Shell::*, WindowsAndMessaging::*},
+        UI::{
+            Input::KeyboardAndMouse::{
+                RegisterHotKey, UnregisterHotKey, HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL,
+                MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_F1,
+                VK_F10, VK_F11, VK_F12, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9,
+                VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_OEM_1, VK_OEM_2, VK_OEM_3, VK_OEM_4,
+                VK_OEM_5, VK_OEM_6, VK_OEM_7, VK_OEM_COMMA, VK_OEM_MINUS, VK_OEM_PERIOD,
+                VK_OEM_PLUS, VK_PAUSE, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+            },
+            Shell::*,
+            WindowsAndMessaging::*,
+        },
     };
     const NIN_KEYSELECT: u32 = NIN_SELECT | NINF_KEY;
     const CALLBACK: u32 = WM_APP + 43;
+    const SUMMON_HOTKEY_ID: i32 = 0x5153;
     fn wide(text: &str) -> Vec<u16> {
         text.encode_utf16().chain(Some(0)).collect()
     }
+    fn copy_wide_into(dst: &mut [u16], text: &str) {
+        dst.fill(0);
+        if dst.is_empty() {
+            return;
+        }
+        let max_units = dst.len() - 1;
+        for (slot, unit) in dst.iter_mut().take(max_units).zip(text.encode_utf16()) {
+            *slot = unit;
+        }
+    }
+    fn key_to_vk(raw: &str) -> Option<u32> {
+        let upper = raw.trim().to_ascii_uppercase();
+        if upper.len() == 1 {
+            let b = upper.as_bytes()[0];
+            if b.is_ascii_uppercase() || b.is_ascii_digit() {
+                return Some(u32::from(b));
+            }
+        }
+        let vk = match upper.as_str() {
+            "F1" => VK_F1,
+            "F2" => VK_F2,
+            "F3" => VK_F3,
+            "F4" => VK_F4,
+            "F5" => VK_F5,
+            "F6" => VK_F6,
+            "F7" => VK_F7,
+            "F8" => VK_F8,
+            "F9" => VK_F9,
+            "F10" => VK_F10,
+            "F11" => VK_F11,
+            "F12" => VK_F12,
+            "PAUSE" => VK_PAUSE,
+            "`" | "~" | "BACKQUOTE" | "GRAVE" | "TILDE" => VK_OEM_3,
+            "SPACE" => VK_SPACE,
+            "TAB" => VK_TAB,
+            "ENTER" | "RETURN" => VK_RETURN,
+            "ESCAPE" | "ESC" => VK_ESCAPE,
+            "INSERT" => VK_INSERT,
+            "DELETE" => VK_DELETE,
+            "HOME" => VK_HOME,
+            "END" => VK_END,
+            "PAGEUP" => VK_PRIOR,
+            "PAGEDOWN" => VK_NEXT,
+            "UP" => VK_UP,
+            "DOWN" => VK_DOWN,
+            "LEFT" => VK_LEFT,
+            "RIGHT" => VK_RIGHT,
+            "-" | "MINUS" => VK_OEM_MINUS,
+            "=" | "EQUAL" => VK_OEM_PLUS,
+            "[" | "BRACKETLEFT" => VK_OEM_4,
+            "]" | "BRACKETRIGHT" => VK_OEM_6,
+            "\\" | "BACKSLASH" => VK_OEM_5,
+            ";" | "SEMICOLON" => VK_OEM_1,
+            "'" | "QUOTE" => VK_OEM_7,
+            "," | "COMMA" => VK_OEM_COMMA,
+            "." | "PERIOD" => VK_OEM_PERIOD,
+            "/" | "SLASH" => VK_OEM_2,
+            _ => return None,
+        };
+        Some(u32::from(vk))
+    }
+    fn hotkey_modifiers(hotkey: &SummonHotkey) -> HOT_KEY_MODIFIERS {
+        let mut mods: HOT_KEY_MODIFIERS = MOD_NOREPEAT;
+        if hotkey.ctrl {
+            mods |= MOD_CONTROL;
+        }
+        if hotkey.alt {
+            mods |= MOD_ALT;
+        }
+        if hotkey.shift {
+            mods |= MOD_SHIFT;
+        }
+        if hotkey.super_key {
+            mods |= MOD_WIN;
+        }
+        mods
+    }
     struct State {
         ctx: egui::Context,
-        events: VecDeque<Action>,
+        events: VecDeque<TrayAction>,
         icon: HICON,
         restart: u32,
         modal: bool,
         language: crate::i18n::Language,
+        pending_notification_tab: Option<u64>,
+        hotkey_registered: bool,
+        active_hotkey: Option<SummonHotkey>,
         
     }
     fn is_taskbar_restart_message(restart: u32, message: u32) -> bool {
@@ -82,21 +422,75 @@ mod platform {
                 add(hwnd, icon);
                 return 0;
             }
+            if message == WM_HOTKEY && w == SUMMON_HOTKEY_ID as usize {
+                let is_visible_and_focused =
+                    if let Some(root) = crate::ui_dialogs::main_native_window() {
+                        let root = root as HWND;
+                        IsWindowVisible(root) != 0
+                            && IsIconic(root) == 0
+                            && GetForegroundWindow() == root
+                    } else {
+                        false
+                    };
+                let action = resolve_summon_tray_action(is_visible_and_focused, (*state).modal);
+                (*state).events.push_back(action);
+                if action == TrayAction::Show {
+                    if let Some(root) = crate::ui_dialogs::main_native_window() {
+                        let root = root as HWND;
+                        if IsWindowVisible(root) == 0 || IsIconic(root) != 0 {
+                            let show = if IsIconic(root) != 0 { SW_RESTORE } else { SW_SHOW };
+                            ShowWindow(root, show);
+                        }
+                        SetForegroundWindow(root);
+                    }
+                }
+                (*state).ctx.request_repaint();
+                return 0;
+            }
             if message == CALLBACK {
                 let event = l as u32 & 0xffff;
                 let action = match event {
-                    NIN_SELECT | NIN_KEYSELECT => Some(Action::Show),
+                    NIN_SELECT | NIN_KEYSELECT => Some(TrayAction::Show),
+                    NIN_BALLOONUSERCLICK => Some(
+                        (*state)
+                            .pending_notification_tab
+                            .take()
+                            .map_or(TrayAction::Show, TrayAction::FocusTab),
+                    ),
+                    NIN_BALLOONTIMEOUT | NIN_BALLOONHIDE => {
+                        (*state).pending_notification_tab = None;
+                        None
+                    }
                     WM_CONTEXTMENU => {
                         let menu = CreatePopupMenu();
                         if menu.is_null() {
                             return 0;
                         }
+                        let (window_visible, window_minimized) =
+                            if let Some(root) = crate::ui_dialogs::main_native_window() {
+                                let root = root as HWND;
+                                (IsWindowVisible(root) != 0, IsIconic(root) != 0)
+                            } else {
+                                (false, false)
+                            };
+                        let primary = resolve_primary_tray_menu_item(
+                            window_visible,
+                            window_minimized,
+                            (*state).modal,
+                        );
+                        let primary_flags = MF_STRING
+                            | if primary.enabled {
+                                MF_ENABLED
+                            } else {
+                                MF_GRAYED
+                            };
                         AppendMenuW(
                             menu,
-                            MF_STRING,
-                            1,
-                            wide(crate::i18n::text("msg.c8fcbbc5490cf780")).as_ptr(),
+                            primary_flags,
+                            primary.command_id,
+                            wide(crate::i18n::text(primary.label_key)).as_ptr(),
                         );
+                        SetMenuDefaultItem(menu, primary.command_id as u32, 0);
                         let flags = MF_STRING
                             | if (*state).modal {
                                 MF_GRAYED
@@ -106,8 +500,8 @@ mod platform {
                         AppendMenuW(
                             menu,
                             flags,
-                            2,
-                            wide(crate::i18n::text("msg.9463fe32c14db81b")).as_ptr(),
+                            4,
+                            wide(crate::i18n::text("msg.8927965126ebb27d")).as_ptr(),
                         );
                         AppendMenuW(menu, MF_SEPARATOR, 0, ptr::null());
                         AppendMenuW(
@@ -133,9 +527,10 @@ mod platform {
                         let notification = data(hwnd, icon);
                         Shell_NotifyIconW(NIM_SETFOCUS, &notification);
                         match command {
-                            1 => Some(Action::Show),
-                            2 => Some(Action::Hide),
-                            3 => Some(Action::Exit),
+                            1 => Some(TrayAction::Show),
+                            2 => Some(TrayAction::Hide),
+                            3 => Some(TrayAction::Exit),
+                            4 => Some(TrayAction::NewLocalTerminal),
                             _ => None,
                         }
                     }
@@ -143,7 +538,10 @@ mod platform {
                 };
                 if let Some(action) = action {
                     (*state).events.push_back(action);
-                    if action == Action::Show {
+                    if matches!(
+                        action,
+                        TrayAction::Show | TrayAction::FocusTab(_) | TrayAction::NewLocalTerminal
+                    ) {
                         if let Some(root) = crate::ui_dialogs::main_native_window() {
                             let root = root as HWND;
                             if IsWindowVisible(root) == 0 || IsIconic(root) != 0 {
@@ -200,6 +598,9 @@ mod platform {
                     restart: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
                     modal: false,
                     language: crate::i18n::language(),
+                    pending_notification_tab: None,
+                    hotkey_registered: false,
+                    active_hotkey: None,
                     
                 });
                 let hwnd = CreateWindowExW(
@@ -228,7 +629,8 @@ mod platform {
                 Ok(Self { hwnd, state })
             }
         }
-        pub fn poll(&mut self, modal: bool) -> Vec<Action> {
+        
+        pub fn poll_actions(&mut self, modal: bool) -> Vec<TrayAction> {
             self.state.modal = modal;
             if self.state.language != crate::i18n::language() {
                 let mut notification = data(self.hwnd, self.state.icon);
@@ -239,13 +641,56 @@ mod platform {
             }
             self.state.events.drain(..).collect()
         }
+        
         pub fn is_alive(&mut self) -> bool {
             true
+        }
+        pub fn set_summon_hotkey(&mut self, hotkey: Option<&SummonHotkey>) -> bool {
+            let hwnd = self.hwnd;
+            super::apply_summon_hotkey_transition(
+                &mut self.state.active_hotkey,
+                &mut self.state.hotkey_registered,
+                hotkey,
+                || {
+                    // SAFETY: `hwnd` is a valid tray message window owned by `Tray`.
+                    unsafe {
+                        UnregisterHotKey(hwnd, SUMMON_HOTKEY_ID);
+                    }
+                },
+                |hk| {
+                    let Some(vk) = key_to_vk(&hk.key) else {
+                        return false;
+                    };
+                    let mods = hotkey_modifiers(hk);
+                    // SAFETY: `hwnd` is a valid message window owned by `Tray` and `SUMMON_HOTKEY_ID` is unique to it.
+                    unsafe { RegisterHotKey(hwnd, SUMMON_HOTKEY_ID, mods, vk) != 0 }
+                },
+            )
+        }
+        
+        pub fn notify_tab(&mut self, tab_id: u64, title: &str, body: &str, severity: u8) -> bool {
+            let mut notification = data(self.hwnd, self.state.icon);
+            notification.uFlags = NIF_INFO | NIF_SHOWTIP;
+            copy_wide_into(&mut notification.szInfoTitle, title);
+            copy_wide_into(&mut notification.szInfo, body);
+            notification.dwInfoFlags = match severity {
+                2 => NIIF_ERROR,
+                1 => NIIF_WARNING,
+                _ => NIIF_INFO,
+            };
+            // SAFETY: `notification` is fully initialized with `cbSize` set and `self.hwnd` is valid.
+            let ok = unsafe { Shell_NotifyIconW(NIM_MODIFY, &notification) } != 0;
+            if ok {
+                self.state.pending_notification_tab = Some(tab_id);
+            }
+            ok
         }
     }
     impl Drop for Tray {
         fn drop(&mut self) {
+            // SAFETY: `self.hwnd` and `self.state.icon` are owned by `Tray` and valid until destroyed here.
             unsafe {
+                UnregisterHotKey(self.hwnd, SUMMON_HOTKEY_ID);
                 Shell_NotifyIconW(NIM_DELETE, &data(self.hwnd, self.state.icon));
                 DestroyWindow(self.hwnd);
                 DestroyIcon(self.state.icon);
@@ -255,37 +700,159 @@ mod platform {
     
 }
 #[allow(dead_code)]
-fn parse_helper_action(line: &str) -> Option<Action> {
-    match line.trim() {
-        "show" => Some(Action::Show),
-        "hide" => Some(Action::Hide),
-        "exit" => Some(Action::Exit),
-        _ => None,
+fn parse_helper_tray_action(line: &str) -> Option<TrayAction> {
+    let trimmed = line.trim();
+    match trimmed {
+        "show" => Some(TrayAction::Show),
+        "hide" => Some(TrayAction::Hide),
+        "new_local_terminal" => Some(TrayAction::NewLocalTerminal),
+        "exit" => Some(TrayAction::Exit),
+        _ => trimmed
+            .strip_prefix("focus ")
+            .and_then(|rest| rest.trim().parse::<u64>().ok())
+            .map(TrayAction::FocusTab),
     }
 }
+
+
 
 #[cfg(target_os = "linux")]
 pub const LINUX_HELPER_ARG: &str = "--tray-helper";
 
 #[cfg(target_os = "linux")]
 mod platform {
-    use super::{parse_helper_action, Action, LINUX_HELPER_ARG};
+    
+    use super::{
+        format_gvariant_string, linux_notification_urgency, parse_helper_tray_action,
+        sanitize_notification_field, SummonHotkey, TrayAction, LINUX_HELPER_ARG,
+    };
     use eframe::egui;
     use std::{
         io::{BufRead, BufReader, Write},
         os::unix::process::CommandExt,
+        path::Path,
         process::{Child, ChildStdin, Command, Stdio},
-        sync::mpsc,
+        sync::{
+            atomic::{AtomicUsize, Ordering},
+            mpsc, Arc,
+        },
         time::Duration,
     };
+
+    const MAX_CONCURRENT_NOTIFICATIONS: usize = 8;
+
+    struct InflightGuard(Arc<AtomicUsize>);
+
+    impl Drop for InflightGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn resolve_linux_tool(abs_path: &str, fallback: &str) -> String {
+        if Path::new(abs_path).is_file() {
+            abs_path.to_owned()
+        } else {
+            fallback.to_owned()
+        }
+    }
+
+    fn dispatch_linux_notification(
+        tab_id: u64,
+        title: &str,
+        body: &str,
+        severity: u8,
+        events_tx: &mpsc::Sender<TrayAction>,
+        ctx: &egui::Context,
+    ) {
+        let (urgency_str, urgency_byte) = linux_notification_urgency(severity);
+        let urgency_arg = format!("--urgency={urgency_str}");
+        let notify_send = resolve_linux_tool("/usr/bin/notify-send", "notify-send");
+        let interactive = Command::new(&notify_send)
+            .args([
+                "--app-name=QUASAR",
+                urgency_arg.as_str(),
+                "--expire-time=10000",
+                "--action=default=Focus",
+                "--wait",
+                "--",
+                title,
+                body,
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .output();
+        match interactive {
+            Ok(out) if out.status.success() => {
+                if String::from_utf8_lossy(&out.stdout).trim() == "default" {
+                    if events_tx.send(TrayAction::FocusTab(tab_id)).is_ok() {
+                        ctx.request_repaint();
+                    }
+                }
+                return;
+            }
+            Ok(_) => {
+                let plain = Command::new(&notify_send)
+                    .args([
+                        "--app-name=QUASAR",
+                        urgency_arg.as_str(),
+                        "--expire-time=10000",
+                        "--",
+                        title,
+                        body,
+                    ])
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+                if plain.is_ok_and(|s| s.success()) {
+                    return;
+                }
+            }
+            Err(_) => {}
+        }
+
+        let gdbus = resolve_linux_tool("/usr/bin/gdbus", "gdbus");
+        let gv_title = format_gvariant_string(title);
+        let gv_body = format_gvariant_string(body);
+        let hints = format!("@a{{sv}} {{'urgency': <byte {urgency_byte}>}}");
+        let _ = Command::new(&gdbus)
+            .args([
+                "call",
+                "--session",
+                "--dest",
+                "org.freedesktop.Notifications",
+                "--object-path",
+                "/org/freedesktop/Notifications",
+                "--method",
+                "org.freedesktop.Notifications.Notify",
+                "'QUASAR'",
+                "uint32 0",
+                "''",
+                gv_title.as_str(),
+                gv_body.as_str(),
+                "@as []",
+                hints.as_str(),
+                "int32 10000",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
 
     pub struct Tray {
         child: Child,
         stdin: Option<ChildStdin>,
-        events: mpsc::Receiver<Action>,
+        events: mpsc::Receiver<TrayAction>,
+        events_tx: mpsc::Sender<TrayAction>,
+        ctx: egui::Context,
+        notify_inflight: Arc<AtomicUsize>,
         modal: bool,
         language: crate::i18n::Language,
         alive: bool,
+        
     }
 
     impl Tray {
@@ -315,7 +882,9 @@ mod platform {
                 .take()
                 .ok_or_else(|| anyhow::anyhow!("tray helper stdout unavailable"))?;
             let (ready_tx, ready_rx) = mpsc::channel::<bool>();
-            let (tx, rx) = mpsc::channel::<Action>();
+            let (tx, rx) = mpsc::channel::<TrayAction>();
+            let events_tx = tx.clone();
+            let notify_ctx = ctx.clone();
             let repaint_ctx = ctx.clone();
             std::thread::Builder::new()
                 .name("quasar-linux-tray".into())
@@ -335,7 +904,7 @@ mod platform {
                         match reader.read_line(&mut line) {
                             Ok(0) | Err(_) => break,
                             Ok(_) => {
-                                if let Some(action) = parse_helper_action(&line) {
+                                if let Some(action) = parse_helper_tray_action(&line) {
                                     if tx.send(action).is_err() {
                                         break;
                                     }
@@ -350,9 +919,13 @@ mod platform {
                     child,
                     stdin,
                     events: rx,
+                    events_tx,
+                    ctx: notify_ctx,
+                    notify_inflight: Arc::new(AtomicUsize::new(0)),
                     modal: false,
                     language: crate::i18n::language(),
                     alive: true,
+                    
                 }),
                 _ => {
                     let _ = child.kill();
@@ -362,7 +935,9 @@ mod platform {
             }
         }
 
-        pub fn poll(&mut self, modal: bool) -> Vec<Action> {
+        
+
+        pub fn poll_actions(&mut self, modal: bool) -> Vec<TrayAction> {
             if self.modal != modal {
                 self.modal = modal;
                 if let Some(stdin) = self.stdin.as_mut() {
@@ -411,6 +986,64 @@ mod platform {
             }
             self.alive
         }
+
+        pub fn set_summon_hotkey(&mut self, hotkey: Option<&SummonHotkey>) -> bool {
+            if hotkey.is_none() {
+                
+                return true;
+            }
+            false
+        }
+
+        
+
+        pub fn notify_tab(&mut self, tab_id: u64, title: &str, body: &str, severity: u8) -> bool {
+            if !self.alive {
+                return false;
+            }
+            let clean_title = sanitize_notification_field(title, 120);
+            let clean_body = sanitize_notification_field(body, 400);
+            if clean_title.is_empty() && clean_body.is_empty() {
+                return false;
+            }
+            let mut current = self.notify_inflight.load(Ordering::Acquire);
+            loop {
+                if current >= MAX_CONCURRENT_NOTIFICATIONS {
+                    return false;
+                }
+                match self.notify_inflight.compare_exchange_weak(
+                    current,
+                    current + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => break,
+                    Err(observed) => current = observed,
+                }
+            }
+            let inflight = Arc::clone(&self.notify_inflight);
+            let events_tx = self.events_tx.clone();
+            let ctx = self.ctx.clone();
+            match std::thread::Builder::new()
+                .name("quasar-linux-notify".into())
+                .spawn(move || {
+                    let _guard = InflightGuard(inflight);
+                    dispatch_linux_notification(
+                        tab_id,
+                        &clean_title,
+                        &clean_body,
+                        severity,
+                        &events_tx,
+                        &ctx,
+                    );
+                }) {
+                Ok(_) => true,
+                Err(_) => {
+                    self.notify_inflight.fetch_sub(1, Ordering::AcqRel);
+                    false
+                }
+            }
+        }
     }
 
     impl Drop for Tray {
@@ -431,7 +1064,6 @@ mod platform {
         }
     }
 
-    /// Runs the isolated GTK/AppIndicator tray helper subprocess on Linux.
     pub fn run_linux_helper() -> anyhow::Result<()> {
         use gtk::prelude::*;
         use std::ffi::{c_char, c_int, c_void, CString};
@@ -445,6 +1077,8 @@ mod platform {
         let menu = gtk::Menu::new();
         let show_item = gtk::MenuItem::with_label(crate::i18n::text("msg.c8fcbbc5490cf780"));
         let hide_item = gtk::MenuItem::with_label(crate::i18n::text("msg.9463fe32c14db81b"));
+        let local_term_item =
+            gtk::MenuItem::with_label(crate::i18n::text("msg.8927965126ebb27d"));
         let sep_item = gtk::SeparatorMenuItem::new();
         let exit_item = gtk::MenuItem::with_label(crate::i18n::text("msg.5690c2e63b9da5a0"));
 
@@ -456,6 +1090,7 @@ mod platform {
 
         show_item.connect_activate(move |_| emit("show"));
         hide_item.connect_activate(move |_| emit("hide"));
+        local_term_item.connect_activate(move |_| emit("new_local_terminal"));
         exit_item.connect_activate(move |_| emit("exit"));
 
         let allow_hide = super::supports_hide_to_tray();
@@ -463,11 +1098,11 @@ mod platform {
         if allow_hide {
             menu.append(&hide_item);
         }
+        menu.append(&local_term_item);
         menu.append(&sep_item);
         menu.append(&exit_item);
         menu.show_all();
 
-        // Try Ayatana AppIndicator / AppIndicator3 dynamically (works on Wayland GNOME/KDE/Sway).
         type AppIndicatorNewWithPath = unsafe extern "C" fn(
             id: *const c_char,
             icon_name: *const c_char,
@@ -499,7 +1134,6 @@ mod platform {
                     let id = CString::new("quasar-terminal")?;
                     let icon = CString::new("quasar-tray")?;
                     let theme_path = CString::new(icon_dir.path().to_string_lossy().as_ref())?;
-                    // Category 0 = APPLICATION_STATUS, Status 1 = ACTIVE
                     let ind = new_fn(id.as_ptr(), icon.as_ptr(), 0, theme_path.as_ptr());
                     if !ind.is_null() {
                         let menu_ptr: *mut gtk::ffi::GtkMenu =
@@ -522,7 +1156,6 @@ mod platform {
             }
         }
 
-        // Fallback to GTK3 GtkStatusIcon via dlopen when AppIndicator library is absent (X11 / XFCE / MATE).
         type GtkStatusIconSetTooltip = unsafe extern "C" fn(*mut c_void, *const c_char);
         type GtkMenuPopupAtPointer = unsafe extern "C" fn(*mut c_void, *const c_void);
         struct PopupData {
@@ -642,7 +1275,6 @@ mod platform {
             anyhow::bail!("no Linux tray backend available");
         }
 
-        // Listen for modal/lang/quit commands from parent process on stdin.
         let (cmd_tx, cmd_rx) = mpsc::channel::<String>();
         std::thread::spawn(move || {
             let stdin = std::io::stdin();
@@ -658,6 +1290,7 @@ mod platform {
 
         let show_for_timer = show_item.clone();
         let hide_for_timer = hide_item.clone();
+        let local_term_for_timer = local_term_item.clone();
         let exit_for_timer = exit_item.clone();
         let indicator_for_timer = indicator_handle;
         let status_icon_for_timer = status_icon;
@@ -667,10 +1300,12 @@ mod platform {
                 match trimmed {
                     "modal 1" => {
                         hide_for_timer.set_sensitive(false);
+                        local_term_for_timer.set_sensitive(false);
                         exit_for_timer.set_sensitive(false);
                     }
                     "modal 0" => {
                         hide_for_timer.set_sensitive(true);
+                        local_term_for_timer.set_sensitive(true);
                         exit_for_timer.set_sensitive(true);
                     }
                     "quit" => {
@@ -682,6 +1317,8 @@ mod platform {
                             crate::i18n::initialize_child(Some(code));
                             show_for_timer.set_label(crate::i18n::text("msg.c8fcbbc5490cf780"));
                             hide_for_timer.set_label(crate::i18n::text("msg.9463fe32c14db81b"));
+                            local_term_for_timer
+                                .set_label(crate::i18n::text("msg.8927965126ebb27d"));
                             exit_for_timer.set_label(crate::i18n::text("msg.5690c2e63b9da5a0"));
                             if let Ok(title) =
                                 CString::new(crate::i18n::text("msg.1cfb8bc6b84616fd"))
@@ -715,16 +1352,25 @@ mod platform {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 mod platform {
-    use super::Action;
+    
+    use super::{SummonHotkey, TrayAction};
     pub struct Tray;
     impl Tray {
         pub fn new(_: &eframe::egui::Context) -> anyhow::Result<Self> {
             anyhow::bail!("system tray is not supported on this platform")
         }
-        pub fn poll(&mut self, _: bool) -> Vec<Action> {
+        
+        pub fn poll_actions(&mut self, _: bool) -> Vec<TrayAction> {
             Vec::new()
         }
         pub fn is_alive(&mut self) -> bool {
+            false
+        }
+        pub fn set_summon_hotkey(&mut self, hotkey: Option<&SummonHotkey>) -> bool {
+            hotkey.is_none()
+        }
+        
+        pub fn notify_tab(&mut self, _tab_id: u64, _title: &str, _body: &str, _severity: u8) -> bool {
             false
         }
     }
@@ -733,5 +1379,7 @@ mod platform {
 #[cfg(target_os = "linux")]
 pub use platform::run_linux_helper;
 pub use platform::Tray;
+
+
 
 

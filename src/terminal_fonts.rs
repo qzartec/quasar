@@ -112,6 +112,7 @@ impl SystemFonts {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub struct Manager {
     pub visible: bool,
     choices: [Option<Choice>; 2],
@@ -126,12 +127,15 @@ pub struct Manager {
         u32,
     )>,
     error: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     error_phrase: Option<(&'static str, String)>,
     system: SystemFonts,
     
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Manager {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn set_picker_error(&mut self) {
         let key = "msg.cc993a7d4be5ccd4";
         self.error = crate::i18n::text(key).to_owned();
@@ -256,6 +260,7 @@ impl Manager {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn poll(&mut self, ctx: &egui::Context) {
         self.poll_in_appearance(ctx, false);
     }

@@ -242,6 +242,9 @@ impl Server {
         }
     }
     pub(crate) fn start(snapshot: Arc<Mutex<Snapshot>>) -> Result<Self> {
+        if !crate::enterprise_policy::current().allow_online_maps {
+            anyhow::bail!(crate::i18n::text("msg.596ebff47c93b467"));
+        }
         use rand_core::RngCore;
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))?;
         listener.set_nonblocking(true)?;
@@ -481,6 +484,9 @@ async fn online_location(
     ip: &str,
     stop: &AtomicBool,
 ) -> Result<serde_json::Value> {
+    if !crate::enterprise_policy::current().allow_online_maps {
+        anyhow::bail!(crate::i18n::text("msg.596ebff47c93b467"));
+    }
     let request = async {
         let url = format!("https://ipwho.is/{ip}");
         
@@ -526,6 +532,7 @@ async fn online_location(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn locate_online(hops: &[Echo], stop: &AtomicBool) -> Result<(String, usize)> {
     let (points, failures, _) = locate_online_detailed(hops, stop)?;
     Ok((points, failures))
@@ -535,6 +542,9 @@ pub(crate) fn locate_online_detailed(
     hops: &[Echo],
     stop: &AtomicBool,
 ) -> Result<(String, usize, Option<String>)> {
+    if !crate::enterprise_policy::current().allow_online_maps {
+        anyhow::bail!(crate::i18n::text("msg.596ebff47c93b467"));
+    }
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;

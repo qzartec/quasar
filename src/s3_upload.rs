@@ -2,14 +2,14 @@ use super::{wait_cancel, Transfer};
 use crate::transfer_stage::{local_stamp, Stamp};
 use anyhow::{ensure, Context, Result};
 use aws_sdk_s3::{
-    error::DisplayErrorContext,
+    error::{ProvideErrorMetadata, SdkError},
     primitives::{ByteStream, Length},
     types::{ChecksumAlgorithm, ChecksumType, CompletedMultipartUpload, CompletedPart},
     Client,
 };
 use std::{
     fs::{self, File},
-    io::Read,
+    io::{Seek, SeekFrom},
     path::Path,
     sync::atomic::Ordering,
     time::Duration,
@@ -18,6 +18,7 @@ use std::{
 const PART_SIZE: u64 = 16 * 1024 * 1024;
 const MAX_PART: u64 = 5 * 1024 * 1024 * 1024;
 const MAX_PARTS: u64 = 10_000;
+const STREAM_BUFFER_SIZE: usize = 64 * 1024;
 
 #[derive(Debug)]
 pub(super) struct UploadPhrase(pub(super) &'static str);
@@ -27,6 +28,30 @@ impl std::fmt::Display for UploadPhrase {
     }
 }
 impl std::error::Error for UploadPhrase {}
+
+#[derive(Debug, Clone)]
+pub(super) struct AlreadyExists {
+    pub(super) key: String,
+}
+impl std::fmt::Display for AlreadyExists {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(crate::i18n::text("msg.da6e9874885a9410"))
+    }
+}
+impl std::error::Error for AlreadyExists {}
+
+#[derive(Debug, Clone)]
+pub(super) struct BucketRegionRedirect {
+    pub(super) region: String,
+    pub(super) details: String,
+}
+impl std::fmt::Display for BucketRegionRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.details)
+    }
+}
+impl std::error::Error for BucketRegionRedirect {}
+
 #[derive(Debug)]
 struct UploadPart(i32);
 impl std::fmt::Display for UploadPart {
@@ -35,6 +60,7 @@ impl std::fmt::Display for UploadPart {
         f.write_str(&crate::tr_format!("msg.11c6790b0c0b07b7", number = number))
     }
 }
+
 #[derive(Debug)]
 struct AbortFailure(String);
 impl std::fmt::Display for AbortFailure {
@@ -56,20 +82,214 @@ impl std::fmt::Display for PublicationUnknown {
     }
 }
 impl std::error::Error for PublicationUnknown {}
-fn is_retryable_part_error<E>(error: &aws_sdk_s3::error::SdkError<E>) -> bool {
+
+pub(super) fn extract_bucket_region<E>(error: &SdkError<E>) -> Option<String> {
+    error
+        .raw_response()?
+        .headers()
+        .get("x-amz-bucket-region")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+pub(super) fn sdk_error_status<E>(error: &SdkError<E>) -> Option<u16> {
+    error.raw_response().map(|raw| raw.status().as_u16())
+}
+
+pub(super) fn is_precondition_failed<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    sdk_error_status(error) == Some(412)
+        || error
+            .as_service_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| code.eq_ignore_ascii_case("PreconditionFailed"))
+}
+
+pub(super) fn is_conditional_conflict<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    if is_precondition_failed(error) {
+        return true;
+    }
+    sdk_error_status(error) == Some(409)
+        || error
+            .as_service_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| {
+                code.eq_ignore_ascii_case("ConditionalRequestConflict")
+                    || code.eq_ignore_ascii_case("OperationAborted")
+            })
+}
+
+pub(super) fn is_conditional_unsupported<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    if !matches!(sdk_error_status(error), Some(400 | 501)) {
+        return false;
+    }
+    let code = error.as_service_error().and_then(|err| err.code());
+    let code_match = code.is_some_and(|code| {
+        code.eq_ignore_ascii_case("NotImplemented")
+            || code.eq_ignore_ascii_case("XNotImplemented")
+            || code.eq_ignore_ascii_case("InvalidArgument")
+            || code.eq_ignore_ascii_case("InvalidRequest")
+            || code.eq_ignore_ascii_case("UnsupportedHeader")
+    });
+    let message_match = error
+        .as_service_error()
+        .and_then(|err| err.message())
+        .is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("if-none-match")
+                || lower.contains("conditional")
+                || lower.contains("not implemented")
+                || lower.contains("unsupported")
+        });
+    sdk_error_status(error) == Some(501) || (code_match && message_match)
+}
+
+pub(super) fn is_not_found<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    sdk_error_status(error) == Some(404)
+        || error
+            .as_service_error()
+            .and_then(|err| err.code())
+            .is_some_and(|code| {
+                code.eq_ignore_ascii_case("NotFound") || code.eq_ignore_ascii_case("NoSuchKey")
+            })
+}
+
+fn error_display_chain(error: &dyn std::error::Error) -> String {
+    let mut out = error.to_string();
+    let mut current = error.source();
+    while let Some(source) = current {
+        let part = source.to_string();
+        if !part.is_empty() && !out.contains(&part) {
+            out.push_str(": ");
+            out.push_str(&part);
+        }
+        current = source.source();
+    }
+    out
+}
+
+pub(super) fn format_s3_sdk_error<E>(error: &SdkError<E>) -> String
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let mut parts = Vec::new();
+    if let Some(status) = sdk_error_status(error) {
+        parts.push(format!("HTTP {status}"));
+    }
+    let mut has_service_detail = false;
+    if let Some(service) = error.as_service_error() {
+        let code = service.code().map(str::trim).filter(|s| !s.is_empty());
+        let message = service.message().map(str::trim).filter(|s| !s.is_empty());
+        match (code, message) {
+            (Some(code), Some(message)) => {
+                has_service_detail = true;
+                parts.push(format!("{code}: {message}"));
+            }
+            (Some(code), None) => {
+                has_service_detail = true;
+                parts.push(code.to_owned());
+            }
+            (None, Some(message)) => {
+                has_service_detail = true;
+                parts.push(message.to_owned());
+            }
+            (None, None) => {}
+        }
+    }
+    if let Some(region) = extract_bucket_region(error) {
+        parts.push(format!("x-amz-bucket-region={region}"));
+    }
+    if let Some(request_id) = error
+        .raw_response()
+        .and_then(|raw| raw.headers().get("x-amz-request-id"))
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        parts.push(format!("x-amz-request-id={request_id}"));
+    }
+    if !has_service_detail {
+        let chain = error_display_chain(error);
+        if !chain.is_empty() {
+            parts.push(chain);
+        }
+    }
+    parts.join(" · ")
+}
+
+pub(super) fn sdk_error_to_anyhow<E>(
+    error: SdkError<E>,
+    context_phrase: &'static str,
+    allow_redirect: bool,
+) -> anyhow::Error
+where
+    E: ProvideErrorMetadata + std::error::Error + 'static,
+{
+    let details = format_s3_sdk_error(&error);
+    if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) {
+        if let Some(region) = extract_bucket_region(&error) {
+            return anyhow::Error::new(BucketRegionRedirect { region, details })
+                .context(UploadPhrase(context_phrase));
+        }
+    }
+    anyhow::anyhow!("{details}").context(UploadPhrase(context_phrase))
+}
+
+fn is_retryable_part_error<E>(error: &SdkError<E>) -> bool {
     match error {
-        aws_sdk_s3::error::SdkError::TimeoutError(_)
-        | aws_sdk_s3::error::SdkError::DispatchFailure(_) => true,
-        aws_sdk_s3::error::SdkError::ServiceError(service) => {
+        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
+        SdkError::ServiceError(service) => {
             let status = service.raw().status().as_u16();
             status == 429 || status == 408 || status >= 500
         }
-        aws_sdk_s3::error::SdkError::ResponseError(response) => {
+        SdkError::ResponseError(response) => {
             let status = response.raw().status().as_u16();
             status == 429 || status == 408 || status >= 500
         }
         _ => false,
     }
+}
+
+fn is_checksum_unsupported_error<E>(error: &SdkError<E>) -> bool
+where
+    E: ProvideErrorMetadata,
+{
+    if !matches!(sdk_error_status(error), Some(400 | 501)) {
+        return false;
+    }
+    let code = error.as_service_error().and_then(|err| err.code());
+    let code_match = code.is_some_and(|code| {
+        matches!(
+            code,
+            "InvalidArgument"
+                | "NotImplemented"
+                | "XNotImplemented"
+                | "InvalidRequest"
+                | "InvalidChecksumType"
+        )
+    });
+    let message_match = error
+        .as_service_error()
+        .and_then(|err| err.message())
+        .is_some_and(|msg| {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("checksum")
+                || lower.contains("composite")
+                || lower.contains("not implemented")
+                || lower.contains("unsupported")
+        });
+    code_match || message_match || code.is_none()
 }
 
 fn backoff_delay(attempt: usize) -> Duration {
@@ -82,24 +302,56 @@ fn backoff_delay(attempt: usize) -> Duration {
     Duration::from_millis(base_ms + jitter)
 }
 
-fn is_definite_client_rejection<E>(error: &aws_sdk_s3::error::SdkError<E>) -> bool {
+fn is_definite_client_rejection<E>(error: &SdkError<E>) -> bool {
     matches!(
         error,
-        aws_sdk_s3::error::SdkError::ServiceError(service)
+        SdkError::ServiceError(service)
             if matches!(service.raw().status().as_u16(), 400..=499)
                 && !matches!(service.raw().status().as_u16(), 408 | 429)
     )
 }
 
+async fn drive_with_file_progress<F, T>(
+    fut: F,
+    source: &File,
+    base_offset: u64,
+    part_len: u64,
+    progress: &Transfer,
+) -> T
+where
+    F: std::future::Future<Output = T>,
+{
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let max_offset = base_offset.saturating_add(part_len);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut fut => return output,
+            _ = tick.tick() => {
+                if let Ok(position) = (&*source).seek(SeekFrom::Current(0)) {
+                    let clamped = position.clamp(base_offset, max_offset);
+                    let previous = progress.bytes.swap(clamped, Ordering::Relaxed);
+                    if previous != clamped {
+                        crate::ui_widgets::wake_ui();
+                    }
+                }
+            }
+        }
+    }
+}
+
 async fn publish<T, E>(
-    request: impl std::future::Future<
-        Output = std::result::Result<T, aws_sdk_s3::error::SdkError<E>>,
-    >,
+    request: impl std::future::Future<Output = std::result::Result<T, SdkError<E>>>,
     progress: &Transfer,
     path: &str,
+    key: &str,
+    check_overwrite: bool,
+    allow_redirect: bool,
 ) -> Result<T>
 where
-    E: std::error::Error + Send + Sync + 'static,
+    E: ProvideErrorMetadata + std::error::Error + Send + Sync + 'static,
 {
     tokio::select! {
         biased;
@@ -107,10 +359,29 @@ where
         result = tokio::time::timeout(Duration::from_secs(120), request) => {
             match result {
                 Ok(Ok(value)) => Ok(value),
-                Ok(Err(error)) if is_definite_client_rejection(&error) => {
-                    Err(anyhow::Error::new(error))
+                Ok(Err(error)) if check_overwrite && is_precondition_failed(&error) => {
+                    Err(anyhow::Error::new(AlreadyExists { key: key.to_owned() }))
                 }
-                Ok(Err(error)) => Err(anyhow::Error::new(error)).context(PublicationUnknown(path.into())),
+                Ok(Err(error)) if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) => {
+                    if let Some(region) = extract_bucket_region(&error) {
+                        Err(anyhow::Error::new(BucketRegionRedirect {
+                            region,
+                            details: format_s3_sdk_error(&error),
+                        }))
+                    } else if is_definite_client_rejection(&error) {
+                        Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                    } else {
+                        Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                            .context(PublicationUnknown(path.into()))
+                    }
+                }
+                Ok(Err(error)) if is_definite_client_rejection(&error) => {
+                    Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                }
+                Ok(Err(error)) => {
+                    Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                        .context(PublicationUnknown(path.into()))
+                }
                 Err(error) => Err(anyhow::Error::new(error)).context(PublicationUnknown(path.into())),
             }
         }
@@ -123,6 +394,8 @@ pub(super) async fn file(
     prefix: &str,
     progress: &Transfer,
     path: std::path::PathBuf,
+    overwrite_confirmed: bool,
+    custom_endpoint: bool,
 ) -> Result<Option<String>> {
     if cancelled(progress) {
         return Ok(None);
@@ -138,32 +411,53 @@ pub(super) async fn file(
         initial.size <= MAX_PART * MAX_PARTS,
         UploadPhrase("msg.a91d6dcaafa43b5f")
     );
-    progress.total.store(initial.size, Ordering::Relaxed);
+    progress.total.store(initial.size, Ordering::Release);
+    progress.bytes.store(0, Ordering::Release);
+    crate::ui_widgets::wake_ui();
+    let allow_redirect = !custom_endpoint;
     if initial.size <= PART_SIZE {
-        let mut bytes = Vec::with_capacity(initial.size as usize);
-        (&source)
-            .take(initial.size + 1)
-            .read_to_end(&mut bytes)?;
         ensure!(
-            bytes.len() as u64 == initial.size && stamp_file(&source)? == initial,
+            stamp_file(&source)? == initial,
             UploadPhrase("msg.d4954a320a4a10c5")
         );
         if cancelled(progress) {
             return Ok(None);
         }
-        let response = publish(
-            client
-                .put_object()
-                .bucket(bucket)
-                .key(&key)
-                .if_none_match("*")
-                .body(ByteStream::from(bytes))
-                .send(),
+        let body = if initial.size == 0 {
+            ByteStream::from_static(b"")
+        } else {
+            (&source).seek(SeekFrom::Start(0))?;
+            let stream_file = tokio::fs::File::from_std(source.try_clone()?);
+            ByteStream::read_from()
+                .file(stream_file)
+                .offset(0)
+                .length(Length::Exact(initial.size))
+                .buffer_size(STREAM_BUFFER_SIZE)
+                .build()
+                .await
+                .context(UploadPhrase("msg.85ae6a6962b0cd50"))?
+        };
+        let mut request = client.put_object().bucket(bucket).key(&key).body(body);
+        if !overwrite_confirmed {
+            request = request.if_none_match("*");
+        }
+        let response = drive_with_file_progress(
+            publish(
+                request.send(),
+                progress,
+                &format!("s3://{bucket}/{key}"),
+                &key,
+                !overwrite_confirmed,
+                allow_redirect,
+            ),
+            &source,
+            0,
+            initial.size,
             progress,
-            &format!("s3://{bucket}/{key}"),
         )
         .await?;
-        progress.bytes.store(initial.size, Ordering::Relaxed);
+        progress.bytes.store(initial.size, Ordering::Release);
+        crate::ui_widgets::wake_ui();
         return Ok(Some(receipt(
             bucket,
             &key,
@@ -171,17 +465,30 @@ pub(super) async fn file(
             response.version_id(),
         )));
     }
-    // Fast pre-flight existence check before initiating a potentially multi-GB multipart upload.
-    // Proceed on 404/403 (e.g. write-only credentials); CompleteMultipartUpload still enforces if_none_match("*").
-    if let Ok(Ok(_)) = tokio::time::timeout(
-        Duration::from_secs(10),
-        client.head_object().bucket(bucket).key(&key).send(),
-    )
-    .await
-    {
-        anyhow::bail!(UploadPhrase("msg.a45ee17f681f2c89"));
+    if !overwrite_confirmed {
+        match tokio::time::timeout(
+            Duration::from_secs(10),
+            client.head_object().bucket(bucket).key(&key).send(),
+        )
+        .await
+        {
+            Ok(Ok(_)) => return Err(anyhow::Error::new(AlreadyExists { key })),
+            Ok(Err(error))
+                if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) =>
+            {
+                if let Some(region) = extract_bucket_region(&error) {
+                    return Err(anyhow::Error::new(BucketRegionRedirect {
+                        region,
+                        details: format_s3_sdk_error(&error),
+                    })
+                    .context(UploadPhrase("msg.63cd276ace4f76e5")));
+                }
+            }
+            _ => {}
+        }
     }
-    let opened = tokio::time::timeout(
+    let mut use_sha256_checksum = true;
+    let opened = match tokio::time::timeout(
         Duration::from_secs(25),
         client
             .create_multipart_upload()
@@ -193,7 +500,30 @@ pub(super) async fn file(
     )
     .await
     .context(UploadPhrase("msg.33b38f271ee75a8a"))?
-    .context(UploadPhrase("msg.63cd276ace4f76e5"))?;
+    {
+        Ok(opened) => opened,
+        Err(error) if custom_endpoint && is_checksum_unsupported_error(&error) => {
+            use_sha256_checksum = false;
+            tokio::time::timeout(
+                Duration::from_secs(25),
+                client
+                    .create_multipart_upload()
+                    .bucket(bucket)
+                    .key(&key)
+                    .send(),
+            )
+            .await
+            .context(UploadPhrase("msg.33b38f271ee75a8a"))?
+            .map_err(|err| sdk_error_to_anyhow(err, "msg.63cd276ace4f76e5", allow_redirect))?
+        }
+        Err(error) => {
+            return Err(sdk_error_to_anyhow(
+                error,
+                "msg.63cd276ace4f76e5",
+                allow_redirect,
+            ));
+        }
+    };
     let id = opened
         .upload_id()
         .context(UploadPhrase("msg.82c2c811786d873a"))?;
@@ -206,6 +536,9 @@ pub(super) async fn file(
         initial,
         progress,
         None,
+        overwrite_confirmed,
+        use_sha256_checksum,
+        allow_redirect,
     )
     .await;
     if let Ok(Some(receipt)) = &outcome {
@@ -240,7 +573,7 @@ pub(super) async fn file(
                 let retryable = is_retryable_part_error(&error);
                 last_abort_error = Some(format!(
                     "s3://{bucket}/{key} (upload_id={id}): {}",
-                    DisplayErrorContext(&error)
+                    format_s3_sdk_error(&error)
                 ));
                 if !retryable || attempt == 2 {
                     break;
@@ -279,6 +612,9 @@ async fn multipart(
     initial: Stamp,
     progress: &Transfer,
     part_timeout_override: Option<Duration>,
+    overwrite_confirmed: bool,
+    use_sha256_checksum: bool,
+    allow_redirect: bool,
 ) -> Result<Option<String>> {
     let part_size = part_size(initial.size);
     let mut parts = Vec::new();
@@ -304,38 +640,69 @@ async fn multipart(
                     stamp_file(source)? == initial,
                     UploadPhrase("msg.f0ed0aa8fd0d5074")
                 );
+                progress.bytes.store(offset, Ordering::Release);
+                crate::ui_widgets::wake_ui();
+                (&*source).seek(SeekFrom::Start(offset))?;
                 let part_file = tokio::fs::File::from_std(source.try_clone()?);
                 let body = ByteStream::read_from()
                     .file(part_file)
                     .offset(offset)
                     .length(Length::Exact(count))
+                    .buffer_size(STREAM_BUFFER_SIZE)
                     .build()
                     .await
                     .context(UploadPhrase("msg.85ae6a6962b0cd50"))?;
-                let request = client
+                let mut builder = client
                     .upload_part()
                     .bucket(bucket)
                     .key(key)
                     .upload_id(id)
                     .part_number(number)
-                    .checksum_algorithm(ChecksumAlgorithm::Sha256)
-                    .body(body)
-                    .send();
-                let outcome = tokio::select! {
-                    biased;
-                    _ = wait_cancel(progress) => return Ok(None),
-                    result = tokio::time::timeout(timeout, request) => result,
+                    .body(body);
+                if use_sha256_checksum {
+                    builder = builder.checksum_algorithm(ChecksumAlgorithm::Sha256);
+                }
+                let request = builder.send();
+                let outcome = drive_with_file_progress(
+                    async {
+                        tokio::select! {
+                            biased;
+                            _ = wait_cancel(progress) => None,
+                            result = tokio::time::timeout(timeout, request) => Some(result),
+                        }
+                    },
+                    source,
+                    offset,
+                    count,
+                    progress,
+                )
+                .await;
+                let Some(outcome) = outcome else {
+                    return Ok(None);
                 };
                 match outcome {
                     Ok(Ok(response)) => break response,
                     Ok(Err(error)) if attempt < 3 && is_retryable_part_error(&error) => {
                         attempt += 1;
+                        progress.bytes.store(offset, Ordering::Release);
+                        crate::ui_widgets::wake_ui();
                     }
                     Err(_) if attempt < 3 => {
                         attempt += 1;
+                        progress.bytes.store(offset, Ordering::Release);
+                        crate::ui_widgets::wake_ui();
                     }
                     Ok(Err(error)) => {
-                        return Err(anyhow::anyhow!("{}", DisplayErrorContext(&error)))
+                        if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) {
+                            if let Some(region) = extract_bucket_region(&error) {
+                                return Err(anyhow::Error::new(BucketRegionRedirect {
+                                    region,
+                                    details: format_s3_sdk_error(&error),
+                                })
+                                .context(UploadPart(number)));
+                            }
+                        }
+                        return Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
                             .with_context(|| UploadPart(number));
                     }
                     Err(elapsed) => {
@@ -353,18 +720,17 @@ async fn multipart(
         let etag = response
             .e_tag()
             .context(UploadPhrase("msg.6fc2368964739dae"))?;
-        let checksum = response
-            .checksum_sha256()
-            .context(UploadPhrase("msg.d3193b6fe6443a8a"))?;
-        parts.push(
-            CompletedPart::builder()
-                .part_number(number)
-                .e_tag(etag)
-                .checksum_sha256(checksum)
-                .build(),
-        );
+        let mut part = CompletedPart::builder().part_number(number).e_tag(etag);
+        if use_sha256_checksum {
+            let checksum = response
+                .checksum_sha256()
+                .context(UploadPhrase("msg.d3193b6fe6443a8a"))?;
+            part = part.checksum_sha256(checksum);
+        }
+        parts.push(part.build());
         offset += count;
-        progress.bytes.store(offset, Ordering::Relaxed);
+        progress.bytes.store(offset, Ordering::Release);
+        crate::ui_widgets::wake_ui();
     }
     ensure!(
         stamp_file(source)? == initial,
@@ -376,17 +742,22 @@ async fn multipart(
     let completed = CompletedMultipartUpload::builder()
         .set_parts(Some(parts))
         .build();
+    let mut complete = client
+        .complete_multipart_upload()
+        .bucket(bucket)
+        .key(key)
+        .upload_id(id)
+        .multipart_upload(completed);
+    if !overwrite_confirmed {
+        complete = complete.if_none_match("*");
+    }
     let response = publish(
-        client
-            .complete_multipart_upload()
-            .bucket(bucket)
-            .key(key)
-            .upload_id(id)
-            .if_none_match("*")
-            .multipart_upload(completed)
-            .send(),
+        complete.send(),
         progress,
         &format!("s3://{bucket}/{key}"),
+        key,
+        !overwrite_confirmed,
+        allow_redirect,
     )
     .await?;
     Ok(Some(receipt(

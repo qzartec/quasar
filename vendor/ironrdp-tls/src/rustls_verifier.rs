@@ -29,6 +29,29 @@ pub fn rustls_client_config(
     Ok(config)
 }
 
+#[cfg(feature = "openssl-compat")]
+pub(crate) fn verify_der_chain(
+    certificate_validation: CertificateValidation,
+    endpoint: &str,
+    server_name: &str,
+    callback: Option<CertificateValidationCallback>,
+    end_entity_der: &[u8],
+    intermediates_der: &[Vec<u8>],
+) -> io::Result<()> {
+    let verifier = server_cert_verifier(certificate_validation, endpoint, callback)?;
+    let domain = ServerName::try_from(server_name.to_owned()).map_err(io::Error::other)?;
+    let end_entity = rustls::pki_types::CertificateDer::from(end_entity_der);
+    let intermediates: Vec<rustls::pki_types::CertificateDer<'_>> = intermediates_der
+        .iter()
+        .map(|der| rustls::pki_types::CertificateDer::from(der.as_slice()))
+        .collect();
+    let now = rustls::pki_types::UnixTime::now();
+    verifier
+        .verify_server_cert(&end_entity, &intermediates, &domain, &[], now)
+        .map(|_| ())
+        .map_err(io::Error::other)
+}
+
 fn server_cert_verifier(
     certificate_validation: CertificateValidation,
     endpoint: &str,

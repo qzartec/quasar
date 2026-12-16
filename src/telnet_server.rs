@@ -48,6 +48,9 @@ impl Server {
         lifetime: Duration,
         shell: ShellFactory,
     ) -> Result<Self> {
+        if !crate::enterprise_policy::current().allow_local_servers {
+            bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+        }
         if !address.ip().is_loopback() {
             bail!(crate::server_text::Text("msg.88924128206d86aa"));
         }
@@ -74,11 +77,23 @@ impl Server {
                     clients.retain(|client| !client.is_finished());
                     match listener.accept() {
                         Ok((mut socket, peer)) if peer.ip().is_loopback() => {
-                            let reserved = worker_active_clients
-                                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                                    (count < MAX_CLIENTS).then_some(count + 1)
-                                })
-                                .is_ok();
+                            let reserved = {
+                                let mut current = worker_active_clients.load(Ordering::Acquire);
+                                loop {
+                                    if current >= MAX_CLIENTS {
+                                        break false;
+                                    }
+                                    match worker_active_clients.compare_exchange_weak(
+                                        current,
+                                        current + 1,
+                                        Ordering::AcqRel,
+                                        Ordering::Acquire,
+                                    ) {
+                                        Ok(_) => break true,
+                                        Err(observed) => current = observed,
+                                    }
+                                }
+                            };
                             if !reserved {
                                 let _ = socket.set_write_timeout(Some(Duration::from_millis(200)));
                                 let _ = socket.write_all(b"\r\nServer busy\r\n");
@@ -225,7 +240,8 @@ fn serve(
                     | Event::SshInfo(_)
                     | Event::HostMetrics(_)
                     | Event::ShellNonce(_)
-                    | Event::SshShellEnded,
+                    | Event::SshShellEnded
+                    | Event::ZmodemOffer(_),
                 ) => {}
                 Ok(Event::Closed) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
                     return Ok(())

@@ -1,0 +1,61 @@
+[package]
+name = "quasar-base"
+version = "6.39.0"
+edition = "2021"
+publish = false
+license = "Apache-2.0"
+repository = "https://github.com/qzartec/quasar"
+homepage = "https://github.com/qzartec/quasar"
+rust-version = "1.99.1"
+
+[features]
+default = []
+test-support = []
+
+[dependencies]
+anyhow = "1"
+base64 = "0.22"
+cap-std = "4"
+chacha20poly1305 = "0.10"
+chrono = "0.4"
+directories = "6"
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+egui-winit = { version = "=0.29.1", default-features = false }
+fs2 = "0.4"
+httparse = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+keyring = { version = "=3.6.3", default-features = false, features = ["windows-native", "sync-secret-service", "crypto-rust"] }
+rand_core = { version = "0.6", features = ["getrandom"] }
+regex = "1.12"
+reqwest = { version = "=0.12.28", default-features = false, features = ["json", "rustls-tls-native-roots", "socks"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["arbitrary_precision"] }
+sha2 = "0.10"
+subtle = "2"
+tempfile = "3.27"
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+url = "2.5"
+zeroize = { version = "1", features = ["derive"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+eframe = { version = "0.29", default-features = false, features = ["wgpu", "accesskit"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+] }
+
+[dev-dependencies]
+ab_glyph = "0.2"

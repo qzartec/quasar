@@ -4897,6 +4897,7 @@ dependencies = [
 name = "ironrdp-tls"
 version = "0.3.0"
 dependencies = [
+ "openssl-sys",
  "rustls-native-certs",
  "tokio",
  "tokio-rustls 0.26.6",
@@ -7084,8 +7085,111 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "quasar-ai"
+version = "6.39.0"
+dependencies = [
+ "anyhow",
+ "aws-sdk-s3",
+ "aws-sigv4",
+ "base64 0.22.1",
+ "chrono",
+ "directories",
+ "eframe",
+ "flate2",
+ "fs2",
+ "image",
+ "libc",
+ "open",
+ "quasar-base",
+ "quick-xml 0.41.0",
+ "rand_core 0.6.4",
+ "reqwest",
+ "resvg",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "ssh-key",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "url",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "quasar-base"
+version = "6.39.0"
+dependencies = [
+ "ab_glyph",
+ "anyhow",
+ "base64 0.22.1",
+ "cap-std",
+ "chacha20poly1305",
+ "chrono",
+ "directories",
+ "eframe",
+ "egui-winit",
+ "fs2",
+ "httparse",
+ "image",
+ "keyring",
+ "libc",
+ "rand_core 0.6.4",
+ "regex",
+ "reqwest",
+ "rfd",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "subtle",
+ "tempfile",
+ "tracing",
+ "url",
+ "windows-sys 0.59.0",
+ "zeroize",
+]
+
+[[package]]
+name = "quasar-rdp"
+version = "6.39.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "chrono",
+ "directories",
+ "eframe",
+ "egui-winit",
+ "httparse",
+ "image",
+ "ironrdp-client",
+ "ironrdp-core",
+ "ironrdp-pdu",
+ "ironrdp-rdpdr-native",
+ "ironrdp-rdpei",
+ "ironrdp-tls",
+ "libc",
+ "open",
+ "quasar-base",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "smallvec",
+ "subtle",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "windows-sys 0.59.0",
+ "x509-cert",
+ "zeroize",
+]
+
+[[package]]
 name = "quasar-terminal"
-version = "6.37.0"
+version = "6.39.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -7110,17 +7214,15 @@ dependencies = [
  "gtk",
  "httparse",
  "image",
- "ironrdp-client",
- "ironrdp-core",
- "ironrdp-pdu",
- "ironrdp-rdpdr-native",
- "ironrdp-rdpei",
- "ironrdp-tls",
  "keyring",
  "libc",
  "nfsserve",
  "open",
  "portable-pty",
+ "quasar-ai",
+ "quasar-base",
+ "quasar-rdp",
+ "quasar-tools",
  "quick-xml 0.41.0",
  "rand_core 0.6.4",
  "regex",
@@ -7158,6 +7260,32 @@ dependencies = [
  "wry",
  "x509-cert",
  "xml-rs",
+ "zeroize",
+]
+
+[[package]]
+name = "quasar-tools"
+version = "6.39.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "directories",
+ "eframe",
+ "encoding_rs",
+ "image",
+ "libc",
+ "quasar-base",
+ "rand_core 0.6.4",
+ "reqwest",
+ "rustls 0.23.46",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "similar",
+ "ssh-key",
+ "tempfile",
+ "tokio",
+ "windows-sys 0.59.0",
  "zeroize",
 ]
 

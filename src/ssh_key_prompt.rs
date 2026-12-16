@@ -63,6 +63,16 @@ fn encrypted(path: &Path) -> Result<bool> {
         );
         return Ok(cipher != b"none");
     }
+    if bytes.starts_with(b"PuTTY-User-Key-File-2:") || bytes.starts_with(b"PuTTY-User-Key-File-3:") {
+        let header = &bytes[..bytes.len().min(4096)];
+        for line in header.split(|byte| *byte == b'\n') {
+            let line = line.trim_ascii();
+            if let Some(enc) = line.strip_prefix(b"Encryption:") {
+                return Ok(enc.trim_ascii() != b"none");
+            }
+        }
+        return Ok(false);
+    }
     if bytes.starts_with(b"-----BEGIN ENCRYPTED PRIVATE KEY-----") {
         return Ok(true);
     }
@@ -82,6 +92,45 @@ fn encrypted(path: &Path) -> Result<bool> {
 
 pub(super) fn is_encrypted(path: &Path) -> Result<bool> {
     encrypted(path)
+}
+
+pub(super) fn is_fido2_sk_key(path: &Path) -> bool {
+    let mut pub_candidate = path.as_os_str().to_os_string();
+    if path.extension().is_none_or(|ext| ext != "pub") {
+        pub_candidate.push(".pub");
+    }
+    let pub_path = std::path::PathBuf::from(pub_candidate);
+    if let Ok(text) = std::fs::read_to_string(&pub_path) {
+        if text
+            .lines()
+            .filter_map(|line| line.split_whitespace().next())
+            .any(crate::ssh_agent::is_fido2_key_type)
+        {
+            return true;
+        }
+    }
+    let Ok(file) = File::open(path) else {
+        return false;
+    };
+    let mut buf = Zeroizing::new(Vec::new());
+    if file.take(4096).read_to_end(&mut buf).is_err() {
+        return false;
+    }
+    if let Ok(text) = std::str::from_utf8(&buf) {
+        let lower = text.to_ascii_lowercase();
+        if lower.contains("sk-ssh-ed25519") || lower.contains("sk-ecdsa-sha2-nistp256") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(crate) fn fido2_touch_notice_for_key(path: &Path) -> Option<&'static str> {
+    is_fido2_sk_key(path).then(crate::ssh_agent::fido2_touch_notice)
+}
+
+pub(super) fn fido2_touch_indicator(path: &Path) -> Option<&'static str> {
+    fido2_touch_notice_for_key(path)
 }
 
 pub(super) fn request(
@@ -108,7 +157,8 @@ pub(super) fn request_with_retry(
     if stop.load(Ordering::Relaxed) {
         bail!(crate::i18n::text("msg.efdfb28539c04e04"));
     }
-    if !encrypted(&crate::ssh_session_info::expand_user_path(&profile.key))? {
+    let expanded_path = crate::ssh_session_info::expand_user_path(&profile.key);
+    if !encrypted(&expanded_path)? {
         return Ok(None);
     }
     let (answer, receive) = mpsc::channel();
@@ -116,7 +166,7 @@ pub(super) fn request_with_retry(
         "msg.e79f4df6a8a1b1bd",
         &[("path", profile.key.clone())],
     );
-    let instructions = if retry {
+    let mut instructions = if retry {
         format!(
             "{}\n{}",
             crate::i18n::text("msg.bdb4db3b943eb9ef"),
@@ -125,6 +175,10 @@ pub(super) fn request_with_retry(
     } else {
         base_instructions
     };
+    if let Some(notice) = fido2_touch_indicator(&expanded_path) {
+        instructions.push('\n');
+        instructions.push_str(notice);
+    }
     events
         .send(Event::Authentication {
             source: AuthSource::PrivateKey,
@@ -148,3 +202,5 @@ pub(super) fn request_with_retry(
     }
     bail!(crate::i18n::text("msg.42d42111e16f65da"))
 }
+
+

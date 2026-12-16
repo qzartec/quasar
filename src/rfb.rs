@@ -13,7 +13,7 @@ use std::{
         Arc, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const AUTH_NONE_LABEL: &str = "Без аутентификации";
@@ -90,6 +90,7 @@ fn send_failure(send: &mpsc::SyncSender<Event>, error: anyhow::Error) {
         error,
     });
     let _ = send.send(Event::Error(original));
+    crate::ui_widgets::wake_ui();
 }
 
 pub(crate) fn is_nonfatal_error(error: &anyhow::Error) -> bool {
@@ -129,6 +130,7 @@ fn publish_frame(
     frame: &Framebuffer,
     send: &SyncSender<Event>,
     frame_slot: &Mutex<FrameSlot>,
+    paused: &AtomicBool,
 ) -> Result<bool> {
     let reuse = match frame_slot.lock() {
         Ok(mut slot) => {
@@ -173,6 +175,10 @@ fn publish_frame(
             }
         }
     }
+    drop(slot);
+    if !paused.load(Ordering::Acquire) {
+        crate::ui_widgets::wake_ui();
+    }
     Ok(true)
 }
 const AUTH_VNC_LABEL: &str = "VNC Authentication";
@@ -183,18 +189,26 @@ use zeroize::Zeroizing;
 
 const MAX_PIXELS: usize = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 4 * 1024 * 1024;
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct VncLinkMetrics {
+    pub rtt_ms: Option<u32>,
+    pub bytes_per_sec: u64,
+}
+
 type Outbound = SyncSender<OutboundMessage>;
 enum OutboundMessage {
     Bytes(Zeroizing<Vec<u8>>),
     Clipboard(Zeroizing<String>),
     ClipboardControl(clipboard::Control),
+    SetPaused(bool),
+    SetJpegQuality(Option<u8>),
 }
 #[path = "rfb_clipboard.rs"]
 mod clipboard;
 #[path = "rfb_tight.rs"]
 mod tight;
 #[path = "vnc_tls.rs"]
-mod vnc_tls;
+pub(crate) mod vnc_tls;
 pub use vnc_tls::{Request as CertificateRequest, Trust as CertificateTrust};
 
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -255,6 +269,14 @@ pub struct Connection {
     clipboard_utf8: Arc<AtomicBool>,
     clipboard_pending: Arc<AtomicBool>,
     frame_slot: Arc<Mutex<FrameSlot>>,
+    paused: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    update_stopped: Arc<AtomicBool>,
+    metrics: Arc<Mutex<VncLinkMetrics>>,
+    last_traffic: Arc<Mutex<Option<Instant>>>,
+    #[allow(dead_code)]
+    dimensions: Arc<Mutex<(u16, u16)>>,
+    last_request_sent: Arc<Mutex<Option<Instant>>>,
 }
 
 impl Connection {
@@ -279,7 +301,23 @@ impl Connection {
 
     pub fn start(options: Options, password: Zeroizing<String>) -> Self {
         let (send, events) = mpsc::sync_channel(16);
-        let (certificate_sender, certificates) = mpsc::sync_channel(4);
+        let (cert_out, certificates) = mpsc::sync_channel(4);
+        let certificate_sender = if options.tls == TlsPolicy::Disabled {
+            cert_out
+        } else {
+            let (raw_cert_tx, raw_cert_rx) = mpsc::sync_channel(4);
+            let _ = thread::Builder::new()
+                .name("codebase-vnc-cert-events".into())
+                .spawn(move || {
+                    while let Ok(request) = raw_cert_rx.recv() {
+                        if cert_out.send(request).is_err() {
+                            break;
+                        }
+                        crate::ui_widgets::wake_ui();
+                    }
+                });
+            raw_cert_tx
+        };
         let (outbound, receive) = mpsc::sync_channel::<OutboundMessage>(256);
         let stop = Arc::new(AtomicBool::new(false));
         let socket = Arc::new(Mutex::new(None));
@@ -289,6 +327,18 @@ impl Connection {
         let thread_clipboard_pending = clipboard_pending.clone();
         let frame_slot = Arc::new(Mutex::new(FrameSlot::default()));
         let thread_frame_slot = frame_slot.clone();
+        let paused = Arc::new(AtomicBool::new(false));
+        let thread_paused = paused.clone();
+        let update_stopped = Arc::new(AtomicBool::new(false));
+        let thread_update_stopped = update_stopped.clone();
+        let metrics = Arc::new(Mutex::new(VncLinkMetrics::default()));
+        let thread_metrics = metrics.clone();
+        let last_traffic = Arc::new(Mutex::new(None));
+        let thread_last_traffic = last_traffic.clone();
+        let dimensions = Arc::new(Mutex::new((0u16, 0u16)));
+        let thread_dimensions = dimensions.clone();
+        let last_request_sent = Arc::new(Mutex::new(None));
+        let thread_last_request = last_request_sent.clone();
         let thread_stop = stop.clone();
         let thread_socket = socket.clone();
         let thread_out = outbound.clone();
@@ -308,6 +358,7 @@ impl Connection {
                                 if ssh_events.send(Event::Ssh(event)).is_err() {
                                     break;
                                 }
+                                crate::ui_widgets::wake_ui();
                             }
                         })?;
                     let forward = crate::sftp::forward(
@@ -348,6 +399,7 @@ impl Connection {
                     let send = send.clone();
                     move |message: String| {
                         let _ = send.send(Event::Error(message));
+                        crate::ui_widgets::wake_ui();
                     }
                 };
                 let encrypted = negotiated.tls.is_some();
@@ -373,6 +425,9 @@ impl Connection {
                     &options.username,
                 )?;
                 drop(password);
+                if let Ok(mut dims) = thread_dimensions.lock() {
+                    *dims = (frame.width, frame.height);
+                }
                 send.send(Event::Connected {
                     name,
                     width: frame.width,
@@ -380,12 +435,16 @@ impl Connection {
                     authentication,
                     encrypted,
                 })?;
+                crate::ui_widgets::wake_ui();
                 stream.set_read_timeout(None)?;
                 let mut writer = stream.try_clone()?;
                 let writer_stop = thread_stop.clone();
                 let writer_send = send.clone();
+                let writer_dimensions = thread_dimensions.clone();
+                let writer_update_stopped = thread_update_stopped.clone();
                 thread::spawn(move || {
                     let mut clipboard = clipboard::Writer::new(thread_clipboard.clone());
+                    let mut was_paused = false;
                     'writer: while !writer_stop.load(Ordering::Relaxed) {
                         match receive.recv_timeout(Duration::from_millis(200)) {
                             Ok(message) => {
@@ -396,6 +455,34 @@ impl Connection {
                                     OutboundMessage::Clipboard(text) => clipboard.offer(text),
                                     OutboundMessage::ClipboardControl(control) => {
                                         clipboard.control(control)
+                                    }
+                                    OutboundMessage::SetPaused(is_paused) => {
+                                        let prev_paused = was_paused;
+                                        was_paused = is_paused;
+                                        if !is_paused {
+                                            let stopped =
+                                                writer_update_stopped.swap(false, Ordering::SeqCst);
+                                            if prev_paused || stopped {
+                                                let (w, h) = writer_dimensions
+                                                    .lock()
+                                                    .map(|d| *d)
+                                                    .unwrap_or((0, 0));
+                                                if w > 0 && h > 0 {
+                                                    Ok(vec![Zeroizing::new(update_request(
+                                                        w, h, true,
+                                                    ))])
+                                                } else {
+                                                    Ok(Vec::new())
+                                                }
+                                            } else {
+                                                Ok(Vec::new())
+                                            }
+                                        } else {
+                                            Ok(Vec::new())
+                                        }
+                                    }
+                                    OutboundMessage::SetJpegQuality(quality) => {
+                                        Ok(vec![Zeroizing::new(set_encodings_packet(quality))])
                                     }
                                 };
                                 let packets = match packets {
@@ -430,6 +517,9 @@ impl Connection {
                     thread_clipboard.store(false, Ordering::Release);
                     thread_clipboard_pending.store(false, Ordering::Release);
                 });
+                if let Ok(mut sent) = thread_last_request.lock() {
+                    *sent = Some(Instant::now());
+                }
                 thread_out.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
                     frame.width,
                     frame.height,
@@ -441,8 +531,14 @@ impl Connection {
                     &send,
                     &thread_out,
                     &thread_stop,
-                    options.jpeg_quality.is_some(),
+                    true,
                     &thread_frame_slot,
+                    &thread_paused,
+                    &thread_update_stopped,
+                    &thread_metrics,
+                    &thread_last_traffic,
+                    &thread_dimensions,
+                    &thread_last_request,
                 )
             })();
             let stopped_by_caller = thread_stop.swap(true, Ordering::AcqRel);
@@ -457,6 +553,7 @@ impl Connection {
                 }
             }
             let _ = send.send(Event::Disconnected);
+            crate::ui_widgets::wake_ui();
         });
         Self {
             events,
@@ -467,7 +564,44 @@ impl Connection {
             clipboard_utf8,
             clipboard_pending,
             frame_slot,
+            paused,
+            update_stopped,
+            metrics,
+            last_traffic,
+            dimensions,
+            last_request_sent,
         }
+    }
+
+    pub fn set_paused(&self, paused: bool) -> Result<()> {
+        self.outbound
+            .try_send(OutboundMessage::SetPaused(paused))
+            .map_err(|_| anyhow::anyhow!(RfbText("msg.2b080663c66f4176")))?;
+        self.paused.store(paused, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn set_jpeg_quality(&self, quality: Option<u8>) -> Result<()> {
+        self.outbound
+            .try_send(OutboundMessage::SetJpegQuality(quality.map(|q| q.min(9))))
+            .map_err(|_| anyhow::anyhow!(RfbText("msg.2b080663c66f4176")))
+    }
+
+    pub fn link_metrics(&self) -> VncLinkMetrics {
+        let mut snapshot = *self
+            .metrics
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let idle = self
+            .last_traffic
+            .lock()
+            .ok()
+            .and_then(|ts| *ts)
+            .is_some_and(|at| at.elapsed() > Duration::from_secs(2));
+        if idle {
+            snapshot.bytes_per_sec = 0;
+        }
+        snapshot
     }
 
     fn send(&self, bytes: Vec<u8>) -> Result<()> {
@@ -518,7 +652,18 @@ impl Connection {
     }
 
     pub fn refresh(&self, width: u16, height: u16) -> Result<()> {
-        self.send(update_request(width, height, false))
+        let prev = self
+            .last_request_sent
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(Instant::now()));
+        if let Err(err) = self.send(update_request(width, height, false)) {
+            if let Ok(mut slot) = self.last_request_sent.lock() {
+                *slot = prev;
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub fn type_text(&self, text: &str) -> Result<()> {
@@ -843,6 +988,11 @@ fn finish(
     stream.write_all(&[
         0, 0, 0, 0, 32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0,
     ])?;
+    stream.write_all(&set_encodings_packet(jpeg_quality))?;
+    Ok((frame, name, negotiated.label))
+}
+
+fn set_encodings_packet(jpeg_quality: Option<u8>) -> Vec<u8> {
     let mut encodings = vec![7i32, 16, 5, 2, 1, 0, -223, -239, -224, clipboard::ENCODING];
     if let Some(quality) = jpeg_quality {
         encodings.push(-32 + i32::from(quality.min(9)));
@@ -852,8 +1002,7 @@ fn finish(
     for encoding in encodings {
         bytes.extend(encoding.to_be_bytes());
     }
-    stream.write_all(&bytes)?;
-    Ok((frame, name, negotiated.label))
+    bytes
 }
 
 pub fn text_symbols(text: &str) -> Vec<u32> {
@@ -1118,6 +1267,7 @@ fn cursor(stream: &mut impl Read, rect: Rect, send: &SyncSender<Event>) -> Resul
         y: rect.y,
         rgba,
     })?;
+    crate::ui_widgets::wake_ui();
     Ok(())
 }
 
@@ -1303,6 +1453,19 @@ fn zrle(
     Ok(())
 }
 
+struct CountingReader<'a, R: ?Sized> {
+    inner: &'a mut R,
+    bytes: u64,
+}
+
+impl<R: Read + ?Sized> Read for CountingReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.bytes = self.bytes.saturating_add(count as u64);
+        Ok(count)
+    }
+}
+
 fn read_messages(
     stream: &mut impl Read,
     mut frame: Framebuffer,
@@ -1311,82 +1474,163 @@ fn read_messages(
     stop: &AtomicBool,
     allow_jpeg: bool,
     frame_slot: &Mutex<FrameSlot>,
+    paused: &AtomicBool,
+    update_stopped: &AtomicBool,
+    metrics: &Mutex<VncLinkMetrics>,
+    last_traffic: &Mutex<Option<Instant>>,
+    dimensions: &Mutex<(u16, u16)>,
+    last_request_sent: &Mutex<Option<Instant>>,
 ) -> Result<()> {
+    let mut reader = CountingReader {
+        inner: stream,
+        bytes: 0,
+    };
     let mut zrle_decoder = Decompress::new(true);
     let mut tight_decoder = tight::Decoder::new(allow_jpeg);
+    let mut window_start = Instant::now();
+    let mut window_bytes = 0u64;
+    let mut smoothed_rtt_ms: Option<u32> = None;
     while !stop.load(Ordering::Relaxed) {
-        match byte(stream)? {
+        let start_bytes = reader.bytes;
+        match byte(&mut reader)? {
             0 => {
-                byte(stream)?;
-                let count = word(stream)?;
+                let is_paused_before = paused.load(Ordering::Acquire);
+                if !is_paused_before {
+                    if let Some(sent) = last_request_sent
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                    {
+                        let sample_ms = sent.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                        smoothed_rtt_ms = Some(match smoothed_rtt_ms {
+                            Some(prev) => (prev.saturating_mul(3).saturating_add(sample_ms)) / 4,
+                            None => sample_ms,
+                        });
+                    }
+                }
+                byte(&mut reader)?;
+                let count = word(&mut reader)?;
                 let mut resized = false;
                 let mut dirty = false;
                 for _ in 0..count {
                     let rect = Rect {
-                        x: word(stream)?,
-                        y: word(stream)?,
-                        width: word(stream)?,
-                        height: word(stream)?,
+                        x: word(&mut reader)?,
+                        y: word(&mut reader)?,
+                        width: word(&mut reader)?,
+                        height: word(&mut reader)?,
                     };
-                    let encoding = i32::from_be_bytes(read(stream)?);
+                    let encoding = i32::from_be_bytes(read(&mut reader)?);
                     if encoding == -224 {
                         break;
                     }
                     if encoding == -223 {
                         frame.resize(rect.width, rect.height)?;
+                        if let Ok(mut dims) = dimensions.lock() {
+                            *dims = (frame.width, frame.height);
+                        }
                         resized = true;
                         dirty = true;
                         continue;
                     }
                     if encoding == -239 {
-                        cursor(stream, rect, send)?;
+                        cursor(&mut reader, rect, send)?;
                         continue;
                     }
                     frame.validate(rect)?;
                     dirty |= rect.width > 0 && rect.height > 0;
                     match encoding {
-                        0 => frame.raw(stream, rect)?,
+                        0 => frame.raw(&mut reader, rect)?,
                         1 => {
-                            let x = word(stream)?;
-                            let y = word(stream)?;
+                            let x = word(&mut reader)?;
+                            let y = word(&mut reader)?;
                             frame.copy(rect, x, y)?;
                         }
-                        2 => rre(stream, &mut frame, rect)?,
-                        5 => hextile(stream, &mut frame, rect)?,
-                        7 => tight_decoder.rectangle(stream, &mut frame, rect)?,
-                        16 => zrle(stream, &mut frame, rect, &mut zrle_decoder)?,
+                        2 => rre(&mut reader, &mut frame, rect)?,
+                        5 => hextile(&mut reader, &mut frame, rect)?,
+                        7 => tight_decoder.rectangle(&mut reader, &mut frame, rect)?,
+                        16 => zrle(&mut reader, &mut frame, rect, &mut zrle_decoder)?,
                         _ => bail!(RfbFailure::Encoding(encoding)),
                     }
                 }
                 if dirty {
-                    if !publish_frame(&frame, send, frame_slot)? {
+                    if !publish_frame(&frame, send, frame_slot, paused)? {
                         return Ok(());
                     }
                 }
-                outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
-                    frame.width,
-                    frame.height,
-                    !resized,
-                ))))?;
+                if !paused.load(Ordering::SeqCst) {
+                    update_stopped.store(false, Ordering::SeqCst);
+                    let now = Instant::now();
+                    if let Ok(mut traffic) = last_traffic.lock() {
+                        *traffic = Some(now);
+                    }
+                    let msg_bytes = reader.bytes.saturating_sub(start_bytes);
+                    window_bytes = window_bytes.saturating_add(msg_bytes);
+                    let elapsed = window_start.elapsed();
+                    if elapsed >= Duration::from_secs(1) {
+                        let bps = ((window_bytes as f64) / elapsed.as_secs_f64()).round() as u64;
+                        if let Ok(mut m) = metrics.lock() {
+                            m.rtt_ms = smoothed_rtt_ms;
+                            m.bytes_per_sec = bps;
+                        }
+                        window_start = now;
+                        window_bytes = 0;
+                    } else if let Ok(mut m) = metrics.lock() {
+                        m.rtt_ms = smoothed_rtt_ms;
+                        if m.bytes_per_sec == 0 && window_bytes > 0 {
+                            let ms = elapsed.as_millis().max(1) as u64;
+                            m.bytes_per_sec = window_bytes.saturating_mul(1000) / ms;
+                        }
+                    }
+                    if resized {
+                        if let Ok(mut sent) = last_request_sent.lock() {
+                            *sent = Some(Instant::now());
+                        }
+                    }
+                    outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
+                        frame.width,
+                        frame.height,
+                        !resized,
+                    ))))?;
+                } else {
+                    update_stopped.store(true, Ordering::SeqCst);
+                    if !paused.load(Ordering::SeqCst)
+                        && update_stopped.swap(false, Ordering::SeqCst)
+                    {
+                        if resized {
+                            if let Ok(mut sent) = last_request_sent.lock() {
+                                *sent = Some(Instant::now());
+                            }
+                        }
+                        outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
+                            frame.width,
+                            frame.height,
+                            !resized,
+                        ))))?;
+                    }
+                }
             }
             1 => {
-                byte(stream)?;
-                word(stream)?;
-                let count = word(stream)? as usize;
+                byte(&mut reader)?;
+                word(&mut reader)?;
+                let count = word(&mut reader)? as usize;
                 let mut colors = vec![0; count * 6];
-                stream.read_exact(&mut colors)?;
+                reader.read_exact(&mut colors)?;
             }
             2 => {
                 send.send(Event::Bell)?;
+                crate::ui_widgets::wake_ui();
             }
             3 => {
-                read::<3>(stream)?;
-                clipboard::receive(stream, send, outbound)?;
+                read::<3>(&mut reader)?;
+                clipboard::receive(&mut reader, send, outbound)?;
+                crate::ui_widgets::wake_ui();
             }
             kind => bail!(RfbFailure::Message(kind)),
         }
     }
     Ok(())
 }
+
+
 
 

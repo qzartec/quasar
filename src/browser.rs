@@ -275,6 +275,7 @@ pub fn run(url: &str) -> Result<()> {
         Title(String),
         Open(String),
         Command(Navigation),
+        FocusAddress,
         Loaded(String, bool),
         Ready,
         Language(String),
@@ -303,10 +304,14 @@ pub fn run(url: &str) -> Result<()> {
     }
 
     fn update_toolbar_language(toolbar: &wry::WebView) {
-        let values = serde_json::json!({"lang":crate::i18n::language().code(),
-            "back":crate::i18n::text("msg.1a9fb1f3cf8e189a"),"forward":crate::i18n::text("msg.fe23379de9dc0d92"),
-            "reload":crate::i18n::text("msg.603e460bf59cac0f"),"address":crate::i18n::text("msg.4255586649442cc2"),
-            "go":crate::i18n::text("msg.ae07e347148b0fbc")});
+        let values = serde_json::json!({
+            "lang": crate::i18n::language().code(),
+            "back": crate::ui_widgets::tooltip_with_shortcut(crate::i18n::text("msg.1a9fb1f3cf8e189a"), "Alt+←"),
+            "forward": crate::ui_widgets::tooltip_with_shortcut(crate::i18n::text("msg.fe23379de9dc0d92"), "Alt+→"),
+            "reload": crate::ui_widgets::tooltip_with_shortcut(crate::i18n::text("msg.603e460bf59cac0f"), "F5 / Ctrl+R"),
+            "address": crate::ui_widgets::tooltip_with_shortcut(crate::i18n::text("msg.4255586649442cc2"), "Ctrl+L"),
+            "go": crate::i18n::text("msg.ae07e347148b0fbc"),
+        });
         let _ = toolbar.evaluate_script(&format!("window.codebaseLanguage({values});"));
     }
 
@@ -429,6 +434,7 @@ pub fn run(url: &str) -> Result<()> {
     let open_events = event_loop.create_proxy();
     let load_events = event_loop.create_proxy();
     let command_events = event_loop.create_proxy();
+    let page_shortcut_events = event_loop.create_proxy();
     let ready_events = event_loop.create_proxy();
     if let Some(path) = std::env::var_os("QZARTEC_BROWSER_LANGUAGE_FILE") {
         let events = event_loop.create_proxy();
@@ -474,8 +480,46 @@ pub fn run(url: &str) -> Result<()> {
                 let _ = ready_events.send_event(BrowserEvent::Ready);
             }
         });
+    let page_shortcut_script = r#"
+(function() {
+  window.addEventListener("keydown", function(event) {
+    var key = (event.key || "").toLowerCase();
+    if ((event.ctrlKey && !event.altKey && !event.shiftKey && key === "l")
+      || (!event.ctrlKey && event.altKey && !event.shiftKey && key === "d")) {
+      event.preventDefault();
+      window.ipc.postMessage("focus-address");
+    } else if ((!event.ctrlKey && !event.altKey && event.key === "F5")
+      || (event.ctrlKey && !event.altKey && !event.shiftKey && key === "r")) {
+      event.preventDefault();
+      window.ipc.postMessage("reload");
+    } else if (!event.ctrlKey && event.altKey && !event.shiftKey && event.key === "ArrowLeft") {
+      event.preventDefault();
+      window.ipc.postMessage("back");
+    } else if (!event.ctrlKey && event.altKey && !event.shiftKey && event.key === "ArrowRight") {
+      event.preventDefault();
+      window.ipc.postMessage("forward");
+    }
+  }, true);
+})();
+"#;
     let builder = WebViewBuilder::new()
         .with_incognito(true)
+        .with_initialization_script(page_shortcut_script)
+        .with_ipc_handler(move |request| match request.body().as_str() {
+            "focus-address" => {
+                let _ = page_shortcut_events.send_event(BrowserEvent::FocusAddress);
+            }
+            "reload" => {
+                let _ = page_shortcut_events.send_event(BrowserEvent::Command(Navigation::Reload));
+            }
+            "back" => {
+                let _ = page_shortcut_events.send_event(BrowserEvent::Command(Navigation::Back));
+            }
+            "forward" => {
+                let _ = page_shortcut_events.send_event(BrowserEvent::Command(Navigation::Forward));
+            }
+            _ => {}
+        })
         .with_navigation_handler(|target| web_url(&target).is_ok())
         .with_download_started_handler(allow_download)
         .with_on_page_load_handler(move |event, target| {
@@ -661,6 +705,12 @@ pub fn run(url: &str) -> Result<()> {
                     ));
                 }
                 update_toolbar(&toolbar, &current_url, status.display());
+            }
+            Event::UserEvent(BrowserEvent::FocusAddress) => {
+                let _ = toolbar.focus();
+                let _ = toolbar.evaluate_script(
+                    "window.codebaseFocusAddress && window.codebaseFocusAddress();",
+                );
             }
             Event::UserEvent(BrowserEvent::Command(command)) => {
                 let result = match command {

@@ -7,15 +7,28 @@ pub(crate) enum Setting {
     Language,
     Vault,
     Keys,
+    KnownHosts,
+    TrustedCerts,
     Agent,
     Proxy,
+    Tunnels,
+    PortForwards,
     Storage,
     Links,
     X11,
     Ai,
+    Snippets,
+    OutputTriggers,
+    HostTools,
+    AsciicastPlayer,
+    SummonHotkey,
+    StreamerMode,
     Log,
+    IncidentReport,
+    DiagnosticBundle,
     Notices,
     CheckUpdates,
+    RememberedDecisions,
     ResetClosePrompt,
 }
 
@@ -26,54 +39,129 @@ impl Setting {
             Self::Language => "msg.9089a73112cc819e",
             Self::Vault => "msg.860617d56d94edd8",
             Self::Keys => "msg.7e499891eab45dae",
+            Self::KnownHosts => "msg.45c0ac83a98580ef",
+            Self::TrustedCerts => "msg.ee2abb32ad93511d",
             Self::Agent => "msg.ec942199fad7c98b",
             Self::Proxy => "msg.a68ee4167406a050",
+            Self::Tunnels => "msg.234f173aaf851294",
+            Self::PortForwards => "msg.427e975b33b4fa2d",
             Self::Storage => "msg.db9b2d0e7b1695b9",
             Self::Links => "msg.d991069b647d1402",
             Self::X11 => "msg.48a0421893e031cb",
             Self::Ai => "msg.7ca420dc40caac69",
+            Self::Snippets => "msg.1f438e719794e7a8",
+            Self::OutputTriggers => "msg.2e969c21c966bf28",
+            Self::HostTools => "msg.773a69332e58c610",
+            Self::AsciicastPlayer => "msg.25a2993b836f16a4",
+            Self::SummonHotkey => "msg.fce323bebb78180d",
+            Self::StreamerMode => "msg.940f64d84ef4c68b",
             Self::Log => "msg.7a388eee87a7e5ed",
+            Self::IncidentReport => "msg.46711feede2d154f",
+            Self::DiagnosticBundle => "msg.c605145f91a3c867",
             Self::Notices => "msg.ac5ce9b5b8447f44",
             Self::CheckUpdates => "msg.3ac5a5671b397025",
-            Self::ResetClosePrompt => "msg.5573d604a2fc5382",
+            Self::RememberedDecisions => "msg.e2bb46bef1718064",
+            Self::ResetClosePrompt => "msg.5573d604a2fc3182",
         }
     }
 }
 
+pub(crate) const SETTINGS_GROUPS: &[(&str, &[Setting])] = &[
+    (
+        "msg.1a1b799f46dc31e1",
+        &[
+            Setting::Vault,
+            Setting::Keys,
+            Setting::KnownHosts,
+            Setting::TrustedCerts,
+            Setting::Agent,
+        ],
+    ),
+    (
+        "msg.a7a67a7fcd122d42",
+        &[
+            Setting::Proxy,
+            Setting::Tunnels,
+            Setting::PortForwards,
+            Setting::Links,
+            Setting::X11,
+        ],
+    ),
+    (
+        "msg.7f8b6236283d584b",
+        &[
+            Setting::Snippets,
+            Setting::OutputTriggers,
+            Setting::HostTools,
+            Setting::AsciicastPlayer,
+            Setting::SummonHotkey,
+            Setting::StreamerMode,
+        ],
+    ),
+    (
+        "msg.23ec94121f68b99e",
+        &[
+            Setting::Storage,
+            Setting::Log,
+            Setting::IncidentReport,
+            Setting::DiagnosticBundle,
+            Setting::Notices,
+            Setting::ResetClosePrompt,
+        ],
+    ),
+];
+
 pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Setting)) {
     use Setting::*;
     let screen = ui.ctx().screen_rect();
-    let width = ui
-        .available_width()
-        .min((screen.width() - 24.).clamp(80., 360.));
-    ui.set_max_width(width);
-    ui.set_min_width(width.min(224.));
+    let max_width = (screen.width() - 24.).max(200.);
+    let top_labels = [
+        (i18n::text(Language.key()), ""),
+        (i18n::text(Appearance.key()), ""),
+        (i18n::text(RememberedDecisions.key()), ""),
+        (i18n::text(Ai.key()), ""),
+        (i18n::text(SETTINGS_GROUPS[0].0), ""),
+        (i18n::text(SETTINGS_GROUPS[1].0), ""),
+        (i18n::text(SETTINGS_GROUPS[2].0), ""),
+        (i18n::text(SETTINGS_GROUPS[3].0), ""),
+        (i18n::text(CheckUpdates.key()), ""),
+    ];
+    let width = ui_widgets::measure_menu_width(ui, &top_labels, 56.0, 240.0, max_width);
+    ui.set_width(width);
     egui::ScrollArea::vertical()
         .id_salt("rail-settings-groups")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .max_height((screen.height() - 56.).max(64.))
-        .auto_shrink([false, true])
+        .max_height((screen.height() - 68.).max(64.))
+        .auto_shrink([true, true])
         .show(ui, |ui| {
+            ui.set_width(width);
             draw(ui, Language);
             ui.separator();
             draw(ui, Appearance);
-            for (heading, items) in [
-                (
-                    "msg.1a1b799f46dc31e1",
-                    &[Vault, Keys, Agent, Proxy, Storage, Links, X11][..],
-                ),
-                (
-                    "msg.bd38d43cf415886c",
-                    &[Ai, Log, Notices, CheckUpdates, ResetClosePrompt][..],
-                ),
-            ]
-            {
-                ui.separator();
-                ui.strong(i18n::text(heading));
-                for &item in items {
-                    draw(ui, item);
-                }
+            draw(ui, RememberedDecisions);
+            draw(ui, Ai);
+            ui.separator();
+            for &(heading, items) in SETTINGS_GROUPS {
+                let sub_labels: Vec<(&str, &str)> = items
+                    .iter()
+                    .map(|item| (i18n::text(item.key()), ""))
+                    .collect();
+                let sub_width =
+                    ui_widgets::measure_menu_width(ui, &sub_labels, 52.0, 210.0, max_width);
+                ui_widgets::upward_submenu_with_width(
+                    ui,
+                    heading,
+                    i18n::text(heading),
+                    sub_width,
+                    |ui| {
+                        for &item in items {
+                            draw(ui, item);
+                        }
+                    },
+                );
             }
+            ui.separator();
+            draw(ui, CheckUpdates);
         });
 }
 
@@ -83,8 +171,29 @@ pub(crate) fn window_item(
     open: bool,
     enabled: bool,
 ) -> egui::Response {
+    window_item_with_shortcut(ui, label, open, enabled, None)
+}
+
+pub(crate) fn window_item_with_shortcut(
+    ui: &mut egui::Ui,
+    label: &str,
+    open: bool,
+    enabled: bool,
+    shortcut: Option<&str>,
+) -> egui::Response {
     let enabled = enabled && !ui_dialogs::modal_blocks_viewport(ui.ctx(), ui.ctx().viewport_id());
-    ui_widgets::tree_menu_item_selected(ui, label, enabled, open)
+    ui_widgets::tree_menu_item_selected_with_shortcut(ui, label, enabled, open, shortcut)
+}
+
+#[allow(dead_code)]
+pub(crate) fn menu_item_with_shortcut(
+    ui: &mut egui::Ui,
+    label: &str,
+    enabled: bool,
+    shortcut: Option<&str>,
+) -> egui::Response {
+    let enabled = enabled && !ui_dialogs::modal_blocks_viewport(ui.ctx(), ui.ctx().viewport_id());
+    ui_widgets::tree_menu_item_with_shortcut(ui, label, enabled, shortcut)
 }
 
 pub(crate) fn language(ui: &mut egui::Ui) {
@@ -100,7 +209,17 @@ pub(crate) fn toggle_window(
     open: &mut bool,
     target: ui_dialogs::Window<'_>,
 ) -> egui::Response {
-    let response = window_item(ui, label, *open, true);
+    toggle_window_with_shortcut(ui, label, open, target, None)
+}
+
+pub(crate) fn toggle_window_with_shortcut(
+    ui: &mut egui::Ui,
+    label: &str,
+    open: &mut bool,
+    target: ui_dialogs::Window<'_>,
+    shortcut: Option<&str>,
+) -> egui::Response {
+    let response = window_item_with_shortcut(ui, label, *open, true, shortcut);
     if response.clicked() {
         if *open {
             if !target.request_modeless_close(ui.ctx()) {

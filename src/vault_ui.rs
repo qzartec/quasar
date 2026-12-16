@@ -25,7 +25,7 @@ fn factor_fields(
         .max(min_caption_width);
     for (text, input) in [(first_label, first), (second_label, second)] {
         crate::ui_widgets::connection_field_with_width(ui, text, caption_width, |ui| {
-            ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline(ui, egui::TextEdit::singleline(input));
         });
     }
 }
@@ -56,10 +56,10 @@ fn path_edit_with_browse(
             {
                 *picker_request = Some((target, save_mode, ui.ctx().viewport_id()));
             }
-            ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline(ui, egui::TextEdit::singleline(input));
         });
     } else {
-        ui.add(egui::TextEdit::singleline(input).desired_width(f32::INFINITY));
+        crate::ui_widgets::pasteable_singleline(ui, egui::TextEdit::singleline(input));
     }
 }
 
@@ -147,6 +147,17 @@ fn password_row(
 
 
 
+#[derive(Clone, Default)]
+struct VaultRecordsUiState {
+    search: String,
+    selected_record: Option<String>,
+    cursor: crate::ui_widgets::ListCursorState,
+}
+
+fn vault_records_ui_state_id() -> egui::Id {
+    egui::Id::new("vault-records-ui-state")
+}
+
 impl Manager {
     pub(crate) fn window_id(&self) -> egui::Id {
         egui::Id::new(if self.is_unlocked() {
@@ -158,14 +169,9 @@ impl Manager {
 
     
 
-    pub(crate) fn show_for_owner(
-        &mut self,
-        ctx: &egui::Context,
-        profiles: &[Session],
-        owner: egui::ViewportId,
-    ) {
-        self.show_for_owner_with_broker(ctx, profiles, owner, None);
-    }
+    
+
+    
 
     pub(crate) fn show_for_owner_with_broker(
         &mut self,
@@ -277,9 +283,22 @@ impl Manager {
             .id(self.window_id())
             .resizable(true)
             .body_scroll(body_scroll)
+            .close_on_escape(self.record_edit.is_none() && !self.record_save_confirm)
             .show(ctx, |ui| {
                 if unlocked {
                     ui.heading(crate::i18n::text("msg.3e23c9d59f3f62a3"));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            VaultTab::Standard,
+                            crate::i18n::text("msg.465b78f9138fda52"),
+                        );
+                        ui.selectable_value(
+                            &mut self.active_tab,
+                            VaultTab::NamedCredentials,
+                            crate::i18n::text("msg.e41e73414f047ba2"),
+                        );
+                    });
                     ui.separator();
                     self.vault_activity_error(ui);
                     if self.state.pending_factor_cleanup {
@@ -302,27 +321,63 @@ impl Manager {
                         });
                     }
                     ui.scope(|ui| {
-                        if ui.available_width() >= 760. {
-                            crate::ui_widgets::resizable_columns(ui, "vault", 2, |columns| {
-                                self.vault_unlocked_controls(
-                                    &mut columns[0],
-                                    profiles,
-                                    can_browse,
-                                    &mut picker_request,
-                                );
-                                self.vault_saved_records(&mut columns[1]);
-                            });
-                        } else {
-                            self.vault_unlocked_controls(ui, profiles, can_browse, &mut picker_request);
-                            ui.separator();
-                            self.vault_saved_records(ui);
+                        match self.active_tab {
+                            VaultTab::Standard => {
+                                if ui.available_width() >= 760. {
+                                    crate::ui_widgets::resizable_columns(ui, "vault", 2, |columns| {
+                                        self.vault_unlocked_controls(
+                                            &mut columns[0],
+                                            profiles,
+                                            can_browse,
+                                            &mut picker_request,
+                                        );
+                                        self.vault_saved_records(&mut columns[1]);
+                                    });
+                                } else {
+                                    self.vault_unlocked_controls(ui, profiles, can_browse, &mut picker_request);
+                                    ui.separator();
+                                    self.vault_saved_records(ui);
+                                }
+                            }
+                            VaultTab::NamedCredentials => {
+                                self.ensure_named_credentials_loaded();
+                                if ui.available_width() >= 760. {
+                                    crate::ui_widgets::resizable_columns(ui, "vault-named", 2, |columns| {
+                                        self.vault_named_form(&mut columns[0]);
+                                        self.vault_named_list(&mut columns[1]);
+                                    });
+                                } else {
+                                    self.vault_named_form(ui);
+                                    ui.separator();
+                                    self.vault_named_list(ui);
+                                }
+                            }
                         }
                     });
                     crate::ui_widgets::dialog_actions(ui, |ui| {
-                        let lock = ui.button(crate::i18n::text("msg.6ca68541c3a9208f"));
+                        let lock = ui
+                            .button(crate::i18n::text("msg.6ca68541c3a9208f"))
+                            .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(
+                                crate::i18n::text("msg.6ca68541c3a9208f"),
+                                "Ctrl+Shift+L",
+                            ));
                         
-                        if lock.clicked() {
+                        let lock_shortcut = self.delete.is_none()
+                            && self.named_delete_confirm.is_none()
+                            && !self.record_save_confirm
+                            && self.protect_confirmation.is_none()
+                            && !self.forget_cleanup_confirm
+                            && ui.input_mut(|input| {
+                                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                                    egui::Key::L,
+                                ))
+                            });
+                        if lock.clicked() || lock_shortcut {
                             self.lock();
+                            ui.ctx().data_mut(|data| {
+                                data.remove_temp::<VaultRecordsUiState>(vault_records_ui_state_id());
+                            });
                             close_requested = true;
                         }
                         if ui
@@ -334,6 +389,7 @@ impl Manager {
                     });
                     if !close_requested {
                         self.vault_delete_confirmation(ui.ctx());
+                        self.vault_named_delete_confirmation(ui.ctx());
                         self.vault_password_confirmation(ui.ctx());
                         self.vault_protect_confirmation(ui.ctx());
                         self.vault_forget_cleanup_confirmation(ui.ctx());
@@ -350,22 +406,48 @@ impl Manager {
                             ).wrap());
                         }
                         if readable {
-                            ui.label(crate::i18n::text("msg.71bab099884dc06d"));
+                            let master_label = crate::i18n::text("msg.5b2cb1425470711a");
+                            let confirm_label = crate::i18n::text("msg.8d193c070b9588ec");
+                            let primary_factor_label = crate::i18n::text("msg.cee5422289290e2b");
+                            let second_factor_label = crate::i18n::text("msg.6e77a6dfddad5213");
+                            let mut caption_labels = vec![master_label];
+                            if create {
+                                caption_labels.push(confirm_label);
+                            }
+                            if self.state.key_files {
+                                caption_labels.push(primary_factor_label);
+                                caption_labels.push(second_factor_label);
+                                #[cfg(target_os = "linux")]
+                                caption_labels.push(crate::i18n::text("msg.e50700999ab433a8"));
+                            }
+                            let locked_caption_width =
+                                crate::ui_widgets::measure_caption_width(ui, &caption_labels);
                             let password_id = egui::Id::new("vault-master-password-input");
                             let password_focused = ui.memory(|memory| memory.has_focus(password_id));
-                            let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter));
-                            let password_hint = if self.remembered_for_factors {
-                                "msg.5f6e840c821afc25"
-                            } else {
-                                "msg.5b2cb1425470711a"
-                            };
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut self.master)
-                                    .id(password_id)
-                                    .password(true)
-                                    .hint_text(crate::i18n::text(password_hint))
-                                    .desired_width(f32::INFINITY),
+                            let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                || crate::ui_widgets::modal_enter_pressed(ui);
+                            let mut response_opt = None;
+                            crate::ui_widgets::connection_field_with_width(
+                                ui,
+                                master_label,
+                                locked_caption_width,
+                                |ui| {
+                                    let mut resp = crate::ui_widgets::secret_text_edit_enabled(
+                                        ui,
+                                        ui.is_enabled(),
+                                        password_id,
+                                        None,
+                                        &mut self.master,
+                                    );
+                                    if self.remembered_for_factors {
+                                        resp = resp
+                                            .on_hover_text(crate::i18n::text("msg.5f6e840c821afc25"));
+                                    }
+                                    response_opt = Some(resp);
+                                },
                             );
+                            let response = response_opt.expect("master password field rendered");
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &response);
                             enter = enter_pressed
                                 && (password_focused
                                     || response.has_focus()
@@ -384,12 +466,25 @@ impl Manager {
                             }
                             
                             if create {
-                                let confirmation = ui.add(
-                                    egui::TextEdit::singleline(&mut self.confirmation)
-                                        .password(true)
-                                        .hint_text(crate::i18n::text("msg.8d193c070b9588ec"))
-                                        .desired_width(f32::INFINITY),
+                                let mut confirm_opt = None;
+                                crate::ui_widgets::connection_field_with_width(
+                                    ui,
+                                    confirm_label,
+                                    locked_caption_width,
+                                    |ui| {
+                                        confirm_opt = Some(
+                                            crate::ui_widgets::secret_text_edit_enabled(
+                                                ui,
+                                                ui.is_enabled(),
+                                                egui::Id::new("vault-master-confirmation-input"),
+                                                None,
+                                                &mut self.confirmation,
+                                            ),
+                                        );
+                                    },
                                 );
+                                let confirmation =
+                                    confirm_opt.expect("master password confirmation rendered");
                                 
                                 enter |= enter_pressed && (confirmation.has_focus() || confirmation.lost_focus());
                             }
@@ -467,10 +562,12 @@ impl Manager {
                                     pin_label,
                                     caption_width,
                                     |ui| {
-                                        ui.add(
-                                            egui::TextEdit::singleline(&mut *self.smartcard_pin)
-                                                .password(true)
-                                                .desired_width(f32::INFINITY),
+                                        crate::ui_widgets::secret_text_edit_enabled(
+                                            ui,
+                                            ui.is_enabled(),
+                                            egui::Id::new("vault-smartcard-pin-input"),
+                                            None,
+                                            &mut *self.smartcard_pin,
                                         );
                                     },
                                 );
@@ -648,7 +745,7 @@ impl Manager {
     }
 
     pub(crate) fn close_window(&mut self) {
-        self.cancel_pending_requests();
+        self.cancel_window_close_requests();
         self.clear_fields();
         self.key_file_input.clear();
         self.second_share_input.clear();
@@ -688,6 +785,13 @@ impl Manager {
                         !self.worker_dead && !self.locking,
                     ).clicked();
                 });
+                if !cancel
+                    && !self.worker_dead
+                    && !self.locking
+                    && crate::ui_widgets::modal_enter_pressed(ui)
+                {
+                    confirm = true;
+                }
             });
         if !open || cancel || confirm {
             self.resolve_store_request(open && !cancel && confirm);
@@ -806,6 +910,22 @@ impl Manager {
                     RetryWrite::Put(record) => {
                         self.submit(Command::Put(record));
                     }
+                    RetryWrite::PutNamed { record, meta } => {
+                        self.submit(Command::PutNamed { record, meta });
+                    }
+                    RetryWrite::UpdateHint {
+                        key,
+                        label,
+                        hint,
+                        named_meta,
+                    } => {
+                        self.submit(Command::UpdateHint {
+                            key,
+                            label,
+                            hint,
+                            named_meta,
+                        });
+                    }
                     RetryWrite::ReplaceKey { old_key, record } => {
                         self.submit(Command::ReplaceKey { old_key, record });
                     }
@@ -874,8 +994,14 @@ impl Manager {
                     ("connection-password", "msg.fbb75ea4f1f3e76c", &mut self.credentials.password),
                     ("connection-passphrase", "msg.3e315e887c83ff8a", &mut self.credentials.passphrase),
                 ] {
-                    let response = password_row(ui, caption_width, password_right_edge, crate::i18n::text(key), |ui, width| {
-                        ui.add(egui::TextEdit::singleline(input).password(true).desired_width(width))
+                    let _response = password_row(ui, caption_width, password_right_edge, crate::i18n::text(key), |ui, width| {
+                        crate::ui_widgets::secret_text_edit_enabled(
+                            ui,
+                            ui.is_enabled(),
+                            ui.make_persistent_id(("vault-cred", key)),
+                            Some(egui::vec2(width, ui.spacing().interact_size.y)),
+                            input,
+                        )
                     });
                     
                 }
@@ -925,7 +1051,15 @@ impl Manager {
             caption_width,
             password_right_edge,
             crate::i18n::text("msg.558c9165c7015dcd"),
-            |ui, width| ui.add(egui::TextEdit::singleline(&mut **password).password(true).desired_width(width)),
+            |ui, width| {
+                crate::ui_widgets::secret_text_edit_enabled(
+                    ui,
+                    ui.is_enabled(),
+                    egui::Id::new("vault-remember-master-input"),
+                    Some(egui::vec2(width, ui.spacing().interact_size.y)),
+                    &mut **password,
+                )
+            },
         );
         if self.focus_remember_password && password_response.enabled() {
             password_response.request_focus();
@@ -989,8 +1123,14 @@ impl Manager {
                 ("new-master", "msg.975a3cdb9178d43e", &mut self.new_master),
                 ("new-confirmation", "msg.fb22627cf996c16b", &mut self.new_confirmation),
             ] {
-                let response = password_row(ui, caption_width, password_right_edge, crate::i18n::text(key), |ui, width| {
-                    ui.add(egui::TextEdit::singleline(input).password(true).desired_width(width))
+                let _response = password_row(ui, caption_width, password_right_edge, crate::i18n::text(key), |ui, width| {
+                    crate::ui_widgets::secret_text_edit_enabled(
+                        ui,
+                        ui.is_enabled(),
+                        ui.make_persistent_id(("vault-protect", key)),
+                        Some(egui::vec2(width, ui.spacing().interact_size.y)),
+                        input,
+                    )
                 });
                 
             }
@@ -1100,10 +1240,9 @@ impl Manager {
                     crate::i18n::text("msg.6337aa18ddf1f8a8"),
                     hw_caption_width,
                     |ui| {
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.hardware_key)
-                                .char_limit(256)
-                                .desired_width(f32::INFINITY),
+                        crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.hardware_key).char_limit(256),
                         );
                     },
                 );
@@ -1386,6 +1525,9 @@ impl Manager {
                     )
                     .clicked();
                 });
+                if !cancel && self.available() && crate::ui_widgets::modal_enter_pressed(ui) {
+                    save = true;
+                }
             });
         if save && self.store_credential_field(key, label, field, password) {
             self.record_edit = None;
@@ -1432,13 +1574,418 @@ impl Manager {
         ui.separator();
     }
 
-    fn vault_saved_records(&mut self, ui: &mut egui::Ui) {
+    fn vault_named_form(&mut self, ui: &mut egui::Ui) {
+        let editing = self.named_edit_id.is_some();
+        ui.heading(crate::i18n::text(if editing {
+            "msg.35818fb2756b88db"
+        } else {
+            "msg.3046e0f3b744c1a8"
+        }));
+        let labels = [
+            crate::i18n::text("msg.046a09d412fe5165"),
+            crate::i18n::text("msg.a7d134db88c49ba9"),
+            crate::i18n::text("msg.095b05fe1449adfd"),
+            crate::i18n::text("msg.fbb75ea4f1f3e76c"),
+            crate::i18n::text("msg.3e315e887c83ff8a"),
+        ];
+        let caption_width = crate::ui_widgets::measure_caption_width(ui, &labels);
+        crate::ui_widgets::connection_field_with_width(ui, labels[0], caption_width, |ui| {
+            crate::ui_widgets::pasteable_singleline(
+                ui,
+                egui::TextEdit::singleline(&mut self.named_draft_label).char_limit(128),
+            );
+        });
+        crate::ui_widgets::connection_field_with_width(ui, labels[1], caption_width, |ui| {
+            crate::ui_widgets::pasteable_singleline(
+                ui,
+                egui::TextEdit::singleline(&mut self.named_draft_username).char_limit(128),
+            );
+        });
+        crate::ui_widgets::connection_field_with_width(ui, labels[2], caption_width, |ui| {
+            crate::ui_widgets::pasteable_singleline(
+                ui,
+                egui::TextEdit::singleline(&mut self.named_draft_patterns)
+                    .hint_text("*.prod.corp, 10.10.*")
+                    .char_limit(512),
+            );
+        });
+        crate::ui_widgets::connection_field_with_width(ui, labels[3], caption_width, |ui| {
+            let mut resp = crate::ui_widgets::secret_text_edit_enabled(
+                ui,
+                ui.is_enabled(),
+                egui::Id::new("vault-named-draft-password"),
+                None,
+                &mut *self.named_draft_password,
+            );
+            if editing {
+                resp = resp.on_hover_text(crate::i18n::text("msg.6d4a9292c6d5ecc8"));
+            }
+            let _ = resp;
+        });
+        crate::ui_widgets::connection_field_with_width(ui, labels[4], caption_width, |ui| {
+            crate::ui_widgets::secret_text_edit_enabled(
+                ui,
+                ui.is_enabled(),
+                egui::Id::new("vault-named-draft-passphrase"),
+                None,
+                &mut *self.named_draft_passphrase,
+            );
+        });
+        ui.checkbox(
+            &mut self.named_draft_allow_unencrypted,
+            crate::i18n::text(
+                "msg.22aace565980fb3f",
+            ),
+        );
+        let patterns = parse_host_patterns(&self.named_draft_patterns);
+        let has_secret =
+            !self.named_draft_password.is_empty() || !self.named_draft_passphrase.is_empty();
+        let can_save = self.available()
+            && !self.named_draft_label.trim().is_empty()
+            && !patterns.is_empty()
+            && (has_secret || editing);
+        crate::ui_widgets::dialog_actions(ui, |ui| {
+            if editing
+                && ui
+                    .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                    .clicked()
+            {
+                self.reset_named_draft();
+            }
+            if crate::ui_widgets::save_button(
+                ui,
+                crate::i18n::text("msg.89b581a887ef9f52"),
+                can_save,
+            ) {
+                let meta = NamedCredentialMeta {
+                    id: self.named_edit_id.clone().unwrap_or_default(),
+                    label: self.named_draft_label.clone(),
+                    username: self.named_draft_username.clone(),
+                    host_patterns: patterns,
+                    allow_unencrypted: self.named_draft_allow_unencrypted,
+                };
+                let credentials = Credentials {
+                    password: std::mem::take(&mut *self.named_draft_password),
+                    passphrase: std::mem::take(&mut *self.named_draft_passphrase),
+                    gateway_password: String::new(),
+                };
+                match self.save_named_credential(meta, credentials) {
+                    Ok(_) => self.reset_named_draft(),
+                    Err(error) => self.error = format!("{error:#}"),
+                }
+            }
+        });
+    }
+
+    fn vault_named_list(&mut self, ui: &mut egui::Ui) {
         use crate::ui_widgets::{icon_button, Icon};
+        ui.heading(crate::tr_format!(
+            "msg.f54bcbc18303ba41",
+            count = self.named_credentials.len()
+        ));
+        let footer = crate::ui_widgets::CONTROL + 2. * crate::ui_widgets::GAP;
+        let list_height = (ui.available_height() - footer)
+            .clamp(3. * crate::ui_widgets::CONTROL, 420.);
+        let items = self.named_credentials.clone();
+        let mut edit_item: Option<NamedCredentialMeta> = None;
+        let mut clear_reject_id: Option<String> = None;
+        let mut delete_id: Option<String> = None;
+        egui::ScrollArea::vertical()
+            .id_salt("vault-named-record-list")
+            .max_height(list_height)
+            .auto_shrink([false, true])
+            .show(ui, |ui| {
+                if items.is_empty() {
+                    ui.weak(crate::i18n::text("msg.c2bb9141aed14cd0"));
+                }
+                for item in items {
+                    let rejected = self.is_rejected(&item.id);
+                    let integrity_ok = self.named_credential_integrity_ok(&item);
+                    ui.push_id(&item.id, |ui| {
+                        ui.group(|ui| {
+                            ui.set_width(ui.available_width());
+                            ui.horizontal(|ui| {
+                                ui.strong(&item.label);
+                                if !item.username.is_empty() {
+                                    ui.weak(format!("({})", item.username));
+                                }
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        if icon_button(
+                                            ui,
+                                            Icon::Delete,
+                                            crate::i18n::text("msg.5f3a315499cbb8cf"),
+                                            false,
+                                            self.available(),
+                                        )
+                                        .clicked()
+                                        {
+                                            delete_id = Some(item.id.clone());
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            Icon::Edit,
+                                            crate::i18n::text("msg.ce56529561074048"),
+                                            false,
+                                            self.available(),
+                                        )
+                                        .clicked()
+                                        {
+                                            edit_item = Some(item.clone());
+                                        }
+                                    },
+                                );
+                            });
+                            ui.small(crate::tr_format!(
+                                "msg.e415eb052364b7c3",
+                                patterns = item.host_patterns.join(", ")
+                            ));
+                            ui.horizontal_wrapped(|ui| {
+                                if item.allow_unencrypted {
+                                    ui.colored_label(
+                                        Color32::from_rgb(235, 185, 75),
+                                        crate::i18n::text("msg.cc0f4b2092a65c78"),
+                                    );
+                                } else {
+                                    ui.colored_label(
+                                        Color32::from_rgb(100, 200, 130),
+                                        crate::i18n::text("msg.c28b38b3f1a3bf26"),
+                                    );
+                                }
+                                if rejected {
+                                    ui.colored_label(
+                                        Color32::LIGHT_RED,
+                                        crate::i18n::text("msg.fbb2cdeebb417c04"),
+                                    );
+                                    if ui
+                                        .button(crate::i18n::text("msg.f6d265286f8d9b6e"))
+                                        .clicked()
+                                    {
+                                        clear_reject_id = Some(item.id.clone());
+                                    }
+                                }
+                                if !integrity_ok {
+                                    ui.colored_label(
+                                        Color32::LIGHT_RED,
+                                        crate::i18n::text("msg.8381e6172c221516"),
+                                    );
+                                }
+                            });
+                        });
+                    });
+                }
+            });
+        if let Some(id) = clear_reject_id {
+            self.clear_rejected(&id);
+        }
+        if let Some(item) = edit_item {
+            self.named_edit_id = Some(item.id);
+            self.named_draft_label = item.label;
+            self.named_draft_username = item.username;
+            self.named_draft_patterns = item.host_patterns.join(", ");
+            self.named_draft_allow_unencrypted = item.allow_unencrypted;
+            self.named_draft_password.zeroize();
+            self.named_draft_passphrase.zeroize();
+        }
+        if let Some(id) = delete_id {
+            self.named_delete_confirm = Some(id);
+        }
+    }
+
+    fn vault_named_delete_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(id) = self.named_delete_confirm.clone() else {
+            return;
+        };
+        let label = self
+            .named_credential(&id)
+            .map(|item| item.label.clone())
+            .unwrap_or_else(|| id.clone());
+        let mut open = true;
+        let mut cancel = false;
+        let mut confirm = false;
+        crate::ui_dialogs::Window::new("msg.5ee9ed6ac78faa73")
+            .id(egui::Id::new("vault-delete-named-credential"))
+            .modal(true)
+            .collapsible(false)
+            .open(&mut open)
+            .default_width(460.)
+            .show(ctx, |ui| {
+                ui.add(egui::Label::new(&label).wrap());
+                ui.label(crate::i18n::text("msg.f578e10494ff0328"));
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    confirm = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.5f3a315499cbb8cf"),
+                        self.available(),
+                    )
+                    .clicked();
+                });
+            });
+        if !open || cancel {
+            self.named_delete_confirm = None;
+        } else if confirm {
+            if let Err(error) = self.remove_named_credential(&id) {
+                self.error = format!("{error:#}");
+            }
+            if self.named_edit_id.as_deref() == Some(id.as_str()) {
+                self.reset_named_draft();
+            }
+            self.named_delete_confirm = None;
+        }
+    }
+
+    fn vault_saved_records(&mut self, ui: &mut egui::Ui) {
+        use crate::ui_widgets::{icon_button, Icon, ListKeyAction};
         self.vault_saved_certificates(ui);
+        let all_standard_entries: Vec<SavedRecord> = self
+            .state
+            .entries
+            .iter()
+            .filter(|record| named_credential_id(&record.key).is_none())
+            .cloned()
+            .collect();
+        let mut ui_state = ui
+            .ctx()
+            .data(|data| data.get_temp::<VaultRecordsUiState>(vault_records_ui_state_id()))
+            .unwrap_or_default();
         ui.heading(crate::i18n::phrase(
             "msg.4739c6f85bf25a0d",
-            &[("count", self.state.entries.len().to_string())],
+            &[("count", all_standard_entries.len().to_string())],
         ));
+        let search_id = egui::Id::new("vault-record-search-input");
+        let search_hint = crate::ui_widgets::tooltip_with_shortcut(
+            crate::i18n::text("msg.be6156b8e4de367a"),
+            "Ctrl+F",
+        );
+        let no_modal_open = self.delete.is_none()
+            && self.named_delete_confirm.is_none()
+            && !self.record_save_confirm
+            && self.protect_confirmation.is_none()
+            && !self.forget_cleanup_confirm;
+        if no_modal_open
+            && ui.input_mut(|input| {
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::F,
+                ))
+            })
+        {
+            ui.memory_mut(|memory| memory.request_focus(search_id));
+        }
+        let search_response = crate::ui_widgets::pasteable_singleline_with_id(
+            ui,
+            search_id,
+            egui::TextEdit::singleline(&mut ui_state.search)
+                .desired_width(f32::INFINITY)
+                .hint_text(search_hint),
+        );
+        if search_response.has_focus() {
+            crate::ui_dialogs::suppress_escape_close(ui.ctx());
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                if !ui_state.search.is_empty() {
+                    ui_state.search.clear();
+                } else {
+                    search_response.surrender_focus();
+                }
+            }
+        }
+        let query = ui_state.search.trim().to_lowercase();
+        let standard_entries: Vec<SavedRecord> = if query.is_empty() {
+            all_standard_entries
+        } else {
+            all_standard_entries
+                .into_iter()
+                .filter(|record| {
+                    record.label.to_lowercase().contains(&query)
+                        || record.key.to_lowercase().contains(&query)
+                })
+                .collect()
+        };
+        if let Some(selected_key) = ui_state.selected_record.as_deref() {
+            if let Some(idx) = standard_entries.iter().position(|r| r.key == selected_key) {
+                ui_state.cursor.index = Some(idx);
+            } else {
+                ui_state.selected_record = None;
+                ui_state.cursor.index = None;
+            }
+        } else {
+            ui_state.cursor.index = None;
+        }
+        let mut scroll_to_idx: Option<usize> = None;
+        if self.record_edit.is_some() && !self.record_save_confirm {
+            crate::ui_dialogs::suppress_escape_close(ui.ctx());
+            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                self.record_edit = None;
+            }
+        } else if no_modal_open && self.record_edit.is_none() {
+            match ui_state
+                .cursor
+                .handle_keys(ui, standard_entries.len(), 6, |idx| {
+                    standard_entries[idx].label.clone()
+                }) {
+                ListKeyAction::Moved(idx) | ListKeyAction::Activate(idx) => {
+                    ui_state.selected_record = Some(standard_entries[idx].key.clone());
+                    scroll_to_idx = Some(idx);
+                }
+                ListKeyAction::None => {}
+            }
+            let text_edit_focused = ui
+                .ctx()
+                .memory(|memory| memory.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+            if !text_edit_focused && self.available() {
+                if let Some(selected) = ui_state
+                    .selected_record
+                    .as_deref()
+                    .and_then(|key| standard_entries.iter().find(|entry| entry.key == key))
+                {
+                    let default_field = selected
+                        .fields
+                        .first()
+                        .copied()
+                        .unwrap_or(CredentialField::Password);
+                    let copy_pressed = ui.input_mut(|input| {
+                        let shortcut = input.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::C,
+                        ));
+                        let before = input.events.len();
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Copy));
+                        shortcut || input.events.len() != before
+                    });
+                    if copy_pressed {
+                        if self.submit(Command::CopyPassword(selected.key.clone(), default_field)) {
+                            self.copy_pending = Some(selected.key.clone());
+                        }
+                    } else if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::F2)
+                    }) {
+                        self.record_edit = Some((
+                            selected.key.clone(),
+                            selected.label.clone(),
+                            default_field,
+                            Zeroizing::new(String::new()),
+                        ));
+                        ui.ctx().data_mut(|data| {
+                            data.insert_temp(
+                                egui::Id::new(("vault-record-edit-focus", &selected.key)),
+                                true,
+                            );
+                        });
+                    } else if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                    }) {
+                        self.delete = Some(DeleteRequest::Credential(selected.key.clone()));
+                    }
+                }
+            }
+        }
         let footer = crate::ui_widgets::CONTROL + 2. * crate::ui_widgets::GAP;
         let list_height = (ui.available_height() - footer)
             .clamp(3. * crate::ui_widgets::CONTROL, 420.);
@@ -1452,10 +1999,12 @@ impl Manager {
                 .max_height(list_height)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    if self.state.entries.is_empty() {
+                    if standard_entries.is_empty() {
                         ui.weak(crate::i18n::text("msg.d471bd95deae94ae"));
                     }
-                    for SavedRecord { key, label, fields, .. } in self.state.entries.clone() {
+                    for (row_index, SavedRecord { key, label, fields, .. }) in
+                        standard_entries.into_iter().enumerate()
+                    {
                         let default_field = fields.first().copied().unwrap_or(CredentialField::Password);
                         ui.push_id(&key, |ui| {
                             ui.horizontal(|ui| {
@@ -1476,13 +2025,15 @@ impl Manager {
                                         } else {
                                             edited_field.label(&key)
                                         };
-                                        let field = ui.add(
-                                            egui::TextEdit::singleline(&mut **password)
-                                                .password(true)
-                                                .margin(egui::Margin::ZERO)
-                                                .desired_width(width)
-                                                .hint_text(hint),
-                                        );
+                                        let field_id = ui.make_persistent_id(("vault-record-edit", &key));
+                                        let field = crate::ui_widgets::secret_text_edit_enabled(
+                                            ui,
+                                            !self.busy,
+                                            field_id,
+                                            Some(egui::vec2(width, crate::ui_widgets::CONTROL)),
+                                            &mut **password,
+                                        )
+                                        .on_hover_text(hint);
                                         
                                         let focus_id = egui::Id::new(("vault-record-edit-focus", &key));
                                         if ui
@@ -1494,17 +2045,21 @@ impl Manager {
                                         }
                                         let save = icon_button(
                                             ui,
-                                            Icon::File,
+                                            Icon::Save,
                                             crate::i18n::text("msg.4a13b77b437904af"),
                                             false,
                                             !self.busy && !password.is_empty(),
                                         );
                                         if save.clicked()
-                                            || (field.lost_focus()
-                                                && ui
-                                                    .input(|input| input.key_pressed(egui::Key::Enter))
+                                            || ((field.lost_focus() || field.has_focus())
                                                 && !self.busy
-                                                && !password.is_empty())
+                                                && !password.is_empty()
+                                                && ui.input_mut(|input| {
+                                                    input.consume_key(
+                                                        egui::Modifiers::NONE,
+                                                        egui::Key::Enter,
+                                                    )
+                                                }))
                                         {
                                             self.record_save_confirm = true;
                                         }
@@ -1525,14 +2080,50 @@ impl Manager {
                                         self.record_edit = None;
                                     }
                                 } else {
-                                    let name = ui.add_sized(
-                                        [width, crate::ui_widgets::CONTROL],
-                                        egui::Label::new(&label).truncate(),
-                                    )
-                                    .on_hover_text(&label);
+                                    let is_selected =
+                                        ui_state.selected_record.as_deref() == Some(key.as_str());
+                                    let name = ui
+                                        .add_sized(
+                                            [width, crate::ui_widgets::CONTROL],
+                                            egui::Label::new(&label)
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(&label);
+                                    if is_selected {
+                                        ui.painter().rect_filled(
+                                            name.rect,
+                                            3.0,
+                                            ui.visuals().selection.bg_fill.gamma_multiply(0.28),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            name.rect,
+                                            3.0,
+                                            ui.visuals().selection.stroke,
+                                        );
+                                    }
+                                    if name.clicked() || name.secondary_clicked() {
+                                        ui_state.selected_record = Some(key.clone());
+                                        ui_state.cursor.index = Some(row_index);
+                                        if let Some(focused) = ui.memory(|memory| memory.focused())
+                                        {
+                                            if egui::TextEdit::load_state(ui.ctx(), focused)
+                                                .is_some()
+                                            {
+                                                ui.memory_mut(|memory| {
+                                                    memory.surrender_focus(focused)
+                                                });
+                                            }
+                                        }
+                                    }
+                                    if scroll_to_idx == Some(row_index) {
+                                        name.scroll_to_me(Some(egui::Align::Center));
+                                    }
                                     let _ = name.context_menu(|ui| {
+                                        crate::ui_widgets::configure_singleline_menu(ui);
                                         if fields.len() > 1 {
                                             ui.menu_button(crate::i18n::text("msg.38fdd16c00e52f1c"), |ui| {
+                                                crate::ui_widgets::configure_singleline_menu(ui);
                                                 for field in &fields {
                                                     if ui
                                                         .add_enabled(
@@ -1567,6 +2158,7 @@ impl Manager {
                                         ui.separator();
                                         if fields.len() > 1 {
                                             ui.menu_button(crate::i18n::text("msg.ce56529561074048"), |ui| {
+                                                crate::ui_widgets::configure_singleline_menu(ui);
                                                 for field in &fields {
                                                     if ui
                                                         .add_enabled(
@@ -1615,6 +2207,7 @@ impl Manager {
                                         }
                                         ui.separator();
                                         ui.menu_button(crate::i18n::text("msg.bf8154ff44d0fc4f"), |ui| {
+                                            crate::ui_widgets::configure_singleline_menu(ui);
                                             for field in &fields {
                                                 if ui.add_enabled(self.available(), egui::Button::new(field.label(&key))).clicked() {
                                                     self.delete = Some(DeleteRequest::Field(key.clone(), *field));
@@ -1759,6 +2352,8 @@ impl Manager {
             #[cfg(not(test))]
             drop(output);
         });
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(vault_records_ui_state_id(), ui_state));
     }
 }
 

@@ -195,7 +195,7 @@ impl Settings {
             .show(ctx, |ui| {
                 if let Ok(current) = storage::path("") {
                     ui.label(crate::i18n::text("msg.d1d920ae70af31ce"));
-                    ui.monospace(current.display().to_string());
+                    crate::ui_widgets::copyable_monospace(ui, &current.display().to_string());
                 }
                 if self.portable_override {
                     ui.small(crate::i18n::text("msg.bd7db245bfd2532a"));
@@ -234,13 +234,12 @@ impl Settings {
                                 }
                                 if self.draft.mode == LocationMode::Custom {
                                     let mut text = self.draft.custom.to_string_lossy().into_owned();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut text)
-                                                .hint_text(crate::i18n::text("msg.b7bdbd70ed2ec045"))
-                                                .desired_width(f32::INFINITY),
-                                        )
-                                        .changed()
+                                    if crate::ui_widgets::pasteable_singleline(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut text)
+                                            .hint_text(crate::i18n::text("msg.b7bdbd70ed2ec045")),
+                                    )
+                                    .changed()
                                     {
                                         self.draft.custom = text.into();
                                     }
@@ -300,13 +299,12 @@ impl Settings {
                                 if self.home_draft.mode == HomeMode::Custom {
                                     let mut text =
                                         self.home_draft.custom.to_string_lossy().into_owned();
-                                    if ui
-                                        .add(
-                                            egui::TextEdit::singleline(&mut text)
-                                                .hint_text(crate::i18n::text("msg.9ec0912f56bb1105"))
-                                                .desired_width(f32::INFINITY),
-                                        )
-                                        .changed()
+                                    if crate::ui_widgets::pasteable_singleline(
+                                        ui,
+                                        egui::TextEdit::singleline(&mut text)
+                                            .hint_text(crate::i18n::text("msg.9ec0912f56bb1105")),
+                                    )
+                                    .changed()
                                     {
                                         self.home_draft.custom = text.into();
                                     }
@@ -542,20 +540,24 @@ impl MigrationPanel {
         let columns = if ui.available_width() >= 720.0 { 2 } else { 1 };
         crate::ui_widgets::resizable_columns(ui, "storage-migration", columns, |panels| {
             panels[0].label(crate::i18n::text("msg.3032b055a63c6887"));
-            panels[0].add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut self.source).desired_width(f32::INFINITY),
-            );
+            panels[0].add_enabled_ui(enabled, |ui| {
+                crate::ui_widgets::pasteable_singleline(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.source),
+                );
+            });
             let target = if columns == 2 {
                 &mut panels[1]
             } else {
                 &mut panels[0]
             };
             target.label(crate::i18n::text("msg.4f0a705833b330b9"));
-            target.add_enabled(
-                enabled,
-                egui::TextEdit::singleline(&mut self.destination).desired_width(f32::INFINITY),
-            );
+            target.add_enabled_ui(enabled, |ui| {
+                crate::ui_widgets::pasteable_singleline(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.destination),
+                );
+            });
         });
         ui.small(crate::i18n::text("msg.b484405e3af2d916"));
         if busy {

@@ -12,6 +12,15 @@ struct Entry {
     pending: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MonitorMode {
+    #[default]
+    AutoIcmpThenTcp,
+    IcmpOnly,
+    TcpPort,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Probe {
     Replied,
@@ -30,98 +39,102 @@ impl Probe {
     }
 }
 
+type EndpointKey = (String, u16);
+
+fn normalize_port(port: u16) -> u16 {
+    if port == 0 {
+        DEFAULT_SSH_PORT
+    } else {
+        port
+    }
+}
+
 pub struct Monitor {
-    entries: HashMap<String, Entry>,
-    send: mpsc::Sender<(String, Instant, Probe)>,
-    receive: mpsc::Receiver<(String, Instant, Probe)>,
+    entries: HashMap<EndpointKey, Entry>,
+    
+    mode: MonitorMode,
+    send: mpsc::Sender<(EndpointKey, Instant, Probe)>,
+    receive: mpsc::Receiver<(EndpointKey, Instant, Probe)>,
 }
 const INTERVAL: Duration = Duration::from_secs(10);
+const TCP_PROBE_TIMEOUT: Duration = Duration::from_millis(750);
+const DEFAULT_SSH_PORT: u16 = 22;
 impl Default for Monitor {
     fn default() -> Self {
         let (send, receive) = mpsc::channel();
         Self {
             entries: HashMap::new(),
+            
+            mode: MonitorMode::default(),
             send,
             receive,
         }
     }
 }
 impl Monitor {
-    pub(crate) fn watch(&mut self, hosts: &HashSet<&str>) {
-        for &host in hosts {
-            if !self.entries.contains_key(host) {
-                self.entries.insert(host.to_owned(), Entry {
-                    state: None,
-                    last_probe: None,
-                    pending: false,
-                });
-            }
+    
+
+    pub fn set_mode(&mut self, mode: MonitorMode) {
+        self.mode = mode;
+    }
+
+    
+
+    
+
+    
+
+    pub fn start_endpoint(&mut self, host: &str, port: u16) {
+        if !crate::enterprise_policy::current().allow_ping {
+            return;
         }
-        self.poll(hosts);
-    }
-
-    pub(crate) fn state(&self, host: &str) -> Option<Probe> {
-        self.entries.get(host).and_then(|entry| entry.state)
-    }
-
-    pub fn start(&mut self, host: &str) {
-        self.entries.entry(host.to_owned()).or_insert(Entry {
+        let key = (host.to_owned(), normalize_port(port));
+        self.entries.entry(key.clone()).or_insert(Entry {
             state: None,
             last_probe: None,
             pending: false,
         });
-        self.launch(host, Instant::now());
+        self.launch(&key, Instant::now());
     }
-    fn launch(&mut self, host: &str, now: Instant) {
-        if crate::network_proxy::connection_uses_proxy(host.trim_matches(['[', ']'])) {
-            if let Some(entry) = self.entries.get_mut(host) {
-                entry.state = Some(Probe::SkippedProxy);
-                entry.last_probe = Some(now);
-                entry.pending = false;
-            }
-            return;
-        }
-        if self.entries.values().filter(|entry| entry.pending).count() >= 8 {
-            return;
-        }
-        let Some(entry) = self.entries.get_mut(host) else {
-            return;
-        };
-        if !entry.ready(now) {
-            return;
-        }
-        entry.pending = true;
-        let host = host.to_owned();
-        let send = self.send.clone();
-        std::thread::spawn(move || {
-            let (started, result) = probe(&host);
-            let _ = send.send((host, started, result));
-        });
-    }
-    pub fn poll(&mut self, open_hosts: &HashSet<&str>) {
-        for (host, started, state) in self.receive.try_iter() {
-            if let Some(entry) = self.entries.get_mut(&host) {
-                entry.state = Some(state);
-                entry.last_probe = Some(started);
-                entry.pending = false;
-            }
-        }
-        let now = Instant::now();
-        self.entries
-            .retain(|host, entry| open_hosts.contains(host.as_str()) || !entry.ready(now));
-        let mut due: Vec<_> = self
-            .entries
+
+    pub fn watch_endpoints(&mut self, endpoints: &[(String, u16)]) {
+        let open: HashSet<EndpointKey> = endpoints
             .iter()
-            .filter(|(host, entry)| open_hosts.contains(host.as_str()) && entry.ready(now))
-            .map(|(host, entry)| (host.clone(), entry.last_probe))
+            .map(|(host, port)| (host.clone(), normalize_port(*port)))
             .collect();
-        due.sort_unstable_by_key(|(_, last_probe)| *last_probe);
-        for (host, _) in due {
-            self.launch(&host, now);
+        if !crate::enterprise_policy::current().allow_ping {
+            self.poll_endpoints(&open);
+            return;
         }
+        for key in &open {
+            if !self.entries.contains_key(key) {
+                self.entries.insert(
+                    key.clone(),
+                    Entry {
+                        state: None,
+                        last_probe: None,
+                        pending: false,
+                    },
+                );
+            }
+        }
+        self.poll_endpoints(&open);
     }
-    pub fn indicator(&self, ui: &mut egui::Ui, host: &str) {
-        let Some(entry) = self.entries.get(host) else {
+
+    pub(crate) fn state_endpoint(&self, host: &str, port: u16) -> Option<Probe> {
+        if !crate::enterprise_policy::current().allow_ping {
+            return None;
+        }
+        self.entries
+            .get(&(host.to_owned(), normalize_port(port)))
+            .and_then(|entry| entry.state)
+    }
+
+    pub fn indicator_endpoint(&self, ui: &mut egui::Ui, host: &str, port: u16) {
+        if !crate::enterprise_policy::current().allow_ping {
+            return;
+        }
+        let Some(entry) = self.entries.get(&(host.to_owned(), normalize_port(port))) else {
             return;
         };
         let key = match entry.state {
@@ -136,9 +149,100 @@ impl Monitor {
         ui.painter().circle_filled(rect.center(), 4., color);
         response.on_hover_text(crate::i18n::text(key));
     }
+
+    
+
+    
+
+    
+
+    fn launch(&mut self, key: &EndpointKey, now: Instant) {
+        if !crate::enterprise_policy::current().allow_ping {
+            return;
+        }
+        let (host, port) = key;
+        if crate::network_proxy::connection_uses_proxy(host.trim_matches(['[', ']'])) {
+            if let Some(entry) = self.entries.get_mut(key) {
+                entry.state = Some(Probe::SkippedProxy);
+                entry.last_probe = Some(now);
+                entry.pending = false;
+            }
+            return;
+        }
+        if self.entries.values().filter(|entry| entry.pending).count() >= 8 {
+            return;
+        }
+        let Some(entry) = self.entries.get_mut(key) else {
+            return;
+        };
+        if !entry.ready(now) {
+            return;
+        }
+        entry.pending = true;
+        let port = *port;
+        let mode = self.mode;
+        let key_owned = key.clone();
+        let send = self.send.clone();
+        std::thread::spawn(move || {
+            let (started, result) = probe_with_mode(&key_owned.0, port, mode);
+            let _ = send.send((key_owned, started, result));
+        });
+    }
+
+    pub fn poll_endpoints(&mut self, open_endpoints: &HashSet<EndpointKey>) {
+        if !crate::enterprise_policy::current().allow_ping {
+            while self.receive.try_recv().is_ok() {}
+            for entry in self.entries.values_mut() {
+                entry.state = None;
+                entry.pending = false;
+            }
+            return;
+        }
+        for (key, started, state) in self.receive.try_iter() {
+            if let Some(entry) = self.entries.get_mut(&key) {
+                entry.state = Some(state);
+                entry.last_probe = Some(started);
+                entry.pending = false;
+            }
+        }
+        let now = Instant::now();
+        self.entries
+            .retain(|key, entry| open_endpoints.contains(key) || !entry.ready(now));
+        let mut due: Vec<_> = self
+            .entries
+            .iter()
+            .filter(|(key, entry)| open_endpoints.contains(*key) && entry.ready(now))
+            .map(|(key, entry)| (key.clone(), entry.last_probe))
+            .collect();
+        due.sort_unstable_by_key(|(_, last_probe)| *last_probe);
+        for (key, _) in due {
+            self.launch(&key, now);
+        }
+    }
+
+    
 }
 
-fn probe(host: &str) -> (Instant, Probe) {
+fn tcp_port_replied(ip: std::net::IpAddr, port: u16, timeout: Duration) -> bool {
+    let target = std::net::SocketAddr::new(ip, if port == 0 { DEFAULT_SSH_PORT } else { port });
+    std::net::TcpStream::connect_timeout(&target, timeout).is_ok()
+}
+
+
+
+pub(crate) fn probe_with_mode(host: &str, port: u16, mode: MonitorMode) -> (Instant, Probe) {
+    probe_with_echo(host, port, mode, crate::network_probe::echo_replied)
+}
+
+fn probe_with_echo(
+    host: &str,
+    port: u16,
+    mode: MonitorMode,
+    echo_fn: impl FnOnce(std::net::IpAddr) -> bool,
+) -> (Instant, Probe) {
+    if !crate::enterprise_policy::current().allow_ping {
+        return (Instant::now(), Probe::SkippedProxy);
+    }
     let trimmed = host.trim_matches(['[', ']']);
     if crate::network_proxy::connection_uses_proxy(trimmed) {
         return (Instant::now(), Probe::SkippedProxy);
@@ -166,9 +270,30 @@ fn probe(host: &str) -> (Instant, Probe) {
     let address = ipv4.or(ipv6);
     let started = Instant::now();
     let result = match address {
-        Some(ip) if crate::network_probe::echo_replied(ip) => Probe::Replied,
-        Some(_) => Probe::NoReply,
         None => Probe::NoIpv4,
+        Some(ip) => match mode {
+            MonitorMode::IcmpOnly => {
+                if echo_fn(ip) {
+                    Probe::Replied
+                } else {
+                    Probe::NoReply
+                }
+            }
+            MonitorMode::TcpPort => {
+                if tcp_port_replied(ip, port, TCP_PROBE_TIMEOUT) {
+                    Probe::Replied
+                } else {
+                    Probe::NoReply
+                }
+            }
+            MonitorMode::AutoIcmpThenTcp => {
+                if echo_fn(ip) || tcp_port_replied(ip, port, TCP_PROBE_TIMEOUT) {
+                    Probe::Replied
+                } else {
+                    Probe::NoReply
+                }
+            }
+        },
     };
     (started, result)
 }

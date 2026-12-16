@@ -1,9 +1,11 @@
 
 use anyhow::Result;
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
     Key(u16, bool),
+    #[allow(dead_code)]
     Pointer(u16, u16, u8),
     ScreenPointer(i32, i32, u8),
     Overflow,
@@ -226,9 +228,6 @@ mod imp {
             let worker = thread::Builder::new()
                 .name("codebase-input-hooks".into())
                 .spawn(move || unsafe {
-                    // Force creation of the Win32 thread message queue before
-                    // signaling readiness so PostThreadMessageW(WM_QUIT) cannot
-                    // race ahead of GetMessageW and fail with ERROR_INVALID_THREAD_ID.
                     let mut message: MSG = std::mem::zeroed();
                     PeekMessageW(&mut message, std::ptr::null_mut(), WM_USER, WM_USER, PM_NOREMOVE);
                     let module = GetModuleHandleW(std::ptr::null());
@@ -292,36 +291,36 @@ mod imp {
 #[allow(dead_code)]
 fn x11_keysym_to_vk(sym: u64) -> Option<u16> {
     match sym {
-        0xff08 => Some(0x08), // BackSpace
-        0xff09 => Some(0x09), // Tab
-        0xff0d => Some(0x0D), // Return
-        0xffe1 => Some(0xA0), // Shift_L
-        0xffe2 => Some(0xA1), // Shift_R
-        0xffe3 => Some(0xA2), // Control_L
-        0xffe4 => Some(0xA3), // Control_R
-        0xffe9 => Some(0xA4), // Alt_L
-        0xffea => Some(0xA5), // Alt_R
-        0xff13 => Some(0x13), // Pause
-        0xffe5 => Some(0x14), // Caps_Lock
-        0xff1b => Some(0x1B), // Escape
-        0x0020 => Some(0x20), // space
-        0xff55 => Some(0x21), // Page_Up
-        0xff56 => Some(0x22), // Page_Down
-        0xff57 => Some(0x23), // End
-        0xff50 => Some(0x24), // Home
-        0xff51 => Some(0x25), // Left
-        0xff52 => Some(0x26), // Up
-        0xff53 => Some(0x27), // Right
-        0xff54 => Some(0x28), // Down
-        0xff61 => Some(0x2C), // Print
-        0xff63 => Some(0x2D), // Insert
-        0xffff => Some(0x2E), // Delete
+        0xff08 => Some(0x08),
+        0xff09 => Some(0x09),
+        0xff0d => Some(0x0D),
+        0xffe1 => Some(0xA0),
+        0xffe2 => Some(0xA1),
+        0xffe3 => Some(0xA2),
+        0xffe4 => Some(0xA3),
+        0xffe9 => Some(0xA4),
+        0xffea => Some(0xA5),
+        0xff13 => Some(0x13),
+        0xffe5 => Some(0x14),
+        0xff1b => Some(0x1B),
+        0x0020 => Some(0x20),
+        0xff55 => Some(0x21),
+        0xff56 => Some(0x22),
+        0xff57 => Some(0x23),
+        0xff50 => Some(0x24),
+        0xff51 => Some(0x25),
+        0xff52 => Some(0x26),
+        0xff53 => Some(0x27),
+        0xff54 => Some(0x28),
+        0xff61 => Some(0x2C),
+        0xff63 => Some(0x2D),
+        0xffff => Some(0x2E),
         0x0030..=0x0039 => Some(sym as u16),
         0x0061..=0x007a => Some((sym - 32) as u16),
         0x0041..=0x005a => Some(sym as u16),
-        0xffeb => Some(0x5B), // Super_L
-        0xffec => Some(0x5C), // Super_R
-        0xff67 => Some(0x5D), // Menu
+        0xffeb => Some(0x5B),
+        0xffec => Some(0x5C),
+        0xff67 => Some(0x5D),
         0xffb0..=0xffb9 => Some(0x60 + (sym - 0xffb0) as u16),
         0xffaa => Some(0x6A),
         0xffab => Some(0x6B),
@@ -721,13 +720,13 @@ mod imp {
 fn x11_pointer_mask_to_quasar_buttons(mask: u32) -> u8 {
     let mut buttons = 0u8;
     if (mask & (1 << 8)) != 0 {
-        buttons |= 1; // X11 Button1Mask -> QUASAR Left (1)
+        buttons |= 1;
     }
     if (mask & (1 << 9)) != 0 {
-        buttons |= 4; // X11 Button2Mask -> QUASAR Middle (4)
+        buttons |= 4;
     }
     if (mask & (1 << 10)) != 0 {
-        buttons |= 2; // X11 Button3Mask -> QUASAR Right (2)
+        buttons |= 2;
     }
     buttons
 }

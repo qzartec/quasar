@@ -1,0 +1,35 @@
+{
+  "preset": "airgapped",
+  "hide_disabled_ui": false,
+  "local_cli_ctl": true,
+  "protocols": {
+    "ssh": true,
+    "sftp": true,
+    "scp": true,
+    "rdp": false,
+    "vnc": false,
+    "ftp": false,
+    "smb": false,
+    "nfs": false,
+    "s3": false,
+    "telnet": false,
+    "serial": false
+  },
+  "tools": {
+    "network_scanner": false,
+    "ping": false,
+    "traceroute": false,
+    "wol": false,
+    "local_servers": false,
+    "embedded_browser": false
+  },
+  "network": {
+    "ai_assistant": false,
+    "auto_update": false,
+    "online_maps": false
+  },
+  "credentials": {
+    "password_saving": true,
+    "connection_export": false
+  }
+}

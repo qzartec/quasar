@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
 use anyhow::{ensure, Context, Result};
 use eframe::egui;
 use nfsserve::tcp::{NFSTcp, NFSTcpListener};
@@ -259,6 +261,10 @@ impl Server {
         lifetime: Duration,
         permit: Option<crate::server_exposure::Permit>,
     ) -> Result<Self> {
+        ensure!(
+            crate::enterprise_policy::current().allow_local_servers,
+            NfsPhrase("msg.596ebff47c93b467")
+        );
         crate::server_exposure::require("NFSv3", address, permit)?;
         ensure!(root.is_absolute(), NfsPhrase("msg.128db5be50f6c63a"));
         let root = root.to_path_buf();
@@ -389,10 +395,18 @@ impl Settings {
         ui.small(crate::i18n::text("msg.aeef02e53ab2be66"));
         ui.add_enabled_ui(self.server.is_none(), |ui| {
             ui.label(crate::i18n::text("msg.561a5566c1abaa6a"));
-            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.next_auto_id(),
+                egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY),
+            );
             ui.horizontal_wrapped(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.cb45fcdc8127571d"));
-                ui.text_edit_singleline(&mut self.address);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.address),
+                );
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                 ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
             });
@@ -404,7 +418,8 @@ impl Settings {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        Path::new(&self.root).is_absolute()
+                        crate::enterprise_policy::current().allow_local_servers
+                            && Path::new(&self.root).is_absolute()
                             && self.address.trim().parse::<SocketAddr>().is_ok(),
                         egui::Button::new(crate::i18n::text("msg.d802f65b46035ec4")),
                     )

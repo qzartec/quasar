@@ -26,6 +26,7 @@ __test = []
 rustls = [
     "dep:zeroize",
     "ironrdp-tls/rustls",
+    "ironrdp-tls/openssl-compat",
     "tokio-tungstenite/rustls-tls-native-roots",
     "ironrdp-mstsgu?/rustls",
     "reqwest?/rustls-tls-native-roots-no-provider",

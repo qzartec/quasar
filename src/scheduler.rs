@@ -111,6 +111,12 @@ impl Drop for Manager {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PendingDiscard {
+    Close,
+    Reload,
+}
+
 pub struct Manager {
     pub visible: bool,
     draft: String,
@@ -124,6 +130,7 @@ pub struct Manager {
     next_poll: Instant,
     error: String,
     load_failed: bool,
+    pending_discard: Option<PendingDiscard>,
 }
 
 impl Default for Manager {
@@ -154,6 +161,7 @@ impl Default for Manager {
             next_poll: Instant::now(),
             error,
             load_failed,
+            pending_discard: None,
         }
     }
 }
@@ -244,6 +252,11 @@ impl Manager {
     }
 
     fn enable(&mut self) {
+        if crate::enterprise_policy::current().is_airgapped() {
+            self.enabled = None;
+            self.error = crate::i18n::text("msg.596ebff47c93b467").to_owned();
+            return;
+        }
         let result = (|| -> Result<File> {
             let lock = run_lock().context(crate::i18n::text("msg.f0a89f80ba6711d8"))?;
             if crate::storage::load::<String>(FILE_NAME)? != self.saved {
@@ -351,6 +364,10 @@ impl Manager {
                 }
             }
         }
+        if crate::enterprise_policy::current().is_airgapped() {
+            self.enabled = None;
+            return;
+        }
         if self.enabled.is_none() {
             return;
         }
@@ -388,70 +405,62 @@ impl Manager {
             return;
         }
         let mut visible = self.visible;
+        let mut request_reload = false;
+        let mut request_save_shortcut = false;
+        let dirty = self.draft != self.saved;
+        let save_confirm_id = egui::Id::new("scheduler-save-confirm");
         crate::ui_dialogs::Window::new("msg.0fa1b7cf60e1047d")
             .open(&mut visible)
             .default_size([700.0, 430.0])
             .show(ctx, |ui| {
+                if self.pending_discard.is_none() && !crate::ui_dialogs::modal_is_open(ui.ctx()) {
+                    if !self.load_failed
+                        && ui.input_mut(|input| {
+                            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                                egui::Modifiers::COMMAND,
+                                egui::Key::S,
+                            ))
+                        })
+                    {
+                        request_save_shortcut = true;
+                    }
+                    if ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+                    }) {
+                        request_reload = true;
+                    }
+                }
+                let airgapped = crate::enterprise_policy::current().is_airgapped();
+                if airgapped {
+                    crate::ui_widgets::error_notification(
+                        ui,
+                        crate::i18n::text("msg.596ebff47c93b467"),
+                    );
+                }
                 ui.label(crate::i18n::text("msg.d5cbc572ceb61b13"));
                 ui.small(crate::i18n::text("msg.54730e59e2f88024"));
                 egui::ScrollArea::vertical()
                     .id_salt("cron-editor")
                     .max_height(240.0)
                     .show(ui, |ui| {
-                        ui.add(
+                        crate::ui_widgets::pasteable_multiline(
+                            ui,
                             egui::TextEdit::multiline(&mut self.draft)
                                 .code_editor()
                                 .hint_text(crate::i18n::text("msg.4784ff30555571f4"))
-                                .desired_width(f32::INFINITY)
                                 .desired_rows(8),
                         );
                     });
                 ui.horizontal_wrapped(|ui| {
-                    if crate::ui_widgets::save_button(
-                        ui,
-                        crate::i18n::text("msg.d5c911ec8d623a33"),
-                        !self.load_failed,
-                    ) {
-                        self.save();
-                    }
-                    if ui
-                        .button(crate::i18n::text("msg.603e460bf59cac0f"))
-                        .clicked()
-                    {
-                        self.reload();
-                    }
-                    if self.load_failed
-                        && ui
-                            .button(crate::i18n::text("msg.de3eec674f5115d9"))
-                            .clicked()
-                    {
-                        self.reset_corrupt_with_backup();
-                    }
-                    if self.enabled.is_some() {
-                        if ui
-                            .button(crate::i18n::text("msg.75bbb8c36d4fde10"))
-                            .clicked()
-                        {
-                            self.enabled = None;
-                        }
-                    } else if ui
-                        .add_enabled(
-                            !self.jobs.is_empty() && self.draft == self.saved,
-                            egui::Button::new(crate::i18n::text("msg.a54eaf37858d1a30")),
-                        )
-                        .clicked()
-                    {
-                        self.enable();
-                    }
                     ui.label(crate::tr_format!(
                         "msg.d2e5d12df339f2a5",
                         self.jobs.len(),
                         self.running.len()
                     ));
+                    if self.draft != self.saved {
+                        ui.small(crate::i18n::text("msg.5688d5d6c239249d"));
+                    }
                 });
-                if self.draft != self.saved {
-                    ui.small(crate::i18n::text("msg.5688d5d6c239249d"));
-                }
                 crate::ui_widgets::error_notification(ui, &self.error);
                 egui::ScrollArea::vertical()
                     .id_salt("cron-history")
@@ -461,7 +470,125 @@ impl Manager {
                             ui.label(item);
                         }
                     });
+                let mut save_clicked = false;
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    if self.enabled.is_some() {
+                        if ui
+                            .button(crate::i18n::text("msg.75bbb8c36d4fde10"))
+                            .clicked()
+                        {
+                            self.enabled = None;
+                        }
+                    } else if ui
+                        .add_enabled(
+                            !airgapped && !self.jobs.is_empty() && self.draft == self.saved,
+                            egui::Button::new(crate::i18n::text("msg.a54eaf37858d1a30")),
+                        )
+                        .clicked()
+                    {
+                        self.enable();
+                    }
+                    if self.load_failed
+                        && ui
+                            .button(crate::i18n::text("msg.de3eec674f5115d9"))
+                            .clicked()
+                    {
+                        self.reset_corrupt_with_backup();
+                    }
+                    let reload_label = crate::i18n::text("msg.603e460bf59cac0f");
+                    if ui
+                        .button(reload_label)
+                        .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(reload_label, "F5"))
+                        .clicked()
+                    {
+                        request_reload = true;
+                    }
+                    let save_label = crate::i18n::text("msg.d5c911ec8d623a33");
+                    let save_resp = crate::ui_widgets::primary_enabled(
+                        ui,
+                        save_label,
+                        !self.load_failed,
+                    )
+                    .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(
+                        save_label, "Ctrl+S",
+                    ));
+                    save_clicked = save_resp.clicked();
+                });
+                if crate::ui_widgets::confirm_save(
+                    ui.ctx(),
+                    save_confirm_id,
+                    save_clicked || request_save_shortcut,
+                ) {
+                    self.save();
+                }
             });
+        if request_reload {
+            if dirty {
+                self.pending_discard = Some(PendingDiscard::Reload);
+            } else {
+                self.reload();
+            }
+        }
+        if !visible {
+            if self.draft != self.saved {
+                self.pending_discard = Some(PendingDiscard::Close);
+                visible = true;
+            } else {
+                self.pending_discard = None;
+            }
+        }
+        if let Some(action) = self.pending_discard {
+            let mut dialog_open = true;
+            let mut save_and_proceed = false;
+            let mut discard_and_proceed = false;
+            let mut cancel = false;
+            crate::ui_dialogs::Window::new("msg.01860c0dd0ce24cd")
+                .id(egui::Id::new("scheduler-unsaved-changes"))
+                .open(&mut dialog_open)
+                .collapsible(false)
+                .modal(true)
+                .show(ctx, |ui| {
+                    ui.label(crate::i18n::text("msg.d9d788daff5c4123"));
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        cancel = ui
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                            .clicked();
+                        discard_and_proceed = ui
+                            .button(crate::i18n::text("msg.1811b4de6890b7ab"))
+                            .clicked();
+                        save_and_proceed = crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.b4d30cae52894cf0"),
+                            !self.load_failed,
+                        )
+                        .clicked();
+                    });
+                    if !cancel && !self.load_failed && crate::ui_widgets::modal_enter_pressed(ui) {
+                        save_and_proceed = true;
+                    }
+                });
+            if !dialog_open || cancel {
+                self.pending_discard = None;
+            } else if save_and_proceed {
+                self.save();
+                if self.error.is_empty() {
+                    self.pending_discard = None;
+                    match action {
+                        PendingDiscard::Close => visible = false,
+                        PendingDiscard::Reload => self.reload(),
+                    }
+                }
+            } else if discard_and_proceed {
+                self.pending_discard = None;
+                match action {
+                    PendingDiscard::Close => {
+                        self.draft.clone_from(&self.saved);
+                        visible = false;
+                    }
+                    PendingDiscard::Reload => self.reload(),
+                }
+            }
+        }
         self.visible = visible;
     }
 }

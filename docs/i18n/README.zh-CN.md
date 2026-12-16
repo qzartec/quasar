@@ -47,12 +47,12 @@
 
 ## 核心功能
 
-- **SSH + SSH Explorer：** 单条 SSH 连接同时驱动终端与侧边文件树，内置 20 秒自动心跳保活、自适应 VPN 绕过路由与按服务器记忆连接方式、长按 0.5 秒 `Shift`（密码，`Shift+1..9`）和 `Alt`（命令历史，`Alt+1..9`）快捷子菜单、支持 Windows / GNOME Wayland / X11 原生拖拽与清晰错误提示、目录跟随、断点续传、跳板机与代理。
-- **RDP 与 VNC（Windows 与 Linux 全功能对等）：** 多显示器、剪贴板方向控制、驱动器与 USB 重定向、Entra ID、触控与相对鼠标、音频、智能卡认证、RD 网关及 `.rdp` 导入导出。
+- **SSH + SSH Explorer：** 低延迟高吞吐终端与侧边文件树共享单条 SSH 连接，长按 `1 秒` 或快速双击 `Shift`（密码，`Shift+1..9`）与 `Alt`（命令历史，`Alt+1..9`）即可呼出快捷子菜单，光标与密码/密码库输入框边框按键盘布局变色（英文绿色、其他语言橙色），分组标题内联 `+` 按钮快速新建连接，支持真实 SSH 连接测试与自动提示保存密码至密码库，紧凑状态栏内置全局 SSH 监控开关，支持 Smart Paste Guard、`PROD`/`STG`/`LAB` 环境隔离、正则输出高亮、`OSC 8`/`OSC 133`、内置 `ZMODEM`、`ssh-copy-id`、分阶段 `Run on N Hosts`、自动日志与 HTML/TXT 导出、独立分离窗口（`Tear-off`）、`Ctrl+K` 命令面板、完整 OpenSSH SFTP（`ssh -s sftp`）及 Windows / GNOME Wayland / X11 原生拖拽。
+- **RDP 与 VNC（Windows 与 Linux 全功能对等）：** RDP 实时连接日志终端（连接失败时可直接选中复制），TLS 1.2 兼容回退、真实连接测试与 RDP 卡片 Ping 可达性标记，故障诊断与确认无 NLA 重试，多显示器、剪贴板控制、驱动器与 USB 重定向、Entra ID、触控与相对鼠标、音频、智能卡认证、RD 网关、`.rdp` 导入导出及 VNC（RFB）剪贴板同步与全屏。
 - **双栏文件管理器：** 左右面板独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索以及 Windows / GNOME Wayland / X11 原生拖拽。
 - **内置代码编辑器与错误日志：** `syntect`/`two-face` 语法高亮、正则浮动查找替换、JSON/XML 格式化、多阶段远程 `sudo`/`doas` 保存与 `0600 root` 读取，以及支持搜索与表头排序的错误日志表格（详情区支持持久化缩放与划选自动复制气泡提示）。
 - **网络拓扑、路由追踪与本地服务：** Windows 与 Linux 统一原生 3D 网络拓扑（防 VPN/透明代理拦截、按开放端口风险橙/红着色并显示主机名+IP）、5pt 红色地图路由追踪（Linux 原生 OpenStreetMap 视图）、多主机 Ping 监控与 RTT 图表/CSV 导出、端口扫描、网络唤醒、IPv6 及内置 SFTP/HTTP/TFTP/VNC/NFS 服务。
-- **内置更新、可靠的密码库与 6 种界面语言：** 独立于系统区域设置的内置更新（Windows ZIP 与 Fedora RPM，支持手动检查与 `-downgrade`），配备无边框脉冲更新指示器、网页风格更新日志弹窗以及错误日志中的完整 `UPDATE` 协议记录（一键复制）；支持密码库自动备份与恢复、加密连接导入导出、实时 SSH CPU 遥测与标准桌面文件对话框；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–250% DPI 缩放。
+- **内置更新、密码库、企业策略与 6 种语言：** 内置更新（Windows ZIP、Fedora RPM、`.deb`、AppImage）配备网页风格更新日志与完整 `UPDATE` 协议记录；集成“确认与记住的决定”中心、命名密码库凭据、`known_hosts` 管理器、只读企业策略模式、多格式会话导入与 `ssh_config`、`LowPower`/`Software`（Direct3D 12 WARP）/`HighPerformance` 图形模式及零空闲重绘极简界面；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–175% DPI 缩放。
 
 ## 安装方式
 
@@ -77,18 +77,18 @@
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64（`.deb` 安装包）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
   ```
 - **Linux x86_64（Homebrew）：**
   ```bash

@@ -75,6 +75,12 @@ impl Manager {
     fn send(&mut self) {
         self.error.clear();
         self.status = None;
+        if !crate::enterprise_policy::current().allow_wol {
+            self.error = WolError::Detailed(
+                crate::network_diagnostics::NetworkError("msg.596ebff47c93b467").into(),
+            );
+            return;
+        }
         let request =
             (|| -> Result<_> {
                 let mac = parse_mac(self.mac.trim())?;
@@ -158,78 +164,101 @@ impl Manager {
             return;
         }
         let mut visible = self.visible;
+        let mut close_clicked = false;
         crate::ui_dialogs::Window::new("msg.08527d733696b982")
             .open(&mut visible)
             .default_width(460.0)
             .show(ctx, |ui| {
+                let mac_label = crate::i18n::text("msg.98cefb65914b4898");
+                let broadcast_label = crate::i18n::text("msg.8a9f7c8345e82c2f");
+                let source_label = crate::i18n::text("msg.9be2f861016b5b9d");
+                let port_label = crate::i18n::text("msg.c79af2046d5e8202");
+                let copies_label = crate::i18n::text("msg.2b1c2ba0df8d491f");
+                let caption_width = crate::ui_widgets::measure_caption_width(
+                    ui,
+                    &[
+                        mac_label,
+                        broadcast_label,
+                        source_label,
+                        port_label,
+                        copies_label,
+                    ],
+                );
+                let can_send = self.pending.is_none()
+                    && crate::enterprise_policy::current().allow_wol
+                    && parse_mac(self.mac.trim()).is_ok()
+                    && self
+                        .broadcast
+                        .trim()
+                        .trim_matches(['[', ']'])
+                        .parse::<IpAddr>()
+                        .is_ok()
+                    && (self.source.trim().is_empty()
+                        || self
+                            .source
+                            .trim()
+                            .trim_matches(['[', ']'])
+                            .parse::<IpAddr>()
+                            .is_ok());
                 ui.add_enabled_ui(self.pending.is_none(), |ui| {
-                    egui::Grid::new("wol-settings")
-                        .num_columns(2)
-                        .spacing([16.0, 8.0])
-                        .show(ui, |ui| {
-                            crate::ui_widgets::field_label(
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        mac_label,
+                        caption_width,
+                        |ui| {
+                            let mac_resp = crate::ui_widgets::pasteable_singleline(
                                 ui,
-                                crate::i18n::text("msg.98cefb65914b4898"),
-                            );
-                            ui.add(
                                 egui::TextEdit::singleline(&mut self.mac)
                                     .hint_text("00:11:22:33:44:55")
-                                    .char_limit(32),
+                                    .char_limit(32)
+                                    .desired_width(f32::INFINITY),
                             );
-                            ui.end_row();
-                            crate::ui_widgets::field_label(
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &mac_resp);
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        broadcast_label,
+                        caption_width,
+                        |ui| {
+                            crate::ui_widgets::pasteable_singleline(
                                 ui,
-                                crate::i18n::text("msg.8a9f7c8345e82c2f"),
+                                egui::TextEdit::singleline(&mut self.broadcast)
+                                    .char_limit(45)
+                                    .desired_width(f32::INFINITY),
                             );
-                            ui.add(egui::TextEdit::singleline(&mut self.broadcast).char_limit(45));
-                            ui.end_row();
-                            crate::ui_widgets::field_label(
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        source_label,
+                        caption_width,
+                        |ui| {
+                            crate::ui_widgets::pasteable_singleline(
                                 ui,
-                                crate::i18n::text("msg.9be2f861016b5b9d"),
-                            );
-                            ui.add(
                                 egui::TextEdit::singleline(&mut self.source)
                                     .hint_text(crate::i18n::text("msg.353cf589e95b3c85"))
-                                    .char_limit(45),
+                                    .char_limit(45)
+                                    .desired_width(f32::INFINITY),
                             );
-                            ui.end_row();
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.c79af2046d5e8202"),
-                            );
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        port_label,
+                        caption_width,
+                        |ui| {
                             ui.add(egui::DragValue::new(&mut self.port).range(1..=65535));
-                            ui.end_row();
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.2b1c2ba0df8d491f"),
-                            );
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        copies_label,
+                        caption_width,
+                        |ui| {
                             ui.add(egui::DragValue::new(&mut self.copies).range(1..=5));
-                            ui.end_row();
-                        });
-                    crate::ui_widgets::right_actions(ui, |ui| {
-                        if ui
-                            .add_enabled(
-                                parse_mac(self.mac.trim()).is_ok()
-                                    && self
-                                        .broadcast
-                                        .trim()
-                                        .trim_matches(['[', ']'])
-                                        .parse::<IpAddr>()
-                                        .is_ok()
-                                    && (self.source.trim().is_empty()
-                                        || self
-                                            .source
-                                            .trim()
-                                            .trim_matches(['[', ']'])
-                                            .parse::<IpAddr>()
-                                            .is_ok()),
-                                egui::Button::new(crate::i18n::text("msg.b9cf206e00b85694")),
-                            )
-                            .clicked()
-                        {
-                            self.send();
-                        }
-                    });
+                        },
+                    );
                 });
                 if self.pending.is_some() {
                     ui.spinner();
@@ -238,8 +267,25 @@ impl Manager {
                     ui.label(crate::tr_format!("msg.88475d1968486d51", copies = copies));
                 }
                 crate::ui_widgets::error_notification(ui, &self.error.display());
+                let mut send_clicked = false;
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    close_clicked = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    send_clicked = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.b9cf206e00b85694"),
+                        can_send,
+                    )
+                    .clicked();
+                });
+                if send_clicked
+                    || (!close_clicked && can_send && crate::ui_widgets::modal_enter_pressed(ui))
+                {
+                    self.send();
+                }
             });
-        self.visible = visible;
+        self.visible = visible && !close_clicked;
     }
 }
 

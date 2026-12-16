@@ -1,3 +1,4 @@
+#![cfg_attr(not(test), allow(dead_code))]
 use crate::{storage, terminal::Terminal, text_codec::TextEncoding};
 use anyhow::{bail, Context, Result};
 use eframe::egui;
@@ -695,20 +696,29 @@ impl Manager {
                                 ui.selectable_value(&mut self.draft.shell, shell, shell.label());
                             }
                         });
-                        ui.add(
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
                             egui::TextEdit::singleline(&mut self.draft.executable)
                                 .hint_text(crate::i18n::text("msg.2f8becb6bb28fbf5")),
                         );
                         ui.label(crate::i18n::text("msg.0b150c45c820f575"));
-                        ui.add(
+                        crate::ui_widgets::pasteable_multiline(
+                            ui,
                             egui::TextEdit::multiline(&mut self.draft.arguments).desired_rows(3),
                         );
                     }
                     Kind::Wsl => {
                         ui.label(crate::i18n::text("msg.ef53e8b867179001"));
-                        ui.text_edit_singleline(&mut self.draft.distribution);
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
+                            egui::TextEdit::singleline(&mut self.draft.distribution),
+                        );
                         self.wsl_ui(ui);
-                        ui.add(
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
                             egui::TextEdit::singleline(&mut self.draft.executable)
                                 .hint_text(crate::i18n::text("msg.94e5177618673b7c")),
                         );
@@ -716,7 +726,8 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.537cb8beca374502"),
                         );
-                        ui.add(
+                        crate::ui_widgets::pasteable_multiline(
+                            ui,
                             egui::TextEdit::multiline(&mut self.draft.arguments).desired_rows(2),
                         );
                     }
@@ -726,12 +737,20 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.5a03382f1926059f"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.host);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.host),
+                            );
                             crate::ui_widgets::field_label(
                                 ui,
                                 crate::i18n::text("msg.2a5c42af7c00743b"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.username);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.username),
+                            );
                         });
                         ui.add_enabled(
                             cfg!(windows),
@@ -745,10 +764,16 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.1c2f9e509a2a523e"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.distribution);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.distribution),
+                            );
                             self.wsl_ui(ui);
                         } else {
-                            ui.add(
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
                                 egui::TextEdit::singleline(&mut self.draft.executable)
                                     .hint_text(crate::i18n::text("msg.3f2e44d2ed6726b7")),
                             );
@@ -766,7 +791,11 @@ impl Manager {
                                     ui,
                                     crate::i18n::text("msg.cd8386dd06871c6c"),
                                 );
-                                ui.text_edit_singleline(&mut self.draft.udp);
+                                crate::ui_widgets::pasteable_singleline_with_id(
+                                    ui,
+                                    ui.next_auto_id(),
+                                    egui::TextEdit::singleline(&mut self.draft.udp),
+                                );
                             });
                             ui.horizontal(|ui| {
                                 ui.label(crate::i18n::text("msg.ebd47751bebb2974"));
@@ -790,7 +819,11 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.c89bb22e102ad335"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.remote_command);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.remote_command),
+                            );
                             ui.small(crate::i18n::text("msg.483e4c1f6871166c"));
                         }
                     }
@@ -799,11 +832,17 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.42f2da59acba78d5"),
                         );
-                        ui.text_edit_singleline(&mut self.draft.target);
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
+                            egui::TextEdit::singleline(&mut self.draft.target),
+                        );
                         ui.small(crate::i18n::text("msg.c504ab1a7f41e345"));
                     }
                     Kind::Browser => {
-                        ui.add(
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
                             egui::TextEdit::singleline(&mut self.draft.target)
                                 .hint_text("https://")
                                 .desired_width(f32::INFINITY),
@@ -812,7 +851,9 @@ impl Manager {
                     }
                 }
                 if !matches!(self.draft.kind, Kind::Associated | Kind::Browser) {
-                    ui.add(
+                    crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        ui.next_auto_id(),
                         egui::TextEdit::singleline(&mut self.draft.directory)
                             .hint_text(crate::i18n::text("msg.cceea69961b683a3")),
                     );

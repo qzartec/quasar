@@ -2,7 +2,6 @@ use anyhow::{bail, Context, Result};
 use eframe::egui;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write as _,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     sync::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -10,8 +9,9 @@ use std::{
         Arc, Mutex, OnceLock,
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
+
 
 #[derive(Debug, PartialEq, Eq)]
 enum HostRange {
@@ -172,6 +172,7 @@ impl ScanStatus {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Default)]
 enum ScanError {
     #[default]
@@ -179,6 +180,7 @@ enum ScanError {
     Phrase(&'static str),
     Start(std::io::Error),
     Interrupted(std::io::Error),
+    #[allow(dead_code)]
     External(String),
     Detailed(anyhow::Error),
 }
@@ -242,6 +244,10 @@ impl Manager {
         }
     }
     fn start(&mut self) {
+        if !crate::enterprise_policy::current().allow_network_scanner {
+            self.error = ScanError::Phrase("msg.596ebff47c93b467");
+            return;
+        }
         if self.running.is_some() {
             return;
         }
@@ -293,6 +299,10 @@ impl Manager {
     }
 
     pub fn open_host(&mut self, ip: &str) {
+        if !crate::enterprise_policy::current().allow_network_scanner {
+            self.error = ScanError::Phrase("msg.596ebff47c93b467");
+            return;
+        }
         self.visible = true;
         if self.running.is_none() {
             self.range = ip.into();
@@ -368,6 +378,7 @@ impl Manager {
             }
         }
         let mut visible = self.visible;
+        let mut close_clicked = false;
         crate::ui_dialogs::Window::new("msg.e50df7e7e82f7aed")
             .open(&mut visible)
             .default_width(1050.0)
@@ -380,12 +391,13 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.d2e084f3f8b00759"),
                             );
-                            ui.add(
+                            let range_resp = crate::ui_widgets::pasteable_singleline(
+                                ui,
                                 egui::TextEdit::singleline(&mut self.range)
                                     .hint_text("192.168.1.0/24")
-                                    .desired_width(f32::INFINITY)
                                     .char_limit(64),
                             );
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &range_resp);
                             ui.end_row();
                             crate::ui_widgets::field_label(
                                 ui,
@@ -456,6 +468,7 @@ impl Manager {
                             }
                         }
                         response.context_menu(|ui| {
+                            crate::ui_widgets::configure_singleline_menu(ui);
                             if ui
                                 .add_enabled(
                                     !self.details.is_empty() && self.export.is_none(),
@@ -493,25 +506,15 @@ impl Manager {
                         .min_scrolled_height(row_height * 7. + ui.spacing().item_spacing.y * 6.)
                         .show_rows(ui, row_height, self.details.len(), |ui, range| {
                             for result in &self.details[range] {
-                                ui.add(
-                                    egui::Label::new(
-                                        egui::RichText::new(format!(
-                                            "{}:{} · {} · {} · {}",
-                                            result.ip,
-                                            result.port,
-                                            result.service,
-                                            result.display_description(),
-                                            result.banner
-                                        ))
-                                        .monospace(),
-                                    )
-                                    .truncate(),
-                                )
-                                .on_hover_text(format!(
-                                    "{}\n{}",
+                                let full_line = format!(
+                                    "{}:{} · {} · {} · {}",
+                                    result.ip,
+                                    result.port,
+                                    result.service,
                                     result.display_description(),
                                     result.banner
-                                ));
+                                );
+                                crate::ui_widgets::copyable_table_cell(ui, &full_line, &full_line);
                             }
                         });
                 });
@@ -528,41 +531,52 @@ impl Manager {
                     )
                 };
                 ui.add(egui::ProgressBar::new(progress).text(text));
-                ui.horizontal(|ui| {
-                    crate::ui_widgets::right_actions(ui, |ui| {
-                        if self.running.is_some() {
-                            if crate::ui_widgets::primary_action(
-                                ui,
-                                crate::i18n::text("msg.3396400da0c46e24"),
-                            )
-                            .clicked()
-                            {
-                                self.stop();
-                            }
-                        } else {
-                            let validation = range_count(
-                                &self.range,
-                                self.port_from,
-                                self.port_to,
-                                self.timeout,
-                            );
-                            if crate::ui_widgets::primary_enabled(
-                                ui,
-                                crate::i18n::text("msg.75168b402337248a"),
-                                validation.is_ok(),
-                            )
-                            .on_disabled_hover_text(
-                                validation.err().map(|e| e.to_string()).unwrap_or_default(),
-                            )
-                            .clicked()
-                            {
-                                self.start();
-                            }
+                let mut start_clicked = false;
+                let validation = range_count(
+                    &self.range,
+                    self.port_from,
+                    self.port_to,
+                    self.timeout,
+                );
+                let scan_allowed = crate::enterprise_policy::current().allow_network_scanner;
+                let can_start = self.running.is_none() && scan_allowed && validation.is_ok();
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    close_clicked = ui
+                        .button(crate::i18n::text("msg.a7a4033657e89fc9"))
+                        .clicked();
+                    if self.running.is_some() {
+                        if crate::ui_widgets::primary_action(
+                            ui,
+                            crate::i18n::text("msg.3396400da0c46e24"),
+                        )
+                        .clicked()
+                        {
+                            self.stop();
                         }
-                    });
+                    } else {
+                        start_clicked = crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.75168b402337248a"),
+                            can_start,
+                        )
+                        .on_disabled_hover_text(if !scan_allowed {
+                            crate::i18n::text("msg.596ebff47c93b467").to_owned()
+                        } else {
+                            validation.err().map(|e| e.to_string()).unwrap_or_default()
+                        })
+                        .clicked();
+                    }
                 });
+                if start_clicked
+                    || (!close_clicked && can_start && crate::ui_widgets::modal_enter_pressed(ui))
+                {
+                    self.start();
+                }
                 crate::ui_widgets::error_notification(ui, self.error.display());
             });
+        if close_clicked {
+            visible = false;
+        }
         self.visible = visible;
         if !visible {
             self.export = None;

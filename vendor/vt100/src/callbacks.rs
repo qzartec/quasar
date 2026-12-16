@@ -88,6 +88,24 @@ pub trait Callbacks {
     /// [write]: crate::Screen::write_contents_formatted_basic
     #[allow(unused_variables)]
     fn on_scroll(&mut self, contents: crate::capture::RowContents<'_>, alternate_screen: bool) {}
+    /// This callback is called when the terminal receives an iTerm2 `OSC 1337`
+    /// sequence (`\e]1337;<payload>\a` or `ST`).
+    fn osc1337(&mut self, _: &mut crate::Screen, _payload: &[u8]) {}
+    /// This callback is called when a DCS sequence (`\eP`) begins.
+    fn dcs_hook(
+        &mut self,
+        _: &mut crate::Screen,
+        _params: &[u16],
+        _intermediates: &[u8],
+        _action: char,
+    ) {
+    }
+    /// This callback is called for each data byte inside an active DCS sequence.
+    fn dcs_put(&mut self, _: &mut crate::Screen, _byte: u8) {}
+    /// This callback is called when an active DCS sequence terminates (`ST`).
+    fn dcs_unhook(&mut self, _: &mut crate::Screen) {}
+    /// This callback is called when the terminal exits the alternate screen buffer.
+    fn exit_alternate_screen(&mut self, _: &mut crate::Screen) {}
 }
 
 impl Callbacks for () {}

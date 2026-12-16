@@ -81,9 +81,40 @@ fn address(value: &str) -> Result<String> {
     }
 }
 
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+fn is_unix_socket_destination(value: &str) -> bool {
+    value.starts_with('/')
+}
+
+pub(crate) fn validate_unix_socket_path(path: &str) -> Result<String> {
+    if !path.starts_with('/') || path.len() < 2 || path.ends_with('/') {
+        bail!("Unix domain socket path must be an absolute file path");
+    }
+    if path.len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        bail!(
+            "Unix domain socket path exceeds sun_path limit of {MAX_UNIX_SOCKET_PATH_BYTES} bytes"
+        );
+    }
+    if path.contains("..") {
+        bail!("Unix domain socket path must not contain parent directory traversal");
+    }
+    if path
+        .chars()
+        .any(|c| c.is_control() || c.is_whitespace() || c == '\0')
+    {
+        bail!("Unix domain socket path must not contain control characters or whitespace");
+    }
+    Ok(path.to_owned())
+}
+
 impl Definition {
     fn command(&self) -> Result<portable_pty::CommandBuilder> {
-        if self.port == 0 || (self.direction != Direction::Dynamic && self.destination_port == 0) {
+        let unix_socket =
+            self.direction == Direction::Local && is_unix_socket_destination(&self.destination);
+        if self.port == 0
+            || (self.direction != Direction::Dynamic && !unix_socket && self.destination_port == 0)
+        {
             bail!(crate::i18n::text("msg.4b619fa83c913464"));
         }
         let listen = format!("{}:{}", address(&self.bind)?, self.port);
@@ -94,6 +125,9 @@ impl Definition {
         };
         let specification = if self.direction == Direction::Dynamic {
             listen
+        } else if unix_socket {
+            let socket_path = validate_unix_socket_path(&self.destination)?;
+            format!("{listen}:{socket_path}")
         } else {
             format!(
                 "{listen}:{}:{}",
@@ -473,10 +507,16 @@ impl Manager {
                                 ui.monospace(process.parser.screen().contents());
                             });
                         ui.horizontal(|ui| {
-                            let response = ui.add(
-                                egui::TextEdit::singleline(&mut *entry.reply)
-                                    .password(true)
-                                    .hint_text(crate::i18n::text("msg.02d00d98c0fcc83f")),
+                            let reply_size = egui::vec2(
+                                ui.spacing().text_edit_width,
+                                ui.spacing().interact_size.y,
+                            );
+                            let response = crate::ui_widgets::secret_text_edit_enabled(
+                                ui,
+                                true,
+                                ui.make_persistent_id(("tunnel-reply", &entry.definition.name)),
+                                Some(reply_size),
+                                &mut *entry.reply,
                             );
                             let submit = ui
                                 .button(crate::i18n::text("msg.ceb68a9287da00d8"))
@@ -520,13 +560,21 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.907efbd4ce48253b"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.group);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.group),
+                            );
                             ui.end_row();
                             crate::ui_widgets::field_label(
                                 ui,
                                 crate::i18n::text("msg.1da7e9372e2f45a2"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.name);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.name),
+                            );
                             ui.end_row();
                             crate::ui_widgets::field_label(
                                 ui,
@@ -548,7 +596,11 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.ca93b3d954873fe7"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.bind);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.bind),
+                            );
                             ui.end_row();
                             crate::ui_widgets::field_label(
                                 ui,
@@ -561,17 +613,25 @@ impl Manager {
                                     ui,
                                     crate::i18n::text("msg.1e23da26a79db29b"),
                                 );
-                                ui.text_edit_singleline(&mut self.draft.destination);
-                                ui.end_row();
-                                crate::ui_widgets::field_label(
+                                crate::ui_widgets::pasteable_singleline_with_id(
                                     ui,
-                                    crate::i18n::text("msg.2fbd0c9eee35a03d"),
-                                );
-                                ui.add(
-                                    egui::DragValue::new(&mut self.draft.destination_port)
-                                        .range(1..=65535),
+                                    ui.next_auto_id(),
+                                    egui::TextEdit::singleline(&mut self.draft.destination),
                                 );
                                 ui.end_row();
+                                if !(self.draft.direction == Direction::Local
+                                    && is_unix_socket_destination(&self.draft.destination))
+                                {
+                                    crate::ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.2fbd0c9eee35a03d"),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.draft.destination_port)
+                                            .range(1..=65535),
+                                    );
+                                    ui.end_row();
+                                }
                             }
                         });
                         if self.draft.direction == Direction::Remote {
@@ -664,50 +724,7 @@ impl Manager {
 
 
 
-impl Manager {
-    pub fn saved_entries(&self) -> Vec<crate::saved_connections::Entry> {
-        self.entries
-            .iter()
-            .enumerate()
-            .map(|(index, p)| {
-                crate::saved_connections::entry(
-                    crate::saved_connections::Kind::Tunnel,
-                    index,
-                    &p.definition,
-                    format!(
-                        "{} · {}:{}",
-                        p.definition.direction.label(),
-                        p.definition.session.host,
-                        p.definition.session.port
-                    ),
-                )
-            })
-            .collect()
-    }
-    pub fn edit_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
-        let profiles: Vec<_> = self.entries.iter().map(|p| p.definition.clone()).collect();
-        self.draft = crate::saved_connections::checked(&profiles, entry)?;
-        self.editing = Some(entry.index);
-        self.selected = entry.index;
-        self.visible = true;
-        Ok(())
-    }
-    pub fn remove_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
-        let mut definitions: Vec<_> = self.entries.iter().map(|p| p.definition.clone()).collect();
-        crate::saved_connections::checked(&definitions, entry)?;
-        let runtime = &self.entries[entry.index];
-        anyhow::ensure!(
-            !runtime.desired && !runtime.process.as_ref().is_some_and(|p| !p.ended),
-            crate::i18n::text("msg.a3390d8e38e0a8e1")
-        );
-        definitions.remove(entry.index);
-        save_definitions(&self.entries, &definitions)?;
-        self.entries.remove(entry.index);
-        self.editing = None;
-        self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-        Ok(())
-    }
-}
+
 
 fn take_reply_payload(reply: &mut Zeroizing<String>) -> Zeroizing<Vec<u8>> {
     let mut bytes = Zeroizing::new(Vec::with_capacity(reply.len() + 1));

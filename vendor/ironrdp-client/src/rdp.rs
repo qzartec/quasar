@@ -50,9 +50,11 @@ use ironrdp_pdu::input::mouse_rel::{MouseRelPdu, PointerRelFlags};
 use ironrdp_pdu::pdu_other_err;
 use ironrdp_pdu::rdp::autodetect::AutoDetectRequest;
 use ironrdp_pdu::rdp::capability_sets::InputFlags;
+use ironrdp_pdu::rdp::headers::ShareDataPdu;
 use ironrdp_pdu::rdp::multitransport::MultitransportResponsePdu;
 use ironrdp_pdu::rdp::server_redirection::ServerRedirectionPdu;
 use ironrdp_pdu::rdp::session_info::{LogonErrorsInfo, ServerAutoReconnect};
+use ironrdp_pdu::rdp::suppress_output::SuppressOutputPdu;
 #[cfg(feature = "rdpdr")]
 pub use ironrdp_rdpdr::backend::{
     RdpdrBackendFactory, RdpdrBackendFactoryResult, RdpdrBackendProduct, RdpdrDrive, RdpdrPort, RdpdrPortKind,
@@ -816,6 +818,7 @@ pub enum RdpInputEvent {
         contact_id: u8,
     },
     Close,
+    SuppressOutput(SuppressOutputPdu),
     #[cfg(feature = "clipboard")]
     Clipboard(ClipboardMessage),
     #[cfg(all(windows, feature = "private-dvc-pipe"))]
@@ -1877,7 +1880,10 @@ impl RdpClient {
                     {
                         use crate::clipboard::ClientClipboardMessageProxy;
                         use ironrdp_cliprdr_native::LinuxClipboard;
-                        match LinuxClipboard::new(ClientClipboardMessageProxy::new(self.input_event_sender.clone())) {
+                        match LinuxClipboard::with_file_transfer(
+                            ClientClipboardMessageProxy::new(self.input_event_sender.clone()),
+                            self.config.channels.clipboard_policy.files,
+                        ) {
                             Ok(clipboard) => {
                                 cliprdr_factory = Some(clipboard.backend_factory());
                                 _linux_clipboard = Some(clipboard);
@@ -3974,6 +3980,18 @@ async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Resul
     Err(last_error.unwrap_or_else(|| io::Error::new(io::ErrorKind::NotFound, format!("{dest} resolved to no address"))))
 }
 
+fn is_restricted_admin(config: &Config) -> bool {
+    #[cfg(all(windows, feature = "vmconnect"))]
+    {
+        config.restricted_admin
+    }
+    #[cfg(not(all(windows, feature = "vmconnect")))]
+    {
+        let _ = config;
+        false
+    }
+}
+
 /// Direct TCP → TLS connection (no gateway).
 async fn connect_direct(
     config: &Config,
@@ -3986,11 +4004,63 @@ async fn connect_direct(
     let socket = tcp_connect_destination(config)
         .await
         .map_err(|error| ironrdp_connector::custom_err!("TCP connect", error))?;
-    connect_direct_on_socket(config, socket, input_sender, output_event_sender, cliprdr_factory, rdpdr_factory, auto_reconnect_cookie)
-        .await
+    match connect_direct_on_socket_with_tls(
+        config,
+        socket,
+        input_sender,
+        output_event_sender,
+        cliprdr_factory,
+        rdpdr_factory,
+        auto_reconnect_cookie,
+        false,
+    )
+    .await
+    {
+        Ok(output) => Ok(output),
+        Err(error) if !is_restricted_admin(config) && is_tls_compat_retryable_error(&error) => {
+            debug!("TLS upgrade reset/rejected by peer; retrying with TLS 1.2 compatibility mode");
+            let socket = tcp_connect_destination(config)
+                .await
+                .map_err(|error| ironrdp_connector::custom_err!("TCP connect", error))?;
+            connect_direct_on_socket_with_tls(
+                config,
+                socket,
+                input_sender,
+                output_event_sender,
+                cliprdr_factory,
+                rdpdr_factory,
+                auto_reconnect_cookie,
+                true,
+            )
+            .await
+        }
+        Err(error) => Err(error),
+    }
 }
 
 async fn connect_direct_on_socket(
+    config: &Config,
+    socket: (TcpStream, bool),
+    input_sender: &RdpInputSender,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    cliprdr_factory: CliprdrFactoryRef<'_>,
+    rdpdr_factory: RdpdrFactoryRef<'_>,
+    auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+) -> ConnectorResult<ConnectOutput> {
+    connect_direct_on_socket_with_tls(
+        config,
+        socket,
+        input_sender,
+        output_event_sender,
+        cliprdr_factory,
+        rdpdr_factory,
+        auto_reconnect_cookie,
+        false,
+    )
+    .await
+}
+
+async fn connect_direct_on_socket_with_tls(
     config: &Config,
     (stream, direct_route): (TcpStream, bool),
     input_sender: &RdpInputSender,
@@ -3998,6 +4068,7 @@ async fn connect_direct_on_socket(
     cliprdr_factory: CliprdrFactoryRef<'_>,
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
+    tls_compat: bool,
 ) -> ConnectorResult<ConnectOutput> {
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
@@ -4056,7 +4127,15 @@ async fn connect_direct_on_socket(
     }
     #[cfg(not(feature = "udp"))]
     let udp_peer = None;
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, output_event_sender, udp_peer)).await
+    Box::pin(security_upgrade_and_finalize_with_tls(
+        framed,
+        connector,
+        config,
+        output_event_sender,
+        udp_peer,
+        tls_compat,
+    ))
+    .await
 }
 
 /// Opens the TCP connection of a direct transport.
@@ -4456,7 +4535,15 @@ where
         ))
         .await;
     }
-    Box::pin(security_upgrade_and_finalize(framed, connector, config, output_event_sender, udp_peer)).await
+    Box::pin(security_upgrade_and_finalize_with_tls(
+        framed,
+        connector,
+        config,
+        output_event_sender,
+        udp_peer,
+        false,
+    ))
+    .await
 }
 
 #[cfg(feature = "rustls")]
@@ -4698,9 +4785,67 @@ fn require_empty_plaintext_buffer(buffer: &[u8]) -> ConnectorResult<()> {
     Ok(())
 }
 
+#[cfg(feature = "rustls")]
+fn is_tls_compat_retryable_error(error: &ConnectorError) -> bool {
+    use std::error::Error as _;
+
+    if !error.report().to_string().contains("[TLS upgrade]") {
+        return false;
+    }
+    let mut cause = error.source();
+    while let Some(err) = cause {
+        if let Some(io_err) = err.downcast_ref::<io::Error>() {
+            if matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+            ) {
+                return true;
+            }
+        }
+        let msg = err.to_string().to_ascii_lowercase();
+        if msg.contains("handshakefailure")
+            || msg.contains("handshake failure")
+            || msg.contains("protocolversion")
+            || msg.contains("protocol version")
+            || msg.contains("insufficientsecurity")
+            || msg.contains("internalerror")
+            || msg.contains("decodeerror")
+        {
+            return true;
+        }
+        cause = err
+            .downcast_ref::<io::Error>()
+            .and_then(io::Error::get_ref)
+            .map(|inner| inner as &(dyn std::error::Error + 'static))
+            .or_else(|| err.source());
+    }
+    false
+}
+
+#[cfg(not(feature = "rustls"))]
+fn is_tls_compat_retryable_error(_error: &ConnectorError) -> bool {
+    false
+}
+
 /// After X.224 negotiation, either perform TLS (enhanced security) or mark a no-op upgrade
 /// for standard RDP security / plain local transports (Windows Sandbox named pipe).
 async fn security_upgrade_and_finalize<S>(
+    framed: ironrdp_tokio::TokioFramed<S>,
+    connector: ironrdp_connector::ClientConnector,
+    config: &Config,
+    output_event_sender: &crate::output_channel::OutputEventSender,
+    udp_peer: Option<SocketAddr>,
+) -> ConnectorResult<ConnectOutput>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
+{
+    security_upgrade_and_finalize_with_tls(framed, connector, config, output_event_sender, udp_peer, false).await
+}
+
+async fn security_upgrade_and_finalize_with_tls<S>(
     mut framed: ironrdp_tokio::TokioFramed<S>,
     mut connector: ironrdp_connector::ClientConnector,
     config: &Config,
@@ -4713,6 +4858,14 @@ async fn security_upgrade_and_finalize<S>(
         )
     )]
     udp_peer: Option<SocketAddr>,
+    #[cfg_attr(
+        not(feature = "rustls"),
+        expect(
+            unused_variables,
+            reason = "TLS 1.2 compatibility fallback is used only with the rustls backend"
+        )
+    )]
+    tls_compat: bool,
 ) -> ConnectorResult<ConnectOutput>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -4765,21 +4918,58 @@ where
     // The UDP transport presents the same server certificate, so it is validated the same way.
     let callback =
         redirection_certificate_callback(config).or_else(|| config.certificate_validation_callback().cloned());
-    let tls_upgrade = if let Some(callback) = callback.clone() {
-        ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
-            initial_stream,
-            config.destination.name(),
-            &config.destination.to_string(),
-            callback,
-        )
-        .await
-    } else {
-        ironrdp_tls::upgrade_with_certificate_validation(
-            initial_stream,
-            config.destination.name(),
-            config.certificate_validation(),
-        )
-        .await
+    let tls_upgrade = {
+        #[cfg(feature = "rustls")]
+        if tls_compat {
+            if let Some(callback) = callback.clone() {
+                ironrdp_tls::upgrade_compat_with_certificate_validation_callback_for_endpoint(
+                    initial_stream,
+                    config.destination.name(),
+                    &config.destination.to_string(),
+                    callback,
+                )
+                .await
+            } else {
+                ironrdp_tls::upgrade_compat_with_certificate_validation(
+                    initial_stream,
+                    config.destination.name(),
+                    config.certificate_validation(),
+                )
+                .await
+            }
+        } else if let Some(callback) = callback.clone() {
+            ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
+                initial_stream,
+                config.destination.name(),
+                &config.destination.to_string(),
+                callback,
+            )
+            .await
+        } else {
+            ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                config.destination.name(),
+                config.certificate_validation(),
+            )
+            .await
+        }
+        #[cfg(not(feature = "rustls"))]
+        if let Some(callback) = callback.clone() {
+            ironrdp_tls::upgrade_with_certificate_validation_callback_for_endpoint(
+                initial_stream,
+                config.destination.name(),
+                &config.destination.to_string(),
+                callback,
+            )
+            .await
+        } else {
+            ironrdp_tls::upgrade_with_certificate_validation(
+                initial_stream,
+                config.destination.name(),
+                config.certificate_validation(),
+            )
+            .await
+        }
     };
     let (tls_stream, tls_cert) = tls_upgrade.map_err(|e| ironrdp_connector::custom_err!("TLS upgrade", e))?;
     warn_on_unexpected_target_certificate(config, &tls_cert);
@@ -6189,6 +6379,22 @@ async fn active_session(
                         }
                     }
                     RdpInputEvent::Close => ActiveSessionIteration::outputs(active_stage.graceful_shutdown()?),
+                    RdpInputEvent::SuppressOutput(pdu) => {
+                        if suppress_output_support {
+                            let mut frame = WriteBuf::new();
+                            match active_stage.encode_static(&mut frame, ShareDataPdu::SuppressOutput(pdu)) {
+                                Ok(_) => ActiveSessionIteration::outputs(vec![ActiveStageOutput::ResponseFrame(
+                                    frame.into_inner(),
+                                )]),
+                                Err(error) => {
+                                    warn!(%error, "Failed to encode SuppressOutputPdu");
+                                    ActiveSessionIteration::outputs(Vec::new())
+                                }
+                            }
+                        } else {
+                            ActiveSessionIteration::outputs(Vec::new())
+                        }
+                    }
                     #[cfg(feature = "clipboard")]
                     RdpInputEvent::Clipboard(event) => {
                         ActiveSessionIteration::outputs(process_clipboard_message(&mut active_stage, event)?)

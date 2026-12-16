@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 
 const BASE64: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
 const CLIPBOARD_SELECTOR: &[u8] = b"cpqs01234567";
+const MAX_OSC1337_BYTES: usize = 16 * 1024 * 1024 + 4096;
 
 impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
     fn print(&mut self, c: char) {
@@ -189,6 +190,37 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
             [b"2", s] => {
                 self.callbacks.set_window_title(&mut self.screen, s);
             }
+            [b"8", params, rest @ ..] => {
+                self.osc8(params, rest);
+            }
+            [b"9", b"4", rest @ ..] => {
+                self.osc9_progress(rest);
+            }
+            [b"133", kind, args @ ..] => {
+                self.osc133(kind, args);
+            }
+            [b"1337", rest @ ..] => {
+                if let [single] = rest {
+                    if single.len() <= MAX_OSC1337_BYTES {
+                        self.callbacks.osc1337(&mut self.screen, single);
+                    }
+                } else if !rest.is_empty() {
+                    let total = rest
+                        .iter()
+                        .fold(0usize, |acc, chunk| acc.saturating_add(chunk.len()))
+                        .saturating_add(rest.len().saturating_sub(1));
+                    if total <= MAX_OSC1337_BYTES {
+                        let mut joined = Vec::with_capacity(total);
+                        for (idx, chunk) in rest.iter().enumerate() {
+                            if idx > 0 {
+                                joined.push(b';');
+                            }
+                            joined.extend_from_slice(chunk);
+                        }
+                        self.callbacks.osc1337(&mut self.screen, &joined);
+                    }
+                }
+            }
             [b"52", ty, data] => match (ty.iter().all(|c| CLIPBOARD_SELECTOR.contains(c)), *data) {
                 (true, b"?") => {
                     self.callbacks.paste_from_clipboard(&mut self.screen, ty);
@@ -204,6 +236,26 @@ impl<CB: crate::Callbacks> vte::Perform for crate::screen::WrappedScreen<CB> {
                 self.callbacks.unhandled_osc(&mut self.screen, params);
             }
         }
+    }
+
+    fn hook(&mut self, params: &vte::Params, intermediates: &[u8], ignore: bool, action: char) {
+        if ignore {
+            return;
+        }
+        let flat: Vec<u16> = params
+            .iter()
+            .map(|sub| sub.first().copied().unwrap_or(0))
+            .collect();
+        self.callbacks
+            .dcs_hook(&mut self.screen, &flat, intermediates, action);
+    }
+
+    fn put(&mut self, byte: u8) {
+        self.callbacks.dcs_put(&mut self.screen, byte);
+    }
+
+    fn unhook(&mut self) {
+        self.callbacks.dcs_unhook(&mut self.screen);
     }
 }
 

@@ -1,11 +1,15 @@
 use crate::startup::Action;
 use anyhow::{ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     path::{Path, PathBuf},
-    sync::{mpsc, Arc, Condvar, Mutex},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc, Condvar, Mutex,
+    },
     thread,
     time::{Duration, Instant, SystemTime},
 };
@@ -24,7 +28,9 @@ pub enum Launch {
 pub struct Mailbox {
     _owner: File,
     directory: PathBuf,
+    ctl_directory: Option<PathBuf>,
     polled: Instant,
+    ctl_pending: Arc<AtomicBool>,
     watcher_stop: Option<Arc<(Mutex<bool>, Condvar)>>,
     watcher_thread: Option<thread::JoinHandle<()>>,
 }
@@ -73,6 +79,40 @@ fn ensure_instance_directory() -> Result<PathBuf> {
     Ok(directory)
 }
 
+pub fn exe_isolation_hash(exe_path: &Path) -> String {
+    let canonical = fs::canonicalize(exe_path).unwrap_or_else(|_| exe_path.to_path_buf());
+    let digest = Sha256::digest(canonical.as_os_str().as_encoded_bytes());
+    format!("{digest:x}")
+}
+
+fn ctl_directory_path_for(base_dir: &Path, exe_path: &Path) -> PathBuf {
+    let hash = exe_isolation_hash(exe_path);
+    base_dir.join(format!("ctl-{}", &hash[..32]))
+}
+
+pub fn isolated_ctl_directory_for(base_dir: &Path, exe_path: &Path) -> Result<PathBuf> {
+    let hash = exe_isolation_hash(exe_path);
+    let ctl_dir = base_dir.join(format!("ctl-{}", &hash[..32]));
+    crate::runtime_ctl::ensure_secure_ctl_dir(&ctl_dir)?;
+    let marker_path = ctl_dir.join("exe-hash.marker");
+    if !marker_path.exists() {
+        let mut temp = tempfile::Builder::new()
+            .prefix(".exe-marker-")
+            .tempfile_in(&ctl_dir)?;
+        temp.write_all(hash.as_bytes())?;
+        temp.flush()?;
+        crate::runtime_ctl::apply_owner_only_acl(temp.path())?;
+        let _ = temp.persist_noclobber(&marker_path);
+    }
+    Ok(ctl_dir)
+}
+
+pub fn ensure_ctl_instance_directory() -> Result<PathBuf> {
+    let base = ensure_instance_directory()?;
+    let exe = std::env::current_exe()?;
+    isolated_ctl_directory_for(&base, &exe)
+}
+
 pub fn connect(action: Option<&Action>, new_window: bool) -> Result<Launch> {
     let directory = ensure_instance_directory()?;
     connect_in(directory, action, new_window)
@@ -87,13 +127,18 @@ fn connect_in(directory: PathBuf, action: Option<&Action>, new_window: bool) -> 
         .open(directory.join("owner.lock"))?;
     match fs2::FileExt::try_lock_exclusive(&owner) {
         Ok(()) => {
+            let ctl_directory = std::env::current_exe()
+                .ok()
+                .map(|exe| ctl_directory_path_for(&directory, &exe));
             return Ok(Launch::Owner(Mailbox {
                 _owner: owner,
                 directory,
+                ctl_directory,
                 polled: Instant::now(),
+                ctl_pending: Arc::new(AtomicBool::new(false)),
                 watcher_stop: None,
                 watcher_thread: None,
-            }))
+            }));
         }
         Err(error) if error.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {}
         Err(error) => return Err(error.into()),
@@ -136,38 +181,74 @@ fn connect_in(directory: PathBuf, action: Option<&Action>, new_window: bool) -> 
     }
 }
 
+fn has_json_with_prefix(dir: &Path, prefix: &str) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        path.extension().and_then(|ext| ext.to_str()) == Some("json") && name.starts_with(prefix)
+    })
+}
+
 impl Mailbox {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_ctl_directory(&mut self, dir: PathBuf) {
+        self.ctl_directory = Some(dir);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn ctl_pending_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.ctl_pending)
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_ctl_pending(&self) -> bool {
+        self.ctl_pending.swap(false, Ordering::AcqRel)
+    }
+
     pub fn watch(&mut self, ctx: eframe::egui::Context) {
         if self.watcher_thread.is_some() {
             return;
         }
         let directory = self.directory.clone();
+        let ctl_dir = self
+            .ctl_directory
+            .clone()
+            .or_else(|| ensure_ctl_instance_directory().ok());
+        let ctl_pending = Arc::clone(&self.ctl_pending);
         let stop = Arc::new((Mutex::new(false), Condvar::new()));
         let worker_stop = Arc::clone(&stop);
         if let Ok(handle) = thread::Builder::new()
             .name("quasar-instance-watch".into())
             .spawn(move || {
+                let scan = || {
+                    let has_instance_req = has_json_with_prefix(&directory, "request-");
+                    let has_ctl_req = ctl_dir
+                        .as_deref()
+                        .is_some_and(|dir| has_json_with_prefix(dir, "ctl-req-"));
+                    if has_ctl_req {
+                        ctl_pending.store(true, Ordering::Release);
+                    }
+                    if has_instance_req || has_ctl_req {
+                        ctx.request_repaint();
+                    }
+                };
+                scan();
                 let (lock, cvar) = &*worker_stop;
                 let mut stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 while !*stopped {
                     let (guard, _) = cvar
-                        .wait_timeout(stopped, Duration::from_millis(150))
+                        .wait_timeout(stopped, Duration::from_millis(50))
                         .unwrap_or_else(|e| e.into_inner());
                     stopped = guard;
                     if *stopped {
                         break;
                     }
                     drop(stopped);
-                    if let Ok(entries) = fs::read_dir(&directory) {
-                        let has_request = entries.flatten().any(|entry| {
-                            let path = entry.path();
-                            path.extension().and_then(|ext| ext.to_str()) == Some("json")
-                                && entry.file_name().to_string_lossy().starts_with("request-")
-                        });
-                        if has_request {
-                            ctx.request_repaint();
-                        }
-                    }
+                    scan();
                     stopped = lock.lock().unwrap_or_else(|e| e.into_inner());
                 }
             })
@@ -282,8 +363,6 @@ impl PeerSyncState {
             self.had_peer = has_peer;
             emitted
         } else {
-            // Single-instance mode: keep baseline stamps fresh so launching a
-            // second window later does not trigger a storm of self-reloads.
             self.stamps = scan_watched_stamps(profile_dir);
             Vec::new()
         }

@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
 use anyhow::{bail, Context, Result};
 use cap_std::{
     ambient_authority,
@@ -48,6 +50,9 @@ impl Server {
         writable: bool,
         permit: Option<crate::server_exposure::Permit>,
     ) -> Result<Self> {
+        if !crate::enterprise_policy::current().allow_local_servers {
+            bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+        }
         crate::server_exposure::require("TFTP", address.into(), permit)?;
         let root = Arc::new(
             Dir::open_ambient_dir(root, ambient_authority())

@@ -3,10 +3,12 @@ use crate::ui_widgets::{icon_button, Icon};
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone)]
 pub(super) struct InlineRename {
     pub(super) id: u64,
     pub(super) name: String,
+    #[allow(dead_code)]
     pub(super) folder: String,
     pub(super) focus_pending: bool,
 }
@@ -58,12 +60,16 @@ impl State {
     }
 }
 
+const STEP_UNDO_LIMIT: usize = 100;
+
 struct Draft {
     id: u64,
     name: String,
     folder: String,
     actions: Vec<Action>,
     saved_actions: Vec<Action>,
+    undo_stack: Vec<Vec<Action>>,
+    redo_stack: Vec<Vec<Action>>,
     saved_name: String,
     saved_folder: String,
     hotkey: Option<u8>,
@@ -83,6 +89,8 @@ impl Draft {
             folder: item.folder.clone(),
             saved_actions: actions.clone(),
             actions,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
             saved_name: item.name.clone(),
             saved_folder: item.folder.clone(),
             hotkey: item.hotkey,
@@ -92,6 +100,54 @@ impl Draft {
             snapshot,
             close: false,
         }
+    }
+
+    fn push_undo(&mut self) {
+        if self.undo_stack.len() >= STEP_UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(self.actions.clone());
+        self.redo_stack.clear();
+    }
+
+    fn undo_steps(&mut self) -> bool {
+        let Some(previous) = self.undo_stack.pop() else {
+            return false;
+        };
+        if self.redo_stack.len() >= STEP_UNDO_LIMIT {
+            self.redo_stack.remove(0);
+        }
+        self.redo_stack.push(std::mem::replace(&mut self.actions, previous));
+        true
+    }
+
+    fn redo_steps(&mut self) -> bool {
+        let Some(next) = self.redo_stack.pop() else {
+            return false;
+        };
+        if self.undo_stack.len() >= STEP_UNDO_LIMIT {
+            self.undo_stack.remove(0);
+        }
+        self.undo_stack.push(std::mem::replace(&mut self.actions, next));
+        true
+    }
+
+    fn move_step_up(&mut self, index: usize) -> bool {
+        if index == 0 || index >= self.actions.len() {
+            return false;
+        }
+        self.push_undo();
+        self.actions.swap(index - 1, index);
+        true
+    }
+
+    fn move_step_down(&mut self, index: usize) -> bool {
+        if index + 1 >= self.actions.len() {
+            return false;
+        }
+        self.push_undo();
+        self.actions.swap(index, index + 1);
+        true
     }
 
     fn modified(&self) -> bool {
@@ -111,6 +167,7 @@ fn folder(value: &str) -> String {
         .join("/")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn command_actions(text: &str) -> Result<Vec<Action>> {
     if text.len() > 4 * 1024 * 1024 {
         bail!(super::MacroPhrase("msg.c7ad4c0d56607187"));
@@ -193,10 +250,10 @@ fn edit_action(
                 ""
             };
             let mut line = text[..text.len() - suffix.len()].to_owned();
-            let response = ui.add(
+            let response = crate::ui_widgets::pasteable_singleline(
+                ui,
                 egui::TextEdit::singleline(&mut line)
                     .font(egui::TextStyle::Monospace)
-                    .desired_width(f32::INFINITY)
                     .char_limit(4 * 1024 * 1024),
             );
             if focus {
@@ -220,7 +277,7 @@ fn edit_action(
             }
         }
         Action::Text(text) => {
-            ui.add(egui::TextEdit::singleline(text).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline(ui, egui::TextEdit::singleline(text));
         }
         Action::Call(id) => {
             egui::ComboBox::from_id_salt("macro-row-call")
@@ -273,25 +330,50 @@ fn edit_action(
 
 fn action_table(
     ui: &mut egui::Ui,
-    actions: &mut Vec<Action>,
+    draft: &mut Draft,
     choices: &[(u64, String)],
     height: f32,
-    global: bool,
-    remote_protocol: Option<RemoteProtocol>,
 ) {
+    let global = draft.global;
+    let remote_protocol = draft.remote_protocol;
     let focus_id = ui.id().with("macro-new-step-focus");
     let mut appended = false;
+    let text_edit_focused = ui
+        .ctx()
+        .memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+    if !text_edit_focused {
+        if ui.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                egui::Key::Z,
+            )) || input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Y,
+            ))
+        }) {
+            draft.redo_steps();
+        } else if ui.input_mut(|input| {
+            input.consume_shortcut(&egui::KeyboardShortcut::new(
+                egui::Modifiers::COMMAND,
+                egui::Key::Z,
+            ))
+        }) {
+            draft.undo_steps();
+        }
+    }
     ui.horizontal(|ui| {
         let add = icon_button(
             ui,
             Icon::Plus,
             crate::i18n::text("msg.9d39bf25612f9fb2"),
             false,
-            actions.len() < 100_000,
+            draft.actions.len() < 100_000,
         );
         
         if add.clicked() {
-            actions.push(Action::Input("\r".into()));
+            draft.push_undo();
+            draft.actions.push(Action::Input("\r".into()));
             appended = true;
         }
         let pause = icon_button(
@@ -299,20 +381,47 @@ fn action_table(
             Icon::Schedule,
             crate::i18n::text("msg.58a539072e1ddbc5"),
             false,
-            actions.len() < 100_000,
+            draft.actions.len() < 100_000,
         );
         
         if pause.clicked() {
-            actions.push(Action::Wait(500));
+            draft.push_undo();
+            draft.actions.push(Action::Wait(500));
             appended = true;
+        }
+        if icon_button(
+            ui,
+            Icon::Undo,
+            crate::i18n::text("msg.0273b95e0ee75ca8"),
+            false,
+            !draft.undo_stack.is_empty(),
+        )
+        .clicked()
+        {
+            draft.undo_steps();
+        }
+        if icon_button(
+            ui,
+            Icon::Redo,
+            crate::i18n::text("msg.3a8599bd655fb873"),
+            false,
+            !draft.redo_stack.is_empty(),
+        )
+        .clicked()
+        {
+            draft.redo_steps();
         }
     });
     if appended {
-        ui.data_mut(|d| d.insert_temp(focus_id, actions.len() - 1));
+        ui.data_mut(|d| d.insert_temp(focus_id, draft.actions.len() - 1));
     }
     let mut focus_row = ui.data(|d| d.get_temp::<usize>(focus_id));
     let mut insert = None;
     let mut remove = None;
+    let mut move_up = None;
+    let mut move_down = None;
+    let mut kind_change: Option<(usize, usize)> = None;
+    let action_count = draft.actions.len();
     egui::ScrollArea::horizontal()
         .id_salt("macro-action-table")
         .auto_shrink([false, true])
@@ -333,18 +442,18 @@ fn action_table(
                 .max_height((height - 30.).max(32.));
             if appended {
                 scroll = scroll.vertical_scroll_offset(
-                    actions.len().saturating_sub(1) as f32
+                    action_count.saturating_sub(1) as f32
                         * (crate::ui_widgets::CONTROL + ui.spacing().item_spacing.y),
                 );
             }
             scroll.show_rows(
                 ui,
                 crate::ui_widgets::CONTROL,
-                actions.len(),
+                action_count,
                 |ui, range| {
                     for index in range {
                         ui.push_id(index, |ui| {
-                            if matches!(actions[index], Action::Wait(_)) {
+                            if matches!(draft.actions[index], Action::Wait(_)) {
                                 let rect = egui::Rect::from_min_size(
                                     ui.next_widget_position(),
                                     egui::vec2(ui.available_width(), crate::ui_widgets::CONTROL),
@@ -360,7 +469,7 @@ fn action_table(
                                     [36., crate::ui_widgets::CONTROL],
                                     egui::Label::new((index + 1).to_string()),
                                 );
-                                let original = action_kind(&actions[index]);
+                                let original = action_kind(&draft.actions[index]);
                                 let mut selected = original;
                                 let kinds = [
                                     crate::i18n::text("msg.8b372c12c268cc55"),
@@ -390,26 +499,7 @@ fn action_table(
                                         }
                                     });
                                 if selected != original {
-                                    actions[index] = match selected {
-                                        1 => Action::Wait(500),
-                                        2 => Action::Text(String::new()),
-                                        3 => Action::Call(choices[0].0),
-                                        4 => Action::Key {
-                                            symbol: if global { 0x0d } else { 0xff0d },
-                                            down: true,
-                                        },
-                                        5 => Action::Pointer {
-                                            x: 0,
-                                            y: 0,
-                                            buttons: 0,
-                                        },
-                                        6 => Action::ScreenPointer {
-                                            x: 0,
-                                            y: 0,
-                                            buttons: 0,
-                                        },
-                                        _ => Action::Input("\r".into()),
-                                    };
+                                    kind_change = Some((index, selected));
                                 }
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
@@ -427,10 +517,32 @@ fn action_table(
                                         }
                                         if icon_button(
                                             ui,
+                                            Icon::Down,
+                                            crate::i18n::text("msg.5601f24c1c195ff2"),
+                                            false,
+                                            index + 1 < action_count,
+                                        )
+                                        .clicked()
+                                        {
+                                            move_down = Some(index);
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            Icon::Up,
+                                            crate::i18n::text("msg.634322c0354b597a"),
+                                            false,
+                                            index > 0,
+                                        )
+                                        .clicked()
+                                        {
+                                            move_up = Some(index);
+                                        }
+                                        if icon_button(
+                                            ui,
                                             Icon::Plus,
                                             crate::i18n::text("msg.327e6e38644bd1eb"),
                                             false,
-                                            actions.len() < 100_000,
+                                            action_count < 100_000,
                                         )
                                         .clicked()
                                         {
@@ -445,7 +557,7 @@ fn action_table(
                                             |ui| {
                                                 edit_action(
                                                     ui,
-                                                    &mut actions[index],
+                                                    &mut draft.actions[index],
                                                     choices,
                                                     focus_row == Some(index),
                                                     global,
@@ -465,29 +577,42 @@ fn action_table(
                 },
             );
         });
-    if let Some(index) = remove {
-        actions.remove(index);
+    if let Some((index, selected)) = kind_change {
+        draft.push_undo();
+        draft.actions[index] = match selected {
+            1 => Action::Wait(500),
+            2 => Action::Text(String::new()),
+            3 => Action::Call(choices[0].0),
+            4 => Action::Key {
+                symbol: if global { 0x0d } else { 0xff0d },
+                down: true,
+            },
+            5 => Action::Pointer {
+                x: 0,
+                y: 0,
+                buttons: 0,
+            },
+            6 => Action::ScreenPointer {
+                x: 0,
+                y: 0,
+                buttons: 0,
+            },
+            _ => Action::Input("\r".into()),
+        };
+    } else if let Some(index) = remove {
+        draft.push_undo();
+        draft.actions.remove(index);
+    } else if let Some(index) = move_up {
+        draft.move_step_up(index);
+    } else if let Some(index) = move_down {
+        draft.move_step_down(index);
     } else if let Some(index) = insert {
-        actions.insert(index, Action::Input("\r".into()));
+        draft.push_undo();
+        draft.actions.insert(index, Action::Input("\r".into()));
     }
 }
 
-fn move_sibling(items: &mut [Macro], id: u64, up: bool) -> bool {
-    let Some(index) = items.iter().position(|item| item.id == id) else {
-        return false;
-    };
-    let other = if up {
-        index.checked_sub(1)
-    } else {
-        (index + 1 < items.len()).then_some(index + 1)
-    };
-    if let Some(other) = other {
-        items.swap(index, other);
-        true
-    } else {
-        false
-    }
-}
+
 
 impl Manager {
     
@@ -497,11 +622,11 @@ impl Manager {
         let mut execute = None;
         crate::terminal_toolbar::command_menu(ui, crate::ui_widgets::Icon::Macros, crate::i18n::text("msg.29ae685bab4346fe"), |ui| {
             if let Some((terminal, title)) = target.filter(|_| idle) {
-                let eligible: Vec<(u64, String)> = self
+                let eligible: Vec<(u64, String, Option<u8>)> = self
                     .library
                     .iter()
                     .filter(|item| self.is_terminal_startup_eligible(item))
-                    .map(|item| (item.id, item.name.clone()))
+                    .map(|item| (item.id, item.name.clone(), item.hotkey))
                     .collect();
                 let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                 let desired_height =
@@ -512,8 +637,17 @@ impl Manager {
                     .min_scrolled_height(desired_height)
                     .max_height(270.)
                     .show(ui, |ui| {
-                        for (id, name) in eligible {
-                            if ui.button(&name).clicked() {
+                        for (id, name, hotkey) in eligible {
+                            let mut button = egui::Button::new(&name);
+                            if let Some(slot) = hotkey.filter(|k| (1..=12).contains(k)) {
+                                button = button.shortcut_text(
+                                    egui::RichText::new(super::hotkey_label(Some(slot)))
+                                        .small()
+                                        .monospace()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                            if ui.add(button).clicked() {
                                 execute = Some((id, terminal, title.to_owned()));
                                 ui.close_menu();
                             }
@@ -682,126 +816,6 @@ impl Manager {
 
     
 
-    #[allow(dead_code)]
-    fn legacy_sidebar(&mut self, ui: &mut egui::Ui, target: Option<(u64, String)>) {
-        self.recording_controls(ui);
-        let selected = self.selected;
-        let editing = self.visible || self.sidebar.editor.as_ref().is_some_and(Draft::modified);
-        let editable = self
-            .library
-            .iter()
-            .find(|item| Some(item.id) == selected)
-            .is_some_and(|item| !item.global && !item.actions.iter().any(super::remote_action));
-        let mut command = None;
-        ui.horizontal_wrapped(|ui| {
-            for (icon, tip, action) in [
-                (Icon::Plus, crate::i18n::text("msg.434a7bffac33ebc4"), 0),
-                (Icon::Edit, crate::i18n::text("msg.756d3bb6541dfe22"), 1),
-                (Icon::Rename, crate::i18n::text("msg.194306e20807e8a7"), 2),
-                (Icon::Up, crate::i18n::text("msg.357ccc3e75b952de"), 3),
-                (Icon::Down, crate::i18n::text("msg.443c49da2a36d968"), 4),
-                (Icon::Delete, crate::i18n::text("msg.be99b13612015a48"), 5),
-            ] {
-                if icon_button(
-                    ui,
-                    icon,
-                    tip,
-                    false,
-                    if action == 0 {
-                        !editing
-                    } else if action == 1 {
-                        editable && !editing
-                    } else {
-                        selected.is_some() && !editing
-                    },
-                )
-                .clicked()
-                {
-                    command = Some(action);
-                }
-            }
-            if icon_button(
-                ui,
-                Icon::Stop,
-                crate::i18n::text("msg.77d8f33b1e06148f"),
-                false,
-                self.playback.is_some(),
-            )
-            .clicked()
-            {
-                self.playback = None;
-            }
-        });
-        ui.separator();
-        let mut run = None;
-        let mut edit = None;
-        egui::ScrollArea::vertical()
-            .id_salt("sidebar-macros")
-            .max_height((ui.available_height() - 56.0).max(80.0))
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 2.0;
-                macro_tree(
-                    ui,
-                    &self.library,
-                    &mut self.selected,
-                    &mut run,
-                    &mut edit,
-                    target.is_some() && self.playback.is_none() && self.recording.is_none(),
-                );
-            });
-        if let Some(id) = edit {
-            self.selected = Some(id);
-            command = Some(1);
-        }
-        let result = (|| -> Result<()> {
-            match command {
-                Some(0) => self.create_macro_draft(Vec::new())?,
-                Some(1) => {
-                    if let Some(id) = self.selected {
-                        self.edit_commands(id)?;
-                    }
-                }
-                Some(2) => {
-                    if let Some(item) = self
-                        .library
-                        .iter()
-                        .find(|item| Some(item.id) == self.selected)
-                    {
-                        self.sidebar.rename = Some(InlineRename {
-                            id: item.id,
-                            name: item.name.clone(),
-                            folder: item.folder.clone(),
-                            focus_pending: true,
-                        });
-                    }
-                }
-                Some(3 | 4) => {
-                    if let Some(id) = self.selected {
-                        let mut updated = self.library.clone();
-                        if move_sibling(&mut updated, id, command == Some(3)) {
-                            self.sidebar_commit(updated)?;
-                        }
-                    }
-                }
-                Some(5) => {
-                    self.sidebar.remove = self.selected;
-                }
-                _ => {}
-            }
-            if let Some(id) = run
-                .filter(|_| target.is_some() && self.recording.is_none() && self.playback.is_none())
-            {
-                self.request_run(id, target.clone())?;
-            }
-            Ok(())
-        })();
-        if let Err(error) = result {
-            self.sidebar.record_error(&mut self.error, error);
-        }
-
-        crate::ui_widgets::error_notification(ui, self.sidebar.display_error(&self.error));
-    }
-
     pub(super) fn sidebar_dialogs(&mut self, ctx: &egui::Context, terminal: Option<u64>) {
         let generation = crate::ui_dialogs::application_exit_generation(ctx);
         if self.sidebar.exit_generation != generation {
@@ -932,10 +946,11 @@ impl Manager {
                             available - name_label_w - hotkey_group_w - spacing * 2.;
                         let mut render_name = |ui: &mut egui::Ui, width: f32| {
                             crate::ui_widgets::field_label(ui, name_label);
-                            let name = ui.add(
-                                egui::TextEdit::singleline(&mut draft.name)
-                                    .id_salt(("macro-draft-name", draft.id))
-                                    .desired_width(width),
+                            let name_id = ui.make_persistent_id(("macro-draft-name", draft.id));
+                            let name = crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                name_id,
+                                egui::TextEdit::singleline(&mut draft.name).desired_width(width),
                             );
                             if screen_focused && *focus_name {
                                 *focus_name = false;
@@ -989,14 +1004,7 @@ impl Manager {
                         }
                         ui.separator();
                         let table_height = (body_height - 110.0).max(64.0);
-                        action_table(
-                            ui,
-                            &mut draft.actions,
-                            &choices,
-                            table_height,
-                            draft.global,
-                            draft.remote_protocol,
-                        );
+                        action_table(ui, draft, &choices, table_height);
                         if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
                             && !draft.name.trim().is_empty()
                         {
@@ -1005,14 +1013,15 @@ impl Manager {
                         crate::ui_widgets::error_notification(ui, &editor_error);
                     });
                 crate::ui_widgets::bottom_actions(ui, |ui| {
+                    let save_label = crate::i18n::text("msg.7b958971400fc05a");
                     save |= ui
                         .add_enabled(
                             draft.modified() && !draft.name.trim().is_empty(),
-                            crate::ui_widgets::primary_button(
-                                ui,
-                                crate::i18n::text("msg.7b958971400fc05a"),
-                            ),
+                            crate::ui_widgets::primary_button(ui, save_label),
                         )
+                        .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(
+                            save_label, "Ctrl+S",
+                        ))
                         .clicked();
                 });
                 save = crate::ui_widgets::confirm_save(
@@ -1243,69 +1252,6 @@ impl Manager {
             }
             if cancel {
                 self.sidebar.run = None;
-            }
-        }
-    }
-}
-
-fn macro_tree(
-    ui: &mut egui::Ui,
-    library: &[Macro],
-    selected: &mut Option<u64>,
-    run: &mut Option<u64>,
-    edit: &mut Option<u64>,
-    can_run: bool,
-) {
-    for item in library {
-        let playable = can_run
-            && !item.global
-            && !item.actions.is_empty()
-            && !item.actions.iter().any(super::remote_action);
-        let response =
-            crate::ui_widgets::icon_label(ui, Icon::Macros, &item.name, *selected == Some(item.id));
-        if response.clicked() {
-            *selected = Some(item.id);
-        }
-        if response.double_clicked() && playable {
-            *selected = Some(item.id);
-            *run = Some(item.id);
-        }
-        response.context_menu(|ui| {
-            if ui
-                .add_enabled(
-                    playable,
-                    egui::Button::new(crate::i18n::text("msg.f5fee8a32ad39c26"))
-                        .shortcut_text("Enter"),
-                )
-                .clicked()
-            {
-                *run = Some(item.id);
-                ui.close_menu();
-            }
-            ui.separator();
-            if ui
-                .add_enabled(
-                    !item.global,
-                    egui::Button::new(crate::i18n::text("msg.756d3bb6541dfe22"))
-                        .shortcut_text("F2"),
-                )
-                .clicked()
-            {
-                *edit = Some(item.id);
-                ui.close_menu();
-            }
-        });
-        if response.has_focus() && !crate::ui_dialogs::modal_is_open(ui.ctx()) {
-            if playable
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            {
-                *selected = Some(item.id);
-                *run = Some(item.id);
-            } else if !item.global
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
-            {
-                *selected = Some(item.id);
-                *edit = Some(item.id);
             }
         }
     }

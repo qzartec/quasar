@@ -11,6 +11,8 @@ pub enum RdpKeyInput {
     Scan { code: u16, pressed: bool },
     Pause,
     SecureAttention,
+    ToggleFullscreen,
+    RevealToolbar,
     Shortcut(u16),
     Text(String),
 }
@@ -123,6 +125,22 @@ impl State {
                 && physical == PhysicalKey::Code(KeyCode::End)
             {
                 (pressed && !repeat).then_some(RdpKeyInput::SecureAttention)
+            } else if modifiers.ctrl
+                && modifiers.alt
+                && !modifiers.shift
+                && !altgr
+                && (physical == PhysicalKey::Code(KeyCode::Pause)
+                    || matches!(logical_key, Key::Named(NamedKey::Pause | NamedKey::Cancel)))
+            {
+                (pressed && !repeat).then_some(RdpKeyInput::ToggleFullscreen)
+            } else if modifiers.ctrl
+                && modifiers.alt
+                && !modifiers.shift
+                && !altgr
+                && (physical == PhysicalKey::Code(KeyCode::Home)
+                    || *logical_key == Key::Named(NamedKey::Home))
+            {
+                (pressed && !repeat).then_some(RdpKeyInput::RevealToolbar)
             } else if physical == PhysicalKey::Code(KeyCode::Pause) {
                 (pressed && !repeat).then_some(RdpKeyInput::Pause)
             } else if let Some(key) = logical
@@ -134,7 +152,6 @@ impl State {
                     _ => 0x2f,
                 }))
             } else if let Some(code) = rdp_scan_code(physical) {
-                // Shell shortcuts remain local unless their separate fullscreen hook owns them.
                 (!matches!(code, 0x15b | 0x15c) && !(code == 0x0f && modifiers.alt && !altgr))
                     .then_some(RdpKeyInput::Scan { code, pressed })
             } else if pressed {
@@ -210,5 +227,74 @@ mod tests {
                 Some(RdpKeyInput::Scan { pressed: true, .. })
             ));
         }
+    }
+
+    #[test]
+    fn rdp_ctrl_alt_break_and_home_emit_host_actions_without_breaking_plain_pause_or_home() {
+        let ctx = egui::Context::default();
+        let mut state = State::new_with_clipboard(
+            ctx,
+            ViewportId::ROOT,
+            clipboard::Clipboard::for_test(""),
+            None,
+            None,
+            None,
+        );
+        let ctrl_alt = Modifiers {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        state.egui_input.modifiers = ctrl_alt;
+        state.route_rdp_key(
+            9,
+            PhysicalKey::Code(KeyCode::Pause),
+            &Key::Named(NamedKey::Pause),
+            true,
+            false,
+            None,
+        );
+        state.route_rdp_key(
+            9,
+            PhysicalKey::Code(KeyCode::Pause),
+            &Key::Named(NamedKey::Cancel),
+            true,
+            true,
+            None,
+        );
+        state.route_rdp_key(
+            9,
+            PhysicalKey::Code(KeyCode::Home),
+            &Key::Named(NamedKey::Home),
+            true,
+            false,
+            None,
+        );
+        state.egui_input.modifiers = Modifiers::NONE;
+        state.route_rdp_key(
+            9,
+            PhysicalKey::Code(KeyCode::Pause),
+            &Key::Named(NamedKey::Pause),
+            true,
+            false,
+            None,
+        );
+        state.route_rdp_key(
+            9,
+            PhysicalKey::Code(KeyCode::Home),
+            &Key::Named(NamedKey::Home),
+            true,
+            false,
+            None,
+        );
+        assert!(matches!(
+            state.rdp_keyboard.events.as_slice(),
+            [
+                RdpKeyInput::ToggleFullscreen,
+                RdpKeyInput::RevealToolbar,
+                RdpKeyInput::Pause,
+                RdpKeyInput::Scan { pressed: true, .. },
+            ]
+        ));
     }
 }

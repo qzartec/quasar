@@ -86,7 +86,7 @@ pub(crate) fn paint_atmosphere(painter: &egui::Painter, rect: Rect) {
             (1., outside),
         ],
     );
-    let grid = egui::Stroke::new(1., canvas_rgba([131, 215, 151], 18. / 255.));
+    let grid = egui::Stroke::new(1_f32, canvas_rgba([131, 215, 151], 18. / 255.));
     for x in (0..rect.width().ceil() as usize).step_by(36) {
         let x = rect.left() + x as f32;
         painter.vline(x, rect.y_range(), grid);
@@ -98,7 +98,7 @@ pub(crate) fn paint_atmosphere(painter: &egui::Painter, rect: Rect) {
     painter.rect_stroke(
         rect.shrink(0.5),
         9.,
-        egui::Stroke::new(1., Color32::from_rgb(40, 69, 54)),
+        egui::Stroke::new(1_f32, Color32::from_rgb(40, 69, 54)),
     );
 }
 

@@ -117,7 +117,6 @@ pub fn xml(text: &str) -> Result<String, FormatError> {
     let mut xml_space_flags = Vec::new();
     let mut depth = 0usize;
     let mut roots = 0usize;
-    // (start_index, has_text, has_child_node, has_whitespace_text, preserve_space)
     let mut stack: Vec<(usize, bool, bool, bool, bool)> = Vec::new();
     let mut protected = Vec::<std::ops::Range<usize>>::new();
     loop {

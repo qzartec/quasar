@@ -47,12 +47,12 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — kein Electron,
 
 ## Hauptfunktionen
 
-- **SSH + SSH Explorer:** Eine SSH-Sitzung für Terminal und Dateibaum, automatisches 20-s-Keepalive, adaptives VPN-Bypass-Routing mit Pro-Server-Speicherung, Schnell-Untermenüs durch 0,5 s Halten von `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`), Drag & Drop (Windows, GNOME/Wayland, X11) mit klaren Fehlerhinweisen, Verzeichnissynchronisierung, Jump-Hosts und Proxys.
-- **RDP & VNC (Windows & Linux):** Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway und `.rdp`-Import/Export.
+- **SSH + SSH Explorer:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung, Schnell-Untermenüs durch 1-Sekunden-Halten oder schnelles Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`), Tastaturlayout-Anzeige am Cursor und an Passwort-/Vault-Feldern (Grün für Englisch, Orange für andere Layouts), schnelles Hinzufügen pro Gruppe per `+`-Taste, echte SSH-Verbindungstests mit Vault-Speicherabfrage, globaler SSH-Monitoring-Schalter in der kompakten Statusleiste, Smart Paste Guard, `PROD`/`STG`/`LAB`-Umgebungsmarkierungen, Ausgabehervorhebung, `OSC 8`/`OSC 133`, integriertes `ZMODEM`, `ssh-copy-id`, gestuftes `Run on N Hosts`, Auto-Logging & HTML/TXT-Export, abdockbare Fenster (`Tear-off`), Befehlspalette `Ctrl+K`, vollständiges OpenSSH-SFTP (`ssh -s sftp`) und natives Drag & Drop (Windows, GNOME/Wayland, X11).
+- **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal (markier- und kopierbar bei Fehlern), TLS-1.2-Kompatibilitäts-Fallback, echte Verbindungstests & Ping-Erreichbarkeitsanzeigen auf RDP-Karten, Fehlerdiagnose & bestätigter NLA-Neustart, Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit Zwischenablagesynchronisierung und Vollbild.
 - **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
 - **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
 - **Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Orange/Rot) und Name+IP-Beschriftung, Traceroute-Karte (5 pt rote Linie, nativ unter Linux), Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export, Port-Scanner, Wake-on-LAN, IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
-- **In-App-Updates, resilienter Vault & 6 Oberflächensprachen:** Gebietsschema-unabhängige In-App-Updates (Windows ZIP & Fedora RPM inkl. `-downgrade`) mit rahmenlosem pulsierendem Update-Indikator, Web-Style-Changelog-Fenster und vollständigem `UPDATE`-Protokoll im Fehlerprotokoll (Ein-Klick-Kopie); automatische Vault-Sicherung/-Wiederherstellung, verschlüsselter Verbindungsexport, Live-SSH-CPU-Telemetrie und Standard-Desktop-Dateidialoge; English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–250 %).
+- **In-App-Updates, Vault, Richtlinien & 6 Oberflächensprachen:** In-App-Updates (Windows ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; Zentrale „Bestätigungen & gemerkte Entscheidungen“, benannte Vault-Zugangsdaten, `known_hosts`-Manager, schreibgeschützter Enterprise-Policy-Modus, Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–175 %).
 
 ## Installation
 
@@ -77,18 +77,18 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — kein Electron,
   ```
 - **Fedora Linux x86_64 (Direktes RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb`-Paket):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64 (Universelles AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

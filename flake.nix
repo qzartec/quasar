@@ -37,7 +37,7 @@
 
       quasar-terminal = pkgs.rustPlatform.buildRustPackage {
         pname = "quasar-terminal";
-        version = "6.37.0";
+        version = "6.39.0";
 
         src = lib.cleanSource ./.;
 
@@ -47,6 +47,8 @@
         };
 
         dontUseCmakeConfigure = true;
+
+        cargoBuildFlags = [ "-p" "quasar-terminal" ];
 
         nativeBuildInputs = with pkgs; [
           cmake

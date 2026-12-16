@@ -46,7 +46,7 @@ impl std::fmt::Display for DocumentError {
 
 #[path = "editor_tools.rs"]
 mod tools;
-pub use tools::{show_text, TextTools};
+pub use tools::{render_status_bar, show_text_readonly, StatusBarInfo, TextTools};
 
 pub fn initial_width(ctx: &egui::Context) -> f32 {
     let spacing = ctx
@@ -66,7 +66,7 @@ enum Replace {
     Path(PathBuf),
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct Format {
     bom: bool,
     crlf: bool,
@@ -84,17 +84,21 @@ struct Document {
     saved: String,
     source: Option<Source>,
     format: Format,
+    saved_format: Format,
 }
 
 impl Document {
     fn modified(&self) -> bool {
-        self.text != self.saved
+        self.text != self.saved || self.format != self.saved_format
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 enum Outcome {
     Opened(Document),
+    OpenedLargeLog { path: PathBuf, len: u64 },
     Saved(Source, String),
+    #[cfg_attr(not(test), allow(dead_code))]
     Cancelled,
 }
 
@@ -124,6 +128,16 @@ impl EditorError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ReaderMode {
+    #[default]
+    Edit,
+    MarkdownPreview,
+    JsonTree,
+    UnifiedDiff,
+    LargeLog,
+}
+
 #[derive(Default)]
 pub struct Editor {
     pub visible: bool,
@@ -143,6 +157,13 @@ pub struct Editor {
     exit_confirmed: bool,
     exit_generation: u64,
     tools: TextTools,
+    reader_mode: ReaderMode,
+    markdown_view: crate::document_reader::MarkdownView,
+    json_view: crate::document_reader::JsonTreeView,
+    diff_view: crate::document_reader::UnifiedDiffView,
+    pending_markdown_action: Option<crate::document_reader::MarkdownAction>,
+    large_log_viewer: crate::large_log_viewer::LargeLogViewer,
+    large_log_known_bytes: Option<u64>,
     picker_request: Option<bool>,
     picker: Option<(
         crate::file_picker_broker::Ticket,
@@ -193,7 +214,7 @@ impl Editor {
                                     Ok(Outcome::Saved(result, text))
                                 });
                             } else {
-                                self.background(move || Ok(Outcome::Opened(open_document(&path)?)));
+                                self.background(move || open_document_or_large_log(&path));
                             }
                         }
                     }
@@ -311,7 +332,40 @@ impl Editor {
         }
     }
 
+    pub fn open_large_log(&mut self, path: PathBuf, from_end: bool) {
+        self.visible = true;
+        match self.large_log_viewer.open(path, from_end) {
+            Ok(()) => {
+                self.reader_mode = ReaderMode::LargeLog;
+                self.error = EditorError::Empty;
+            }
+            Err(err) => {
+                self.error = EditorError::Document(DocumentError::External(err.into()));
+            }
+        }
+    }
+
+    pub fn set_reader_mode(&mut self, mode: ReaderMode) {
+        self.reader_mode = mode;
+        if mode == ReaderMode::MarkdownPreview {
+            self.markdown_view.set_source(&self.document.text);
+        } else if mode == ReaderMode::JsonTree {
+            let _ = self.json_view.load(&self.document.text);
+        } else if mode == ReaderMode::UnifiedDiff {
+            self.diff_view
+                .update_if_changed(&self.document.saved, &self.document.text, false);
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn take_markdown_action(&mut self) -> Option<crate::document_reader::MarkdownAction> {
+        self.pending_markdown_action.take()
+    }
+
     pub fn poll(&mut self) {
+        if self.reader_mode == ReaderMode::LargeLog {
+            self.large_log_viewer.poll_changes();
+        }
         let Some(receiver) = &self.pending else {
             return;
         };
@@ -332,12 +386,46 @@ impl Editor {
                 self.generation = self.generation.wrapping_add(1);
                 self.document = document;
                 self.tools.reset();
+                self.reader_mode = ReaderMode::Edit;
+                self.large_log_known_bytes = None;
+                self.markdown_view = Default::default();
+                self.diff_view = Default::default();
+                self.json_view = Default::default();
+                let is_json = self
+                    .document
+                    .source
+                    .as_ref()
+                    .and_then(|s| s.path.extension())
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| {
+                        matches!(
+                            e.to_ascii_lowercase().as_str(),
+                            "json" | "ndjson" | "jsonl"
+                        )
+                    });
+                if is_json {
+                    let _ = self.json_view.load(&self.document.text);
+                }
                 self.saved_at = None;
                 self.just_saved = false;
                 self.message = Some("msg.57c8c1fa590b3162");
             }
+            Ok(Outcome::OpenedLargeLog { path, len }) => {
+                self.generation = self.generation.wrapping_add(1);
+                self.document = Document::default();
+                self.tools.reset();
+                self.json_view = Default::default();
+                self.markdown_view = Default::default();
+                self.diff_view = Default::default();
+                self.large_log_known_bytes = Some(len);
+                self.saved_at = None;
+                self.just_saved = false;
+                self.message = None;
+                self.open_large_log(path, true);
+            }
             Ok(Outcome::Saved(source, saved_text)) => {
                 self.document.saved = saved_text;
+                self.document.saved_format = self.document.format;
                 self.document.source = Some(source);
                 self.just_saved = true;
                 self.message = None;
@@ -362,6 +450,7 @@ impl Editor {
             .name("codebase-editor".into())
             .spawn(move || {
                 let _ = send.send(work());
+                crate::ui_widgets::wake_ui();
             }) {
             Ok(_) => self.pending = Some(receive),
             Err(error) => {
@@ -385,19 +474,27 @@ impl Editor {
             Replace::Close => {
                 self.document = Document::default();
                 self.tools.reset();
+                self.reader_mode = ReaderMode::Edit;
+                self.large_log_known_bytes = None;
+                self.json_view = Default::default();
+                self.markdown_view = Default::default();
+                self.diff_view = Default::default();
                 self.generation = self.generation.wrapping_add(1);
                 self.visible = false;
             }
             Replace::New => {
                 self.document = Document::default();
                 self.tools.reset();
+                self.reader_mode = ReaderMode::Edit;
+                self.large_log_known_bytes = None;
+                self.json_view = Default::default();
+                self.markdown_view = Default::default();
+                self.diff_view = Default::default();
                 self.generation = self.generation.wrapping_add(1);
                 self.message = None;
                 self.error = EditorError::Empty;
             }
-            Replace::Path(path) => {
-                self.background(move || Ok(Outcome::Opened(open_document(&path)?)))
-            }
+            Replace::Path(path) => self.background(move || open_document_or_large_log(&path)),
             Replace::Open => self.picker_request = Some(false),
         }
     }
@@ -433,6 +530,14 @@ impl Editor {
     }
 
     fn document_caption(&self) -> Option<String> {
+        if self.reader_mode == ReaderMode::LargeLog && self.document.source.is_none() {
+            let path = self.large_log_viewer.path.as_ref()?;
+            let name = path
+                .file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.display().to_string());
+            return Some(name);
+        }
         let source = self.document.source.as_ref()?;
         let name = source
             .path
@@ -466,6 +571,118 @@ impl Editor {
         if let Some(message) = self.message {
             ui.label(crate::i18n::text(message));
         }
+        if self.reader_mode == ReaderMode::LargeLog {
+            self.large_log_viewer.poll_changes();
+            let file_bytes = self
+                .large_log_viewer
+                .snapshot
+                .as_ref()
+                .map(|s| s.len)
+                .or(self.large_log_known_bytes)
+                .unwrap_or(0);
+            let can_edit = !self.large_log_viewer.is_loading() && file_bytes <= MAX_BYTES;
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(
+                        can_edit,
+                        egui::Button::new(crate::i18n::text("msg.119d528f623efe45")).small(),
+                    )
+                    .clicked()
+                {
+                    if let Some(log_path) = self.large_log_viewer.path.clone() {
+                        let same_loaded = self
+                            .document
+                            .source
+                            .as_ref()
+                            .is_some_and(|s| s.path == log_path);
+                        self.reader_mode = ReaderMode::Edit;
+                        if !same_loaded {
+                            self.replace(Replace::Path(log_path));
+                        }
+                    } else {
+                        self.reader_mode = ReaderMode::Edit;
+                    }
+                }
+            });
+            self.large_log_viewer.show(ui);
+            return;
+        }
+        let doc_ext = self
+            .document
+            .source
+            .as_ref()
+            .and_then(|s| s.path.extension())
+            .and_then(|e| e.to_str())
+            .map(|e| e.to_ascii_lowercase())
+            .unwrap_or_default();
+        let show_reader_bar = self.reader_mode != ReaderMode::Edit
+            || self.document.modified()
+            || matches!(
+                doc_ext.as_str(),
+                "md" | "markdown" | "json" | "ndjson" | "jsonl" | "diff" | "patch"
+            );
+        if show_reader_bar {
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .selectable_label(
+                        self.reader_mode == ReaderMode::Edit,
+                        crate::i18n::text("msg.119d528f623efe45"),
+                    )
+                    .clicked()
+                {
+                    self.reader_mode = ReaderMode::Edit;
+                }
+                if ui
+                    .selectable_label(
+                        self.reader_mode == ReaderMode::MarkdownPreview,
+                        crate::i18n::text("msg.def1f5fb52a454f5"),
+                    )
+                    .clicked()
+                {
+                    self.set_reader_mode(ReaderMode::MarkdownPreview);
+                }
+                if ui
+                    .selectable_label(
+                        self.reader_mode == ReaderMode::JsonTree,
+                        crate::i18n::text("msg.052c353ae72a15c1"),
+                    )
+                    .clicked()
+                {
+                    self.set_reader_mode(ReaderMode::JsonTree);
+                }
+                if ui
+                    .selectable_label(
+                        self.reader_mode == ReaderMode::UnifiedDiff,
+                        crate::i18n::text("msg.71aeeaf36ad8c253"),
+                    )
+                    .clicked()
+                {
+                    self.set_reader_mode(ReaderMode::UnifiedDiff);
+                }
+            });
+        }
+        match self.reader_mode {
+            ReaderMode::MarkdownPreview => {
+                self.markdown_view.set_source(&self.document.text);
+                let airgapped = crate::enterprise_policy::current().preset
+                    == crate::enterprise_policy::Preset::Airgapped;
+                if let Some(action) = self.markdown_view.show(ui, true, airgapped) {
+                    self.pending_markdown_action = Some(action);
+                }
+                return;
+            }
+            ReaderMode::JsonTree => {
+                let _ = self.json_view.show(ui);
+                return;
+            }
+            ReaderMode::UnifiedDiff => {
+                self.diff_view
+                    .update_if_changed(&self.document.saved, &self.document.text, false);
+                self.diff_view.show(ui);
+                return;
+            }
+            ReaderMode::Edit | ReaderMode::LargeLog => {}
+        }
         {
             let path = self
                 .document
@@ -475,6 +692,8 @@ impl Editor {
                 .unwrap_or_else(|| "untitled.txt".into());
             let document_id =
                 egui::Id::new(("text-editor-document", self.id_salt, self.generation));
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(document_id.with("footer-reserve"), 28.0_f32));
             let mut action = None;
             let mut save_action = None;
             
@@ -487,35 +706,27 @@ impl Editor {
                 enabled,
                 &mut self.tools,
                 |ui| {
-                    use crate::ui_widgets::{icon_button, Icon};
-                    let new = icon_button(
-                        ui,
-                        Icon::Plus,
+                    use crate::ui_widgets::{icon_button, tooltip_with_shortcut, Icon};
+                    let new_tip = tooltip_with_shortcut(
                         crate::i18n::text("msg.f9a506077fa0d961"),
-                        false,
-                        true,
+                        "Ctrl+N",
                     );
-                    let open = icon_button(
-                        ui,
-                        Icon::Folder,
+                    let open_tip = tooltip_with_shortcut(
                         crate::i18n::text("msg.0df7e18370131f50"),
-                        false,
-                        true,
+                        "Ctrl+O",
                     );
-                    let save = icon_button(
-                        ui,
-                        Icon::Save,
+                    let save_tip = tooltip_with_shortcut(
                         crate::i18n::text("msg.b4d30cae52894cf0"),
-                        false,
-                        true,
+                        "Ctrl+S",
                     );
-                    let save_as = icon_button(
-                        ui,
-                        Icon::File,
+                    let save_as_tip = tooltip_with_shortcut(
                         crate::i18n::text("msg.8863daa84c4e4ea1"),
-                        false,
-                        true,
+                        "Ctrl+Shift+S",
                     );
+                    let new = icon_button(ui, Icon::Plus, &new_tip, false, true);
+                    let open = icon_button(ui, Icon::Folder, &open_tip, false, true);
+                    let save = icon_button(ui, Icon::Save, &save_tip, false, true);
+                    let save_as = icon_button(ui, Icon::File, &save_as_tip, false, true);
                     
                     
                     if new.clicked() {
@@ -529,17 +740,62 @@ impl Editor {
                     }
                 },
             );
+            let status_action = tools::render_status_bar(
+                ui,
+                document_id,
+                &mut self.tools,
+                tools::StatusBarInfo {
+                    text: &self.document.text,
+                    path: &path,
+                    utf8_bom: self.document.format.bom,
+                    crlf: self.document.format.crlf,
+                    editable: enabled,
+                    extra_status: self.message.map(crate::i18n::text),
+                },
+            );
+            if enabled && status_action.toggle_crlf {
+                self.document.format.crlf = !self.document.format.crlf;
+                self.message = None;
+                self.saved_at = None;
+                self.just_saved = false;
+            }
+            if enabled && status_action.toggle_bom {
+                self.document.format.bom = !self.document.format.bom;
+                self.message = None;
+                self.saved_at = None;
+                self.just_saved = false;
+            }
             
             if response.changed() {
                 self.message = None;
                 self.saved_at = None;
                 self.just_saved = false;
             }
-            if response.has_focus()
-                && enabled
-                && ui.input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
-            {
-                self.save(false);
+            if enabled && !crate::ui_dialogs::modal_is_open(ui.ctx()) {
+                if ui.input_mut(|input| {
+                    input.consume_key(
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::S,
+                    )
+                }) {
+                    save_action = Some(true);
+                } else if ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::S))
+                {
+                    save_action = Some(false);
+                } else if ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::N))
+                {
+                    action = Some(Replace::New);
+                } else if ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::O))
+                {
+                    action = Some(Replace::Open);
+                } else if ui
+                    .input_mut(|input| input.consume_key(egui::Modifiers::COMMAND, egui::Key::W))
+                {
+                    self.request_window_close();
+                }
             }
             if let Some(action) = action {
                 self.replace(action);
@@ -578,10 +834,13 @@ impl Editor {
         window
             .id(self.window_id())
             .open(&mut visible)
+            .close_on_escape(false)
             .default_size([initial_width(ctx), 600.0])
             .body_scroll(false)
             .show(ctx, |ui| self.show_body(ui));
-        if !visible {
+        if !self.visible {
+            visible = false;
+        } else if !visible {
             self.request_window_close();
             visible = self.visible;
         }
@@ -699,6 +958,9 @@ impl Editor {
                 .resizable(true)
                 .show(ctx, |ui| {
                     ui.label(crate::i18n::text("msg.b20f5340909b1ee1"));
+                    if crate::ui_widgets::modal_enter_pressed(ui) {
+                        decision = Some(true);
+                    }
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         if ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -782,6 +1044,25 @@ fn read_file(path: &Path) -> Result<(Vec<u8>, fs::Permissions)> {
     Ok((bytes, metadata.permissions()))
 }
 
+fn open_document_or_large_log(path: &Path) -> Result<Outcome> {
+    let resolved = crate::transfer_stage::local_destination(path)?;
+    if let Ok(file) = open_nofollow_readonly(&resolved) {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || crate::sftp::local_link(&metadata) {
+            return Err(
+                DocumentError::Phrase("msg.2fdbce7f4fe0b3c2").context("msg.b48ed78096dda264")
+            );
+        }
+        if metadata.len() > crate::large_log_viewer::LARGE_LOG_THRESHOLD_BYTES {
+            return Ok(Outcome::OpenedLargeLog {
+                path: resolved,
+                len: metadata.len(),
+            });
+        }
+    }
+    Ok(Outcome::Opened(open_document(path)?))
+}
+
 fn open_document(path: &Path) -> Result<Document> {
     let path = crate::transfer_stage::local_destination(path)?;
     let (bytes, _) = read_file(&path).map_err(|error| error.context("msg.b48ed78096dda264"))?;
@@ -805,6 +1086,7 @@ fn open_document(path: &Path) -> Result<Document> {
     } else {
         text.to_owned()
     };
+    let format = Format { bom, crlf };
     Ok(Document {
         saved: text.clone(),
         text,
@@ -812,7 +1094,8 @@ fn open_document(path: &Path) -> Result<Document> {
             path,
             digest: Sha256::digest(&bytes).into(),
         }),
-        format: Format { bom, crlf },
+        format,
+        saved_format: format,
     })
 }
 
@@ -908,21 +1191,21 @@ fn save_document(
     )?;
     temporary.write_all(bom)?;
     temporary.write_all(body.as_bytes())?;
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     if let Some(permissions) = existing_permissions {
-        temporary.as_file().set_permissions(permissions)?;
+        use std::os::unix::fs::PermissionsExt;
+        crate::file_ops::apply_handle_permissions_best_effort(
+            temporary.as_file(),
+            permissions.mode(),
+        )?;
     }
-    #[cfg(windows)]
+    #[cfg(not(unix))]
     let _ = existing_permissions;
     temporary.as_file().sync_all()?;
-    let saved = if expected.is_some() {
-        temporary.persist(&path)
-    } else {
-        temporary.persist_noclobber(&path)
-    };
-    saved
-        .map_err(|error| error.error)
-        .map_err(|error| DocumentError::External(error.into()).context("msg.029610b97f902181"))?;
+    let temp_path = temporary.into_temp_path();
+    crate::transfer_stage::publish_local(&temp_path, &path, expected.is_some())
+        .map_err(|error| DocumentError::External(error).context("msg.029610b97f902181"))?;
+    let _ = temp_path.keep();
     let mut hash = Sha256::new();
     hash.update(bom);
     hash.update(body.as_bytes());

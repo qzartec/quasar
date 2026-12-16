@@ -42,6 +42,7 @@ rustls-verifier = [
     "tokio-rustls/logging",
     "tokio-rustls/tls12",
 ]
+openssl-compat = ["dep:openssl-sys"]
 native-tls = ["dep:tokio-native-tls", "dep:x509-cert", "tokio/io-util"]
 stub = []
 
@@ -51,6 +52,7 @@ rustls-native-certs = { version = "0.8", optional = true }
 x509-cert = { version = "0.3", default-features = false, features = ["std"], optional = true } # public
 tokio-native-tls = { version = "0.3", optional = true } # public
 tokio-rustls = { version = "0.26", default-features = false, optional = true } # public
+openssl-sys = { version = "0.9", optional = true }
 
 [dev-dependencies]
 tokio = { version = "1.52", features = ["macros", "net", "rt"] }

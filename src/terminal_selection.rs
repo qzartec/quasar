@@ -23,6 +23,117 @@ impl HistorySelection {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn word_at(screen: &vt100::Screen, history_row: usize, col: u16) -> Option<Self> {
+        let cols = screen.size().1.get();
+        let (first, last) = screen.visit_row_at_abs(history_row, |cells, _| {
+            let limit = cells.len().min(usize::from(cols));
+            let mut target = usize::from(col);
+            if target >= limit {
+                return None;
+            }
+            if cells[target].is_wide_continuation() {
+                target = target.checked_sub(1)?;
+            }
+            if !cell_is_word(cells, target) {
+                return None;
+            }
+            let mut start = target;
+            while start > 0 {
+                let prev = start - 1;
+                if cells[prev].is_wide_continuation() {
+                    if let Some(wide_base) = prev.checked_sub(1) {
+                        if cell_is_word(cells, wide_base) {
+                            start = wide_base;
+                            continue;
+                        }
+                    }
+                    break;
+                }
+                if cell_is_word(cells, prev) {
+                    start = prev;
+                } else {
+                    break;
+                }
+            }
+            let mut end = target;
+            if cells[end].is_wide() && end + 1 < limit && cells[end + 1].is_wide_continuation() {
+                end += 1;
+            }
+            while end + 1 < limit {
+                let next = end + 1;
+                if cells[next].is_wide_continuation() {
+                    end = next;
+                    continue;
+                }
+                if cell_is_word(cells, next) {
+                    end = next;
+                    if cells[end].is_wide()
+                        && end + 1 < limit
+                        && cells[end + 1].is_wide_continuation()
+                    {
+                        end += 1;
+                    }
+                } else {
+                    break;
+                }
+            }
+            Some((start as u16, end as u16))
+        })??;
+        Some(Self {
+            anchor: (history_row, first),
+            end: (history_row, last),
+            rectangular: false,
+            alternate: screen.alternate_screen(),
+        })
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn line_at(screen: &vt100::Screen, history_row: usize) -> Option<Self> {
+        let oldest = screen.oldest_abs_row();
+        let total = screen.all_rows_len();
+        let end_bound = oldest.checked_add(total)?;
+        if history_row < oldest || history_row >= end_bound {
+            return None;
+        }
+        let cols = screen.size().1.get();
+        if cols == 0 {
+            return None;
+        }
+        let mut start_row = history_row;
+        while start_row > oldest && screen.row_wrapped_at_abs(start_row - 1) {
+            start_row -= 1;
+        }
+        let mut end_row = history_row;
+        while end_row + 1 < end_bound && screen.row_wrapped_at_abs(end_row) {
+            end_row += 1;
+        }
+        let mut has_any_content = false;
+        for abs_row in start_row..=end_row {
+            if screen
+                .visit_row_at_abs(abs_row, |cells, _| {
+                    cells
+                        .iter()
+                        .take(usize::from(cols))
+                        .any(vt100::Cell::has_contents)
+                })
+                .unwrap_or(false)
+            {
+                has_any_content = true;
+                break;
+            }
+        }
+        if !has_any_content {
+            return None;
+        }
+        Some(Self {
+            anchor: (start_row, 0),
+            end: (end_row, cols - 1),
+            rectangular: false,
+            alternate: screen.alternate_screen(),
+        })
+    }
+
     pub fn visible(self, screen: &vt100::Screen) -> Option<Selection> {
         let start = viewport_start(screen);
         self.project(
@@ -98,6 +209,20 @@ impl HistorySelection {
     }
 }
 
+pub fn copy_on_select_text(
+    selection: Option<HistorySelection>,
+    screen: &mut vt100::Screen,
+    bidi_enabled: bool,
+    copy_on_select: bool,
+) -> Option<String> {
+    if !copy_on_select {
+        return None;
+    }
+    selection?
+        .text(screen, bidi_enabled)
+        .filter(|text| !text.is_empty())
+}
+
 #[derive(Clone, Copy)]
 pub struct Selection {
     pub anchor: Cell,
@@ -165,6 +290,26 @@ impl Selection {
         }
         text
     }
+}
+
+fn is_word_char(ch: char) -> bool {
+    ch.is_alphanumeric() || matches!(ch, '_' | '.' | '-' | ':' | '/' | '~' | '@')
+}
+
+fn cell_is_word(cells: &[vt100::Cell], col: usize) -> bool {
+    let Some(cell) = cells.get(col) else {
+        return false;
+    };
+    let base = if cell.is_wide_continuation() {
+        col.checked_sub(1).and_then(|prev| cells.get(prev))
+    } else {
+        Some(cell)
+    };
+    let Some(cell) = base else {
+        return false;
+    };
+    let contents = cell.contents();
+    !contents.is_empty() && contents.chars().next().is_some_and(is_word_char)
 }
 
 fn glyph_start(screen: &vt100::Screen, row: u16, column: u16) -> u16 {

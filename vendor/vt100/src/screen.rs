@@ -1,6 +1,108 @@
 use crate::term::BufWrite as _;
-use alloc::{string::String, string::ToString as _};
+use alloc::{
+    collections::{BTreeMap, VecDeque},
+    string::String,
+    string::ToString as _,
+    vec::Vec,
+};
 use unicode_width::UnicodeWidthChar as _;
+
+const MAX_LINKS: usize = 4096;
+const MAX_LINK_BYTES: usize = 1_048_576;
+const MAX_LINK_URI_BYTES: usize = 8192;
+const MAX_LINK_PARAM_ID_BYTES: usize = 256;
+
+#[derive(Clone, Debug, Default)]
+struct LinkEntry {
+    param_id: String,
+    uri: String,
+}
+
+#[derive(Clone, Debug)]
+struct LinkTable {
+    next_id: u32,
+    entries: BTreeMap<u32, LinkEntry>,
+    dedup: BTreeMap<(String, String), u32>,
+    order: VecDeque<u32>,
+    total_bytes: usize,
+}
+
+impl Default for LinkTable {
+    fn default() -> Self {
+        Self {
+            next_id: 1,
+            entries: BTreeMap::new(),
+            dedup: BTreeMap::new(),
+            order: VecDeque::new(),
+            total_bytes: 0,
+        }
+    }
+}
+
+impl LinkTable {
+    fn intern(&mut self, param_id: &str, uri: &str) -> Option<u32> {
+        if uri.is_empty()
+            || uri.len() > MAX_LINK_URI_BYTES
+            || uri.chars().any(char::is_control)
+        {
+            return None;
+        }
+        let clean_param_id = if param_id.len() <= MAX_LINK_PARAM_ID_BYTES
+            && !param_id.chars().any(char::is_control)
+        {
+            param_id
+        } else {
+            ""
+        };
+        let key = (String::from(clean_param_id), String::from(uri));
+        if let Some(&existing) = self.dedup.get(&key) {
+            if self.entries.contains_key(&existing) {
+                return Some(existing);
+            }
+            self.dedup.remove(&key);
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.checked_add(1)?;
+        let entry_bytes = key.0.len().saturating_add(key.1.len());
+        while !self.order.is_empty()
+            && (self.entries.len() >= MAX_LINKS
+                || self.total_bytes.saturating_add(entry_bytes) > MAX_LINK_BYTES)
+        {
+            if let Some(old_id) = self.order.pop_front() {
+                if let Some(old) = self.entries.remove(&old_id) {
+                    let old_bytes = old.param_id.len().saturating_add(old.uri.len());
+                    self.total_bytes = self.total_bytes.saturating_sub(old_bytes);
+                    self.dedup.remove(&(old.param_id, old.uri));
+                }
+            }
+        }
+        self.entries.insert(
+            id,
+            LinkEntry {
+                param_id: key.0.clone(),
+                uri: key.1.clone(),
+            },
+        );
+        self.dedup.insert(key, id);
+        self.order.push_back(id);
+        self.total_bytes = self.total_bytes.saturating_add(entry_bytes);
+        Some(id)
+    }
+
+    fn get(&self, id: u32) -> Option<&str> {
+        self.entries.get(&id).map(|entry| entry.uri.as_str())
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+enum PromptPhase {
+    #[default]
+    None,
+    Prompt,
+    Command,
+    Output,
+    Done,
+}
 
 const MODE_APPLICATION_KEYPAD: u8 = 0b0000_0001;
 const MODE_APPLICATION_CURSOR: u8 = 0b0000_0010;
@@ -9,6 +111,8 @@ const MODE_ALTERNATE_SCREEN: u8 = 0b0000_1000;
 const MODE_BRACKETED_PASTE: u8 = 0b0001_0000;
 const MODE_INSERT: u8 = 0b0010_0000;
 const MODE_NO_AUTOWRAP: u8 = 0b0100_0000;
+/// DEC private mode 2026: synchronized output (BSU/ESU).
+pub const MODE_SYNC_OUTPUT: u8 = 0b1000_0000;
 /// A resize may preserve the previous grid instead of losing content or cursor
 /// state. Callers must use `actual` for transport and painting dimensions.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -90,6 +194,22 @@ pub enum CursorStyle {
     SteadyVerticalBar,
 }
 
+/// Terminal progress indicator state reported via `OSC 9;4;<st>;<pr>`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ProgressState {
+    /// Progress indicator is hidden (`OSC 9;4;0`).
+    #[default]
+    Hidden,
+    /// Normal progress bar with percentage clamped to `0..=100` (`OSC 9;4;1;<pr>`).
+    Normal(u8),
+    /// Error progress bar with percentage clamped to `0..=100` (`OSC 9;4;2;<pr>`).
+    Error(u8),
+    /// Indeterminate progress spinner/pulse (`OSC 9;4;3`).
+    Indeterminate,
+    /// Paused progress bar with percentage clamped to `0..=100` (`OSC 9;4;4;<pr>`).
+    Paused(u8),
+}
+
 /// Represents the overall terminal state.
 #[derive(Clone, Debug)]
 pub struct Screen {
@@ -103,9 +223,15 @@ pub struct Screen {
     mouse_protocol_mode: MouseProtocolMode,
     mouse_protocol_encoding: MouseProtocolEncoding,
     cursor_style: CursorStyle,
+    progress: ProgressState,
 
     last_char: Option<char>,
     no_autowrap_end: bool,
+
+    links: LinkTable,
+    active_link: Option<u32>,
+    prompt_phase: PromptPhase,
+    last_prompt_abs_row: Option<usize>,
 }
 
 impl Screen {
@@ -128,10 +254,71 @@ impl Screen {
             mouse_protocol_mode: MouseProtocolMode::default(),
             mouse_protocol_encoding: MouseProtocolEncoding::default(),
             cursor_style: CursorStyle::default(),
+            progress: ProgressState::Hidden,
 
             last_char: None,
             no_autowrap_end: false,
+
+            links: LinkTable::default(),
+            active_link: None,
+            prompt_phase: PromptPhase::None,
+            last_prompt_abs_row: None,
         }
+    }
+
+    fn refresh_last_prompt_abs_row(&mut self) {
+        if self.last_prompt_abs_row.is_none() {
+            return;
+        }
+        let total = self.grid.all_rows_len();
+        let scrollback_len = self.grid.scrollback_len();
+        let min_stored = self.grid.history_position().saturating_sub(scrollback_len);
+        self.last_prompt_abs_row = None;
+        for idx in (0..total).rev() {
+            if self
+                .grid
+                .row_by_stored_index(idx)
+                .is_some_and(|row| row.prompt_mark().is_prompt_start())
+            {
+                self.last_prompt_abs_row = Some(min_stored.saturating_add(idx));
+                break;
+            }
+        }
+    }
+
+    /// Incrementally compacts older scrollback rows into memory-efficient
+    /// representations while keeping the most recent `keep_hot_recent`
+    /// scrollback rows and any currently visible scrollback rows hot.
+    ///
+    /// Processes at most `max_rows_budget` non-empty hot scrollback rows per
+    /// call and returns the number of rows compacted.
+    pub fn compact_scrollback(&mut self, keep_hot_recent: usize, max_rows_budget: usize) -> usize {
+        self.grid
+            .compact_scrollback(keep_hot_recent, max_rows_budget)
+    }
+
+    /// Returns the current terminal progress indicator state reported via `OSC 9;4`.
+    #[must_use]
+    pub fn progress(&self) -> ProgressState {
+        self.progress
+    }
+
+    /// Approximate heap memory in bytes currently allocated by this screen.
+    #[must_use]
+    pub fn allocated_bytes(&self) -> usize {
+        let primary_rows = self.grid.all_rows_len();
+        let mut total = primary_rows.saturating_mul(core::mem::size_of::<crate::row::Row>());
+        for idx in 0..primary_rows {
+            if let Some(row) = self.grid.row_by_stored_index(idx) {
+                total = total.saturating_add(row.heap_allocated_bytes());
+            }
+        }
+        for row in self.alternate_grid.drawing_rows() {
+            total = total
+                .saturating_add(core::mem::size_of::<crate::row::Row>())
+                .saturating_add(row.heap_allocated_bytes());
+        }
+        total.saturating_add(self.links.total_bytes)
     }
 
     /// Resizes the screen **without calling** the [`on_scroll`] callback.
@@ -145,6 +332,7 @@ impl Screen {
         self.no_autowrap_end = false;
         self.grid.set_size(crate::grid::Size { rows, cols }, |_| {});
         self.alternate_grid.set_size(self.grid.size(), |_| {});
+        self.refresh_last_prompt_abs_row();
     }
 
     /// Returns the current size of the terminal.
@@ -213,6 +401,9 @@ impl Screen {
     /// `CSI 2 J` and `CSI 3 J`.
     pub fn clear_scrollback(&mut self) {
         self.grid_mut().erase_all_scrollback(|_| {});
+        if !self.alternate_screen() {
+            self.refresh_last_prompt_abs_row();
+        }
     }
 
     /// Returns the current position in the scrollback.
@@ -681,6 +872,12 @@ impl Screen {
         self.mode(MODE_BRACKETED_PASTE)
     }
 
+    /// Returns whether synchronized output mode (DEC private mode 2026) is currently enabled.
+    #[must_use]
+    pub fn synchronized_output(&self) -> bool {
+        self.mode(MODE_SYNC_OUTPUT)
+    }
+
     /// Returns the currently active [`MouseProtocolMode`].
     #[must_use]
     pub fn mouse_protocol_mode(&self) -> MouseProtocolMode {
@@ -752,6 +949,12 @@ impl Screen {
         self.grid().history_position()
     }
 
+    /// Returns the absolute row index of the cursor on the active grid.
+    #[must_use]
+    pub fn cursor_abs_row(&self) -> usize {
+        self.grid().current_abs_row()
+    }
+
     /// Returns whether origin mode (DECOM) is currently active on the current grid.
     #[must_use]
     pub fn origin_mode(&self) -> bool {
@@ -762,6 +965,308 @@ impl Screen {
     #[must_use]
     pub fn scroll_top(&self) -> u16 {
         self.grid().scroll_top()
+    }
+
+    /// Returns the OSC 8 hyperlink URI at the given visible `(row, col)` cell,
+    /// if a link is present and has not been evicted from the link table.
+    #[must_use]
+    pub fn link_at(&self, row: u16, col: u16) -> Option<&str> {
+        let id = self.grid().visible_row(row)?.link_id_at(col)?;
+        self.links.get(id)
+    }
+
+    /// Returns the OSC 8 hyperlink ID at the given visible `(row, col)` cell
+    /// if that ID is still present in the link table.
+    #[must_use]
+    pub fn link_id_at(&self, row: u16, col: u16) -> Option<u32> {
+        let id = self.grid().visible_row(row)?.link_id_at(col)?;
+        self.links.get(id)?;
+        Some(id)
+    }
+
+    /// Resolves an OSC 8 hyperlink ID to its URI if it has not been evicted.
+    #[must_use]
+    pub fn link_uri(&self, link_id: u32) -> Option<&str> {
+        self.links.get(link_id)
+    }
+
+    /// Returns the OSC 8 hyperlink column spans on the given visible `row`.
+    #[must_use]
+    pub fn row_link_spans(&self, row: u16) -> &[crate::row::LinkSpan] {
+        self.grid()
+            .visible_row(row)
+            .map_or(&[], crate::row::Row::link_spans)
+    }
+
+    /// Returns the OSC 133 semantic prompt marker for the given visible `row`.
+    /// Always returns an empty marker when the alternate screen is active.
+    #[must_use]
+    pub fn prompt_mark(&self, row: u16) -> crate::row::PromptMark {
+        if self.alternate_screen() {
+            return crate::row::PromptMark::default();
+        }
+        self.grid()
+            .visible_row(row)
+            .map_or_else(crate::row::PromptMark::default, crate::row::Row::prompt_mark)
+    }
+
+    /// Scrolls the viewport backward to the previous `OSC 133;A` prompt above
+    /// the current viewport top and returns its visible row index.
+    pub fn jump_prev_prompt(&mut self) -> Option<u16> {
+        if self.alternate_screen() {
+            return None;
+        }
+        let scrollback_len = self.grid.scrollback_len();
+        let current_offset = self.grid.scrollback();
+        let view_top = scrollback_len.saturating_sub(current_offset);
+        let mut target = None;
+        for idx in (0..view_top).rev() {
+            if self
+                .grid
+                .row_by_stored_index(idx)
+                .is_some_and(|row| row.prompt_mark().is_prompt_start())
+            {
+                target = Some(idx);
+                break;
+            }
+        }
+        let target_idx = target?;
+        let new_offset = scrollback_len.saturating_sub(target_idx);
+        self.grid.set_scrollback(new_offset);
+        let new_view_top = scrollback_len.saturating_sub(self.grid.scrollback());
+        u16::try_from(target_idx.saturating_sub(new_view_top)).ok()
+    }
+
+    /// Scrolls the viewport forward to the next `OSC 133;A` prompt below the
+    /// current viewport top and returns its visible row index.
+    pub fn jump_next_prompt(&mut self) -> Option<u16> {
+        if self.alternate_screen() {
+            return None;
+        }
+        let scrollback_len = self.grid.scrollback_len();
+        let current_offset = self.grid.scrollback();
+        if current_offset == 0 {
+            return None;
+        }
+        let view_top = scrollback_len.saturating_sub(current_offset);
+        let total = self.grid.all_rows_len();
+        let mut target = None;
+        for idx in view_top.saturating_add(1)..total {
+            if self
+                .grid
+                .row_by_stored_index(idx)
+                .is_some_and(|row| row.prompt_mark().is_prompt_start())
+            {
+                target = Some(idx);
+                break;
+            }
+        }
+        let target_idx = target?;
+        let new_offset = scrollback_len.saturating_sub(target_idx);
+        if new_offset == current_offset {
+            return None;
+        }
+        self.grid.set_scrollback(new_offset);
+        let new_view_top = scrollback_len.saturating_sub(self.grid.scrollback());
+        let visible_row = target_idx.saturating_sub(new_view_top);
+        let max_row = usize::from(self.grid.size().rows().saturating_sub(1));
+        u16::try_from(visible_row.min(max_row)).ok()
+    }
+
+    /// Returns the plain text output of the most recent command bounded by
+    /// `OSC 133;C` and the following `OSC 133;A`, excluding prompt lines.
+    #[must_use]
+    pub fn last_command_output(&self) -> Option<String> {
+        if self.alternate_screen() {
+            return None;
+        }
+        let total = self.grid.all_rows_len();
+        let mut out_start = None;
+        for idx in (0..total).rev() {
+            if self
+                .grid
+                .row_by_stored_index(idx)
+                .is_some_and(|row| row.prompt_mark().is_output_start())
+            {
+                out_start = Some(idx);
+                break;
+            }
+        }
+        let mut start_idx = out_start?;
+        let start_mark = self
+            .grid
+            .row_by_stored_index(start_idx)
+            .map(crate::row::Row::prompt_mark)
+            .unwrap_or_default();
+        if start_mark.is_prompt_after_output() {
+            return None;
+        }
+        if start_mark.is_prompt_start() {
+            while start_idx < total
+                && self
+                    .grid
+                    .row_by_stored_index(start_idx)
+                    .is_some_and(crate::row::Row::wrapped)
+            {
+                start_idx += 1;
+            }
+            start_idx += 1;
+        }
+        let mut end_idx = total;
+        for idx in start_idx..total {
+            if self
+                .grid
+                .row_by_stored_index(idx)
+                .is_some_and(|row| row.prompt_mark().is_prompt_start())
+            {
+                end_idx = idx;
+                break;
+            }
+        }
+        if end_idx == total
+            && matches!(self.prompt_phase, PromptPhase::Prompt | PromptPhase::Command)
+        {
+            return None;
+        }
+        if start_idx >= end_idx {
+            return None;
+        }
+        let cols = self.grid.size().cols();
+        let mut contents = String::new();
+        let mut wrapping = false;
+        for idx in start_idx..end_idx {
+            if let Some(row) = self.grid.row_by_stored_index(idx) {
+                row.write_contents(&mut contents, 0, cols, wrapping);
+                if !row.wrapped() {
+                    contents.push('\n');
+                }
+                wrapping = row.wrapped();
+            }
+        }
+        while contents.ends_with('\n') {
+            contents.truncate(contents.len() - 1);
+        }
+        (!contents.is_empty()).then_some(contents)
+    }
+
+    /// Returns whether the stored row at `index` uses the compact `BandedAscii` tier.
+    pub fn scrollback_row_is_banded_ascii(&self, index: usize) -> bool {
+        self.grid()
+            .row_by_stored_index(index)
+            .is_some_and(|row| row.is_banded_ascii())
+    }
+
+    /// Returns whether the stored row at `index` uses the compact `Cold` tier.
+    pub fn scrollback_row_is_cold(&self, index: usize) -> bool {
+        self.grid()
+            .row_by_stored_index(index)
+            .is_some_and(|row| row.is_cold())
+    }
+
+    /// Returns the total number of stored rows (scrollback plus live screen)
+    /// on the active grid.
+    #[must_use]
+    pub fn all_rows_len(&self) -> usize {
+        self.grid().all_rows_len()
+    }
+
+    /// Returns the absolute row index of the oldest stored row on the active
+    /// grid.
+    #[must_use]
+    pub fn oldest_abs_row(&self) -> usize {
+        let grid = self.grid();
+        grid.history_position().saturating_sub(grid.scrollback_len())
+    }
+
+    /// Returns the OSC 133 prompt mark for the stored row at `abs_row`, or an
+    /// empty mark when the alternate screen is active or `abs_row` is outside
+    /// retained storage. Never decompresses compacted scrollback rows.
+    #[must_use]
+    pub fn prompt_mark_at_abs(&self, abs_row: usize) -> crate::row::PromptMark {
+        if self.alternate_screen() {
+            return crate::row::PromptMark::default();
+        }
+        let grid = self.grid();
+        let oldest = grid.history_position().saturating_sub(grid.scrollback_len());
+        let Some(idx) = abs_row.checked_sub(oldest) else {
+            return crate::row::PromptMark::default();
+        };
+        grid.row_by_stored_index(idx)
+            .map_or_else(crate::row::PromptMark::default, crate::row::Row::prompt_mark)
+    }
+
+    /// Returns all non-empty OSC 133 prompt marks across retained scrollback
+    /// and live rows as `(abs_row, PromptMark)` pairs without decompressing
+    /// compacted scrollback rows.
+    #[must_use]
+    pub fn all_prompt_marks(&self) -> Vec<(usize, crate::row::PromptMark)> {
+        if self.alternate_screen() {
+            return Vec::new();
+        }
+        let grid = self.grid();
+        let total = grid.all_rows_len();
+        let oldest = grid.history_position().saturating_sub(grid.scrollback_len());
+        let mut marks = Vec::new();
+        for idx in 0..total {
+            if let Some(row) = grid.row_by_stored_index(idx) {
+                let mark = row.prompt_mark();
+                if !mark.is_empty() {
+                    marks.push((oldest.saturating_add(idx), mark));
+                }
+            }
+        }
+        marks
+    }
+
+    /// Returns whether the stored row at `abs_row` soft-wraps onto the next
+    /// row. Never decompresses compacted scrollback rows.
+    #[must_use]
+    pub fn row_wrapped_at_abs(&self, abs_row: usize) -> bool {
+        let grid = self.grid();
+        let oldest = grid.history_position().saturating_sub(grid.scrollback_len());
+        let Some(idx) = abs_row.checked_sub(oldest) else {
+            return false;
+        };
+        grid.row_by_stored_index(idx)
+            .is_some_and(crate::row::Row::wrapped)
+    }
+
+    /// Invokes `visitor` with a read-only view of the materialized cells and
+    /// soft-wrap flag for the stored row at `abs_row`, without modifying or
+    /// decompressing compacted scrollback storage.
+    pub fn visit_row_at_abs<R>(
+        &self,
+        abs_row: usize,
+        visitor: impl FnOnce(&[crate::Cell], bool) -> R,
+    ) -> Option<R> {
+        let grid = self.grid();
+        let oldest = grid.history_position().saturating_sub(grid.scrollback_len());
+        let idx = abs_row.checked_sub(oldest)?;
+        let row = grid.row_by_stored_index(idx)?;
+        let cells = row.materialize_cells();
+        Some(visitor(cells.as_ref(), row.wrapped()))
+    }
+
+    /// Extracts plain text for a single stored row at `abs_row` across columns
+    /// `[start_col, end_col_exclusive)` without decompressing compacted
+    /// scrollback storage.
+    #[must_use]
+    pub fn row_text_at_abs(
+        &self,
+        abs_row: usize,
+        start_col: u16,
+        end_col_exclusive: u16,
+    ) -> Option<String> {
+        if start_col >= end_col_exclusive {
+            return Some(String::new());
+        }
+        let grid = self.grid();
+        let oldest = grid.history_position().saturating_sub(grid.scrollback_len());
+        let idx = abs_row.checked_sub(oldest)?;
+        let row = grid.row_by_stored_index(idx)?;
+        let mut out = String::new();
+        row.write_contents(&mut out, start_col, end_col_exclusive - start_col, false);
+        Some(out)
     }
 
     pub(crate) fn grid(&self) -> &crate::grid::Grid {
@@ -787,6 +1292,7 @@ impl Screen {
 
     fn enter_alternate_grid(&mut self) {
         self.no_autowrap_end = false;
+        self.active_link = None;
         self.grid_mut().set_scrollback(0);
         self.set_mode(MODE_ALTERNATE_SCREEN);
         self.alternate_grid.allocate_rows();
@@ -794,6 +1300,7 @@ impl Screen {
 
     fn exit_alternate_grid(&mut self) {
         self.no_autowrap_end = false;
+        self.active_link = None;
         self.clear_mode(MODE_ALTERNATE_SCREEN);
     }
 
@@ -934,12 +1441,19 @@ impl Screen {
         let attrs = self.attrs;
 
         if base_pos.col > 0 {
+            let mut cleared_prev = false;
             if let Some(prev_cell) = self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                 row: base_pos.row,
                 col: base_pos.col - 1,
             }) {
                 if prev_cell.is_wide() {
                     prev_cell.clear(*prev_cell.attrs());
+                    cleared_prev = true;
+                }
+            }
+            if cleared_prev {
+                if let Some(row) = self.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                    row.clear_link_range(base_pos.col - 1, base_pos.col);
                 }
             }
         }
@@ -950,6 +1464,9 @@ impl Screen {
                 col: base_pos.col + 1,
             }) {
                 next_cell.set(' ', attrs);
+            }
+            if let Some(row) = self.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                row.clear_link_range(base_pos.col + 1, base_pos.col.saturating_add(2));
             }
         }
 
@@ -962,6 +1479,7 @@ impl Screen {
                 next_cell.clear(crate::attrs::Attrs::default());
                 next_cell.set_wide_continuation(true);
                 if next_cell_was_wide {
+                    let mut cleared_next_next = false;
                     if let Some(next_next_cell) =
                         self.grid_mut_raw().drawing_cell_mut(crate::grid::Pos {
                             row: base_pos.row,
@@ -969,10 +1487,16 @@ impl Screen {
                         })
                     {
                         next_next_cell.clear(attrs);
+                        cleared_next_next = true;
                         if base_pos.col + 2 == size.cols() - 1 {
                             if let Some(row) = self.grid_mut_raw().drawing_row_mut(base_pos.row) {
                                 row.wrap(false);
                             }
+                        }
+                    }
+                    if cleared_next_next {
+                        if let Some(row) = self.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                            row.clear_link_range(base_pos.col + 2, base_pos.col.saturating_add(3));
                         }
                     }
                 }
@@ -1013,6 +1537,134 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             .set_size(self.screen.grid.size(), |row| {
                 callbacks.on_scroll(crate::capture::RowContents(row), true);
             });
+        self.screen.refresh_last_prompt_abs_row();
+    }
+
+    pub(crate) fn osc9_progress(&mut self, args: &[&[u8]]) {
+        let Some(state_raw) = args.first() else {
+            return;
+        };
+        let Ok(state_str) = core::str::from_utf8(state_raw) else {
+            return;
+        };
+        let parse_percent = || -> u8 {
+            args.get(1)
+                .and_then(|raw| core::str::from_utf8(raw).ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .and_then(|s| s.parse::<u64>().ok())
+                .map_or(0, |v| u8::try_from(v.min(100)).unwrap_or(100))
+        };
+        match state_str.trim() {
+            "0" => self.screen.progress = ProgressState::Hidden,
+            "1" => self.screen.progress = ProgressState::Normal(parse_percent()),
+            "2" => self.screen.progress = ProgressState::Error(parse_percent()),
+            "3" => self.screen.progress = ProgressState::Indeterminate,
+            "4" => self.screen.progress = ProgressState::Paused(parse_percent()),
+            _ => {}
+        }
+    }
+
+    pub(crate) fn osc8(&mut self, params: &[u8], rest: &[&[u8]]) {
+        let mut param_id = "";
+        for part in params.split(|&b| b == b':') {
+            if let Some(raw_id) = part.strip_prefix(b"id=") {
+                if let Ok(parsed) = core::str::from_utf8(raw_id) {
+                    param_id = parsed;
+                }
+                break;
+            }
+        }
+        let mut joined_len = 0usize;
+        for (idx, chunk) in rest.iter().enumerate() {
+            if idx > 0 {
+                joined_len = joined_len.saturating_add(1);
+            }
+            joined_len = joined_len.saturating_add(chunk.len());
+        }
+        if joined_len == 0 || joined_len > MAX_LINK_URI_BYTES {
+            self.screen.active_link = None;
+            return;
+        }
+        let mut uri_bytes = Vec::with_capacity(joined_len);
+        for (idx, chunk) in rest.iter().enumerate() {
+            if idx > 0 {
+                uri_bytes.push(b';');
+            }
+            uri_bytes.extend_from_slice(chunk);
+        }
+        let Ok(uri) = core::str::from_utf8(&uri_bytes) else {
+            self.screen.active_link = None;
+            return;
+        };
+        self.screen.active_link = self.screen.links.intern(param_id, uri);
+    }
+
+    pub(crate) fn osc133(&mut self, kind: &[u8], args: &[&[u8]]) {
+        if self.screen.alternate_screen() {
+            return;
+        }
+        match kind {
+            b"A" => {
+                let abs_row = self.screen.grid.current_abs_row();
+                let mark = self.screen.grid.current_row_mut().prompt_mark_mut();
+                if mark.is_output_start() {
+                    mark.flags |= crate::row::PromptMark::PROMPT_AFTER_OUTPUT;
+                }
+                mark.flags |= crate::row::PromptMark::PROMPT_START;
+                self.screen.last_prompt_abs_row = Some(abs_row);
+                self.screen.prompt_phase = PromptPhase::Prompt;
+            }
+            b"B" => {
+                self.screen
+                    .grid
+                    .current_row_mut()
+                    .prompt_mark_mut()
+                    .flags |= crate::row::PromptMark::COMMAND_START;
+                self.screen.prompt_phase = PromptPhase::Command;
+            }
+            b"C" => {
+                let mark = self.screen.grid.current_row_mut().prompt_mark_mut();
+                mark.flags &= !crate::row::PromptMark::PROMPT_AFTER_OUTPUT;
+                mark.flags |= crate::row::PromptMark::OUTPUT_START;
+                self.screen.prompt_phase = PromptPhase::Output;
+            }
+            b"D" => {
+                let exit_code = args.first().and_then(|raw| {
+                    let text = core::str::from_utf8(raw).ok()?.trim();
+                    if text.is_empty() {
+                        return None;
+                    }
+                    if let Ok(code) = text.parse::<u8>() {
+                        return Some(code);
+                    }
+                    let parsed = text.parse::<i64>().ok()?;
+                    if parsed == 0 {
+                        Some(0)
+                    } else {
+                        Some(u8::try_from(parsed.unsigned_abs()).unwrap_or(1).max(1))
+                    }
+                });
+                let allow_update = match self.screen.prompt_phase {
+                    PromptPhase::None => false,
+                    PromptPhase::Prompt
+                    | PromptPhase::Command
+                    | PromptPhase::Output
+                    | PromptPhase::Done => true,
+                };
+                if allow_update {
+                    if let Some(prompt_abs) = self.screen.last_prompt_abs_row {
+                        if let Some(code) = exit_code {
+                            if let Some(row) = self.screen.grid.row_by_abs_index_mut(prompt_abs) {
+                                row.prompt_mark_mut().exit_code = Some(code);
+                            }
+                        }
+                        self.screen.prompt_phase = PromptPhase::Done;
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     pub fn text(&mut self, c: char) {
@@ -1052,6 +1704,14 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 .drawing_cell_mut(base_pos)
                 .unwrap()
                 .set(c, attrs);
+            let active_link = screen.active_link;
+            if let Some(row) = screen.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                row.set_link_range(
+                    base_pos.col,
+                    base_pos.col.saturating_add(width).min(cols),
+                    active_link,
+                );
+            }
             screen.last_char = Some(c);
             if no_autowrap {
                 screen.grid_mut_raw().col_inc_clamp(width);
@@ -1113,6 +1773,10 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 if cols < 2 {
                     return;
                 }
+                let base_link = screen
+                    .grid()
+                    .drawing_row(base_pos.row)
+                    .and_then(|row| row.link_id_at(base_pos.col));
                 if effective_col >= cols {
                     let Some((contents, saved_attrs)) = screen
                         .grid()
@@ -1124,6 +1788,9 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(base_pos) {
                         cell.clear(saved_attrs);
                     }
+                    if let Some(row) = screen.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                        row.clear_link_range(base_pos.col, base_pos.col.saturating_add(1));
+                    }
                     if no_autowrap {
                         let new_pos = crate::grid::Pos {
                             row: base_pos.row,
@@ -1131,6 +1798,9 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                         };
                         if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(new_pos) {
                             cell.set_contents(&contents, saved_attrs);
+                        }
+                        if let Some(row) = screen.grid_mut_raw().drawing_row_mut(new_pos.row) {
+                            row.set_link_range(new_pos.col, cols, base_link);
                         }
                         screen.grid_mut_raw().col_set(cols - 1);
                         screen.no_autowrap_end = true;
@@ -1142,14 +1812,30 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                         if let Some(cell) = screen.grid_mut_raw().drawing_cell_mut(new_pos) {
                             cell.set_contents(&contents, saved_attrs);
                         }
+                        if let Some(row) = screen.grid_mut_raw().drawing_row_mut(new_pos.row) {
+                            row.set_link_range(
+                                new_pos.col,
+                                new_pos.col.saturating_add(2).min(cols),
+                                base_link,
+                            );
+                        }
                         screen.grid_mut_raw().col_inc(2);
                         base_pos = new_pos;
                     }
-                } else if no_autowrap {
-                    screen.grid_mut_raw().col_inc_clamp(1);
-                    screen.no_autowrap_end = base_pos.col.saturating_add(2) >= cols;
                 } else {
-                    screen.grid_mut_raw().col_inc(1);
+                    if let Some(row) = screen.grid_mut_raw().drawing_row_mut(base_pos.row) {
+                        row.set_link_range(
+                            base_pos.col,
+                            base_pos.col.saturating_add(2).min(cols),
+                            base_link,
+                        );
+                    }
+                    if no_autowrap {
+                        screen.grid_mut_raw().col_inc_clamp(1);
+                        screen.no_autowrap_end = base_pos.col.saturating_add(2) >= cols;
+                    } else {
+                        screen.grid_mut_raw().col_inc(1);
+                    }
                 }
             }
         }
@@ -1235,10 +1921,14 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
 
     // ESC c
     pub fn ris(&mut self) {
+        let was_alt = self.screen.alternate_screen();
         self.screen = Screen::new(
             self.screen.grid.size(),
             self.screen.grid.scrollback_capacity(),
         );
+        if was_alt {
+            self.callbacks.exit_alternate_screen(&mut self.screen);
+        }
     }
 
     // csi codes
@@ -1335,6 +2025,9 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
             3 => {
                 let on_row = Self::on_row(&self.screen, &mut self.callbacks);
                 self.screen.grid_mut().erase_all_scrollback(on_row);
+                if !self.screen.alternate_screen() {
+                    self.screen.refresh_last_prompt_abs_row();
+                }
             }
             _ => unhandled(self),
         }
@@ -1450,6 +2143,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     self.screen.enter_alternate_grid();
                 }
                 [2004] => screen.set_mode(MODE_BRACKETED_PASTE),
+                [2026] => screen.set_mode(MODE_SYNC_OUTPUT),
                 _ => unhandled(self),
             }
         }
@@ -1466,7 +2160,11 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 [9] => screen.clear_mouse_mode(MouseProtocolMode::Press),
                 [25] => screen.set_mode(MODE_HIDE_CURSOR),
                 [47] => {
+                    let was_alt = screen.alternate_screen();
                     screen.exit_alternate_grid();
+                    if was_alt {
+                        self.callbacks.exit_alternate_screen(screen);
+                    }
                 }
                 [1000] => {
                     screen.clear_mouse_mode(MouseProtocolMode::PressRelease);
@@ -1484,15 +2182,24 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                     screen.clear_mouse_encoding(MouseProtocolEncoding::Sgr);
                 }
                 [1047] => {
+                    let was_alt = screen.alternate_screen();
                     screen.alternate_grid.clear();
                     screen.exit_alternate_grid();
+                    if was_alt {
+                        self.callbacks.exit_alternate_screen(screen);
+                    }
                 }
                 [1048] => self.decrc(),
                 [1049] => {
+                    let was_alt = screen.alternate_screen();
                     screen.exit_alternate_grid();
+                    if was_alt {
+                        self.callbacks.exit_alternate_screen(screen);
+                    }
                     self.decrc();
                 }
                 [2004] => screen.clear_mode(MODE_BRACKETED_PASTE),
+                [2026] => screen.clear_mode(MODE_SYNC_OUTPUT),
                 _ => unhandled(self),
             }
         }
@@ -1631,5 +2338,162 @@ fn u16_to_u8(i: u16) -> Option<u8> {
     } else {
         // safe because we just ensured that the value fits in a u8
         Some(i.try_into().unwrap())
+    }
+}
+
+#[cfg(test)]
+mod osc_tests {
+    use super::*;
+    use core::num::NonZeroU16;
+
+    fn make_parser(rows: u16, cols: u16, scrollback: usize) -> crate::Parser {
+        crate::Parser::new(
+            NonZeroU16::new(rows).unwrap(),
+            NonZeroU16::new(cols).unwrap(),
+            scrollback,
+        )
+    }
+
+    #[test]
+    fn osc8_preserves_semicolon_query_and_merges_and_trims_spans() {
+        let mut parser = make_parser(4, 40, 10);
+        parser.process(
+            b"pre \x1b]8;;https://example.com/a?x=1;y=2\x07click\x1b]8;;\x07 post",
+        );
+        let screen = parser.screen();
+        assert_eq!(screen.link_at(0, 3), None);
+        assert_eq!(
+            screen.link_at(0, 4),
+            Some("https://example.com/a?x=1;y=2")
+        );
+        assert_eq!(
+            screen.link_at(0, 8),
+            Some("https://example.com/a?x=1;y=2")
+        );
+        assert_eq!(screen.link_at(0, 9), None);
+        let spans = screen.row_link_spans(0);
+        assert_eq!(spans.len(), 1);
+        assert_eq!((spans[0].start_col, spans[0].end_col), (4, 9));
+        assert!(screen.row_link_spans(1).is_empty());
+
+        parser.process(b"\x1b[1;7H!");
+        let spans_after = parser.screen().row_link_spans(0);
+        assert_eq!(spans_after.len(), 2);
+        assert_eq!((spans_after[0].start_col, spans_after[0].end_col), (4, 6));
+        assert_eq!((spans_after[1].start_col, spans_after[1].end_col), (7, 9));
+    }
+
+    #[test]
+    fn osc8_link_table_evicts_and_never_reuses_ids() {
+        let mut table = LinkTable::default();
+        let first_id = table.intern("", "https://example.com/0").unwrap();
+        assert_eq!(first_id, 1);
+        let dup_id = table.intern("", "https://example.com/0").unwrap();
+        assert_eq!(dup_id, first_id);
+        let diff_param = table.intern("id1", "https://example.com/0").unwrap();
+        assert_eq!(diff_param, 2);
+
+        for idx in 1..=MAX_LINKS {
+            let uri = format!("https://example.com/{idx}");
+            let _ = table.intern("", &uri).unwrap();
+        }
+        assert_eq!(table.get(first_id), None);
+        let reinserted = table.intern("", "https://example.com/0").unwrap();
+        assert!(reinserted > first_id);
+        assert_eq!(table.get(reinserted), Some("https://example.com/0"));
+    }
+
+    #[test]
+    fn osc133_prompt_marks_jumps_and_last_command_output() {
+        let mut parser = make_parser(3, 40, 20);
+        parser.process(
+            b"\x1b]133;A\x07$ \x1b]133;B\x07cmd1\r\n\x1b]133;C\x07out1-a\r\nout1-b\r\n\
+              \x1b]133;D;0\x07\x1b]133;A\x07$ \x1b]133;B\x07cmd2\r\n\x1b]133;C\x07err-line1\r\nerr-line2\r\n\
+              \x1b]133;D;127\x07\x1b]133;A\x07$ ",
+        );
+        assert_eq!(
+            parser.screen().last_command_output().as_deref(),
+            Some("err-line1\nerr-line2")
+        );
+        let jumped = parser.screen_mut().jump_prev_prompt();
+        assert!(jumped.is_some());
+        assert_eq!(parser.screen().prompt_mark(0).exit_code, Some(127));
+        assert!(parser.screen().prompt_mark(0).is_prompt_start());
+        let prev = parser.screen_mut().jump_prev_prompt();
+        assert!(prev.is_some());
+        assert_eq!(parser.screen().prompt_mark(0).exit_code, Some(0));
+        let next = parser.screen_mut().jump_next_prompt();
+        assert!(next.is_some());
+        assert_eq!(parser.screen().prompt_mark(0).exit_code, Some(127));
+    }
+
+    #[test]
+    fn osc133_is_ignored_on_alternate_screen() {
+        let mut parser = make_parser(4, 40, 10);
+        parser.process(b"\x1b[?1049h\x1b]133;A\x07alt\x1b]133;D;1\x07");
+        assert!(parser.screen().alternate_screen());
+        assert!(parser.screen().prompt_mark(0).is_empty());
+        assert_eq!(parser.screen_mut().jump_prev_prompt(), None);
+        assert_eq!(parser.screen().last_command_output(), None);
+    }
+
+    #[test]
+    fn csi_3j_and_clear_scrollback_preserve_subsequent_osc133_exit_code() {
+        let mut parser = make_parser(3, 40, 20);
+        parser.process(b"line0\r\nline1\r\nline2\r\nline3\r\nline4\r\n");
+        assert!(parser.screen().scrollback_len() > 0);
+        parser.process(b"\x1b]133;A\x07$ \x1b]133;B\x07cmd\x1b]133;C\x07");
+        parser.process(b"\x1b[3J");
+        assert_eq!(parser.screen().scrollback_len(), 0);
+        parser.process(b"\x1b]133;D;42\x07");
+        let prompt_row = parser.screen().cursor_position().0;
+        assert!(parser.screen().prompt_mark(prompt_row).is_prompt_start());
+        assert_eq!(parser.screen().prompt_mark(prompt_row).exit_code, Some(42));
+
+        parser.process(b"\r\na\r\nb\r\nc\r\nd\r\n\x1b]133;A\x07$ \x1b]133;B\x07cmd2\x1b]133;C\x07");
+        assert!(parser.screen().scrollback_len() > 0);
+        parser.screen_mut().clear_scrollback();
+        parser.process(b"\x1b]133;D;7\x07");
+        let prompt_row_2 = parser.screen().cursor_position().0;
+        assert!(parser.screen().prompt_mark(prompt_row_2).is_prompt_start());
+        assert_eq!(parser.screen().prompt_mark(prompt_row_2).exit_code, Some(7));
+    }
+
+    #[test]
+    fn osc8_wide_char_truncation_clears_split_cell_link_span() {
+        let mut parser = make_parser(2, 6, 0);
+        parser.process("a\x1b]8;;https://example.com\x07界\x1b]8;;\x07b".as_bytes());
+        assert_eq!(parser.screen().link_at(0, 1), Some("https://example.com"));
+        assert_eq!(parser.screen().link_at(0, 2), Some("https://example.com"));
+        parser.process(b"\x1b[1;1H\x1b[4@");
+        assert_eq!(parser.screen().link_at(0, 5), None);
+        assert!(parser.screen().row_link_spans(0).is_empty());
+    }
+
+    #[test]
+    fn osc8_ich_and_dch_splitting_wide_char_clear_orphan_link_spans() {
+        let mut parser = make_parser(2, 10, 0);
+        parser.process("a\x1b]8;;https://example.com\x07界世\x1b]8;;\x07b".as_bytes());
+        parser.process(b"\x1b[1;3H\x1b[1@");
+        assert_eq!(parser.screen().link_at(0, 1), None);
+        assert_eq!(parser.screen().link_at(0, 2), None);
+        assert_eq!(parser.screen().link_at(0, 3), None);
+        assert_eq!(parser.screen().link_at(0, 4), Some("https://example.com"));
+        assert_eq!(parser.screen().link_at(0, 5), Some("https://example.com"));
+
+        parser.process(b"\x1b[1;5H\x1b[1P");
+        assert_eq!(parser.screen().link_at(0, 4), None);
+        assert!(parser.screen().row_link_spans(0).is_empty());
+    }
+
+    #[test]
+    fn osc133_zero_output_command_returns_none_without_leaking_multiline_prompt_or_input() {
+        let mut parser = make_parser(6, 60, 20);
+        parser.process(
+            b"\x1b]133;A\x07user@host ~/dir\r\n$ \x1b]133;B\x07true\r\n\
+              \x1b]133;C\x07\x1b]133;D;0\x07\x1b]133;A\x07user@host ~/dir\r\n\
+              $ \x1b]133;B\x07mysql -pSuperSecret",
+        );
+        assert_eq!(parser.screen().last_command_output(), None);
     }
 }

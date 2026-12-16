@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), allow(dead_code))]
+
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use rand_core::OsRng;
@@ -126,11 +128,17 @@ impl Settings {
         ui.add_enabled_ui(self.server.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.fdee5c189713e390"));
-                ui.text_edit_singleline(&mut self.address);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.address),
+                );
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                 ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
             });
-            ui.add(
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.next_auto_id(),
                 egui::TextEdit::singleline(&mut self.account)
                     .hint_text(crate::i18n::text("msg.6b722b8bfca8f24a")),
             );
@@ -143,7 +151,9 @@ impl Settings {
                 crate::i18n::text("msg.b083d94ab2161727"),
             );
             if !self.password {
-                ui.add(
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
                     egui::TextEdit::singleline(&mut self.key)
                         .hint_text(crate::i18n::text("msg.67c6e1357bf1b668"))
                         .desired_width(f32::INFINITY)
@@ -154,7 +164,8 @@ impl Settings {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        sshd_program().is_file()
+                        crate::enterprise_policy::current().allow_local_servers
+                            && sshd_program().is_file()
                             && self.address.parse::<SocketAddr>().is_ok()
                             && !self.account.trim().is_empty()
                             && (self.password || sanitize_authorized_key(&self.key).is_ok()),
@@ -268,6 +279,10 @@ impl Server {
         minutes: u16,
         permit: Option<crate::server_exposure::Permit>,
     ) -> Result<Self> {
+        ensure!(
+            crate::enterprise_policy::current().allow_local_servers,
+            crate::server_text::Text("msg.596ebff47c93b467")
+        );
         let address: SocketAddr = address
             .trim()
             .parse()
@@ -294,7 +309,7 @@ impl Server {
             .prefix("codebase-sshd-")
             .tempdir()?;
         #[cfg(windows)]
-        private_key_windows::protect_directory(work.path())?;
+        crate::storage::protect_directory(work.path())?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -625,11 +640,6 @@ pub(crate) fn private_recovery_factor_temporary(
 }
 
 #[cfg(windows)]
-pub(crate) fn protect_directory(path: &Path) -> std::io::Result<()> {
-    private_key_windows::protect_directory(path)
-}
-
-#[cfg(windows)]
 pub(crate) fn validate_factor_directory(path: &Path) -> std::io::Result<()> {
     private_key_windows::validate_factor_directory(path)
 }
@@ -760,48 +770,6 @@ mod private_key_windows {
             drop(memory);
             Ok(sid)
         }
-    }
-    pub(super) fn protect_directory(path: &Path) -> std::io::Result<()> {
-        use windows_sys::Win32::Security::{
-            SetFileSecurityW, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
-            PROTECTED_DACL_SECURITY_INFORMATION,
-        };
-        let user = current_user_sid()?;
-        let sddl: Vec<u16> =
-            format!("O:{user}D:P(A;OICI;FA;;;{user})(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
-                .encode_utf16()
-                .chain(Some(0))
-                .collect();
-        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        unsafe {
-            let mut descriptor = std::ptr::null_mut();
-            if ConvertStringSecurityDescriptorToSecurityDescriptorW(
-                sddl.as_ptr(),
-                1,
-                &mut descriptor,
-                std::ptr::null_mut(),
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-            let descriptor = LocalMemory(descriptor);
-            if SetFileSecurityW(
-                wide.as_ptr(),
-                DACL_SECURITY_INFORMATION
-                    | PROTECTED_DACL_SECURITY_INFORMATION
-                    | OWNER_SECURITY_INFORMATION,
-                descriptor.0,
-            ) == 0
-            {
-                return Err(std::io::Error::last_os_error());
-            }
-        }
-        use std::os::windows::fs::OpenOptionsExt;
-        let handle = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(0x02000000 | 0x00200000)
-            .open(path)?;
-        validate(&handle, &user)
     }
     pub(super) fn create(path: &Path) -> std::io::Result<File> {
         create_with_policy(path, false)

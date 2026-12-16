@@ -347,6 +347,7 @@ fn default_selected_subnets(subnets: &[Subnet]) -> BTreeSet<usize> {
     selected
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 trait TopologyBackend: Sync {
     fn link_address(&self, ip: Ipv4Addr) -> Option<String>;
     fn echo(&self, ip: Ipv4Addr) -> Result<Echo>;
@@ -372,6 +373,7 @@ trait TopologyBackend: Sync {
         BTreeMap::new()
     }
     fn name(&self, ip: Ipv4Addr) -> Option<String>;
+    #[allow(dead_code)]
     fn neighbors(&self, stop: &AtomicBool) -> BTreeMap<String, (String, String)>;
 }
 struct RealTopology;
@@ -1177,18 +1179,21 @@ impl ExportMessage {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 enum Event {
     Subnets(Result<Vec<Subnet>>),
     Host(Host),
     ClearHosts,
     ClearHostPorts(String),
     Warning(&'static str),
+    #[allow(dead_code)]
     Progress(usize, usize),
     Finished(Result<()>),
     Echo(Result<Echo>),
     Geo(Result<(String, usize, Option<String>)>),
     Stage(usize, usize, usize),
     Resolved(String),
+    #[allow(dead_code)]
     PingResolved(IpAddr),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -1384,6 +1389,7 @@ struct RttStats {
     min: Option<u32>,
     max: Option<u32>,
 }
+#[cfg_attr(not(test), allow(dead_code))]
 impl RttStats {
     fn record(&mut self, echo: &Echo) {
         if echo.status == 0 {
@@ -1395,6 +1401,7 @@ impl RttStats {
             }
         }
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     fn text(&self) -> String {
         if self.count == 0 {
             crate::i18n::text("msg.8b94e8fda48cea06").into()
@@ -1824,6 +1831,7 @@ fn discover_subnets(stop: &AtomicBool) -> Result<Vec<Subnet>> {
         ))
     }
 }
+#[allow(dead_code)]
 fn neighbors(stop: &AtomicBool) -> BTreeMap<String, (String, String)> {
     #[cfg(windows)]
     {
@@ -1951,6 +1959,10 @@ impl Manager {
     
     
     pub(crate) fn open_ping(&mut self, ip: &str) {
+        if !crate::enterprise_policy::current().allow_ping {
+            self.set_network_error(NetworkError("msg.596ebff47c93b467").into());
+            return;
+        }
         self.ping_visible = true;
         self.ping_address = ip.into();
         self.ping_monitor.open(ip);
@@ -1963,8 +1975,14 @@ impl Manager {
     }
 
     pub(crate) fn ping_menu_item(&mut self, ui: &mut egui::Ui) {
+        let policy = crate::enterprise_policy::current();
+        if !policy.allow_ping && policy.hide_disabled_ui {
+            return;
+        }
         let label = crate::i18n::text("msg.906055e56391a936");
-        if crate::navigation_menu::window_item(ui, label, self.ping_visible, true).clicked() {
+        if crate::navigation_menu::window_item(ui, label, self.ping_visible, policy.allow_ping)
+            .clicked()
+        {
             if self.ping_visible {
                 self.close_ping();
             } else {
@@ -1975,6 +1993,17 @@ impl Manager {
     }
 
     pub(crate) fn open_trace(&mut self, map: bool) {
+        let policy = crate::enterprise_policy::current();
+        if !policy.allow_traceroute || (map && !policy.allow_online_maps) {
+            let err: anyhow::Error = NetworkError("msg.596ebff47c93b467").into();
+            if map && !policy.allow_online_maps {
+                self.set_map_error(NetworkError("msg.596ebff47c93b467").into());
+            } else {
+                self.set_trace_error(NetworkError("msg.596ebff47c93b467").into());
+            }
+            self.set_network_error(err);
+            return;
+        }
         self.trace_visible = true;
         self.map_visible = map;
     }
@@ -1992,9 +2021,14 @@ impl Manager {
     }
 
     pub(crate) fn trace_menu_item(&mut self, ui: &mut egui::Ui, map: bool) {
+        let policy = crate::enterprise_policy::current();
+        let allowed = policy.allow_traceroute && (!map || policy.allow_online_maps);
+        if !allowed && policy.hide_disabled_ui {
+            return;
+        }
         let label = crate::i18n::text(if map { "msg.c46aa4cf35cbe90f" } else { "msg.5e472e4e9f363779" });
         let open = self.trace_visible && self.map_visible == map;
-        if crate::navigation_menu::window_item(ui, label, open, true).clicked() {
+        if crate::navigation_menu::window_item(ui, label, open, allowed).clicked() {
             if open {
                 self.close_trace();
             } else {
@@ -2005,6 +2039,10 @@ impl Manager {
         }
     }
     fn load_subnets(&mut self) {
+        if !crate::enterprise_policy::current().allow_network_scanner {
+            self.set_network_error(NetworkError("msg.596ebff47c93b467").into());
+            return;
+        }
         if self.job.is_some() {
             return;
         }
@@ -2026,6 +2064,10 @@ impl Manager {
         }
     }
     fn start(&mut self) {
+        if !crate::enterprise_policy::current().allow_network_scanner {
+            self.set_network_error(NetworkError("msg.596ebff47c93b467").into());
+            return;
+        }
         if self.job.is_some() {
             return;
         }
@@ -2119,10 +2161,10 @@ impl Manager {
         } else {
             "ping-address"
         });
-        let response = ui.add(
-            egui::TextEdit::singleline(address)
-                .id(id)
-                .desired_width(f32::INFINITY),
+        let response = crate::ui_widgets::pasteable_singleline_with_id(
+            ui,
+            id,
+            egui::TextEdit::singleline(address).desired_width(f32::INFINITY),
         );
         if trace && self.map_visible && (response.clicked() || response.gained_focus()) {
             crate::network_embedded::View::focus_editor(ui.ctx());
@@ -2149,6 +2191,17 @@ impl Manager {
         response
     }
     fn start_echo(&mut self, trace: bool) {
+        let policy = crate::enterprise_policy::current();
+        let allowed = if trace {
+            policy.allow_traceroute && (!self.map_visible || policy.allow_online_maps)
+        } else {
+            policy.allow_ping
+        };
+        if !allowed {
+            self.set_trace_error(NetworkError("msg.596ebff47c93b467").into());
+            self.set_network_error(NetworkError("msg.596ebff47c93b467").into());
+            return;
+        }
         let target = if trace {
             self.trace_address.trim().to_owned()
         } else {
@@ -2156,9 +2209,12 @@ impl Manager {
         };
         if !valid_echo_target(&target) {
             self.set_trace_error(NetworkError("msg.cff4d5d0f201a792").into());
+            self.set_network_error(NetworkError("msg.cff4d5d0f201a792").into());
             return;
         }
         let requested = target.clone();
+        self.error.clear();
+        self.error_detail = None;
         self.clear_trace_error();
         if trace {
             self.clear_map_error();
@@ -2308,8 +2364,14 @@ impl Manager {
                 self.snapshot_dirty = true;
             }
         }
+        let mut web_actions = Vec::new();
         if let Some(web) = &mut self.web {
-            while let Ok((action, ip)) = web.actions.try_recv() {
+            while let Ok(item) = web.actions.try_recv() {
+                web_actions.push(item);
+            }
+        }
+        if !web_actions.is_empty() {
+            for (action, ip) in web_actions {
                 if action == "storage-error" {
                     self.error = ip;
                     continue;
@@ -2350,15 +2412,19 @@ impl Manager {
                     continue;
                 }
                 match action.as_str() {
-                    "scan" => scanner.open_host(&ip),
+                    "scan" => {
+                        if crate::enterprise_policy::current().allow_network_scanner {
+                            scanner.open_host(&ip);
+                        }
+                    }
                     "ping" => {
-                        self.ping_address = ip.clone();
-                        self.ping_visible = true;
-                        self.ping_monitor.open(&ip);
+                        self.open_ping(&ip);
                     }
                     "trace" => {
-                        self.trace_address = ip;
-                        self.trace_visible = true;
+                        if crate::enterprise_policy::current().allow_traceroute {
+                            self.trace_address = ip;
+                            self.open_trace(false);
+                        }
                     }
                     _ => {}
                 }
@@ -2573,6 +2639,7 @@ impl Manager {
             }
         }
         if self.map_visible
+            && crate::enterprise_policy::current().allow_online_maps
             && self.trace_completed
             && self.geo.is_none()
             && !self.map_ready
@@ -2631,7 +2698,8 @@ impl Manager {
             if self.port_to == 0 {
                 self.port_to = 500;
             }
-            if self.subnets.is_empty()
+            if crate::enterprise_policy::current().allow_network_scanner
+                && self.subnets.is_empty()
                 && self.cidr.trim().is_empty()
                 && self.job.is_none()
                 && self.error.is_empty()
@@ -2649,7 +2717,11 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.24ee71c3e41eb1bb"),
                             );
-                            ui.add(topology_cidr_input(&mut self.cidr, ui.available_width()));
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.make_persistent_id("topology-cidr-input"),
+                                topology_cidr_input(&mut self.cidr, ui.available_width()),
+                            );
                         });
                         let render_interfaces = |this: &mut Self, ui: &mut egui::Ui| {
                             ui.add_enabled_ui(this.cidr.trim().is_empty(), |ui| {
@@ -2823,7 +2895,8 @@ impl Manager {
                         } else if crate::ui_widgets::primary_enabled(
                             ui,
                             crate::i18n::text("msg.4bf43dbdc5e2a046"),
-                            (!self.cidr.trim().is_empty() || !self.selected.is_empty())
+                            crate::enterprise_policy::current().allow_network_scanner
+                                && (!self.cidr.trim().is_empty() || !self.selected.is_empty())
                                 && (!self.ports || self.port_from <= self.port_to),
                         )
                         .clicked()
@@ -2938,16 +3011,18 @@ impl Manager {
                         }
                     }
                     crate::network_native_view::TopologyAction::ScanHost(ip) => {
-                        scanner.open_host(&ip);
+                        if crate::enterprise_policy::current().allow_network_scanner {
+                            scanner.open_host(&ip);
+                        }
                     }
                     crate::network_native_view::TopologyAction::PingHost(ip) => {
-                        self.ping_address = ip.clone();
-                        self.ping_visible = true;
-                        self.ping_monitor.open(&ip);
+                        self.open_ping(&ip);
                     }
                     crate::network_native_view::TopologyAction::TraceHost(ip) => {
-                        self.trace_address = ip;
-                        self.trace_visible = true;
+                        if crate::enterprise_policy::current().allow_traceroute {
+                            self.trace_address = ip;
+                            self.open_trace(false);
+                        }
                     }
                 }
             }
@@ -3162,17 +3237,23 @@ impl Manager {
                     ];
                     ui.horizontal(|ui| {
                         for (index, text) in cells.iter().enumerate() {
-                            ui.add_sized(
-                                [available * widths[index], row],
-                                egui::Label::new(egui::RichText::new(text).monospace()).truncate(),
-                            )
-                            .on_hover_text(text);
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(available * widths[index], row),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    crate::ui_widgets::copyable_table_cell(ui, text, text);
+                                },
+                            );
                         }
                     });
                 }
             });
     }
     fn start_geo(&mut self) {
+        if !crate::enterprise_policy::current().allow_online_maps {
+            self.set_map_error(NetworkError("msg.596ebff47c93b467").into());
+            return;
+        }
         let hops = self.trace.clone();
         let (send, receive) = mpsc::channel();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3200,14 +3281,21 @@ fn valid_echo_target(target: &str) -> bool {
     if target.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return false;
     }
-    if target.trim_matches(['[', ']']).parse::<IpAddr>().is_ok() {
-        let has_open = target.starts_with('[');
-        let has_close = target.ends_with(']');
-        return has_open == has_close;
+    if target.starts_with('[') || target.ends_with(']') {
+        if target.starts_with('[') && target.ends_with(']') && target.len() > 2 {
+            let inner = &target[1..target.len() - 1];
+            return !inner.contains('[')
+                && !inner.contains(']')
+                && inner.parse::<IpAddr>().is_ok();
+        }
+        return false;
+    }
+    if target.parse::<IpAddr>().is_ok() {
+        return true;
     }
     !target
         .chars()
-        .any(|c| matches!(c, '/' | '\\' | ':' | '@' | '[' | ']'))
+        .any(|c| matches!(c, '/' | '\\' | ':' | '@' | '[' | ']' | '?' | '#' | '%'))
 }
 
 

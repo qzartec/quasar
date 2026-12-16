@@ -25,25 +25,109 @@ fn validate_text_field(value: &str, max_len: usize, field: &str) -> Result<()> {
 
 type Identity = (String, String, String);
 
-trait TransferProfile {
+pub(crate) trait TransferProfile {
     fn group(&self) -> &str;
     fn identity(&self) -> Identity;
     fn strip_local_credentials(&mut self) {}
     fn strip_host_only_resources(&mut self) {}
+    fn normalize_import(&mut self) {}
     fn validate_import(&self) -> Result<()>;
 }
 
-fn identity(name: &str, address: &str, user: &str) -> Identity {
+fn normalize_host(address: &str) -> String {
     let address = address.trim();
     let ip = address
         .strip_prefix('[')
         .and_then(|value| value.strip_suffix(']'))
         .unwrap_or(address);
-    let address = ip
-        .parse::<IpAddr>()
+    ip.parse::<IpAddr>()
         .map(|value| value.to_string())
-        .unwrap_or_else(|_| address.to_ascii_lowercase());
-    (name.trim().into(), address, user.trim().into())
+        .unwrap_or_else(|_| address.to_ascii_lowercase())
+}
+
+fn identity(name: &str, address: &str, user: &str) -> Identity {
+    (name.trim().into(), normalize_host(address), user.trim().into())
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ShareMeta {
+    protocol: crate::network_shares::Protocol,
+    share: String,
+    domain: String,
+    drive: String,
+}
+
+fn share_meta(profile: &crate::network_shares::Profile) -> ShareMeta {
+    serde_json::to_value(profile)
+        .ok()
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
+fn disambiguate_share_names(
+    existing: &[crate::network_shares::Profile],
+    incoming: &mut [crate::network_shares::Profile],
+) {
+    let mut used: Vec<(crate::network_shares::Protocol, String, String)> = existing
+        .iter()
+        .map(|profile| {
+            (
+                share_meta(profile).protocol,
+                profile.group.trim().to_owned(),
+                profile.name.trim().to_owned(),
+            )
+        })
+        .collect();
+    for profile in incoming {
+        let protocol = share_meta(profile).protocol;
+        let group = profile.group.trim().to_owned();
+        let trimmed_name = profile.name.trim().to_owned();
+        let key = (protocol, group.clone(), trimmed_name.clone());
+        if used.contains(&key) {
+            let unique_name = crate::saved_connections::duplicate_name(
+                &trimmed_name,
+                used.iter()
+                    .filter(|(p, g, _)| *p == protocol && *g == group)
+                    .map(|(_, _, n)| n.as_str()),
+            );
+            profile.name = unique_name.clone();
+            used.push((protocol, group, unique_name));
+        } else {
+            used.push(key);
+        }
+    }
+}
+
+fn disambiguate_s3_names(
+    existing: &[crate::s3_browser::Profile],
+    incoming: &mut [crate::s3_browser::Profile],
+    preserve_vault_bindings: bool,
+) {
+    let mut used: Vec<(String, String)> = existing
+        .iter()
+        .map(|profile| (profile.group.trim().to_owned(), profile.name.trim().to_owned()))
+        .collect();
+    for profile in incoming {
+        let group = profile.group.trim().to_owned();
+        let trimmed_name = profile.name.trim().to_owned();
+        let key = (group.clone(), trimmed_name.clone());
+        if used.contains(&key) {
+            let unique_name = crate::saved_connections::duplicate_name(
+                &trimmed_name,
+                used.iter()
+                    .filter(|(g, _)| *g == group)
+                    .map(|(_, n)| n.as_str()),
+            );
+            if preserve_vault_bindings && profile.credential_name.is_none() {
+                profile.credential_name = Some(trimmed_name);
+            }
+            profile.name = unique_name.clone();
+            used.push((group, unique_name));
+        } else {
+            used.push(key);
+        }
+    }
 }
 
 macro_rules! profile_identity {
@@ -80,6 +164,7 @@ impl TransferProfile for crate::ftp_ui::Profile {
 
     fn strip_local_credentials(&mut self) {
         self.key.clear();
+        self.credential_id = None;
     }
 
     fn validate_import(&self) -> Result<()> {
@@ -110,6 +195,7 @@ impl TransferProfile for crate::rdp_transport::Profile {
     profile_identity!(host, username);
 
     fn strip_local_credentials(&mut self) {
+        self.credential_id = None;
         self.smartcard_login = false;
         self.smartcard_fingerprint.clear();
         self.gateway_smartcard_fingerprint = None;
@@ -139,7 +225,7 @@ impl TransferProfile for crate::rdp_transport::Profile {
     }
 
     fn validate_import(&self) -> Result<()> {
-        self.validate()
+        crate::rdp_transport::Profile::validate_import(self)
     }
 }
 
@@ -158,9 +244,50 @@ impl TransferProfile for crate::vnc::Profile {
 }
 
 impl TransferProfile for crate::network_shares::Profile {
-    profile_identity!(host, user);
+    fn group(&self) -> &str {
+        &self.group
+    }
+
+    fn identity(&self) -> Identity {
+        let meta = share_meta(self);
+        let protocol = if meta.protocol == crate::network_shares::Protocol::Smb {
+            "smb"
+        } else {
+            "nfs"
+        };
+        let host = normalize_host(&self.host);
+        let share = if meta.protocol == crate::network_shares::Protocol::Smb {
+            meta.share
+                .trim()
+                .trim_matches(['/', '\\'])
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        } else {
+            meta.share.trim().to_owned()
+        };
+        let user = self.user.trim();
+        let domain = meta.domain.trim();
+        let account = if user.is_empty() || domain.is_empty() || user.contains(['\\', '@']) {
+            user.to_owned()
+        } else {
+            format!("{domain}\\{user}")
+        };
+        (
+            self.name.trim().into(),
+            format!("{protocol}\0{}\0{host}\0{share}", self.group.trim()),
+            account,
+        )
+    }
 
     fn validate_import(&self) -> Result<()> {
+        let meta = share_meta(self);
+        validate_text_field(&self.name, 256, "name")?;
+        validate_text_field(&self.group, 256, "group")?;
+        validate_text_field(&self.host, 512, "host")?;
+        validate_text_field(&self.user, 256, "user")?;
+        validate_text_field(&meta.share, 512, "share")?;
+        validate_text_field(&meta.domain, 256, "domain")?;
+        validate_text_field(&meta.drive, 16, "drive")?;
         self.validate()
     }
 }
@@ -185,26 +312,77 @@ impl TransferProfile for crate::s3_browser::Profile {
     }
 
     fn identity(&self) -> Identity {
-        identity(&self.name, &format!("{}/{}", self.region, self.bucket), "")
+        let region = self.region.trim().to_ascii_lowercase();
+        let endpoint = crate::s3_browser::validate_custom_s3_endpoint(&self.endpoint_url, false)
+            .ok()
+            .flatten()
+            .unwrap_or_else(|| {
+                self.endpoint_url
+                    .trim()
+                    .trim_end_matches('/')
+                    .to_ascii_lowercase()
+            });
+        (
+            self.name.trim().into(),
+            format!(
+                "{}\0{region}\0{}\0{endpoint}",
+                self.group.trim(),
+                self.bucket.trim()
+            ),
+            String::new(),
+        )
     }
 
     fn strip_local_credentials(&mut self) {
         self.credential_name = None;
     }
 
+    fn normalize_import(&mut self) {
+        self.region = self.region.trim().to_ascii_lowercase();
+        if let Ok(Some(endpoint)) =
+            crate::s3_browser::validate_custom_s3_endpoint(&self.endpoint_url, false)
+        {
+            self.endpoint_url = endpoint;
+        } else if self.endpoint_url.trim().is_empty() {
+            self.endpoint_url.clear();
+        }
+    }
+
     fn validate_import(&self) -> Result<()> {
         validate_text_field(&self.name, 256, "name")?;
+        ensure!(
+            !self.name.trim().is_empty(),
+            crate::i18n::text("msg.2bfc1353f0c1b734")
+        );
         validate_text_field(&self.group, 256, "group")?;
         validate_text_field(&self.bucket, 512, "bucket")?;
-        ensure!(!self.region.is_empty(), "S3 region must not be empty");
-        ensure!(
-            self.region.len() <= 64
-                && self
-                    .region
-                    .bytes()
-                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == b'-'),
-            "S3 region contains invalid characters"
-        );
+        if let Some(credential_name) = &self.credential_name {
+            ensure!(
+                !credential_name.trim().is_empty()
+                    && credential_name.len() <= 256
+                    && !credential_name.chars().any(char::is_control),
+                crate::i18n::text("msg.ce7952b0903e73c7")
+            );
+        }
+        let custom_endpoint =
+            crate::s3_browser::validate_custom_s3_endpoint(&self.endpoint_url, false)?;
+        let region = self.region.trim().to_ascii_lowercase();
+        if region.is_empty() {
+            ensure!(
+                custom_endpoint.is_some(),
+                crate::i18n::text("msg.ebae9a0045c1676c")
+            );
+        } else {
+            ensure!(
+                region.len() <= 64
+                    && region.bytes().all(|ch| {
+                        ch.is_ascii_lowercase()
+                            || ch.is_ascii_digit()
+                            || matches!(ch, b'-' | b'_' | b'.')
+                    }),
+                crate::i18n::text("msg.e0c856039cb798eb")
+            );
+        }
         Ok(())
     }
 }
@@ -213,13 +391,13 @@ macro_rules! profile_lists {
     ($($kind:ident: $ty:ty => $save:path),+ $(,)?) => {
         #[derive(Default, Serialize, Deserialize)]
         #[serde(default, deny_unknown_fields)]
-        pub(super) struct Profiles {
+        pub(crate) struct Profiles {
             $(#[serde(skip_serializing_if = "Vec::is_empty")]
-            pub(super) $kind: Vec<$ty>,)+
+            pub(crate) $kind: Vec<$ty>,)+
         }
 
         impl Profiles {
-            pub(super) fn groups(&self) -> BTreeSet<String> {
+            pub(crate) fn groups(&self) -> BTreeSet<String> {
                 let mut groups = BTreeSet::new();
                 $(groups.extend(self.$kind.iter().map(|profile| profile.group().trim().to_owned()));)+
                 groups
@@ -253,8 +431,11 @@ macro_rules! profile_lists {
                             profile.strip_local_credentials();
                         }
                         profile.validate_import()?;
+                        profile.normalize_import();
                     }
                 )+
+                disambiguate_share_names(&existing.shares, &mut self.shares);
+                disambiguate_s3_names(&existing.s3, &mut self.s3, preserve_vault_bindings);
                 Ok(duplicates)
             }
 
@@ -266,8 +447,59 @@ macro_rules! profile_lists {
                 )+
             }
 
-            pub(super) fn len(&self) -> usize {
+            pub(crate) fn len(&self) -> usize {
                 0 $(+ self.$kind.len())+
+            }
+
+            fn filter_valid_and_dedup(
+                &mut self,
+                existing: &Self,
+                skipped: &mut Vec<crate::session_importers::SkippedEntry>,
+            ) -> usize {
+                let mut duplicates = 0usize;
+                for profile in &mut self.ssh {
+                    crate::session_catalog::sanitize_external_import_profile(profile);
+                }
+                for profile in &mut self.rdp {
+                    profile.strip_host_only_resources();
+                }
+                for profile in &mut self.s3 {
+                    profile.strip_local_credentials();
+                }
+                $(
+                    let mut seen: HashSet<_> =
+                        existing.$kind.iter().map(TransferProfile::identity).collect();
+                    let mut kept = Vec::with_capacity(self.$kind.len());
+                    for mut profile in self.$kind.drain(..) {
+                        if let Err(error) = profile.validate_import() {
+                            let name = profile.identity().0;
+                            skipped.push(crate::session_importers::SkippedEntry {
+                                name,
+                                reason: format!("{error:#}"),
+                            });
+                            continue;
+                        }
+                        if !seen.insert(profile.identity()) {
+                            duplicates += 1;
+                            continue;
+                        }
+                        profile.normalize_import();
+                        kept.push(profile);
+                    }
+                    self.$kind = kept;
+                )+
+                disambiguate_share_names(&existing.shares, &mut self.shares);
+                disambiguate_s3_names(&existing.s3, &mut self.s3, false);
+                duplicates
+            }
+
+            fn validate_all_external(&self) -> Result<()> {
+                $(
+                    for profile in &self.$kind {
+                        profile.validate_import()?;
+                    }
+                )+
+                Ok(())
             }
 
             fn commit(self, existing: &Self, duplicates: usize) -> ImportOutcome {
@@ -344,6 +576,8 @@ struct Document {
     profiles: Profiles,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     vault_envelope_b64: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    named_credentials_meta: Vec<crate::vault::NamedCredentialMeta>,
 }
 
 pub(super) struct ImportOutcome {
@@ -354,6 +588,53 @@ pub(super) struct ImportOutcome {
     pub(super) vault_imported: Option<bool>,
 }
 
+pub(crate) struct ExternalImportPreview {
+    pub(crate) format: crate::session_importers::ImportFormat,
+    pub(crate) profiles: Profiles,
+    pub(crate) counts: crate::session_importers::ProtocolCounts,
+    pub(crate) duplicates: usize,
+    pub(crate) skipped: Vec<crate::session_importers::SkippedEntry>,
+    pub(crate) unsupported_fields: Vec<String>,
+    pub(crate) warnings: Vec<String>,
+}
+
+pub(crate) fn preview_external(
+    format: crate::session_importers::ImportFormat,
+    path: &Path,
+    root_group_prefix: &str,
+    existing: &Profiles,
+) -> Result<ExternalImportPreview> {
+    let mut report = crate::session_importers::import_path(format, path)?;
+    report.apply_root_group_prefix(root_group_prefix);
+    let duplicates = report
+        .profiles
+        .filter_valid_and_dedup(existing, &mut report.skipped);
+    report.recount();
+    Ok(ExternalImportPreview {
+        format: report.format,
+        profiles: report.profiles,
+        counts: report.counts,
+        duplicates,
+        skipped: report.skipped,
+        unsupported_fields: report.unsupported_fields.into_iter().collect(),
+        warnings: report.warnings,
+    })
+}
+
+pub(crate) fn commit_external(
+    mut profiles: Profiles,
+    existing: &Profiles,
+) -> Result<ImportOutcome> {
+    let mut skipped_during_commit = Vec::new();
+    let duplicates = profiles.filter_valid_and_dedup(existing, &mut skipped_during_commit);
+    ensure!(
+        profiles.len() <= MAX_PROFILES && existing.len().saturating_add(profiles.len()) <= MAX_PROFILES,
+        "connection list exceeds maximum profile count ({MAX_PROFILES})"
+    );
+    profiles.validate_all_external()?;
+    Ok(profiles.commit(existing, duplicates))
+}
+
 
 
 pub(super) fn export_with_vault(
@@ -362,12 +643,22 @@ pub(super) fn export_with_vault(
     groups: &BTreeSet<String>,
     include_vault: bool,
 ) -> Result<()> {
-    let vault_envelope_b64 = if include_vault {
+    ensure!(
+        crate::enterprise_policy::current().allow_connection_export,
+        crate::i18n::text("msg.69c467057d1cf17c")
+    );
+    let (vault_envelope_b64, named_credentials_meta) = if include_vault {
         use base64::Engine;
-        crate::vault::export_encrypted_vault_bytes()?
-            .map(|bytes| base64::engine::general_purpose::STANDARD.encode(bytes))
+        let (vault_bytes, named_meta) = crate::vault::export_encrypted_vault_with_named_meta()?;
+        match vault_bytes {
+            Some(bytes) => (
+                Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
+                named_meta,
+            ),
+            None => (None, Vec::new()),
+        }
     } else {
-        None
+        (None, Vec::new())
     };
     let preserve_bindings = vault_envelope_b64.is_some();
     profiles.retain_groups(groups, preserve_bindings);
@@ -377,6 +668,7 @@ pub(super) fn export_with_vault(
         version: 1,
         profiles,
         vault_envelope_b64,
+        named_credentials_meta,
     })?;
     ensure!(
         bytes.len() <= MAX_DOCUMENT,
@@ -431,16 +723,28 @@ pub(super) fn import(path: &Path, existing: &Profiles) -> Result<ImportOutcome> 
             Some(
                 base64::engine::general_purpose::STANDARD
                     .decode(encoded.trim())
-                    .map_err(|_| anyhow::anyhow!("invalid encrypted vault backup encoding"))?,
+                    .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.3a7f3a151a83b58c")))?,
             )
         }
         None => None,
     };
+    ensure!(
+        envelope_bytes.is_some() || document.named_credentials_meta.is_empty(),
+        crate::i18n::text("msg.3a7f3a151a83b58c")
+    );
+    if envelope_bytes.is_some() {
+        let _ = crate::vault::validate_restored_named_credentials_meta(
+            &document.named_credentials_meta,
+        )?;
+    }
     let duplicates = document
         .profiles
         .retain_new(existing, envelope_bytes.is_some())?;
     let vault_imported = match envelope_bytes {
-        Some(bytes) => Some(crate::vault::import_encrypted_vault_bytes(&bytes)?),
+        Some(bytes) => Some(crate::vault::import_encrypted_vault_with_named_meta(
+            &bytes,
+            &document.named_credentials_meta,
+        )?),
         None => None,
     };
     if vault_imported == Some(false) {

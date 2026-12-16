@@ -15,12 +15,12 @@
       administration in a single native executable.
     </p>
     <ul>
-      <li>Unified SSH terminal emulator with integrated SFTP Explorer, automatic 20s keepalive, adaptive VPN-bypass routing, 0.5s Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), jump hosts, and SOCKS5/HTTP proxies</li>
-      <li>Native RDP (IronRDP with USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
-      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with native Wayland/GNOME and X11 Drag and Drop</li>
+      <li>Low-latency SSH terminal emulator with integrated SFTP Explorer (libssh2 and full OpenSSH SFTP), adaptive VPN-bypass routing, 1-second hold or fast double-tap Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), keyboard-layout cursor and password border indicators, Smart Paste Guard, PROD/STG/LAB barriers, output highlighting, OSC 8/OSC 133, built-in ZMODEM, ssh-copy-id, staged Run on N Hosts, Tear-off windows, and Ctrl+K Command Palette</li>
+      <li>Native RDP (IronRDP with live selectable connection log terminal, TLS 1.2 compatibility fallback, real connection tests, ping markers, USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
+      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and virtualized S3 with interactive conflict cards and native Wayland/GNOME and X11 Drag and Drop</li>
       <li>Syntax-highlighted code editor with floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
       <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
-      <li>Optional opt-in AI terminal assistant (disabled by default) with secret redaction and manual command confirmation, plus locale-independent in-app updates with a web-style What's New changelog modal</li>
+      <li>Named Vault credentials and known_hosts manager, read-only Enterprise Policy mode, Confirmations &amp; Remembered Decisions center, optional opt-in AI terminal assistant (disabled by default), Minimalist zero-repaint mode, and locale-independent in-app updates with a web-style What's New modal</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.qzartec.QuasarTerminal.desktop</launchable>
@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.39.0" date="2026-12-16">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.39.0-1.fc45</url>
+      <description>
+        <p>Major release introducing low-latency terminal rendering with interactive SSH input priority, 1-second hold and fast double-tap `Shift`/`Alt` SSH quick submenus, keyboard-layout indicators on the terminal cursor and all password/Vault fields, a live selectable RDP connection log terminal with TLS 1.2 compatibility fallback, real authenticated RDP/SSH connection tests, quick per-group `+` connection creation, Smart Paste Guard, `PROD`/`STG`/`LAB` environment barriers, unified `Ctrl+K` Command Palette, tear-off session windows, terminal output highlighting, `OSC 8`/`OSC 133`, staged `Run on N Hosts`, built-in `ZMODEM` and `ssh-copy-id`, full OpenSSH SFTP, named Vault credentials and `known_hosts` manager, read-only Enterprise Policy mode, and a modular workspace architecture.</p>
+      </description>
+    </release>
     <release version="6.37.0" date="2026-12-13">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.37.0-1.fc45</url>
       <description>

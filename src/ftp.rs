@@ -221,7 +221,9 @@ struct Sockets {
     data: Option<TcpStream>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Connection {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(
         host: String,
         port: u16,
@@ -233,6 +235,7 @@ impl Connection {
         Self::start_with_keepalive(host, port, user, password, security, active, 60)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start_with_keepalive(
         host: String,
         port: u16,
@@ -283,8 +286,12 @@ impl Connection {
         } else {
             None
         };
+        let allow_ftp = crate::enterprise_policy::current().allow_ftp;
         let worker = thread::spawn(move || {
             let run = || -> Result<()> {
+                if !allow_ftp || !crate::enterprise_policy::current().allow_ftp {
+                    bail!(crate::file_ops::LocalizedFileError("msg.596ebff47c93b467"));
+                }
                 let mut ftp = Client::connect_with_trust(
                     &host,
                     port,
@@ -467,13 +474,51 @@ const FTPS_CERTIFICATES_LOCK: &str = "ftps-certificates.lock";
 const FTPS_TRUST_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_FTPS_TLS13_TICKETS: usize = 64;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedCertificate {
+    pub key: String,
+    pub endpoint: String,
+    pub route: Option<String>,
+    pub fingerprint: String,
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct FtpsPin {
     endpoint: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
 }
 
-fn ftps_pin_key(host: &str, port: u16) -> String {
+fn normalize_ftps_key(key: &str) -> String {
+    key.trim().to_ascii_lowercase()
+}
+
+fn split_ftps_pin_key(key: &str) -> (String, Option<String>) {
+    let normalized = normalize_ftps_key(key);
+    match normalized.split_once('#') {
+        Some((base, route)) if !route.trim().is_empty() => {
+            (base.to_owned(), Some(route.trim().to_owned()))
+        }
+        Some((base, _)) => (base.to_owned(), None),
+        None => (normalized, None),
+    }
+}
+
+fn ftps_proxy_route_tag(proxy: Option<&crate::network_proxy::Route>) -> Option<String> {
+    let route = proxy?;
+    if !route.enabled || route.host.trim().is_empty() || route.port == 0 {
+        return None;
+    }
+    let kind = match route.kind {
+        crate::network_proxy::Kind::Http => "http",
+        crate::network_proxy::Kind::Socks4 => "socks4",
+        crate::network_proxy::Kind::Socks5 => "socks5",
+    };
+    Some(format!("proxy:{kind}:{}", ftps_pin_key(&route.host, route.port)))
+}
+
+pub(crate) fn ftps_pin_key(host: &str, port: u16) -> String {
     let server_name = host
         .trim()
         .strip_prefix('[')
@@ -487,16 +532,73 @@ fn ftps_pin_key(host: &str, port: u16) -> String {
     }
 }
 
+pub(crate) fn ftps_pin_key_for_route(
+    host: &str,
+    port: u16,
+    proxy: Option<&crate::network_proxy::Route>,
+) -> String {
+    let base = ftps_pin_key(host, port);
+    match ftps_proxy_route_tag(proxy) {
+        Some(tag) => format!("{base}#{tag}"),
+        None => base,
+    }
+}
+
+pub fn list_trusted_certs() -> Result<Vec<TrustedCertificate>> {
+    let pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
+    Ok(pins
+        .into_iter()
+        .map(|pin| {
+            let key = normalize_ftps_key(&pin.endpoint);
+            let (endpoint, parsed_route) = split_ftps_pin_key(&key);
+            TrustedCertificate {
+                key,
+                endpoint,
+                route: pin.route.filter(|r| !r.trim().is_empty()).or(parsed_route),
+                fingerprint: pin.fingerprint,
+            }
+        })
+        .collect())
+}
+
+pub fn revoke_trusted_cert(exact_key: &str) -> Result<bool> {
+    let target = normalize_ftps_key(exact_key);
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let lock_path = crate::storage::path(FTPS_CERTIFICATES_LOCK)?;
+    fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::file_ops::LocalizedFileError("msg.099324a086f31214"))?,
+    )?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+    let mut pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
+    let before = pins.len();
+    pins.retain(|pin| normalize_ftps_key(&pin.endpoint) != target);
+    if pins.len() == before {
+        return Ok(false);
+    }
+    crate::storage::save(FTPS_CERTIFICATES, &pins)?;
+    Ok(true)
+}
+
 fn ftps_fingerprint(certificate: &CertificateDer<'_>) -> String {
     format!("SHA256:{:x}", Sha256::digest(certificate.as_ref()))
 }
 
 fn pinned_ftps_certificate(endpoint: &str) -> Result<Option<String>> {
-    let target = endpoint.trim().to_ascii_lowercase();
+    let target = normalize_ftps_key(endpoint);
     let pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
     Ok(pins
         .into_iter()
-        .find(|pin| pin.endpoint.trim().to_ascii_lowercase() == target)
+        .find(|pin| normalize_ftps_key(&pin.endpoint) == target)
         .map(|pin| pin.fingerprint))
 }
 
@@ -514,12 +616,14 @@ fn remember_ftps_certificate(endpoint: &str, fingerprint: &str) -> Result<()> {
         .truncate(false)
         .open(lock_path)?;
     crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
-    let normalized = endpoint.trim().to_ascii_lowercase();
+    let normalized = normalize_ftps_key(endpoint);
+    let (_, route) = split_ftps_pin_key(&normalized);
     let mut pins: Vec<FtpsPin> = crate::storage::load(FTPS_CERTIFICATES)?;
-    pins.retain(|pin| pin.endpoint.trim().to_ascii_lowercase() != normalized);
+    pins.retain(|pin| normalize_ftps_key(&pin.endpoint) != normalized);
     pins.push(FtpsPin {
         endpoint: normalized,
         fingerprint: fingerprint.into(),
+        route,
     });
     crate::storage::save(FTPS_CERTIFICATES, &pins)
 }
@@ -886,6 +990,7 @@ impl Tls {
     fn new(
         host: &str,
         port: u16,
+        proxy: Option<&crate::network_proxy::Route>,
         trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
     ) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned())
@@ -900,12 +1005,13 @@ impl Tls {
         let inner = WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
             .build()
             .map_err(|error| anyhow::anyhow!(error.to_string()))?;
-        let pin_key = ftps_pin_key(host, port);
+        let display_base = ftps_pin_key(host, port);
+        let pin_key = ftps_pin_key_for_route(host, port, proxy);
         let previous = pinned_ftps_certificate(&pin_key)?;
         let verifier = Arc::new(FtpsVerifier {
             inner,
             algorithms: provider.signature_verification_algorithms,
-            display_host: format!("{pin_key} (FTPS)"),
+            display_host: format!("{display_base} (FTPS)"),
             pin_key,
             previous,
             trust_events,
@@ -1065,6 +1171,9 @@ impl<'a> Client<'a> {
         sockets: &'a Mutex<Sockets>,
         trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
     ) -> Result<Self> {
+        if !crate::enterprise_policy::current().allow_ftp {
+            bail!(crate::file_ops::LocalizedFileError("msg.596ebff47c93b467"));
+        }
         validate_arg(user)?;
         validate_arg(password)?;
         let host = host.trim_start_matches('[').trim_end_matches(']');
@@ -1083,7 +1192,10 @@ impl<'a> Client<'a> {
         let tls = if security == Security::Plain {
             None
         } else {
-            Some(Tls::new(host, port, trust_events)?)
+            let active_proxy = uses_proxy
+                .then(|| proxy_route.as_ref().map(|(route, _)| route))
+                .flatten();
+            Some(Tls::new(host, port, active_proxy, trust_events)?)
         };
         let stream = if security == Security::Implicit {
             tls.as_ref()

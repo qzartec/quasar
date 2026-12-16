@@ -201,6 +201,13 @@ pub(super) struct Lease {
     nfs: bool,
     owned: bool,
 }
+#[derive(Clone)]
+pub(super) struct ReuseCandidate {
+    pub(super) path: PathBuf,
+    target: String,
+    expected: String,
+    nfs: bool,
+}
 impl Lease {
     fn new(target: String, expected: String, nfs: bool, owned: bool) -> Self {
         let id = if owned {
@@ -226,6 +233,69 @@ impl Lease {
             owned,
         }
     }
+    pub(super) fn reuse_candidate(&self, path: &Path) -> ReuseCandidate {
+        ReuseCandidate {
+            path: path.to_path_buf(),
+            target: self.target.clone(),
+            expected: self.expected.clone(),
+            nfs: self.nfs,
+        }
+    }
+    pub(super) fn same_resource(&self, other: &Self) -> bool {
+        self.nfs == other.nfs
+            && normalized_target(&self.target) == normalized_target(&other.target)
+    }
+    pub(super) fn disarm(&mut self) {
+        self.owned = false;
+        if let Some(id) = self.id.take() {
+            let mut guard = active_leases()
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner());
+            if let Some(pos) = guard.iter().position(|r| r.id == id) {
+                guard.swap_remove(pos);
+            }
+        }
+    }
+    pub(super) fn adopt_from(&mut self, old: &mut Self) {
+        if !self.same_resource(old) {
+            return;
+        }
+        if !self.owned && old.owned {
+            self.owned = true;
+            self.id = old.id.take();
+            old.owned = false;
+        } else if self.owned && old.owned {
+            old.disarm();
+        }
+    }
+    pub(super) fn set_interactive_release(&mut self, _interactive: bool) {}
+    
+    
+}
+pub(super) fn is_connection_alive(candidate: &ReuseCandidate, cancel: &AtomicBool) -> bool {
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    if candidate.nfs {
+        if current_remote(&candidate.target).is_none_or(|remote| {
+            normalized_target(&remote) != normalized_target(&candidate.expected)
+        }) {
+            return false;
+        }
+        return std::fs::metadata(&candidate.path).is_ok();
+    }
+    let remote = wide(&candidate.target);
+    let mut size = 1;
+    let mut user_probe = [0u16; 1];
+    // SAFETY: remote is a valid NUL-terminated UTF-16 string and user_probe/size are valid mutable outputs.
+    let probe = unsafe { WNetGetUserW(remote.as_ptr(), user_probe.as_mut_ptr(), &mut size) };
+    if smb_owned(probe) {
+        return false;
+    }
+    if cancel.load(Ordering::Acquire) {
+        return false;
+    }
+    std::fs::metadata(&candidate.path).is_ok()
 }
 impl Drop for Lease {
     fn drop(&mut self) {
@@ -279,11 +349,23 @@ fn run(program: &Path, args: &[String], cancel: &AtomicBool, budget: Duration) -
         .take()
         .map(|pipe| std::thread::spawn(move || read_bounded(pipe, MAX_MOUNT_OUTPUT)));
     let tree = match crate::process_tree::ProcessTree::attach_pid(child.id()) {
-        Ok(tree) => tree,
+        Ok(tree) => Some(tree),
         Err(error) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(error);
+            let access_denied = error.chain().any(|cause| {
+                cause
+                    .downcast_ref::<std::io::Error>()
+                    .is_some_and(|io_err| {
+                        io_err.raw_os_error() == Some(5)
+                            || io_err.kind() == std::io::ErrorKind::PermissionDenied
+                    })
+            });
+            if access_denied {
+                None
+            } else {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(error);
+            }
         }
     };
     let started = Instant::now();
@@ -327,21 +409,40 @@ pub(super) fn connect(
     password: Zeroizing<String>,
     cancel: &AtomicBool,
 ) -> Result<Connected> {
-    profile.validate()?;
+    let policy = crate::enterprise_policy::current();
+    let allowed = match profile.protocol {
+        Protocol::Smb => policy.allow_smb,
+        Protocol::Nfs => policy.allow_nfs,
+    };
+    ensure!(allowed, crate::i18n::text("msg.596ebff47c93b467"));
+    profile.validate_for_connect()?;
     validate_smb_password(password.as_str())?;
     ensure!(
-        !cancel.load(Ordering::Relaxed),
+        !cancel.load(Ordering::Acquire),
         crate::i18n::text("msg.efdfb28539c04e04")
     );
-    let direct_host = profile.canonical_host().unwrap_or(&profile.host);
+    let direct_host = profile.canonical_host().unwrap_or(profile.host.trim());
     crate::network_proxy::require_direct_transport(direct_host, profile.protocol.label())?;
     if profile.protocol == Protocol::Smb {
+        tcp_preflight(
+            direct_host,
+            445,
+            Duration::from_secs(6),
+            cancel,
+            "msg.2666fcef2984ebf0",
+        )?;
+        ensure!(
+            !cancel.load(Ordering::Acquire),
+            crate::i18n::text("msg.efdfb28539c04e04")
+        );
         let root = profile.smb_root();
         let mut remote = wide(&root);
         let mut size = 1;
         let mut user_probe = [0u16; 1];
+        // SAFETY: remote is a valid NUL-terminated UTF-16 string and user_probe/size are valid mutable outputs.
         let probe = unsafe { WNetGetUserW(remote.as_ptr(), user_probe.as_mut_ptr(), &mut size) };
         let existed = !smb_owned(probe);
+        let anonymous = profile.anonymous || profile.user.trim().is_empty();
         let account = Zeroizing::new(wide(&profile.account()));
         let secret = Zeroizing::new(wide(&password));
         let resource = NETRESOURCEW {
@@ -354,15 +455,16 @@ pub(super) fn connect(
             lpComment: std::ptr::null_mut(),
             lpProvider: std::ptr::null_mut(),
         };
+        // SAFETY: resource and optional UTF-16 credentials remain alive for the duration of the call.
         let code = unsafe {
             WNetAddConnection2W(
                 &resource,
-                if password.is_empty() {
+                if anonymous || password.is_empty() {
                     std::ptr::null()
                 } else {
                     secret.as_ptr()
                 },
-                if profile.user.is_empty() {
+                if anonymous {
                     std::ptr::null()
                 } else {
                     account.as_ptr()
@@ -373,7 +475,7 @@ pub(super) fn connect(
         ensure!(code == 0, "{}", format_wnet_error(code));
         let lease = Lease::new(root.clone(), root, false, !existed);
         ensure!(
-            !cancel.load(Ordering::Relaxed),
+            !cancel.load(Ordering::Acquire),
             crate::i18n::text("msg.efdfb28539c04e04")
         );
         Ok(Connected {
@@ -387,6 +489,7 @@ pub(super) fn connect(
             crate::i18n::text("msg.9785376475a3a3fd")
         );
         let (mount, _) = nfs_tools().context(crate::i18n::text("msg.3fb683f36513dd99"))?;
+        // SAFETY: GetLogicalDrives takes no arguments and returns a bitmask of logical drives.
         let used = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         ensure!(used != 0, crate::i18n::text("msg.11c7771823fa100d"));
         let drive = choose_drive(&profile.drive, used)?;
@@ -398,9 +501,10 @@ pub(super) fn connect(
             Duration::from_secs(90),
         )?;
         ensure!(
-            !cancel.load(Ordering::Relaxed),
+            !cancel.load(Ordering::Acquire),
             crate::i18n::text("msg.efdfb28539c04e04")
         );
+        // SAFETY: GetLogicalDrives takes no arguments and returns a bitmask of logical drives.
         let after = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
         ensure!(
             after & (1 << (drive as u8 - b'A')) != 0,

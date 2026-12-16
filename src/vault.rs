@@ -47,75 +47,12 @@ const AAD: &[u8] = b"CodeBase/vault/v1/Argon2id-v19-m65536-t3-p1/XChaCha20Poly13
 
 
 
-#[derive(Clone, Default, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
-pub struct Credentials {
-    pub password: String,
-    pub passphrase: String,
-    #[serde(default)]
-    pub gateway_password: String,
-}
-
-impl Credentials {
-    pub(crate) fn password_only(password: String) -> Self {
-        Self { password, passphrase: String::new(), gateway_password: String::new() }
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.password.is_empty() && self.passphrase.is_empty() && self.gateway_password.is_empty()
-    }
-
-    fn merge_from(&mut self, incoming: &mut Self) {
-        for (stored, incoming) in [
-            (&mut self.password, &mut incoming.password),
-            (&mut self.passphrase, &mut incoming.passphrase),
-            (&mut self.gateway_password, &mut incoming.gateway_password),
-        ] {
-            if !incoming.is_empty() {
-                stored.zeroize();
-                std::mem::swap(stored, incoming);
-            }
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-#[cfg_attr(test, derive(Serialize))]
-pub(crate) enum CredentialField {
-    Password,
-    Passphrase,
-    Gateway,
-}
-
-impl CredentialField {
-    const ALL: [Self; 3] = [Self::Password, Self::Passphrase, Self::Gateway];
-
-    fn label(self, record_key: &str) -> &'static str {
-        crate::i18n::text(match (record_key.starts_with("s3:"), self) {
-            (true, Self::Password) => "msg.d172b2fce8a28eb9",
-            (true, Self::Passphrase) => "msg.96e55503b3f28bf0",
-            (true, Self::Gateway) => "msg.2a373c6b850cefcf",
-            (false, Self::Password) => "msg.2fe04a29706f6d9b",
-            (false, Self::Passphrase) => "msg.3e315e887c83ff8a",
-            (false, Self::Gateway) => "msg.9c2fe1d8b6ec618d",
-        })
-    }
-
-    fn value(self, credentials: &Credentials) -> &str {
-        match self {
-            Self::Password => &credentials.password,
-            Self::Passphrase => &credentials.passphrase,
-            Self::Gateway => &credentials.gateway_password,
-        }
-    }
-
-    fn clear(self, credentials: &mut Credentials) {
-        match self {
-            Self::Password => credentials.password.zeroize(),
-            Self::Passphrase => credentials.passphrase.zeroize(),
-            Self::Gateway => credentials.gateway_password.zeroize(),
-        }
-    }
-}
+#[allow(unused_imports)]
+pub use quasar_base::vault_types::{
+    matches_host_pattern, named_credential_binding, named_credential_id, named_credential_key,
+    CredentialField, CredentialSaveDraft, Credentials, NamedCredentialDeny, NamedCredentialMeta,
+    VaultBridge, NAMED_CREDENTIAL_PREFIX, SSH_TOTP_SECRET_PREFIX,
+};
 
 #[derive(Clone, Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct Record {
@@ -129,67 +66,6 @@ struct Record {
 struct StoreRequest {
     record: Record,
     reply: mpsc::Sender<bool>,
-}
-
-pub(crate) struct CredentialSaveDraft {
-    changed: [bool; 3],
-    pending: Option<Receiver<bool>>,
-}
-
-impl Default for CredentialSaveDraft {
-    fn default() -> Self {
-        Self { changed: [true; 3], pending: None }
-    }
-}
-
-impl CredentialSaveDraft {
-    pub(crate) fn changed(&mut self) {
-        *self = Self::default();
-    }
-
-    pub(crate) fn loaded(&mut self) {
-        self.changed = [false; 3];
-        self.pending = None;
-    }
-
-    pub(crate) fn field_changed(&mut self, field: CredentialField) {
-        self.changed[field as usize] = true;
-        self.pending = None;
-    }
-
-    pub(crate) fn can_save(&self, credentials: &Credentials) -> bool {
-        self.pending.is_none() && CredentialField::ALL.into_iter()
-            .any(|field| self.changed[field as usize] && !field.value(credentials).is_empty())
-    }
-
-    pub(crate) fn can_save_password(&self, password: &str) -> bool {
-        self.pending.is_none() && self.changed[CredentialField::Password as usize] && !password.is_empty()
-    }
-
-    pub(crate) fn request(&mut self, vault: &mut Manager, key: String, label: String, mut credentials: Credentials) {
-        if self.can_save(&credentials) {
-            for field in CredentialField::ALL {
-                if !self.changed[field as usize] {
-                    field.clear(&mut credentials);
-                }
-            }
-            self.pending = vault.request_store(key, label, credentials);
-        }
-    }
-
-    pub(crate) fn accepted(&mut self) -> bool {
-        match self.pending.as_ref().map(Receiver::try_recv) {
-            Some(Ok(true)) => {
-                self.loaded();
-                true
-            }
-            Some(Ok(false) | Err(mpsc::TryRecvError::Disconnected)) => {
-                self.pending = None;
-                false
-            }
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -356,6 +232,17 @@ enum Command {
     },
     Lock,
     Put(Record),
+    PutExact(Record),
+    PutNamed {
+        record: Record,
+        meta: NamedCredentialMeta,
+    },
+    UpdateHint {
+        key: String,
+        label: String,
+        hint: Option<String>,
+        named_meta: Option<NamedCredentialMeta>,
+    },
     ReplaceKey {
         old_key: String,
         record: Record,
@@ -370,7 +257,9 @@ enum Command {
     ForgetFactorCleanup,
     RestoreFromBackup,
     Remove(String),
+    RemoveNamed(String),
     Get(String),
+    GetSync(String, mpsc::Sender<Result<Credentials>>),
     CopyPassword(String, CredentialField),
     Remember(Option<(Zeroizing<String>, Vec<PathBuf>)>),
     SyncExternal,
@@ -428,10 +317,59 @@ struct Message {
 }
 enum RetryWrite {
     Put(Record),
+    PutNamed {
+        record: Record,
+        meta: NamedCredentialMeta,
+    },
+    UpdateHint {
+        key: String,
+        label: String,
+        hint: Option<String>,
+        named_meta: Option<NamedCredentialMeta>,
+    },
     ReplaceKey {
         old_key: String,
         record: Record,
     },
+}
+
+#[derive(Clone)]
+enum CommittedNamedMeta {
+    Upsert {
+        meta: NamedCredentialMeta,
+        clear_rejected: bool,
+    },
+    Removed(String),
+}
+
+enum PendingRecordWrite {
+    Standard(Record),
+    Exact(Record),
+    Named {
+        record: Record,
+        meta: NamedCredentialMeta,
+    },
+}
+
+impl PendingRecordWrite {
+    fn record_key(&self) -> &str {
+        match self {
+            Self::Standard(record) | Self::Exact(record) | Self::Named { record, .. } => {
+                &record.key
+            }
+        }
+    }
+
+    fn record_mut(&mut self) -> &mut Record {
+        match self {
+            Self::Standard(record) | Self::Exact(record) | Self::Named { record, .. } => record,
+        }
+    }
+}
+
+enum PendingRemove {
+    Standard(String),
+    Named(String),
 }
 
 struct Response {
@@ -441,6 +379,7 @@ struct Response {
     cleanup_warning: String,
     readout: Option<Readout>,
     written_record: Option<(String, String, Option<RetryWrite>)>,
+    committed_named_meta: Option<CommittedNamedMeta>,
     cleared_certificate_refs: Vec<String>,
     preserve_remembered_for_factors: bool,
     mutated_vault: bool,
@@ -458,6 +397,59 @@ enum Readout {
     RememberedForFactors,
 }
 
+pub const NAMED_CREDENTIALS_META_FILE: &str = "named-credentials-meta.json";
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum VaultTab {
+    #[default]
+    Standard,
+    NamedCredentials,
+}
+
+pub fn parse_host_patterns(raw: &str) -> Vec<String> {
+    let mut patterns = Vec::new();
+    for token in raw.split(|c| matches!(c, ',' | ';' | '\n' | '\r')) {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() && !patterns.iter().any(|existing: &String| existing.eq_ignore_ascii_case(trimmed)) {
+            patterns.push(trimmed.to_owned());
+        }
+    }
+    patterns
+}
+
+pub fn load_named_credentials_meta() -> Result<Vec<NamedCredentialMeta>> {
+    storage::load(NAMED_CREDENTIALS_META_FILE)
+}
+
+pub fn save_named_credentials_meta(items: &[NamedCredentialMeta]) -> Result<()> {
+    storage::save(NAMED_CREDENTIALS_META_FILE, items)
+}
+
+fn stage_upsert_named_credentials_meta(meta: &NamedCredentialMeta) -> Result<Vec<NamedCredentialMeta>> {
+    let mut items = load_named_credentials_meta()?;
+    if let Some(existing) = items.iter_mut().find(|item| item.id == meta.id) {
+        *existing = meta.clone();
+    } else {
+        items.push(meta.clone());
+    }
+    Ok(items)
+}
+
+fn stage_remove_named_credentials_meta(id: &str) -> Result<Option<Vec<NamedCredentialMeta>>> {
+    let path = storage::path(NAMED_CREDENTIALS_META_FILE)?;
+    if !path.exists() {
+        return Ok(None);
+    }
+    let mut items = load_named_credentials_meta()?;
+    let before = items.len();
+    items.retain(|item| item.id != id);
+    if items.len() == before {
+        Ok(None)
+    } else {
+        Ok(Some(items))
+    }
+}
+
 pub fn profile_key(profile: &Session) -> String {
     let bytes = serde_json::to_vec(&(&profile.host, profile.port, &profile.user, &profile.key))
         .unwrap_or_default();
@@ -470,6 +462,14 @@ pub(crate) fn profile_label(profile: &Session) -> String {
 
 const SSH_TERMINAL_PASSWORD_PREFIX: &str = "ssh-term-pwd:";
 const SSH_TERMINAL_PASSWORD_LABEL_SEP: &str = "  ·  ";
+
+pub fn ssh_totp_key(profile: &Session) -> String {
+    format!("{SSH_TOTP_SECRET_PREFIX}{}", profile_key(profile))
+}
+
+fn ssh_totp_label(profile: &Session) -> String {
+    format!("TOTP{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", profile_label(profile))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SshTerminalPasswordEntry {
@@ -525,7 +525,7 @@ fn open_lock_file() -> Result<File> {
     .context(crate::i18n::text(VAULT_IO_ERROR))
 }
 
-pub(super) fn file_lock() -> Result<File> {
+fn file_lock() -> Result<File> {
     let file = open_lock_file()?;
     storage::lock_exclusive_with_timeout(&file, Duration::from_secs(2))
         .context(crate::i18n::text("msg.80efbbe4313d6175"))?;
@@ -552,8 +552,39 @@ fn encrypt(key: &[u8], salt: &[u8], contents: &Contents) -> Result<Envelope> {
     encrypt_with_slots(key, salt, contents, &[])
 }
 
+fn estimate_contents_json_capacity(contents: &Contents) -> usize {
+    let mut estimated: usize = 64;
+    for record in &contents.records {
+        estimated = estimated.saturating_add(160);
+        estimated = estimated.saturating_add(record.key.len().saturating_mul(2));
+        estimated = estimated.saturating_add(record.label.len().saturating_mul(2));
+        estimated = estimated.saturating_add(record.credentials.password.len().saturating_mul(2));
+        estimated = estimated.saturating_add(record.credentials.passphrase.len().saturating_mul(2));
+        estimated = estimated.saturating_add(record.credentials.gateway_password.len().saturating_mul(2));
+        if let Some(hint) = &record.hint {
+            estimated = estimated.saturating_add(16).saturating_add(hint.len().saturating_mul(2));
+        }
+    }
+    for cert in &contents.ssh_certificates {
+        estimated = estimated.saturating_add(64);
+        estimated = estimated.saturating_add(cert.id.len().saturating_mul(2));
+        estimated = estimated.saturating_add(cert.openssh.value.len().saturating_mul(2));
+    }
+    for pending in &contents.pending_certificate_cleanup {
+        estimated = estimated.saturating_add(8).saturating_add(pending.len().saturating_mul(2));
+    }
+    estimated.clamp(256, (MAX_BYTES / 8) as usize + 1024)
+}
+
+fn serialize_contents_zeroizing(contents: &Contents) -> Result<Zeroizing<Vec<u8>>> {
+    let estimated = estimate_contents_json_capacity(contents);
+    let mut buf = Zeroizing::new(Vec::with_capacity(estimated));
+    serde_json::to_writer(&mut *buf, contents)?;
+    Ok(buf)
+}
+
 fn encrypt_with_slots(key: &[u8], salt: &[u8], contents: &Contents, slots: &[key_files::Slot]) -> Result<Envelope> {
-    let plaintext = Zeroizing::new(serde_json::to_vec(contents)?);
+    let plaintext = serialize_contents_zeroizing(contents)?;
     if plaintext.len() as u64 > MAX_BYTES / 8 {
         bail!(crate::i18n::text("msg.09c9b225ac5bd861"));
     }
@@ -580,7 +611,7 @@ fn encrypt_with_slots(key: &[u8], salt: &[u8], contents: &Contents, slots: &[key
 
 
 
-pub(super) fn read_envelope_with_hash() -> Result<(Envelope, [u8; 32])> {
+fn read_envelope_with_hash() -> Result<(Envelope, [u8; 32])> {
     let file = File::open(storage::path(FILE)?).context(crate::i18n::text(VAULT_IO_ERROR))?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
@@ -817,13 +848,16 @@ fn restore_from_backup() -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn export_encrypted_vault_bytes() -> Result<Option<Vec<u8>>> {
+pub(crate) fn export_encrypted_vault_with_named_meta(
+) -> Result<(Option<Vec<u8>>, Vec<NamedCredentialMeta>)> {
     let _lock = file_lock()?;
     key_files::restore_pending_envelope()?;
     let live = storage::path(FILE)?;
     let file = match File::open(&live) {
         Ok(file) => file,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok((None, Vec::new()))
+        }
         Err(error) => return Err(error).context(crate::i18n::text(VAULT_IO_ERROR)),
     };
     let mut bytes = Vec::new();
@@ -837,10 +871,63 @@ pub(crate) fn export_encrypted_vault_bytes() -> Result<Option<Vec<u8>>> {
     let parsed: Envelope =
         serde_json::from_slice(&bytes).context(crate::i18n::text("msg.3a7f3a151a83b58c"))?;
     validate_envelope(&parsed)?;
-    Ok(Some(bytes))
+    let mut named_meta = Vec::new();
+    for item in load_named_credentials_meta()? {
+        let normalized = item.normalized();
+        if !normalized.id.is_empty()
+            && !normalized.label.is_empty()
+            && !normalized.host_patterns.is_empty()
+            && !named_meta
+                .iter()
+                .any(|existing: &NamedCredentialMeta| existing.id == normalized.id)
+        {
+            named_meta.push(normalized);
+        }
+    }
+    Ok((Some(bytes), named_meta))
 }
 
-pub(crate) fn import_encrypted_vault_bytes(bytes: &[u8]) -> Result<bool> {
+pub(crate) fn validate_restored_named_credentials_meta(
+    named_meta: &[NamedCredentialMeta],
+) -> Result<Vec<NamedCredentialMeta>> {
+    anyhow::ensure!(
+        named_meta.len() <= 10_000,
+        crate::i18n::text("msg.3a7f3a151a83b58c")
+    );
+    let mut seen = std::collections::HashSet::new();
+    let mut normalized_items = Vec::with_capacity(named_meta.len());
+    for item in named_meta {
+        let norm = item.normalized();
+        anyhow::ensure!(
+            !norm.id.is_empty()
+                && norm.id.len() <= 128
+                && !norm.id.chars().any(char::is_control)
+                && !norm.label.is_empty()
+                && norm.label.len() <= 256
+                && !norm.label.chars().any(char::is_control)
+                && norm.username.len() <= 256
+                && !norm.username.chars().any(char::is_control)
+                && !norm.host_patterns.is_empty()
+                && norm.host_patterns.len() <= 128
+                && norm
+                    .host_patterns
+                    .iter()
+                    .all(|p| !p.is_empty() && p.len() <= 512 && !p.chars().any(char::is_control)),
+            crate::i18n::text("msg.3a7f3a151a83b58c")
+        );
+        anyhow::ensure!(
+            seen.insert(norm.id.clone()),
+            crate::i18n::text("msg.3a7f3a151a83b58c")
+        );
+        normalized_items.push(norm);
+    }
+    Ok(normalized_items)
+}
+
+pub(crate) fn import_encrypted_vault_with_named_meta(
+    bytes: &[u8],
+    named_meta: &[NamedCredentialMeta],
+) -> Result<bool> {
     anyhow::ensure!(
         bytes.len() as u64 <= MAX_BYTES,
         crate::i18n::text("msg.87c1f75f6d0bf4b8")
@@ -848,6 +935,7 @@ pub(crate) fn import_encrypted_vault_bytes(bytes: &[u8]) -> Result<bool> {
     let parsed: Envelope =
         serde_json::from_slice(bytes).context(crate::i18n::text("msg.3a7f3a151a83b58c"))?;
     validate_envelope(&parsed)?;
+    let validated_meta = validate_restored_named_credentials_meta(named_meta)?;
     let _lock = file_lock()?;
     key_files::restore_pending_envelope()?;
     let live = storage::path(FILE)?;
@@ -855,6 +943,9 @@ pub(crate) fn import_encrypted_vault_bytes(bytes: &[u8]) -> Result<bool> {
         return Ok(false);
     }
     storage::write_atomic(&live, bytes, true, || Ok(()))?;
+    if !validated_meta.is_empty() {
+        save_named_credentials_meta(&validated_meta)?;
+    }
     Ok(true)
 }
 
@@ -1256,7 +1347,7 @@ fn snapshot(state: &Option<Unlocked>) -> Snapshot {
 
 
 
-pub(super) fn refresh_unlocked_from_disk(unlocked: &mut Unlocked) -> Result<bool> {
+fn refresh_unlocked_from_disk(unlocked: &mut Unlocked) -> Result<bool> {
     let Some(known) = unlocked.disk_sha256 else {
         return Ok(false);
     };
@@ -1343,11 +1434,18 @@ fn move_profile_record(
         let unlocked = refresh_or_lock(state)?;
         let old_term_prefix = format!("{SSH_TERMINAL_PASSWORD_PREFIX}{}:", transfer.old);
         let new_term_prefix = format!("{SSH_TERMINAL_PASSWORD_PREFIX}{}:", transfer.new);
+        let old_totp_key = format!("{SSH_TOTP_SECRET_PREFIX}{}", transfer.old);
+        let new_totp_key = format!("{SSH_TOTP_SECRET_PREFIX}{}", transfer.new);
         let primary_index = unlocked
             .contents
             .records
             .iter()
             .position(|record| record.key == transfer.old);
+        let totp_index = unlocked
+            .contents
+            .records
+            .iter()
+            .position(|record| record.key == old_totp_key);
         let terminal_indices: Vec<usize> = unlocked
             .contents
             .records
@@ -1355,7 +1453,7 @@ fn move_profile_record(
             .enumerate()
             .filter_map(|(idx, record)| record.key.starts_with(&old_term_prefix).then_some(idx))
             .collect();
-        if primary_index.is_none() && terminal_indices.is_empty() {
+        if primary_index.is_none() && totp_index.is_none() && terminal_indices.is_empty() {
             return Ok(false);
         }
         if primary_index.is_some() {
@@ -1365,6 +1463,16 @@ fn move_profile_record(
                     .records
                     .iter()
                     .any(|record| record.key == transfer.new),
+                crate::i18n::text("msg.89c5bb4c31e14b1d")
+            );
+        }
+        if totp_index.is_some() {
+            anyhow::ensure!(
+                !unlocked
+                    .contents
+                    .records
+                    .iter()
+                    .any(|record| record.key == new_totp_key),
                 crate::i18n::text("msg.89c5bb4c31e14b1d")
             );
         }
@@ -1391,7 +1499,20 @@ fn move_profile_record(
             updated.records[index].key = transfer.new.clone();
             updated.records[index].label = transfer.label.clone();
         }
-        let mut cloned_terminal = Vec::new();
+        let mut cloned_extra = Vec::new();
+        if let Some(index) = totp_index {
+            let new_label = format!("TOTP{SSH_TERMINAL_PASSWORD_LABEL_SEP}{}", transfer.label);
+            if transfer.shared_source_confirmed {
+                let mut copy = updated.records[index].clone();
+                copy.key = new_totp_key;
+                copy.label = new_label;
+                cloned_extra.push(copy);
+            } else {
+                updated.records[index].key = new_totp_key;
+                updated.records[index].label = new_label;
+            }
+        }
+        let mut cloned_terminal = cloned_extra;
         for idx in terminal_indices {
             let suffix = updated.records[idx].key[old_term_prefix.len()..].to_owned();
             let hint = ssh_terminal_password_hint(
@@ -1739,6 +1860,23 @@ fn execute_cancellable(
                 }
             }
         }
+        Command::GetSync(ref key, ref reply) => {
+            let result = (|| -> Result<Credentials> {
+                let unlocked = state
+                    .as_mut()
+                    .context(crate::i18n::text("msg.27ca27e9592bb3e2"))?;
+                let record = unlocked
+                    .contents
+                    .records
+                    .iter()
+                    .find(|r| r.key == *key)
+                    .context(crate::i18n::text("msg.e2b4b9c7c464dfc1"))?;
+                unlocked.touched = now;
+                Ok(record.credentials.clone())
+            })();
+            let _ = reply.send(result);
+            return Ok(None);
+        }
         Command::Get(ref key) | Command::CopyPassword(ref key, _) => {
             let unlocked = state
                 .as_mut()
@@ -1812,6 +1950,74 @@ fn execute_cancellable(
             }
             commit_contents(unlocked, updated, now)?;
         }
+        Command::PutExact(mut record) => {
+            anyhow::ensure!(
+                !record.credentials.is_empty(),
+                crate::i18n::text("msg.be329b6b77ef08fe")
+            );
+            let _lock = file_lock()?;
+            let unlocked = refresh_or_lock(state)?;
+            let mut updated = unlocked.contents.clone();
+            if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
+                if !record.label.is_empty() {
+                    std::mem::swap(&mut stored.label, &mut record.label);
+                }
+                if record.hint.is_some() {
+                    stored.hint = record.hint.take();
+                }
+                stored.credentials.zeroize();
+                std::mem::swap(&mut stored.credentials, &mut record.credentials);
+            } else {
+                updated.records.push(record);
+            }
+            commit_contents(unlocked, updated, now)?;
+        }
+        Command::PutNamed { mut record, meta } => {
+            anyhow::ensure!(
+                !record.credentials.is_empty(),
+                crate::i18n::text("msg.be329b6b77ef08fe")
+            );
+            let _lock = file_lock()?;
+            let unlocked = refresh_or_lock(state)?;
+            let staged_meta = stage_upsert_named_credentials_meta(&meta)?;
+            let mut updated = unlocked.contents.clone();
+            if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
+                std::mem::swap(&mut stored.label, &mut record.label);
+                if record.hint.is_some() {
+                    stored.hint = record.hint.take();
+                }
+                stored.credentials.merge_from(&mut record.credentials);
+            } else {
+                updated.records.push(record);
+            }
+            commit_contents(unlocked, updated, now)?;
+            save_named_credentials_meta(&staged_meta)?;
+        }
+        Command::UpdateHint {
+            key,
+            label,
+            hint,
+            named_meta,
+        } => {
+            let _lock = file_lock()?;
+            let unlocked = refresh_or_lock(state)?;
+            let staged_meta = match &named_meta {
+                Some(meta) => Some(stage_upsert_named_credentials_meta(meta)?),
+                None => None,
+            };
+            let mut updated = unlocked.contents.clone();
+            let stored = updated
+                .records
+                .iter_mut()
+                .find(|r| r.key == key)
+                .context(crate::i18n::text("msg.e2b4b9c7c464dfc1"))?;
+            stored.label = label;
+            stored.hint = hint;
+            commit_contents(unlocked, updated, now)?;
+            if let Some(items) = &staged_meta {
+                save_named_credentials_meta(items)?;
+            }
+        }
         Command::ReplaceKey {
             old_key,
             mut record,
@@ -1858,6 +2064,18 @@ fn execute_cancellable(
             let mut updated = unlocked.contents.clone();
             updated.records.retain(|r| r.key != key);
             commit_contents(unlocked, updated, now)?;
+        }
+        Command::RemoveNamed(id) => {
+            let _lock = file_lock()?;
+            let unlocked = refresh_or_lock(state)?;
+            let staged_meta = stage_remove_named_credentials_meta(&id)?;
+            let key = named_credential_key(&id);
+            let mut updated = unlocked.contents.clone();
+            updated.records.retain(|r| r.key != key);
+            commit_contents(unlocked, updated, now)?;
+            if let Some(items) = &staged_meta {
+                save_named_credentials_meta(items)?;
+            }
         }
     }
     Ok(None)
@@ -1935,14 +2153,28 @@ pub struct Manager {
     change_protection_cancel: Option<Arc<AtomicBool>>,
     lock_requested: Arc<AtomicBool>,
     sync_external_pending: bool,
-    pending_records: std::collections::VecDeque<Record>,
+    pending_records: std::collections::VecDeque<PendingRecordWrite>,
+    pending_hint_updates: std::collections::VecDeque<(String, String, Option<String>, Option<NamedCredentialMeta>)>,
     pending_replaces: std::collections::VecDeque<(String, Record)>,
-    pending_removes: std::collections::VecDeque<String>,
+    pending_removes: std::collections::VecDeque<PendingRemove>,
     store_requests: std::collections::VecDeque<StoreRequest>,
     ssh_store_reply: Option<Receiver<bool>>,
     pending_profile_move: Option<(ProfileMove, mpsc::Sender<Result<bool>>)>,
     write_errors: std::collections::BTreeMap<String, (String, String, Option<RetryWrite>)>,
     pending_get: std::collections::VecDeque<String>,
+    rejected_ids: std::collections::HashSet<String>,
+    named_credentials: Vec<NamedCredentialMeta>,
+    named_meta_loaded: bool,
+    buffered_retrieved: Vec<Retrieved>,
+    active_tab: VaultTab,
+    named_edit_id: Option<String>,
+    named_draft_label: String,
+    named_draft_username: String,
+    named_draft_patterns: String,
+    named_draft_allow_unencrypted: bool,
+    named_draft_password: Zeroizing<String>,
+    named_draft_passphrase: Zeroizing<String>,
+    named_delete_confirm: Option<String>,
 }
 
 impl Manager {
@@ -1982,9 +2214,13 @@ impl Manager {
                     Ok(m) if matches!(
                         &m.command,
                         Command::Put(_)
+                            | Command::PutExact(_)
+                            | Command::PutNamed { .. }
+                            | Command::UpdateHint { .. }
                             | Command::ReplaceKey { .. }
                             | Command::ClearField(..)
                             | Command::Remove(_)
+                            | Command::RemoveNamed(_)
                             | Command::MoveProfile(..)
                             | Command::MigrateKey(_)
                     )
@@ -2013,23 +2249,67 @@ impl Manager {
                             &message.command,
                             Command::Status
                                 | Command::Get(_)
+                                | Command::GetSync(..)
                                 | Command::CopyPassword(..)
                                 | Command::VerifyConnectionTransfer { .. }
                                 | Command::RefreshRemembered
                         );
+                        let committed_named_candidate = match &message.command {
+                            Command::PutNamed { meta, .. } => Some(CommittedNamedMeta::Upsert {
+                                meta: meta.clone(),
+                                clear_rejected: true,
+                            }),
+                            Command::UpdateHint {
+                                named_meta: Some(meta),
+                                ..
+                            } => Some(CommittedNamedMeta::Upsert {
+                                meta: meta.clone(),
+                                clear_rejected: false,
+                            }),
+                            Command::RemoveNamed(id) => Some(CommittedNamedMeta::Removed(id.clone())),
+                            _ => None,
+                        };
                         let write_backup = match &message.command {
                             Command::Put(record) => Some((
                                 record.key.clone(),
                                 record.label.clone(),
-                                RetryWrite::Put(record.clone()),
+                                Some(RetryWrite::Put(record.clone())),
+                            )),
+                            Command::PutExact(record) => Some((
+                                record.key.clone(),
+                                record.label.clone(),
+                                None,
+                            )),
+                            Command::PutNamed { record, meta } => Some((
+                                record.key.clone(),
+                                record.label.clone(),
+                                Some(RetryWrite::PutNamed {
+                                    record: record.clone(),
+                                    meta: meta.clone(),
+                                }),
+                            )),
+                            Command::UpdateHint {
+                                key,
+                                label,
+                                hint,
+                                named_meta,
+                            } => Some((
+                                key.clone(),
+                                label.clone(),
+                                Some(RetryWrite::UpdateHint {
+                                    key: key.clone(),
+                                    label: label.clone(),
+                                    hint: hint.clone(),
+                                    named_meta: named_meta.clone(),
+                                }),
                             )),
                             Command::ReplaceKey { old_key, record } => Some((
                                 record.key.clone(),
                                 record.label.clone(),
-                                RetryWrite::ReplaceKey {
+                                Some(RetryWrite::ReplaceKey {
                                     old_key: old_key.clone(),
                                     record: record.clone(),
-                                },
+                                }),
                             )),
                             _ => None,
                         };
@@ -2082,9 +2362,14 @@ impl Manager {
                             Err(e) => (None, format!("{e:#}")),
                         };
                         let written_record = write_backup.map(|(key, label, retry_write)| {
-                            let retry = if error.is_empty() { None } else { Some(retry_write) };
+                            let retry = if error.is_empty() { None } else { retry_write };
                             (key, label, retry)
                         });
+                        let committed_named_meta = if error.is_empty() {
+                            committed_named_candidate
+                        } else {
+                            None
+                        };
                         if send
                             .send(Response {
                                 generation: message.generation,
@@ -2093,6 +2378,7 @@ impl Manager {
                                 cleanup_warning,
                                 readout,
                                 written_record,
+                                committed_named_meta,
                                 cleared_certificate_refs,
                                 preserve_remembered_for_factors,
                                 mutated_vault: !is_read_only,
@@ -2111,6 +2397,7 @@ impl Manager {
                                 cleanup_warning: String::new(),
                                 readout: None,
                                 written_record: None,
+                                committed_named_meta: None,
                                 cleared_certificate_refs: Vec::new(),
                                 preserve_remembered_for_factors: false,
                                 mutated_vault: true,
@@ -2185,6 +2472,7 @@ impl Manager {
             lock_requested,
             sync_external_pending: false,
             pending_records: Default::default(),
+            pending_hint_updates: Default::default(),
             pending_replaces: Default::default(),
             pending_removes: Default::default(),
             store_requests: Default::default(),
@@ -2192,7 +2480,21 @@ impl Manager {
             pending_profile_move: None,
             write_errors: Default::default(),
             pending_get: Default::default(),
+            rejected_ids: Default::default(),
+            named_credentials: Vec::new(),
+            named_meta_loaded: false,
+            buffered_retrieved: Vec::new(),
+            active_tab: VaultTab::Standard,
+            named_edit_id: None,
+            named_draft_label: String::new(),
+            named_draft_username: String::new(),
+            named_draft_patterns: String::new(),
+            named_draft_allow_unencrypted: false,
+            named_draft_password: Zeroizing::default(),
+            named_draft_passphrase: Zeroizing::default(),
+            named_delete_confirm: None,
         };
+        manager.reload_named_credentials();
         manager.submit(Command::Status);
         manager
     }
@@ -2358,6 +2660,328 @@ impl Manager {
         self.vault_revision
     }
 
+    pub fn mark_rejected(&mut self, id: &str) {
+        let id = id.trim();
+        if !id.is_empty() {
+            self.rejected_ids.insert(id.to_owned());
+        }
+    }
+
+    pub fn clear_rejected(&mut self, id: &str) {
+        self.rejected_ids.remove(id.trim());
+    }
+
+    pub fn is_rejected(&self, id: &str) -> bool {
+        self.rejected_ids.contains(id.trim())
+    }
+
+    pub fn reload_named_credentials(&mut self) {
+        if let Ok(items) = load_named_credentials_meta() {
+            self.named_credentials = items;
+        }
+        self.named_meta_loaded = true;
+    }
+
+    pub fn ensure_named_credentials_loaded(&mut self) {
+        if !self.named_meta_loaded {
+            self.reload_named_credentials();
+        }
+    }
+
+    pub fn named_credentials(&self) -> &[NamedCredentialMeta] {
+        &self.named_credentials
+    }
+
+    pub fn named_credential(&self, id: &str) -> Option<&NamedCredentialMeta> {
+        let id = id.trim();
+        self.named_credentials.iter().find(|item| item.id == id)
+    }
+
+    pub fn named_credential_integrity_ok(&self, meta: &NamedCredentialMeta) -> bool {
+        let key = named_credential_key(&meta.id);
+        let expected = meta.binding_checksum();
+        self.state
+            .entries
+            .iter()
+            .find(|record| record.key == key)
+            .is_some_and(|record| record.hint.as_deref() == Some(expected.as_str()))
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn verify_all_named_credentials_integrity(
+        &self,
+    ) -> std::result::Result<(), NamedCredentialDeny> {
+        if !self.state.unlocked {
+            return Err(NamedCredentialDeny::VaultLocked);
+        }
+        for meta in &self.named_credentials {
+            if !self.named_credential_integrity_ok(meta) {
+                return Err(NamedCredentialDeny::IntegrityMismatch);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn can_use_named_credential(
+        &self,
+        id: &str,
+        host: &str,
+        encrypted_transport: bool,
+    ) -> std::result::Result<&NamedCredentialMeta, NamedCredentialDeny> {
+        let id = id.trim();
+        if self.is_rejected(id) {
+            return Err(NamedCredentialDeny::Rejected);
+        }
+        let meta = self
+            .named_credential(id)
+            .ok_or(NamedCredentialDeny::NotFound)?;
+        if !meta.allows_target(host, encrypted_transport) {
+            if !encrypted_transport && !meta.allow_unencrypted {
+                return Err(NamedCredentialDeny::UnencryptedDisallowed);
+            }
+            return Err(NamedCredentialDeny::HostPatternMismatch);
+        }
+        if !self.state.unlocked {
+            return Err(NamedCredentialDeny::VaultLocked);
+        }
+        if !self.named_credential_integrity_ok(meta) {
+            return Err(NamedCredentialDeny::IntegrityMismatch);
+        }
+        Ok(meta)
+    }
+
+    pub fn request_named_credential(
+        &mut self,
+        id: &str,
+        host: &str,
+        encrypted_transport: bool,
+    ) -> std::result::Result<bool, NamedCredentialDeny> {
+        self.ensure_named_credentials_loaded();
+        let meta_id = match self.can_use_named_credential(id, host, encrypted_transport) {
+            Ok(meta) => meta.id.clone(),
+            Err(NamedCredentialDeny::VaultLocked) => {
+                if self.may_have_vault() {
+                    self.open_unlock();
+                }
+                return Err(NamedCredentialDeny::VaultLocked);
+            }
+            Err(deny) => return Err(deny),
+        };
+        Ok(self.request_key(named_credential_key(&meta_id)))
+    }
+
+    pub fn resolve_key_now(&mut self, key: &str) -> Option<Credentials> {
+        if !self.available() || !self.has_key(key) {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::channel();
+        if !self.submit(Command::GetSync(key.to_owned(), reply_tx)) {
+            return None;
+        }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let result = reply_rx
+            .recv_timeout(Duration::from_millis(250))
+            .ok()
+            .and_then(Result::ok);
+        while self.busy && !self.worker_dead && Instant::now() < deadline {
+            let extra = self.poll();
+            self.buffered_retrieved.extend(extra);
+            if !self.busy {
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+        result
+    }
+
+    pub fn resolve_named_credential_now(
+        &mut self,
+        id: &str,
+        host: &str,
+        encrypted_transport: bool,
+    ) -> std::result::Result<Option<Credentials>, NamedCredentialDeny> {
+        self.ensure_named_credentials_loaded();
+        let meta_id = match self.can_use_named_credential(id, host, encrypted_transport) {
+            Ok(meta) => meta.id.clone(),
+            Err(NamedCredentialDeny::VaultLocked) => {
+                if self.may_have_vault() {
+                    self.open_unlock();
+                }
+                return Err(NamedCredentialDeny::VaultLocked);
+            }
+            Err(deny) => return Err(deny),
+        };
+        let key = named_credential_key(&meta_id);
+        if self.available() {
+            if let Some(creds) = self.resolve_key_now(&key) {
+                return Ok(Some(creds));
+            }
+        }
+        let _ = self.request_key(key);
+        Ok(None)
+    }
+
+    fn apply_committed_named_meta(&mut self, committed: CommittedNamedMeta) {
+        match committed {
+            CommittedNamedMeta::Upsert {
+                meta,
+                clear_rejected,
+            } => {
+                if clear_rejected {
+                    self.clear_rejected(&meta.id);
+                }
+                if let Some(existing) = self
+                    .named_credentials
+                    .iter_mut()
+                    .find(|item| item.id == meta.id)
+                {
+                    *existing = meta;
+                } else {
+                    self.named_credentials.push(meta);
+                }
+            }
+            CommittedNamedMeta::Removed(id) => {
+                self.named_credentials.retain(|item| item.id != id);
+                self.clear_rejected(&id);
+            }
+        }
+        self.named_meta_loaded = true;
+    }
+
+    pub fn save_named_credential(
+        &mut self,
+        meta: NamedCredentialMeta,
+        mut credentials: Credentials,
+    ) -> Result<String> {
+        anyhow::ensure!(
+            crate::enterprise_policy::current().allow_password_saving,
+            crate::i18n::text("msg.fd9341dd73ff831d")
+        );
+        self.ensure_named_credentials_loaded();
+        let mut normalized = meta.normalized();
+        if normalized.id.is_empty() {
+            normalized.id = format!("{:032x}", u128::from_le_bytes(random::<16>()?));
+        }
+        anyhow::ensure!(
+            !normalized.label.is_empty(),
+            crate::i18n::text("msg.0dc0624322592c0e")
+        );
+        anyhow::ensure!(
+            !normalized.host_patterns.is_empty(),
+            crate::i18n::text("msg.6f87d04515cbada8")
+        );
+        let key = named_credential_key(&normalized.id);
+        let checksum = normalized.binding_checksum();
+        let updating_secret = !credentials.is_empty();
+        if updating_secret {
+            anyhow::ensure!(
+                !self.worker_dead && !self.locking,
+                crate::i18n::text("msg.20b0b20553541456")
+            );
+            if let Some(pending) = self
+                .pending_records
+                .iter_mut()
+                .find(|entry| entry.record_key() == key)
+            {
+                let mut merged = std::mem::take(&mut pending.record_mut().credentials);
+                merged.merge_from(&mut credentials);
+                *pending = PendingRecordWrite::Named {
+                    record: Record {
+                        key,
+                        label: normalized.label.clone(),
+                        credentials: merged,
+                        hint: Some(checksum),
+                    },
+                    meta: normalized.clone(),
+                };
+            } else if self.available() && self.pending_records.is_empty() {
+                anyhow::ensure!(
+                    self.submit(Command::PutNamed {
+                        record: Record {
+                            key,
+                            label: normalized.label.clone(),
+                            credentials,
+                            hint: Some(checksum),
+                        },
+                        meta: normalized.clone(),
+                    }),
+                    crate::i18n::text("msg.20b0b20553541456")
+                );
+            } else {
+                self.pending_records.push_back(PendingRecordWrite::Named {
+                    record: Record {
+                        key,
+                        label: normalized.label.clone(),
+                        credentials,
+                        hint: Some(checksum),
+                    },
+                    meta: normalized.clone(),
+                });
+                if !self.state.unlocked {
+                    self.visible = true;
+                }
+            }
+        } else {
+            anyhow::ensure!(
+                self.has_key(&key),
+                crate::i18n::text("msg.be329b6b77ef08fe")
+            );
+            anyhow::ensure!(
+                self.state.unlocked && !self.worker_dead && !self.locking,
+                crate::i18n::text("msg.20b0b20553541456")
+            );
+            if self.available() && self.pending_hint_updates.is_empty() {
+                anyhow::ensure!(
+                    self.submit(Command::UpdateHint {
+                        key,
+                        label: normalized.label.clone(),
+                        hint: Some(checksum),
+                        named_meta: Some(normalized.clone()),
+                    }),
+                    crate::i18n::text("msg.20b0b20553541456")
+                );
+            } else {
+                self.pending_hint_updates.push_back((
+                    key,
+                    normalized.label.clone(),
+                    Some(checksum),
+                    Some(normalized.clone()),
+                ));
+            }
+        }
+        Ok(normalized.id)
+    }
+
+    pub fn remove_named_credential(&mut self, id: &str) -> Result<bool> {
+        self.ensure_named_credentials_loaded();
+        let id = id.trim();
+        if id.is_empty() || !self.state.unlocked || self.worker_dead || self.locking {
+            return Ok(false);
+        }
+        let key = named_credential_key(id);
+        self.pending_records.retain(|entry| entry.record_key() != key);
+        self.pending_hint_updates
+            .retain(|(queued_key, ..)| queued_key != &key);
+        let accepted = if self.available() && self.pending_removes.is_empty() {
+            self.submit(Command::RemoveNamed(id.to_owned()))
+        } else {
+            self.pending_removes
+                .push_back(PendingRemove::Named(id.to_owned()));
+            true
+        };
+        Ok(accepted)
+    }
+
+    fn reset_named_draft(&mut self) {
+        self.named_edit_id = None;
+        self.named_draft_label.clear();
+        self.named_draft_username.clear();
+        self.named_draft_patterns.clear();
+        self.named_draft_allow_unencrypted = false;
+        self.named_draft_password.zeroize();
+        self.named_draft_passphrase.zeroize();
+    }
+
     pub fn request(&mut self, profile: &Session) -> bool {
         self.request_key(profile_key(profile))
     }
@@ -2383,6 +3007,7 @@ impl Manager {
     pub(crate) fn should_offer_profile_move(&self, old: &Session, new: &Session) -> bool {
         profile_key(old) != profile_key(new)
             && (self.has_saved(old)
+                || self.has_ssh_totp_secret(old)
                 || !self.ssh_terminal_passwords(old).is_empty()
                 || (!self.is_unlocked() && self.may_have_vault()))
     }
@@ -2422,6 +3047,7 @@ impl Manager {
 
     pub(crate) fn has_pending_writes(&self) -> bool {
         !self.pending_records.is_empty()
+            || !self.pending_hint_updates.is_empty()
             || !self.pending_replaces.is_empty()
             || !self.pending_removes.is_empty()
             || self.pending_profile_move.is_some()
@@ -2569,10 +3195,10 @@ impl Manager {
         if !self.state.unlocked || self.worker_dead || self.locking {
             return false;
         }
-        if self.available() {
+        if self.available() && self.pending_removes.is_empty() {
             self.submit(Command::Remove(key))
         } else {
-            self.pending_removes.push_back(key);
+            self.pending_removes.push_back(PendingRemove::Standard(key));
             true
         }
     }
@@ -2602,7 +3228,50 @@ impl Manager {
             CredentialField::Passphrase => credentials.passphrase = value,
             CredentialField::Gateway => credentials.gateway_password = value,
         }
+        if let Some(named_id) = named_credential_id(&key) {
+            self.clear_rejected(named_id);
+        }
         self.store(key, label, credentials)
+    }
+
+    pub fn has_ssh_totp_secret(&self, profile: &Session) -> bool {
+        self.has_key(&ssh_totp_key(profile))
+    }
+
+    #[allow(dead_code)]
+    pub fn store_ssh_totp_secret(
+        &mut self,
+        profile: &Session,
+        mut secret: Zeroizing<String>,
+    ) -> bool {
+        let trimmed = secret.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let normalized = trimmed.to_owned();
+        secret.zeroize();
+        self.store(
+            ssh_totp_key(profile),
+            ssh_totp_label(profile),
+            Credentials::password_only(normalized),
+        )
+    }
+
+    #[allow(dead_code)]
+    pub fn remove_ssh_totp_secret(&mut self, profile: &Session) -> bool {
+        self.remove_key(ssh_totp_key(profile))
+    }
+
+    #[allow(dead_code)]
+    pub fn resolve_ssh_totp_secret_now(&mut self, profile: &Session) -> Option<Zeroizing<String>> {
+        let creds = self.resolve_key_now(&ssh_totp_key(profile))?;
+        let trimmed = creds.password.trim();
+        (!trimmed.is_empty()).then(|| Zeroizing::new(trimmed.to_owned()))
+    }
+
+    #[allow(dead_code)]
+    pub fn request_ssh_totp_secret(&mut self, profile: &Session) -> bool {
+        self.request_key(ssh_totp_key(profile))
     }
 
     pub fn store_password(&mut self, profile: &Session, password: Zeroizing<String>) {
@@ -2610,11 +3279,12 @@ impl Manager {
         self.store_other_password(key, profile_label(profile), password);
     }
 
-    pub(crate) fn store_deferred(&mut self, key: String, label: String, credentials: Credentials) {
-        self.store(key, label, credentials);
-    }
+    
 
     pub(crate) fn request_store(&mut self, key: String, label: String, credentials: Credentials) -> Option<Receiver<bool>> {
+        if !crate::enterprise_policy::current().allow_password_saving {
+            return None;
+        }
         if credentials.is_empty() || self.worker_dead || self.locking {
             return None;
         }
@@ -2649,6 +3319,46 @@ impl Manager {
         self.store_with_hint(key, label, credentials, None)
     }
 
+    pub fn store_exact(&mut self, key: String, label: String, credentials: Credentials) -> bool {
+        if !crate::enterprise_policy::current().allow_password_saving {
+            return false;
+        }
+        if credentials.is_empty() || self.worker_dead || self.locking {
+            return false;
+        }
+        if let Some(pending) = self
+            .pending_records
+            .iter_mut()
+            .find(|entry| entry.record_key() == key)
+        {
+            let hint = pending.record_mut().hint.take();
+            *pending = PendingRecordWrite::Exact(Record {
+                key,
+                label,
+                credentials,
+                hint,
+            });
+        } else if self.available() && self.pending_records.is_empty() {
+            return self.submit(Command::PutExact(Record {
+                key,
+                label,
+                credentials,
+                hint: None,
+            }));
+        } else {
+            self.pending_records.push_back(PendingRecordWrite::Exact(Record {
+                key,
+                label,
+                credentials,
+                hint: None,
+            }));
+        }
+        if !self.state.unlocked {
+            self.visible = true;
+        }
+        true
+    }
+
     fn store_with_hint(
         &mut self,
         key: String,
@@ -2656,10 +3366,18 @@ impl Manager {
         mut credentials: Credentials,
         hint: Option<String>,
     ) -> bool {
+        if !crate::enterprise_policy::current().allow_password_saving {
+            return false;
+        }
         if credentials.is_empty() || self.worker_dead || self.locking {
             return false;
         }
-        if let Some(record) = self.pending_records.iter_mut().find(|record| record.key == key) {
+        if let Some(pending) = self
+            .pending_records
+            .iter_mut()
+            .find(|entry| entry.record_key() == key)
+        {
+            let record = pending.record_mut();
             record.label = label;
             if hint.is_some() {
                 record.hint = hint;
@@ -2668,7 +3386,12 @@ impl Manager {
         } else if self.available() && self.pending_records.is_empty() {
             return self.submit(Command::Put(Record { key, label, credentials, hint }));
         } else {
-            self.pending_records.push_back(Record { key, label, credentials, hint });
+            self.pending_records.push_back(PendingRecordWrite::Standard(Record {
+                key,
+                label,
+                credentials,
+                hint,
+            }));
         }
         if !self.state.unlocked {
             self.visible = true;
@@ -2708,12 +3431,31 @@ impl Manager {
         self.hardware_key.clear();
         self.notice = None;
         self.credentials.zeroize();
+        self.named_delete_confirm = None;
+        self.reset_named_draft();
     }
 
     pub(crate) fn cancellation_epoch(&self) -> u64 {
         self.cancellation_epoch
     }
     
+    pub(crate) fn cancel_window_close_requests(&mut self) {
+        if !self.state.unlocked {
+            self.cancel_pending_requests();
+            return;
+        }
+        if let Some(opening) = &self.opening {
+            opening.store(true, Ordering::Release);
+        }
+        if let Some(change_cancel) = &self.change_protection_cancel {
+            change_cancel.store(true, Ordering::Release);
+        }
+        self.cancellation_epoch = self.cancellation_epoch.wrapping_add(1);
+        self.ignored_get_generation = self.busy.then_some(self.generation);
+        self.store_requests.clear();
+        self.pending_get.clear();
+    }
+
     fn cancel_pending_requests(&mut self) {
         if let Some(opening) = &self.opening {
             opening.store(true, Ordering::Release);
@@ -2724,6 +3466,7 @@ impl Manager {
         self.cancellation_epoch = self.cancellation_epoch.wrapping_add(1);
         self.ignored_get_generation = self.busy.then_some(self.generation);
         self.pending_records.clear();
+        self.pending_hint_updates.clear();
         self.pending_replaces.clear();
         self.pending_removes.clear();
         self.store_requests.clear();
@@ -2747,6 +3490,7 @@ impl Manager {
             || self.change_protection_cancel.is_some()
             || !self.error.is_empty()
             || !self.pending_records.is_empty()
+            || !self.pending_hint_updates.is_empty()
             || !self.pending_replaces.is_empty()
             || !self.pending_removes.is_empty()
             || self.pending_profile_move.is_some()
@@ -2773,6 +3517,7 @@ impl Manager {
                 }
                 if !self.busy
                     && self.pending_records.is_empty()
+                    && self.pending_hint_updates.is_empty()
                     && self.pending_replaces.is_empty()
                     && self.pending_removes.is_empty()
                     && self.pending_profile_move.is_none()
@@ -2805,12 +3550,14 @@ impl Manager {
         self.cancel_pending_requests();
         self.clear_fields();
         self.pending_records.clear();
+        self.pending_hint_updates.clear();
         self.pending_replaces.clear();
         self.pending_removes.clear();
         self.pending_key_migrations.clear();
         self.queued_migration_prompts.clear();
         self.key_migration_prompt = None;
         self.pending_get.clear();
+        self.buffered_retrieved.clear();
         self.sync_external_pending = false;
         if self.state.unlocked {
             self.vault_revision = self.vault_revision.wrapping_add(1);
@@ -2835,7 +3582,7 @@ impl Manager {
     }
 
     pub fn poll(&mut self) -> Vec<Retrieved> {
-        let mut retrieved = Vec::new();
+        let mut retrieved = std::mem::take(&mut self.buffered_retrieved);
         loop {
             let response = match self.responses.try_recv() {
                 Ok(response) => response,
@@ -2845,6 +3592,7 @@ impl Manager {
                         self.clear_clipboard();
                         self.clear_fields();
                         self.pending_profile_move = None;
+                        self.buffered_retrieved.clear();
                         if self.state.unlocked {
                             self.vault_revision = self.vault_revision.wrapping_add(1);
                         }
@@ -2861,6 +3609,9 @@ impl Manager {
                 }
             };
             self.cleared_certificate_refs.extend(response.cleared_certificate_refs);
+            if let Some(committed) = response.committed_named_meta {
+                self.apply_committed_named_meta(committed);
+            }
             if response.generation != self.generation {
                 if let Some((key, label, retry)) = response.written_record {
                     if response.error.is_empty() {
@@ -2896,6 +3647,7 @@ impl Manager {
             self.state = response.snapshot;
             if opened {
                 self.unlock_epoch = self.unlock_epoch.wrapping_add(1);
+                self.reload_named_credentials();
             }
             if opened || (was_unlocked && !self.state.unlocked) || response.mutated_vault {
                 self.vault_revision = self.vault_revision.wrapping_add(1);
@@ -2962,12 +3714,38 @@ impl Manager {
             retrieved.clear();
         }
         if self.available() {
-            if let Some(record) = self.pending_records.pop_front() {
-                self.submit(Command::Put(record));
+            if let Some(pending) = self.pending_records.pop_front() {
+                match pending {
+                    PendingRecordWrite::Standard(record) => {
+                        self.submit(Command::Put(record));
+                    }
+                    PendingRecordWrite::Exact(record) => {
+                        self.submit(Command::PutExact(record));
+                    }
+                    PendingRecordWrite::Named { record, meta } => {
+                        self.submit(Command::PutNamed { record, meta });
+                    }
+                }
+            } else if let Some((key, label, hint, named_meta)) =
+                self.pending_hint_updates.pop_front()
+            {
+                self.submit(Command::UpdateHint {
+                    key,
+                    label,
+                    hint,
+                    named_meta,
+                });
             } else if let Some((old_key, record)) = self.pending_replaces.pop_front() {
                 self.submit(Command::ReplaceKey { old_key, record });
-            } else if let Some(key) = self.pending_removes.pop_front() {
-                self.submit(Command::Remove(key));
+            } else if let Some(pending) = self.pending_removes.pop_front() {
+                match pending {
+                    PendingRemove::Standard(key) => {
+                        self.submit(Command::Remove(key));
+                    }
+                    PendingRemove::Named(id) => {
+                        self.submit(Command::RemoveNamed(id));
+                    }
+                }
             } else if let Some((transfer, send)) = self.pending_profile_move.take() {
                 self.submit(Command::MoveProfile(transfer, send));
             } else if let Some(migration) = self.pending_key_migrations.pop_front() {
@@ -2990,6 +3768,103 @@ impl Drop for Manager {
         self.clear_fields();
     }
 }
+
+impl VaultBridge for Manager {
+    fn is_unlocked(&self) -> bool {
+        self.is_unlocked()
+    }
+
+    fn available(&self) -> bool {
+        self.available()
+    }
+
+    fn may_have_vault(&self) -> bool {
+        self.may_have_vault()
+    }
+
+    fn is_status_loaded(&self) -> bool {
+        self.is_status_loaded()
+    }
+
+    fn show_unlock_prompt(&mut self) {
+        self.open_unlock();
+    }
+
+    fn unlock_epoch(&self) -> u64 {
+        self.unlock_epoch()
+    }
+
+    fn cancellation_epoch(&self) -> u64 {
+        self.cancellation_epoch()
+    }
+
+    fn has_key(&self, key: &str) -> bool {
+        self.has_key(key)
+    }
+
+    fn remove_key(&mut self, key: String) -> bool {
+        self.remove_key(key)
+    }
+
+    fn request_key(&mut self, key: String) -> bool {
+        self.request_key(key)
+    }
+
+    fn store_other_password(
+        &mut self,
+        key: String,
+        label: String,
+        password: Zeroizing<String>,
+    ) -> bool {
+        self.store_other_password(key, label, password)
+    }
+
+    fn request_store(
+        &mut self,
+        key: String,
+        label: String,
+        credentials: Credentials,
+    ) -> Option<Receiver<bool>> {
+        self.request_store(key, label, credentials)
+    }
+
+    fn request_named_credential(
+        &mut self,
+        id: &str,
+        host: &str,
+        encrypted_transport: bool,
+    ) -> std::result::Result<bool, NamedCredentialDeny> {
+        self.request_named_credential(id, host, encrypted_transport)
+    }
+
+    fn named_credentials(&self) -> &[NamedCredentialMeta] {
+        self.named_credentials()
+    }
+
+    fn reload_named_credentials(&mut self) {
+        self.reload_named_credentials();
+    }
+
+    fn is_rejected(&self, id: &str) -> bool {
+        self.is_rejected(id)
+    }
+
+    fn mark_rejected(&mut self, id: &str) {
+        self.mark_rejected(id);
+    }
+
+    fn offer_key_migration(
+        &mut self,
+        old_key: String,
+        new_key: String,
+        new_label: String,
+        clone_source: bool,
+    ) {
+        self.offer_key_migration(old_key, new_key, new_label, clone_source);
+    }
+}
+
+
 
 
 

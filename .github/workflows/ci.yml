@@ -26,7 +26,7 @@ jobs:
       - name: Cargo check
         env:
           OPENSSL_NO_VENDOR: "1"
-        run: cargo check --bins --locked
+        run: cargo check --workspace --lib --bins --locked
 
   check-windows:
     name: Build Check (Windows)
@@ -36,4 +36,4 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Cargo check
-        run: cargo check --bins --locked
+        run: cargo check --workspace --lib --bins --locked

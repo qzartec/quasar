@@ -53,6 +53,8 @@
     "Apply the application network policy to outbound CredSSP and Entra authentication requests",
     "Keep DVC and protocol uplinks active while in-place resize pauses ordinary input",
     "Suppress placeholder drive and sound channels when the RD Gateway disables device redirection",
-    "Use strict certificate checks for Remote Credential Guard and stop canceled output sends without waiting for queue capacity"
+    "Use strict certificate checks for Remote Credential Guard and stop canceled output sends without waiting for queue capacity",
+    "Add RdpInputEvent::SuppressOutput(SuppressOutputPdu) gated by suppress_output_support to pause display updates for hidden RDP tabs",
+    "Pass channels.clipboard_policy.files into LinuxClipboard::with_file_transfer for policy-gated Linux file clipboard redirection"
   ]
 }

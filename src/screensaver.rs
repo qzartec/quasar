@@ -15,11 +15,13 @@ impl Default for ScreenSaver {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl ScreenSaver {
     pub fn is_active(&self) -> bool {
         self.started.is_some()
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn start(&mut self) {
         self.started = Some(Instant::now());
     }

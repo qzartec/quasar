@@ -44,11 +44,26 @@ window.codebaseLanguage = labels => {
   address.setAttribute('aria-label', labels.address);
   document.querySelector('button[type=submit]').textContent = labels.go;
 };
+window.codebaseFocusAddress = () => {
+  address.focus();
+  address.select();
+};
 document.addEventListener("keydown", event => {
-  if (event.ctrlKey && event.key.toLowerCase() === "l") {
+  const key = (event.key || "").toLowerCase();
+  if ((event.ctrlKey && !event.altKey && !event.shiftKey && key === "l")
+    || (!event.ctrlKey && event.altKey && !event.shiftKey && key === "d")) {
     event.preventDefault();
-    address.focus();
-    address.select();
+    window.codebaseFocusAddress();
+  } else if ((!event.ctrlKey && !event.altKey && event.key === "F5")
+    || (event.ctrlKey && !event.altKey && !event.shiftKey && key === "r")) {
+    event.preventDefault();
+    send({ kind: "reload" });
+  } else if (!event.ctrlKey && event.altKey && !event.shiftKey && event.key === "ArrowLeft") {
+    event.preventDefault();
+    send({ kind: "back" });
+  } else if (!event.ctrlKey && event.altKey && !event.shiftKey && event.key === "ArrowRight") {
+    event.preventDefault();
+    send({ kind: "forward" });
   }
 });
 </script>

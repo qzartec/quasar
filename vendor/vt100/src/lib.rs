@@ -57,6 +57,9 @@ mod attrs;
 mod callbacks;
 pub mod capture;
 mod cell;
+#[cfg(test)]
+#[allow(missing_docs)]
+pub mod cold_scrollback_tests;
 mod grid;
 mod parser;
 mod perform;
@@ -70,4 +73,7 @@ pub use attrs::Color;
 pub use callbacks::Callbacks;
 pub use cell::Cell;
 pub use parser::Parser;
-pub use screen::{CursorStyle, MouseProtocolEncoding, MouseProtocolMode, ResizeStatus, Screen};
+pub use row::{LinkSpan, PromptMark};
+pub use screen::{
+    CursorStyle, MouseProtocolEncoding, MouseProtocolMode, ProgressState, ResizeStatus, Screen,
+};

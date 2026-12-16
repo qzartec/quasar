@@ -20,7 +20,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - name: Build release binary
-        run: cargo build --release --locked
+        run: cargo build --release -p quasar-terminal --locked
       - name: Package Windows ZIP
         shell: pwsh
         run: |
@@ -55,7 +55,7 @@ jobs:
       - name: Build release binary
         env:
           OPENSSL_NO_VENDOR: "1"
-        run: cargo build --release --locked
+        run: cargo build --release -p quasar-terminal --locked
       - name: Package Linux tarball
         run: |
           version=$(sed -nE 's/^version = "([^"]+)"/\1/p' Cargo.toml | head -n1)

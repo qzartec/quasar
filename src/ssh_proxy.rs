@@ -27,7 +27,7 @@ impl std::fmt::Display for ProxyFailure {
 }
 impl std::error::Error for ProxyFailure {}
 
-#[derive(Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Kind {
     #[default]
     Http,
@@ -289,8 +289,22 @@ impl Proxy {
         Ok(command)
     }
 
+    #[allow(dead_code)]
     pub fn validate_command_option(&self, host: &str, port: u16, jump: &str) -> Result<()> {
-        let hops = crate::sftp::jump::parse(jump)?
+        let target = crate::session::Session {
+            host: host.into(),
+            port,
+            ..Default::default()
+        };
+        self.validate_command_option_for_session(&target, jump)
+    }
+
+    pub fn validate_command_option_for_session(
+        &self,
+        target: &crate::session::Session,
+        jump: &str,
+    ) -> Result<()> {
+        let hops = crate::sftp::jump::parse_for_target(jump, target)?
             .into_iter()
             .map(|profile| Hop {
                 host: profile.host,
@@ -300,8 +314,8 @@ impl Proxy {
             .collect();
         let route = Route {
             proxy: self.clone(),
-            host: host.into(),
-            port,
+            host: target.host.clone(),
+            port: target.port,
             hops,
             global_proxy: None,
         };
@@ -320,7 +334,20 @@ impl Proxy {
     }
 
     pub fn command_option(&self, host: &str, port: u16, jump: &str) -> Result<String> {
-        let hops = crate::sftp::jump::parse(jump)?
+        let target = crate::session::Session {
+            host: host.into(),
+            port,
+            ..Default::default()
+        };
+        self.command_option_for_session(&target, jump)
+    }
+
+    pub fn command_option_for_session(
+        &self,
+        target: &crate::session::Session,
+        jump: &str,
+    ) -> Result<String> {
+        let hops = crate::sftp::jump::parse_for_target(jump, target)?
             .into_iter()
             .map(|profile| Hop {
                 host: profile.host,
@@ -345,8 +372,8 @@ impl Proxy {
         };
         let route = Route {
             proxy: self.clone(),
-            host: host.into(),
-            port,
+            host: target.host.clone(),
+            port: target.port,
             hops,
             global_proxy,
         };
@@ -496,7 +523,7 @@ fn read_stdio_route(token: &str) -> Result<Route> {
 }
 
 pub fn run_stdio(token: &str) -> Result<()> {
-    use std::net::Shutdown;
+    
 
     let mut route = read_stdio_route(token)?;
     crate::network_proxy::own_stdio_process_tree()?;

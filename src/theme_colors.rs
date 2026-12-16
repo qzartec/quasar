@@ -636,7 +636,11 @@ impl super::Appearance {
             let old_name = theme.name.clone();
             ui.horizontal(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.0918b4ba92684eaa"));
-                ui.text_edit_singleline(&mut theme.name);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut theme.name),
+                );
             });
             if theme.name != old_name {
                 let collision = builtins.iter().any(|t| t.name == theme.name)

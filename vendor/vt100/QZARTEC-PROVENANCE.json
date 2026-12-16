@@ -7,6 +7,10 @@
     "Early wide-glyph wrapping records a soft-wrap boundary; viewing padded history preserves wrapping metadata.",
     "Unsafe primary projection is refused without changing grid data, cursors, history or actual dimensions. Screen keeps both grids coherent and exposes requested/actual/refused status. No destructive projection, retained backup or raw transcript is created.",
     "Pure parser regression matrix included through application tests without adding upstream development dependencies.",
-    "Primary scrollback capacity can be changed in place, evicting only oldest history and clamping the scrollback offset; live/alternate grids, cursor/attributes/modes and partial parser input are preserved. This prevents configure_history from discarding already parsed startup output."
+    "Primary scrollback capacity can be changed in place, evicting only oldest history and clamping the scrollback offset; live/alternate grids, cursor/attributes/modes and partial parser input are preserved. This prevents configure_history from discarding already parsed startup output.",
+    "Preserve OSC 133 PromptMark and OSC 8 LinkSpan coordinates across resize reflow; add DEC private mode 2026 synchronized output flag and OSC 9;4 ProgressState with RIS reset.",
+    "Add 3-tier cold scrollback compaction (Hot, BandedAscii, Cold) with budgeted incremental compaction and bit-identical materialization while keeping size_of::<Cell>() == 32 bytes.",
+    "Add inline graphics parser callbacks (OSC 1337, DCS hook/put/unhook, exit_alternate_screen) and Screen::cursor_abs_row() for sidecar image rendering.",
+    "Track monotonic compaction_cursor in ScrollbackState so compact_scrollback advances past uncompactable short rows, and expose read-only absolute-row inspection helpers on Screen without decompressing cold scrollback."
   ]
 }

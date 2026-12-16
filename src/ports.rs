@@ -69,11 +69,58 @@ enum Ending {
     CrNul,
 }
 
+pub const MIN_SERIAL_BAUD: u32 = 50;
+pub const MAX_SERIAL_BAUD: u32 = 4_000_000;
+
+pub fn is_valid_serial_baud(baud: u32) -> bool {
+    (MIN_SERIAL_BAUD..=MAX_SERIAL_BAUD).contains(&baud)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SerialPreset {
+    NetworkConsole9600,
+    LinuxEmbedded115200,
+}
+
+impl SerialPreset {
+    pub const ALL: [Self; 2] = [Self::NetworkConsole9600, Self::LinuxEmbedded115200];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::NetworkConsole9600 => {
+                crate::i18n::text("msg.e4beae0fddaccf4c")
+            }
+            Self::LinuxEmbedded115200 => crate::i18n::text("msg.e23a8405637ba616"),
+        }
+    }
+
+    pub fn baud(self) -> u32 {
+        match self {
+            Self::NetworkConsole9600 => 9600,
+            Self::LinuxEmbedded115200 => 115_200,
+        }
+    }
+
+    pub fn data_bits(self) -> u8 {
+        8
+    }
+
+    pub fn stop_bits(self) -> u8 {
+        1
+    }
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub(crate) struct Profile {
     pub(crate) name: String,
     pub(crate) group: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub logging_mode: String,
+    #[serde(default)]
+    pub logging: crate::terminal_log::SessionLogConfig,
     protocol: Protocol,
     host: String,
     port: u16,
@@ -98,6 +145,9 @@ impl Default for Profile {
         Self {
             name: crate::i18n::text("msg.421324de7cee9afa").into(),
             group: String::new(),
+            environment: String::new(),
+            logging_mode: String::new(),
+            logging: crate::terminal_log::SessionLogConfig::default(),
             protocol: Protocol::Telnet,
             host: String::new(),
             port: 23,
@@ -147,6 +197,7 @@ fn validated_named_pipe_name(device: &str) -> Option<&str> {
     Some(name)
 }
 
+#[cfg(any(windows, test))]
 fn is_valid_windows_com_device(device: &str) -> bool {
     let rest = if device
         .as_bytes()
@@ -169,10 +220,12 @@ fn is_valid_windows_com_device(device: &str) -> bool {
             .is_some_and(|n| n > 0)
 }
 
+#[cfg(any(windows, test))]
 fn is_valid_windows_serial_device(device: &str) -> bool {
     is_valid_windows_com_device(device) || validated_named_pipe_name(device).is_some()
 }
 
+#[cfg(any(not(windows), test))]
 fn is_valid_unix_serial_device(device: &str) -> bool {
     let Some(rest) = device.strip_prefix("/dev/") else {
         return false;
@@ -202,6 +255,23 @@ fn is_valid_serial_device(device: &str) -> bool {
 }
 
 impl Profile {
+    pub(crate) fn apply_serial_preset(&mut self, preset: SerialPreset) {
+        self.protocol = Protocol::Serial;
+        self.baud = preset.baud();
+        self.data_bits = preset.data_bits();
+        self.stop_bits = preset.stop_bits();
+        self.parity = Parity::None;
+        self.flow = Flow::None;
+    }
+
+    pub(crate) fn matches_serial_preset(&self, preset: SerialPreset) -> bool {
+        self.baud == preset.baud()
+            && self.data_bits == preset.data_bits()
+            && self.stop_bits == preset.stop_bits()
+            && self.parity == Parity::None
+            && self.flow == Flow::None
+    }
+
     pub(crate) fn reconnect_copy(
         &self,
         encoding: TextEncoding,
@@ -256,6 +326,58 @@ impl Profile {
         }
     }
 
+    pub(crate) fn parsed_logging_mode(&self) -> crate::terminal_log::LogMode {
+        if self.logging.mode != crate::terminal_log::LogMode::FollowGlobal {
+            return self.logging.mode;
+        }
+        match self.logging_mode.trim().to_ascii_lowercase().as_str() {
+            "always" => crate::terminal_log::LogMode::Always,
+            "never" => crate::terminal_log::LogMode::Never,
+            _ => crate::terminal_log::LogMode::FollowGlobal,
+        }
+    }
+
+    pub(crate) fn effective_logging_config(&self) -> crate::terminal_log::SessionLogConfig {
+        let mut cfg = self.logging.clone();
+        cfg.mode = self.parsed_logging_mode();
+        cfg
+    }
+
+    pub(crate) fn sync_legacy_logging_mode(&mut self) {
+        if self.logging.mode == crate::terminal_log::LogMode::FollowGlobal
+            && !self.logging_mode.trim().is_empty()
+        {
+            self.logging.mode = self.parsed_logging_mode();
+        }
+        self.logging_mode = match self.logging.mode {
+            crate::terminal_log::LogMode::FollowGlobal => String::new(),
+            crate::terminal_log::LogMode::Always => "Always".into(),
+            crate::terminal_log::LogMode::Never => "Never".into(),
+        };
+    }
+
+    pub(crate) fn log_template_context(&self) -> crate::terminal_log::LogTemplateContext {
+        let host = if self.host.trim().is_empty() {
+            self.device.clone()
+        } else {
+            self.host.clone()
+        };
+        crate::terminal_log::LogTemplateContext {
+            group: self.group.clone(),
+            host,
+            user: String::new(),
+            port: self.port,
+            session: self.name.clone(),
+        }
+    }
+
+    pub(crate) fn allowed_by_policy(&self, policy: &crate::enterprise_policy::Policy) -> bool {
+        match self.protocol {
+            Protocol::Telnet | Protocol::Tcp => policy.allow_telnet,
+            Protocol::Serial | Protocol::NamedPipe => policy.allow_serial,
+        }
+    }
+
     pub(crate) fn validate(&self) -> Result<()> {
         match self.protocol {
             Protocol::Telnet | Protocol::Tcp => {
@@ -280,7 +402,7 @@ impl Profile {
                 } else if !is_valid_serial_device(&self.device) {
                     bail!(crate::i18n::text("msg.b7264da7709b7956"));
                 }
-                if self.baud == 0
+                if !is_valid_serial_baud(self.baud)
                     || ![5, 6, 7, 8].contains(&self.data_bits)
                     || ![1, 2].contains(&self.stop_bits)
                 {
@@ -305,14 +427,22 @@ impl Profile {
         Ok(())
     }
     fn open(&self) -> Result<Terminal> {
+        let policy = crate::enterprise_policy::current();
+        if !self.allowed_by_policy(&policy) {
+            bail!(crate::i18n::text("msg.596ebff47c93b467"));
+        }
         self.validate()?;
         let mut profile = self.clone();
+        profile.sync_legacy_logging_mode();
         if profile.protocol == Protocol::Serial {
             if profile.device.is_empty() {
                 bail!(crate::i18n::text("msg.b7264da7709b7956"));
             }
             if has_named_pipe_prefix_ci(&profile.device) {
                 profile.protocol = Protocol::NamedPipe;
+                if !profile.allowed_by_policy(&policy) {
+                    bail!(crate::i18n::text("msg.596ebff47c93b467"));
+                }
                 profile.validate()?;
             }
         }
@@ -329,18 +459,44 @@ impl Profile {
         };
         let hardware = profile.flow == Flow::Hardware;
         let encoding = profile.encoding;
-        let io = Connection::worker(
+        let tracked = profile.clone();
+        let io = Connection::worker_with_zmodem(
             kind,
-            move |input, controls, output, stop, socket| match profile.protocol {
-                Protocol::Telnet | Protocol::Tcp => {
-                    network(profile, input, controls, output, stop, socket)
-                }
-                Protocol::Serial => serial(profile, input, controls, output, stop),
-                Protocol::NamedPipe => named_pipe(profile, input, controls, output, stop),
+            move |input, controls, output, stop, socket, zmodem_reset, zmodem_raw| match profile
+                .protocol
+            {
+                Protocol::Telnet | Protocol::Tcp => network(
+                    profile,
+                    input,
+                    controls,
+                    output,
+                    stop,
+                    socket,
+                    zmodem_reset,
+                    zmodem_raw,
+                ),
+                Protocol::Serial => serial(
+                    profile,
+                    input,
+                    controls,
+                    output,
+                    stop,
+                    zmodem_reset,
+                    zmodem_raw,
+                ),
+                Protocol::NamedPipe => named_pipe(
+                    profile,
+                    input,
+                    controls,
+                    output,
+                    stop,
+                    zmodem_reset,
+                    zmodem_raw,
+                ),
             },
         );
         let mut terminal = Terminal::from_io(self.name.clone(), io, lines);
-        terminal.track_port_profile(self.clone());
+        terminal.track_port_profile(tracked);
         terminal.rts_managed = kind == Kind::Serial && hardware;
         terminal.set_encoding(encoding)?;
         Ok(terminal)
@@ -419,6 +575,7 @@ struct Pending {
 }
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const COALESCE_CHUNK_LIMIT: usize = 64 * 1024;
+#[cfg_attr(windows, allow(dead_code))]
 const SERIAL_ZERO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 impl Pending {
@@ -450,6 +607,15 @@ impl Pending {
         self.chunks.push_back(Chunk { data, offset: 0 });
         Ok(())
     }
+    #[cfg_attr(not(windows), allow(dead_code))]
+    fn pop_next(&mut self) -> Option<Chunk> {
+        let chunk = self.chunks.pop_front()?;
+        self.bytes = self
+            .bytes
+            .saturating_sub(chunk.data.len().saturating_sub(chunk.offset));
+        Some(chunk)
+    }
+
     fn write(&mut self, writer: &mut impl Write) -> Result<bool> {
         let Some(chunk) = self.chunks.front_mut() else {
             return Ok(false);
@@ -479,6 +645,36 @@ impl Pending {
     }
 }
 
+fn emit_zmodem_chunk(
+    filter: &mut crate::terminal_io::ZmodemStreamFilter,
+    zmodem_reset: &AtomicBool,
+    chunk: &[u8],
+    output: &Output,
+) -> Result<()> {
+    if zmodem_reset.swap(false, Ordering::AcqRel) {
+        filter.finish();
+    }
+    let mut send_err = None;
+    filter.emit_chunk(chunk, |event| {
+        if send_err.is_none() {
+            if let Err(error) = output.send(event) {
+                send_err = Some(error);
+            }
+        }
+    });
+    if let Some(error) = send_err {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+fn flush_zmodem_pending(filter: &mut crate::terminal_io::ZmodemStreamFilter, output: &Output) {
+    let tail = filter.flush_pending();
+    if !tail.is_empty() {
+        let _ = output.send(Event::Data(tail.to_vec()));
+    }
+}
+
 fn network(
     profile: Profile,
     input: Input,
@@ -486,6 +682,8 @@ fn network(
     output: Output,
     stop: Arc<AtomicBool>,
     socket: Socket,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
     if stop.load(Ordering::Relaxed) {
         return Ok(());
@@ -511,6 +709,7 @@ fn network(
     } else {
         None
     };
+    let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
     let mut pending = Pending::new();
     let mut newlines = Newlines::new(profile.ending);
     if let Some(decoder) = &mut decoder {
@@ -543,18 +742,25 @@ fn network(
                         crate::i18n::text("msg.cd8e0338c97d511d").into(),
                     ))?;
                 }
+                Control::DropFloodUntilQuiescent => {}
             }
         }
         while pending.bytes < 256 * 1024 {
             match input.try_recv() {
                 Ok(bytes) => {
-                    let local_echo = profile.echo == Echo::On
-                        || (profile.echo == Echo::Auto
-                            && decoder.as_ref().is_some_and(|d| !d.remote_echo()));
-                    if local_echo {
-                        echo(&bytes, &output)?;
-                    }
-                    let data = newlines.convert(&bytes);
+                    let raw = zmodem_raw.load(Ordering::Acquire);
+                    let data = if raw {
+                        newlines.previous_cr = false;
+                        bytes
+                    } else {
+                        let local_echo = profile.echo == Echo::On
+                            || (profile.echo == Echo::Auto
+                                && decoder.as_ref().is_some_and(|d| !d.remote_echo()));
+                        if local_echo {
+                            echo(&bytes, &output)?;
+                        }
+                        newlines.convert(&bytes)
+                    };
                     pending.add(if decoder.is_some() {
                         Zeroizing::new(Decoder::escape(&data))
                     } else {
@@ -574,9 +780,10 @@ fn network(
                     if let Some(decoder) = &mut decoder {
                         let tail = decoder.finish();
                         if !tail.is_empty() {
-                            output.send(Event::Data(tail))?;
+                            emit_zmodem_chunk(&mut zmodem_filter, &zmodem_reset, &tail, &output)?;
                         }
                     }
+                    flush_zmodem_pending(&mut zmodem_filter, &output);
                     return Ok(());
                 }
                 Ok(count) => {
@@ -585,11 +792,21 @@ fn network(
                     if let Some(decoder) = &mut decoder {
                         let decoded = decoder.receive(&buffer[..count])?;
                         if !decoded.display.is_empty() {
-                            output.send(Event::Data(decoded.display))?;
+                            emit_zmodem_chunk(
+                                &mut zmodem_filter,
+                                &zmodem_reset,
+                                &decoded.display,
+                                &output,
+                            )?;
                         }
                         pending.add(Zeroizing::new(decoded.response))?;
                     } else {
-                        output.send(Event::Data(buffer[..count].to_vec()))?;
+                        emit_zmodem_chunk(
+                            &mut zmodem_filter,
+                            &zmodem_reset,
+                            &buffer[..count],
+                            &output,
+                        )?;
                     }
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -609,9 +826,11 @@ fn network(
             thread::park_timeout(Duration::from_millis(15));
         }
     }
+    flush_zmodem_pending(&mut zmodem_filter, &output);
     Ok(())
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn write_serial_chunk(
     writer: &mut (impl Write + ?Sized),
     chunk: &mut Chunk,
@@ -650,12 +869,332 @@ fn write_serial_chunk(
     }
 }
 
+#[cfg(windows)]
+trait OverlappedSerialSink {
+    fn write_all_cancellable(
+        &mut self,
+        data: &[u8],
+        timeout_ms: u32,
+        stop: &AtomicBool,
+    ) -> std::io::Result<()>;
+    fn set_break(&self) -> Result<()>;
+    fn clear_break(&self) -> Result<()>;
+    fn set_dtr(&self, high: bool) -> Result<()>;
+    fn set_rts(&self, high: bool) -> Result<()>;
+    fn modem_lines(&self) -> std::io::Result<crate::comport_win::ModemLines>;
+}
+
+#[cfg(windows)]
+impl OverlappedSerialSink for crate::comport_win::OverlappedWriter {
+    fn write_all_cancellable(
+        &mut self,
+        data: &[u8],
+        timeout_ms: u32,
+        stop: &AtomicBool,
+    ) -> std::io::Result<()> {
+        crate::comport_win::OverlappedWriter::write_all_cancellable(self, data, timeout_ms, stop)
+    }
+
+    fn set_break(&self) -> Result<()> {
+        crate::comport_win::OverlappedWriter::set_break(self)
+    }
+
+    fn clear_break(&self) -> Result<()> {
+        crate::comport_win::OverlappedWriter::clear_break(self)
+    }
+
+    fn set_dtr(&self, high: bool) -> Result<()> {
+        crate::comport_win::OverlappedWriter::set_dtr(self, high)
+    }
+
+    fn set_rts(&self, high: bool) -> Result<()> {
+        crate::comport_win::OverlappedWriter::set_rts(self, high)
+    }
+
+    fn modem_lines(&self) -> std::io::Result<crate::comport_win::ModemLines> {
+        crate::comport_win::OverlappedWriter::modem_lines(self)
+    }
+}
+
+#[cfg(windows)]
+fn flush_overlapped_pending<W: OverlappedSerialSink>(
+    writer: &mut W,
+    pending: &mut Pending,
+    stop: &AtomicBool,
+    is_closed: &impl Fn() -> bool,
+) -> Result<()> {
+    while let Some(chunk) = pending.pop_next() {
+        if stop.load(Ordering::Relaxed) || is_closed() {
+            return Ok(());
+        }
+        match writer.write_all_cancellable(&chunk.data[chunk.offset..], 10_000, stop) {
+            Ok(()) => {}
+            Err(_) if stop.load(Ordering::Relaxed) || is_closed() => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn run_overlapped_serial_loop<W: OverlappedSerialSink>(
+    profile: &Profile,
+    status: &str,
+    writer: &mut W,
+    input: &Input,
+    controls: &Controls,
+    output: &Output,
+    stop: &AtomicBool,
+    zmodem_raw: &AtomicBool,
+    read_err_rx: &mpsc::Receiver<std::io::Error>,
+    is_closed: impl Fn() -> bool,
+) -> Result<()> {
+    let mut newlines = Newlines::new(profile.ending);
+    let mut pending = Pending::new();
+    let mut signal_read = Instant::now();
+    let mut break_until: Option<Instant> = None;
+    let mut input_open = true;
+    let operation = (|| -> Result<()> {
+        while !stop.load(Ordering::Relaxed) && !is_closed() {
+            if let Ok(error) = read_err_rx.try_recv() {
+                return Err(error.into());
+            }
+            for command in controls.try_iter().take(32) {
+                match command {
+                    Control::Resize(_, _) => {}
+                    Control::DropFloodUntilQuiescent => {}
+                    Control::Break => {
+                        writer.set_break()?;
+                        break_until = Some(Instant::now() + Duration::from_millis(250));
+                    }
+                    Control::Lines { dtr, rts } => {
+                        if let Err(error) = writer.set_dtr(dtr) {
+                            output.send(Event::Error(format!("DTR: {error}")))?;
+                        }
+                        if profile.flow != Flow::Hardware {
+                            if let Err(error) = writer.set_rts(rts) {
+                                output.send(Event::Error(format!("RTS: {error}")))?;
+                            }
+                        }
+                    }
+                }
+            }
+            if break_until.is_some_and(|until| Instant::now() >= until) {
+                writer.clear_break()?;
+                break_until = None;
+            }
+            if break_until.is_none() && !pending.chunks.is_empty() {
+                flush_overlapped_pending(writer, &mut pending, stop, &is_closed)?;
+            }
+            if !input_open && break_until.is_none() && pending.chunks.is_empty() {
+                break;
+            }
+            let wait_slice = if let Some(until) = break_until {
+                until
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_millis(20))
+                    .max(Duration::from_millis(1))
+            } else {
+                Duration::from_millis(50)
+            };
+            if input_open {
+                match input.recv_timeout(wait_slice) {
+                    Ok(bytes) => {
+                        if zmodem_raw.load(Ordering::Acquire) {
+                            newlines.previous_cr = false;
+                            pending.add(bytes)?;
+                        } else {
+                            if profile.echo == Echo::On {
+                                echo(&bytes, output)?;
+                            }
+                            let data = newlines.convert(&bytes);
+                            pending.add(data)?;
+                        }
+                        while pending.bytes < 256 * 1024 {
+                            match input.try_recv() {
+                                Ok(more) => {
+                                    if zmodem_raw.load(Ordering::Acquire) {
+                                        newlines.previous_cr = false;
+                                        pending.add(more)?;
+                                    } else {
+                                        if profile.echo == Echo::On {
+                                            echo(&more, output)?;
+                                        }
+                                        let converted = newlines.convert(&more);
+                                        pending.add(converted)?;
+                                    }
+                                }
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => {
+                                    input_open = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if break_until.is_none() {
+                            flush_overlapped_pending(writer, &mut pending, stop, &is_closed)?;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        input_open = false;
+                        if break_until.is_none() && pending.chunks.is_empty() {
+                            break;
+                        }
+                    }
+                }
+            } else {
+                thread::sleep(wait_slice);
+            }
+            if signal_read.elapsed() >= Duration::from_millis(750) {
+                match writer.modem_lines() {
+                    Ok(lines) => {
+                        let signals = format!(
+                            " · CTS: {} · DSR: {}",
+                            u8::from(lines.cts),
+                            u8::from(lines.dsr)
+                        );
+                        output.send(Event::Status(format!("{status}{signals}")))?;
+                    }
+                    Err(error) if crate::comport_win::is_fatal_os_error(&error) => {
+                        return Err(error.into());
+                    }
+                    Err(_) => {}
+                }
+                signal_read = Instant::now();
+            }
+        }
+        Ok(())
+    })();
+    if break_until.is_some() {
+        let _ = writer.clear_break();
+    }
+    operation
+}
+
+#[cfg(windows)]
 fn serial(
     profile: Profile,
     input: Input,
     controls: Controls,
     output: Output,
     stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
+) -> Result<()> {
+    let config = crate::comport_win::ComConfig {
+        device: profile.device.clone(),
+        baud: profile.baud,
+        data_bits: profile.data_bits,
+        stop_bits: profile.stop_bits,
+        parity: match profile.parity {
+            Parity::None => crate::comport_win::ComParity::None,
+            Parity::Odd => crate::comport_win::ComParity::Odd,
+            Parity::Even => crate::comport_win::ComParity::Even,
+        },
+        flow: match profile.flow {
+            Flow::None => crate::comport_win::ComFlowControl::None,
+            Flow::Hardware => crate::comport_win::ComFlowControl::Hardware,
+            Flow::Software => crate::comport_win::ComFlowControl::Software,
+        },
+        dtr: profile.dtr,
+        rts: profile.rts,
+    };
+    let port = crate::comport_win::OverlappedComPort::open(&config)
+        .with_context(|| crate::tr_format!("msg.73c0309a52342e1d", profile.device))?;
+    let (mut reader, mut writer, closer): (
+        crate::comport_win::OverlappedReader,
+        crate::comport_win::OverlappedWriter,
+        crate::comport_win::OverlappedCloseHandle,
+    ) = port.split()?;
+    if let Err(error) = writer.set_dtr(profile.dtr) {
+        output.send(Event::Error(format!("DTR: {error}")))?;
+    }
+    if profile.flow != Flow::Hardware {
+        if let Err(error) = writer.set_rts(profile.rts) {
+            output.send(Event::Error(format!("RTS: {error}")))?;
+        }
+    }
+    let status = crate::tr_format!(
+        "msg.ae48462e2ddc2038",
+        profile.device,
+        profile.baud,
+        profile.data_bits,
+        match profile.parity {
+            Parity::None => "N",
+            Parity::Odd => "O",
+            Parity::Even => "E",
+        },
+        profile.stop_bits
+    );
+    output.send(Event::Status(status.clone()))?;
+
+    let (read_err_tx, read_err_rx) = mpsc::channel::<std::io::Error>();
+    let reader_output = output.clone();
+    let reader_stop = Arc::clone(&stop);
+    let reader_handle = thread::Builder::new()
+        .name("serial-overlapped-read".into())
+        .spawn(move || {
+            let mut buffer = [0u8; 16_384];
+            let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
+            loop {
+                match reader.read_chunk(&mut buffer, crate::comport_win::INFINITE_TIMEOUT) {
+                    Ok(crate::comport_win::ReadOutcome::Bytes(count)) => {
+                        if emit_zmodem_chunk(
+                            &mut zmodem_filter,
+                            &zmodem_reset,
+                            &buffer[..count],
+                            &reader_output,
+                        )
+                        .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(crate::comport_win::ReadOutcome::IdleTimeout) => {
+                        if reader_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    Ok(crate::comport_win::ReadOutcome::Closed) => break,
+                    Err(error) => {
+                        if !reader_stop.load(Ordering::Relaxed) {
+                            let _ = read_err_tx.send(error);
+                        }
+                        break;
+                    }
+                }
+            }
+            flush_zmodem_pending(&mut zmodem_filter, &reader_output);
+        })?;
+
+    let closer_check = closer.clone();
+    let operation = run_overlapped_serial_loop(
+        &profile,
+        &status,
+        &mut writer,
+        &input,
+        &controls,
+        &output,
+        &stop,
+        &zmodem_raw,
+        &read_err_rx,
+        move || closer_check.is_closed(),
+    );
+    closer.close();
+    let _ = reader_handle.join();
+    operation
+}
+
+#[cfg(not(windows))]
+fn serial(
+    profile: Profile,
+    input: Input,
+    controls: Controls,
+    output: Output,
+    stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
     let bits = match profile.data_bits {
         5 => serialport::DataBits::Five,
@@ -709,6 +1248,7 @@ fn serial(
     let mut pending: Option<Chunk> = None;
     let mut zero_write_since: Option<Instant> = None;
     let mut newlines = Newlines::new(profile.ending);
+    let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
     let mut buffer = [0; 16384];
     let mut signal_read = Instant::now();
     let mut break_until = None;
@@ -717,6 +1257,7 @@ fn serial(
             for command in controls.try_iter().take(32) {
                 match command {
                     Control::Resize(_, _) => {}
+                    Control::DropFloodUntilQuiescent => {}
                     Control::Break => {
                         port.set_break()?;
                         break_until = Some(Instant::now() + Duration::from_millis(250));
@@ -739,10 +1280,15 @@ fn serial(
             }
             if pending.is_none() {
                 if let Ok(bytes) = input.try_recv() {
-                    if profile.echo == Echo::On {
-                        echo(&bytes, &output)?;
-                    }
-                    let data = newlines.convert(&bytes);
+                    let data = if zmodem_raw.load(Ordering::Acquire) {
+                        newlines.previous_cr = false;
+                        bytes
+                    } else {
+                        if profile.echo == Echo::On {
+                            echo(&bytes, &output)?;
+                        }
+                        newlines.convert(&bytes)
+                    };
                     if !data.is_empty() {
                         pending = Some(Chunk { data, offset: 0 });
                     }
@@ -762,7 +1308,12 @@ fn serial(
                 }
             }
             if let Some(count) = read_serial_once(&mut *port, &mut buffer)? {
-                output.send(Event::Data(buffer[..count].to_vec()))?;
+                emit_zmodem_chunk(
+                    &mut zmodem_filter,
+                    &zmodem_reset,
+                    &buffer[..count],
+                    &output,
+                )?;
             }
             if signal_read.elapsed() >= Duration::from_millis(750) {
                 let mut signals = String::new();
@@ -782,12 +1333,14 @@ fn serial(
         }
         Ok(())
     })();
+    flush_zmodem_pending(&mut zmodem_filter, &output);
     if break_until.is_some() {
         let _ = port.clear_break();
     }
     operation
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn read_serial_once(
     reader: &mut (impl Read + ?Sized),
     buffer: &mut [u8],
@@ -813,6 +1366,7 @@ fn read_serial_once(
     }
 }
 
+#[cfg_attr(windows, allow(dead_code))]
 fn is_fatal_serial_signal_error(error: &serialport::Error) -> bool {
     match error.kind() {
         serialport::ErrorKind::NoDevice => true,
@@ -867,6 +1421,8 @@ fn named_pipe(
     controls: Controls,
     output: Output,
     stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket_path = validated_unix_socket_path(&profile.device)
@@ -900,6 +1456,7 @@ fn named_pipe(
         let mut buffer = [0; 16384];
         let mut pending: Option<Chunk> = None;
         let mut newlines = Newlines::new(profile.ending);
+        let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
         while !stop.load(Ordering::Relaxed) {
             let (bytes, offset) = pending
                 .as_ref()
@@ -908,7 +1465,12 @@ fn named_pipe(
             tokio::select! {
                 result = reader.read(&mut buffer) => match result {
                     Ok(0) => break,
-                    Ok(count) => output.send(Event::Data(buffer[..count].to_vec()))?,
+                    Ok(count) => emit_zmodem_chunk(
+                        &mut zmodem_filter,
+                        &zmodem_reset,
+                        &buffer[..count],
+                        &output,
+                    )?,
                     Err(error) => return Err(error.into()),
                 },
                 result = writer.write(&bytes[offset..]), if pending.is_some() => {
@@ -931,10 +1493,15 @@ fn named_pipe(
                     }
                     if pending.is_none() {
                         if let Ok(bytes) = input.try_recv() {
-                            if profile.echo == Echo::On {
-                                echo(&bytes, &output)?;
-                            }
-                            let data = newlines.convert(&bytes);
+                            let data = if zmodem_raw.load(Ordering::Acquire) {
+                                newlines.previous_cr = false;
+                                bytes
+                            } else {
+                                if profile.echo == Echo::On {
+                                    echo(&bytes, &output)?;
+                                }
+                                newlines.convert(&bytes)
+                            };
                             if !data.is_empty() {
                                 pending = Some(Chunk { data, offset: 0 });
                             }
@@ -943,12 +1510,21 @@ fn named_pipe(
                 }
             }
         }
+        flush_zmodem_pending(&mut zmodem_filter, &output);
         Ok(())
     })
 }
 
 #[cfg(not(any(windows, unix)))]
-fn named_pipe(_: Profile, _: Input, _: Controls, _: Output, _: Arc<AtomicBool>) -> Result<()> {
+fn named_pipe(
+    _: Profile,
+    _: Input,
+    _: Controls,
+    _: Output,
+    _: Arc<AtomicBool>,
+    _: Arc<AtomicBool>,
+    _: Arc<AtomicBool>,
+) -> Result<()> {
     bail!(crate::i18n::text("msg.677d71d56bf49301"));
 }
 
@@ -959,6 +1535,8 @@ fn named_pipe(
     controls: Controls,
     output: Output,
     stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -991,21 +1569,49 @@ fn named_pipe(
         output.send(Event::StatusNamedPipe(profile.device.clone()))?;
         let (mut reader, mut writer) = tokio::io::split(pipe);
         let mut interval = tokio::time::interval(Duration::from_millis(20)); interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut buffer = [0; 16384]; let mut pending: Option<Chunk> = None; let mut newlines = Newlines::new(profile.ending);
+        let mut buffer = [0; 16384];
+        let mut pending: Option<Chunk> = None;
+        let mut newlines = Newlines::new(profile.ending);
+        let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
         while !stop.load(Ordering::Relaxed) {
             let (bytes, offset) = pending.as_ref().map(|p| (p.data.as_slice(), p.offset)).unwrap_or((&[], 0));
             tokio::select! {
-                result = reader.read(&mut buffer) => match result { Ok(0) => break, Ok(count) => output.send(Event::Data(buffer[..count].to_vec()))?, Err(error) => return Err(error.into()) },
+                result = reader.read(&mut buffer) => match result {
+                    Ok(0) => break,
+                    Ok(count) => emit_zmodem_chunk(
+                        &mut zmodem_filter,
+                        &zmodem_reset,
+                        &buffer[..count],
+                        &output,
+                    )?,
+                    Err(error) => return Err(error.into()),
+                },
                 result = writer.write(&bytes[offset..]), if pending.is_some() => {
                     let count = result?; if count == 0 { bail!(crate::i18n::text("msg.aa153bb8f1ee2798")); }
                     if let Some(chunk) = &mut pending { chunk.offset += count; if chunk.offset == chunk.data.len() { pending = None; } }
                 }
                 _ = interval.tick() => {
                     for command in controls.try_iter().take(32) { if !matches!(command, Control::Resize(_, _)) { output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?; } }
-                    if pending.is_none() { if let Ok(bytes) = input.try_recv() { if profile.echo == Echo::On { echo(&bytes, &output)?; } let data = newlines.convert(&bytes); if !data.is_empty() { pending = Some(Chunk { data, offset: 0 }); } } }
+                    if pending.is_none() {
+                        if let Ok(bytes) = input.try_recv() {
+                            let data = if zmodem_raw.load(Ordering::Acquire) {
+                                newlines.previous_cr = false;
+                                bytes
+                            } else {
+                                if profile.echo == Echo::On {
+                                    echo(&bytes, &output)?;
+                                }
+                                newlines.convert(&bytes)
+                            };
+                            if !data.is_empty() {
+                                pending = Some(Chunk { data, offset: 0 });
+                            }
+                        }
+                    }
                 }
             }
         }
+        flush_zmodem_pending(&mut zmodem_filter, &output);
         Ok(())
     })
 }
@@ -1021,6 +1627,7 @@ pub struct Manager {
     port_rx: Option<mpsc::Receiver<Result<Vec<(String, String)>>>>,
     error: String,
     port_choice: Option<PortChoice>,
+    env_registry: crate::env_labels::Registry,
 }
 
 struct PortChoice {
@@ -1039,13 +1646,39 @@ pub(crate) struct Opened {
 }
 
 impl Manager {
+    pub(crate) fn set_draft_group(&mut self, group: &str) {
+        self.draft.group = group.to_owned();
+    }
+
+    pub(crate) fn set_env_registry(&mut self, registry: &crate::env_labels::Registry) {
+        if &self.env_registry != registry {
+            self.env_registry = registry.clone();
+        }
+    }
+
+    pub(crate) fn append_transferred_profiles(&mut self, imported: Vec<Profile>) {
+        if imported.is_empty() {
+            return;
+        }
+        let was_new_draft = self.selected >= self.profiles.len();
+        self.profiles.extend(imported);
+        if was_new_draft {
+            self.selected = self.profiles.len();
+        }
+    }
+
     pub(crate) fn reload_external_profiles(&mut self) {
         if self.visible {
             return;
         }
         if let Ok(profiles) = storage::load::<Vec<Profile>>("terminal-profiles.json") {
+            let was_new_draft = self.selected >= self.profiles.len();
             self.profiles = profiles;
-            self.selected = self.selected.min(self.profiles.len().saturating_sub(1));
+            self.selected = if was_new_draft {
+                self.profiles.len()
+            } else {
+                self.selected.min(self.profiles.len())
+            };
         }
     }
 
@@ -1053,6 +1686,10 @@ impl Manager {
         self.connect_saved_requested = true;
     }
     pub(crate) fn reconnect(&mut self, profile: Profile, target: u64) -> Result<Option<Opened>> {
+        let policy = crate::enterprise_policy::current();
+        if !profile.allowed_by_policy(&policy) {
+            bail!(crate::i18n::text("msg.596ebff47c93b467"));
+        }
         if self.port_choice.is_some() {
             bail!(crate::i18n::text("msg.30469b21a9c168e3"));
         }
@@ -1078,6 +1715,7 @@ impl Manager {
         }
     }
 
+    #[allow(dead_code)]
     pub(crate) fn reconnect_choose_device(&mut self, profile: Profile, target: u64) -> Result<()> {
         if self.port_choice.is_some() {
             bail!(crate::i18n::text("msg.30469b21a9c168e3"));
@@ -1117,6 +1755,10 @@ impl Manager {
     }
 
     pub(crate) fn restore(&mut self, profile: Profile, index: usize) -> Result<Option<Opened>> {
+        let policy = crate::enterprise_policy::current();
+        if !profile.allowed_by_policy(&policy) {
+            bail!(crate::i18n::text("msg.596ebff47c93b467"));
+        }
         if self.port_choice.is_some() {
             bail!(crate::i18n::text("msg.30469b21a9c168e3"));
         }
@@ -1158,6 +1800,7 @@ impl Manager {
             port_rx: None,
             error,
             port_choice: None,
+            env_registry: crate::env_labels::Registry::load(),
         }
     }
     fn enumerate(&mut self) {
@@ -1221,6 +1864,13 @@ impl Manager {
             self.port_choice = None;
             return None;
         }
+        let policy = crate::enterprise_policy::current();
+        if policy.hide_disabled_ui && !policy.allow_telnet && !policy.allow_serial {
+            self.visible = false;
+            self.port_choice = None;
+            return None;
+        }
+        self.draft.sync_legacy_logging_mode();
         let mut open = true;
         let mut terminal = None;
         let window = crate::ui_dialogs::Window::new("msg.6f0720f9f58bc9f2").owner_modal(true);
@@ -1228,7 +1878,7 @@ impl Manager {
         window
             .open(&mut open)
             .enabled(self.port_choice.is_none())
-            .default_width(660.0)
+            .default_width(660.0_f32)
             .show(ctx, |ui| {
                 egui::ComboBox::from_id_salt("port-profiles")
                     .selected_text(
@@ -1245,6 +1895,7 @@ impl Manager {
                             {
                                 self.selected = index;
                                 self.draft = profile.clone();
+                                self.draft.sync_legacy_logging_mode();
                             }
                         }
                     });
@@ -1256,7 +1907,28 @@ impl Manager {
                         Protocol::Tcp,
                         Protocol::NamedPipe,
                     ] {
-                        ui.selectable_value(&mut self.draft.protocol, protocol, protocol.label());
+                        let proto_allowed = match protocol {
+                            Protocol::Telnet | Protocol::Tcp => policy.allow_telnet,
+                            Protocol::Serial | Protocol::NamedPipe => policy.allow_serial,
+                        };
+                        if !proto_allowed && policy.hide_disabled_ui {
+                            continue;
+                        }
+                        if proto_allowed {
+                            ui.selectable_value(
+                                &mut self.draft.protocol,
+                                protocol,
+                                protocol.label(),
+                            );
+                        } else {
+                            ui.add_enabled(
+                                false,
+                                egui::SelectableLabel::new(
+                                    self.draft.protocol == protocol,
+                                    protocol.label(),
+                                ),
+                            );
+                        }
                     }
                 });
                 if previous != self.draft.protocol {
@@ -1267,6 +1939,12 @@ impl Manager {
                     };
                 }
                 crate::saved_connections::metadata(ui, &mut self.draft.group, &mut self.draft.name);
+                crate::env_labels::selector_field(
+                    ui,
+                    "ports-draft-environment",
+                    &mut self.draft.environment,
+                    &self.env_registry,
+                );
                 match self.draft.protocol {
                     Protocol::Telnet | Protocol::Tcp => {
                         ui.horizontal(|ui| {
@@ -1274,7 +1952,12 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.5a03382f1926059f"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.host);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.host)
+                                    .desired_width(180.0),
+                            );
                             crate::ui_widgets::field_label(
                                 ui,
                                 crate::i18n::text("msg.90947197f86bfdea"),
@@ -1287,7 +1970,10 @@ impl Manager {
                                     ui,
                                     crate::i18n::text("msg.7267af44ac0f697e"),
                                 );
-                                ui.text_edit_singleline(&mut self.draft.terminal_type);
+                                crate::ui_widgets::pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.draft.terminal_type),
+                                );
                             });
                             ui.horizontal(|ui| {
                                 crate::ui_widgets::field_label(
@@ -1312,7 +1998,12 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.dba20ab538018a6b"),
                             );
-                            ui.text_edit_singleline(&mut self.draft.device);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.draft.device)
+                                    .desired_width(180.0),
+                            );
                             if ui
                                 .add_enabled(
                                     !self.enumerating,
@@ -1337,12 +2028,32 @@ impl Manager {
                                 self.draft.device = name.clone();
                             }
                         }
+                        ui.horizontal_wrapped(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.d9c756b17e54b1cb"),
+                            );
+                            for preset in SerialPreset::ALL {
+                                if ui
+                                    .selectable_label(
+                                        self.draft.matches_serial_preset(preset),
+                                        preset.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    self.draft.apply_serial_preset(preset);
+                                }
+                            }
+                        });
                         ui.horizontal(|ui| {
                             crate::ui_widgets::field_label(
                                 ui,
                                 crate::i18n::text("msg.9b1977b940f8b343"),
                             );
-                            ui.add(egui::DragValue::new(&mut self.draft.baud).range(1..=4_000_000));
+                            ui.add(
+                                egui::DragValue::new(&mut self.draft.baud)
+                                    .range(MIN_SERIAL_BAUD..=MAX_SERIAL_BAUD),
+                            );
                             egui::ComboBox::from_id_salt("baud-preset")
                                 .selected_text(crate::i18n::text("msg.7f65bb4965639057"))
                                 .show_ui(ui, |ui| {
@@ -1406,11 +2117,16 @@ impl Manager {
                         });
                     }
                     Protocol::NamedPipe => {
-                        crate::ui_widgets::field_label(
-                            ui,
-                            crate::i18n::text("msg.26335f3b9f9a63a4"),
-                        );
-                        ui.text_edit_singleline(&mut self.draft.device);
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.26335f3b9f9a63a4"),
+                            );
+                            crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.draft.device),
+                            );
+                        });
                     }
                 }
                 ui.separator();
@@ -1425,6 +2141,205 @@ impl Manager {
                             );
                         }
                     });
+                {
+                    let logging = &mut self.draft.logging;
+                    let log_mode_label = match logging.mode {
+                        crate::terminal_log::LogMode::FollowGlobal => {
+                            crate::i18n::text(crate::terminal_log::phrases::MODE_FOLLOW_GLOBAL)
+                        }
+                        crate::terminal_log::LogMode::Always => {
+                            crate::i18n::text(crate::terminal_log::phrases::MODE_ALWAYS)
+                        }
+                        crate::terminal_log::LogMode::Never => {
+                            crate::i18n::text(crate::terminal_log::phrases::MODE_NEVER)
+                        }
+                    };
+                    crate::ui_widgets::connection_field(
+                        ui,
+                        crate::i18n::text("msg.97c459a6bb7c9174"),
+                        false,
+                        |ui| {
+                            egui::ComboBox::from_id_salt("port-logging-mode")
+                                .selected_text(log_mode_label)
+                                .width(ui.available_width().max(140.0_f32))
+                                .show_ui(ui, |ui| {
+                                    for (mode, key) in [
+                                        (
+                                            crate::terminal_log::LogMode::FollowGlobal,
+                                            crate::terminal_log::phrases::MODE_FOLLOW_GLOBAL,
+                                        ),
+                                        (
+                                            crate::terminal_log::LogMode::Always,
+                                            crate::terminal_log::phrases::MODE_ALWAYS,
+                                        ),
+                                        (
+                                            crate::terminal_log::LogMode::Never,
+                                            crate::terminal_log::phrases::MODE_NEVER,
+                                        ),
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut logging.mode,
+                                            mode,
+                                            crate::i18n::text(key),
+                                        );
+                                    }
+                                });
+                        },
+                    );
+                    if logging.mode == crate::terminal_log::LogMode::Always {
+                        crate::ui_widgets::connection_field(
+                            ui,
+                            crate::i18n::text("msg.ddecf86b2073d4af"),
+                            false,
+                            |ui| {
+                                let fmt_text = match logging.format {
+                                    crate::terminal_log::LogFormat::Plain => {
+                                        crate::i18n::text(crate::terminal_log::phrases::FORMAT_PLAIN)
+                                    }
+                                    crate::terminal_log::LogFormat::Raw => {
+                                        crate::i18n::text(crate::terminal_log::phrases::FORMAT_RAW)
+                                    }
+                                };
+                                egui::ComboBox::from_id_salt("port-logging-format")
+                                    .selected_text(fmt_text)
+                                    .width(ui.available_width().max(140.0_f32))
+                                    .show_ui(ui, |ui| {
+                                        for (fmt, key) in [
+                                            (
+                                                crate::terminal_log::LogFormat::Plain,
+                                                crate::terminal_log::phrases::FORMAT_PLAIN,
+                                            ),
+                                            (
+                                                crate::terminal_log::LogFormat::Raw,
+                                                crate::terminal_log::phrases::FORMAT_RAW,
+                                            ),
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut logging.format,
+                                                fmt,
+                                                crate::i18n::text(key),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                        crate::ui_widgets::connection_field(
+                            ui,
+                            crate::i18n::text("msg.8e40fd8371800b61"),
+                            false,
+                            |ui| {
+                                let ts_text = match logging.timestamps {
+                                    crate::terminal_log::TimestampMode::Off => crate::i18n::text(
+                                        crate::terminal_log::phrases::TIMESTAMPS_OFF,
+                                    ),
+                                    crate::terminal_log::TimestampMode::Local => crate::i18n::text(
+                                        crate::terminal_log::phrases::TIMESTAMPS_LOCAL,
+                                    ),
+                                    crate::terminal_log::TimestampMode::Utc => crate::i18n::text(
+                                        crate::terminal_log::phrases::TIMESTAMPS_UTC,
+                                    ),
+                                };
+                                egui::ComboBox::from_id_salt("port-logging-timestamps")
+                                    .selected_text(ts_text)
+                                    .width(ui.available_width().max(140.0_f32))
+                                    .show_ui(ui, |ui| {
+                                        for (ts, key) in [
+                                            (
+                                                crate::terminal_log::TimestampMode::Off,
+                                                crate::terminal_log::phrases::TIMESTAMPS_OFF,
+                                            ),
+                                            (
+                                                crate::terminal_log::TimestampMode::Local,
+                                                crate::terminal_log::phrases::TIMESTAMPS_LOCAL,
+                                            ),
+                                            (
+                                                crate::terminal_log::TimestampMode::Utc,
+                                                crate::terminal_log::phrases::TIMESTAMPS_UTC,
+                                            ),
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut logging.timestamps,
+                                                ts,
+                                                crate::i18n::text(key),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                        crate::ui_widgets::connection_field(
+                            ui,
+                            crate::i18n::text("msg.27c27bb87afa83ba"),
+                            false,
+                            |ui| {
+                                let pol_text = match logging.existing_policy {
+                                    crate::terminal_log::ExistingLogPolicy::NewNumbered => {
+                                        crate::i18n::text(
+                                            crate::terminal_log::phrases::POLICY_NEW_NUMBERED,
+                                        )
+                                    }
+                                    crate::terminal_log::ExistingLogPolicy::SafeAppend => {
+                                        crate::i18n::text(
+                                            crate::terminal_log::phrases::POLICY_SAFE_APPEND,
+                                        )
+                                    }
+                                };
+                                egui::ComboBox::from_id_salt("port-logging-policy")
+                                    .selected_text(pol_text)
+                                    .width(ui.available_width().max(140.0_f32))
+                                    .show_ui(ui, |ui| {
+                                        for (pol, key) in [
+                                            (
+                                                crate::terminal_log::ExistingLogPolicy::NewNumbered,
+                                                crate::terminal_log::phrases::POLICY_NEW_NUMBERED,
+                                            ),
+                                            (
+                                                crate::terminal_log::ExistingLogPolicy::SafeAppend,
+                                                crate::terminal_log::phrases::POLICY_SAFE_APPEND,
+                                            ),
+                                        ] {
+                                            ui.selectable_value(
+                                                &mut logging.existing_policy,
+                                                pol,
+                                                crate::i18n::text(key),
+                                            );
+                                        }
+                                    });
+                            },
+                        );
+                        crate::ui_widgets::connection_field(
+                            ui,
+                            crate::i18n::text("msg.2f95b86f3d8411af"),
+                            false,
+                            |ui| {
+                                ui.add(
+                                    egui::DragValue::new(&mut logging.rotate_mb).range(0..=10_000),
+                                );
+                            },
+                        );
+                        crate::ui_widgets::connection_field(
+                            ui,
+                            crate::i18n::text("msg.9c6418517a413342"),
+                            false,
+                            |ui| {
+                                crate::ui_widgets::pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut logging.template),
+                                );
+                            },
+                        );
+                    }
+                    if logging.mode != crate::terminal_log::LogMode::Never {
+                        ui.checkbox(
+                            &mut logging.lock_input_on_log_failure,
+                            crate::i18n::text("msg.7c379934b56d07d7"),
+                        );
+                    }
+                }
+                self.draft.logging_mode = match self.draft.logging.mode {
+                    crate::terminal_log::LogMode::FollowGlobal => String::new(),
+                    crate::terminal_log::LogMode::Always => "Always".into(),
+                    crate::terminal_log::LogMode::Never => "Never".into(),
+                };
                 ui.horizontal_wrapped(|ui| {
                     ui.label(crate::i18n::text("msg.e2b655e6578325ac"));
                     for (value, label) in [
@@ -1451,6 +2366,14 @@ impl Manager {
                     &mut self.draft.offer_reconnect,
                     crate::i18n::text("msg.361f8adc8769ad22"),
                 );
+                let draft_policy_allowed = self.draft.allowed_by_policy(&policy);
+                if !draft_policy_allowed {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(240, 110, 110),
+                        crate::i18n::text("msg.7f4038cdff214ba3"),
+                    );
+                }
+                let connect_saved = std::mem::take(&mut self.connect_saved_requested);
                 crate::ui_widgets::right_actions(ui, |ui| {
                     if crate::ui_widgets::profile_save_button(
                         ui,
@@ -1465,13 +2388,15 @@ impl Manager {
 
                     if ui
                         .add_enabled(
-                            self.draft.validate().is_ok(),
+                            self.draft.validate().is_ok() && draft_policy_allowed,
                             egui::Button::new(crate::i18n::text("msg.a033249d2635ea74")),
                         )
                         .clicked()
-                        || std::mem::take(&mut self.connect_saved_requested)
+                        || connect_saved
                     {
-                        if let Err(error) = self.save_named_profile() {
+                        if !draft_policy_allowed {
+                            self.error = crate::i18n::text("msg.596ebff47c93b467").into();
+                        } else if let Err(error) = self.save_named_profile() {
                             self.error = format!("{error:#}");
                         } else if self.draft.protocol == Protocol::Serial
                             && self.draft.choose_device_on_start
@@ -1537,7 +2462,7 @@ impl Manager {
             .owner_modal(true)
             .collapsible(false)
             .resizable(true)
-            .default_width(520.0)
+            .default_width(520.0_f32)
             .show(ctx, |ui| {
                 ui.label(egui::RichText::new(&choice.profile.name).strong());
                 ui.small(crate::tr_format!(
@@ -1551,14 +2476,13 @@ impl Manager {
                 } else {
                     crate::i18n::text("msg.26da4f2285cf1e1d")
                 });
-                let device = ui.add(
-                    egui::TextEdit::singleline(&mut choice.device)
-                        .desired_width(f32::INFINITY)
-                        .hint_text(if cfg!(windows) {
-                            crate::i18n::text("msg.7ac4682b48654596")
-                        } else {
-                            "/dev/ttyUSB0"
-                        }),
+                let device = crate::ui_widgets::pasteable_singleline(
+                    ui,
+                    egui::TextEdit::singleline(&mut choice.device).hint_text(if cfg!(windows) {
+                        crate::i18n::text("msg.7ac4682b48654596")
+                    } else {
+                        "/dev/ttyUSB0"
+                    }),
                 );
                 choice_focused |= device.has_focus() || device.lost_focus();
                 if choice.focus_device {
@@ -1592,7 +2516,7 @@ impl Manager {
                 });
                 egui::ScrollArea::vertical()
                     .id_salt("serial-start-ports")
-                    .max_height(220.0)
+                    .max_height(220.0_f32)
                     .show(ui, |ui| {
                         for (name, description) in &self.ports {
                             let device = ui.selectable_label(
@@ -1613,15 +2537,14 @@ impl Manager {
                     &crate::connection_errors::describe("Serial / Telnet / TCP", &self.error),
                 );
                 crate::ui_widgets::error_notification(ui, &choice.error);
+                let ready = !choice.device.trim().is_empty();
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     let dismiss = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
-
-                    let ready = !choice.device.trim().is_empty();
-                    let connect = ui.add_enabled(
+                    let connect = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.a033249d2635ea74"),
                         ready,
-                        egui::Button::new(crate::i18n::text("msg.a033249d2635ea74")),
                     );
-
                     choice_focused |= connect.has_focus() || dismiss.has_focus();
                     if connect.clicked() || (ready && enter) {
                         submit = true;
@@ -1630,6 +2553,9 @@ impl Manager {
                         cancel = true;
                     }
                 });
+                if !cancel && ready && crate::ui_widgets::modal_enter_pressed(ui) {
+                    submit = true;
+                }
             });
         cancel |= choice_focused
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
@@ -1667,7 +2593,8 @@ crate::saved_profile_manager!(
         Protocol::Serial => crate::tr_format!("msg.552febdac584b77c", p.device, p.baud),
         Protocol::NamedPipe => crate::tr_format!("msg.fa805b829fa7d328", p.device),
     },
-    |m: &mut Manager, p: Profile, index: usize| {
+    |m: &mut Manager, mut p: Profile, index: usize| {
+        p.sync_legacy_logging_mode();
         m.selected = index;
         m.draft = p;
     }

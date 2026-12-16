@@ -78,6 +78,9 @@ mod impl_;
 #[cfg(feature = "rustls-verifier")]
 mod rustls_verifier;
 
+#[cfg(all(feature = "rustls-no-provider", feature = "openssl-compat"))]
+mod openssl_compat;
+
 #[cfg(any(
     not(any(
         feature = "stub",
@@ -97,6 +100,11 @@ compile_error!(
 pub use impl_::{
     TlsStream, negotiated, upgrade, upgrade_with_certificate_validation, upgrade_with_certificate_validation_callback,
     upgrade_with_certificate_validation_callback_for_endpoint,
+};
+#[cfg(all(feature = "rustls-no-provider", feature = "openssl-compat"))]
+pub use impl_::{
+    upgrade_compat_with_certificate_validation,
+    upgrade_compat_with_certificate_validation_callback_for_endpoint,
 };
 #[cfg(feature = "rustls-verifier")]
 pub use rustls_verifier::rustls_client_config;

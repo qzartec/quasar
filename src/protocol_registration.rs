@@ -309,6 +309,7 @@ pub(crate) fn run_with_timeout_output(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[cfg(windows)]
 pub(crate) fn run_with_timeout(
     command: &mut std::process::Command,

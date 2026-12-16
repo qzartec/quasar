@@ -168,6 +168,9 @@ impl Manager {
     fn start(&mut self) {
         self.error = None;
         let result = (|| -> anyhow::Result<Server> {
+            if !crate::enterprise_policy::current().allow_local_servers {
+                anyhow::bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+            }
             let address = self.address.trim().parse::<SocketAddr>()?;
             let root = Path::new(&self.root);
             if !root.is_absolute() {
@@ -193,6 +196,7 @@ impl Manager {
         if !self.visible {
             return;
         }
+        let allow_servers = crate::enterprise_policy::current().allow_local_servers;
         let mut visible = self.visible;
         crate::ui_dialogs::Window::new("msg.28af2c489a8b3957")
             .open(&mut visible)
@@ -200,23 +204,36 @@ impl Manager {
             .body_scroll(false)
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical().show(ui, |ui| {
+                    if !allow_servers {
+                        crate::ui_widgets::error_notification(
+                            ui,
+                            crate::i18n::text("msg.596ebff47c93b467"),
+                        );
+                    }
                     ui.heading("HTTP");
-                    ui.add_enabled_ui(self.server.is_none(), |ui| {
+                    ui.add_enabled_ui(allow_servers && self.server.is_none(), |ui| {
                         crate::ui_widgets::field_label(ui, crate::i18n::text("msg.376e1c752fe3afb6"));
-                        ui.add(
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.next_auto_id(),
                             egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY),
                         );
                         ui.horizontal_wrapped(|ui| {
                             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.fdee5c189713e390"));
-                            ui.text_edit_singleline(&mut self.address);
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.next_auto_id(),
+                                egui::TextEdit::singleline(&mut self.address),
+                            );
                             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                             ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
                         });
                         self.exposure.show(ui, "HTTP", &self.address, true);
-            crate::ui_widgets::right_actions(ui, |ui| {
+                        crate::ui_widgets::right_actions(ui, |ui| {
                             if ui
                                 .add_enabled(
-                                    Path::new(&self.root).is_absolute()
+                                    allow_servers
+                                        && Path::new(&self.root).is_absolute()
                                         && self.address.trim().parse::<SocketAddr>().is_ok(),
                                     egui::Button::new(crate::i18n::text("msg.83fc79bdef3bf079")),
                                 )
@@ -263,19 +280,24 @@ impl Manager {
 
 impl Telnet {
     fn show(&mut self, ui: &mut egui::Ui) {
+        let allow_servers = crate::enterprise_policy::current().allow_local_servers;
         ui.heading("Telnet");
         ui.small(crate::i18n::text("msg.9be0a6dd2c8e541c"));
-        ui.add_enabled_ui(self.server.is_none(), |ui| {
+        ui.add_enabled_ui(allow_servers && self.server.is_none(), |ui| {
             ui.horizontal_wrapped(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.734f1208bcdc3757"));
-                ui.text_edit_singleline(&mut self.address);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.address),
+                );
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                 ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
             });
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        self.address.trim().parse::<SocketAddr>().is_ok(),
+                        allow_servers && self.address.trim().parse::<SocketAddr>().is_ok(),
                         egui::Button::new(crate::i18n::text("msg.5e93aac6389c9686")),
                     )
                     .clicked()
@@ -323,6 +345,9 @@ impl Ftp {
     fn start(&mut self) {
         self.error = None;
         let result = (|| -> anyhow::Result<_> {
+            if !crate::enterprise_policy::current().allow_local_servers {
+                anyhow::bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+            }
             let address = self.address.trim().parse::<SocketAddr>()?;
             let root = Path::new(&self.root);
             if !root.is_absolute() {
@@ -350,23 +375,43 @@ impl Ftp {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) {
+        let allow_servers = crate::enterprise_policy::current().allow_local_servers;
         ui.heading("FTP");
-            ui.small(crate::i18n::text("msg.040474ddc0175db9"));
-        ui.add_enabled_ui(self.server.is_none(), |ui| {
+        ui.small(crate::i18n::text("msg.040474ddc0175db9"));
+        ui.add_enabled_ui(allow_servers && self.server.is_none(), |ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.afbacebc26a07e97"));
-            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.next_auto_id(),
+                egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY),
+            );
             ui.horizontal_wrapped(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.734f1208bcdc3757"));
-                ui.text_edit_singleline(&mut self.address);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.address),
+                );
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                 ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
             });
             ui.horizontal_wrapped(|ui| {
-                ui.add(egui::TextEdit::singleline(&mut self.user).hint_text(crate::i18n::text("msg.2a5c42af7c00743b")));
-                ui.add(
-                    egui::TextEdit::singleline(&mut *self.password)
-                        .hint_text(crate::i18n::text("msg.cb1a2074b3a027ff"))
-                        .password(true),
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.user)
+                        .hint_text(crate::i18n::text("msg.2a5c42af7c00743b")),
+                );
+                let pw_size = egui::vec2(
+                    ui.spacing().text_edit_width,
+                    ui.spacing().interact_size.y,
+                );
+                crate::ui_widgets::secret_text_edit_enabled(
+                    ui,
+                    true,
+                    ui.make_persistent_id("ftp-server-password"),
+                    Some(pw_size),
+                    &mut *self.password,
                 );
             });
             ui.checkbox(&mut self.writable, crate::i18n::text("msg.452394f1eb172b1d"));
@@ -375,7 +420,8 @@ impl Ftp {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        Path::new(&self.root).is_absolute()
+                        allow_servers
+                            && Path::new(&self.root).is_absolute()
                             && self.address.trim().parse::<SocketAddr>().is_ok()
                             && !self.user.trim().is_empty()
                             && !self.password.is_empty(),
@@ -411,6 +457,9 @@ impl Tftp {
     fn start(&mut self) {
         self.error = None;
         let result = (|| -> anyhow::Result<_> {
+            if !crate::enterprise_policy::current().allow_local_servers {
+                anyhow::bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+            }
             let address = self.address.trim().parse::<SocketAddr>()?;
             let root = Path::new(&self.root);
             if !root.is_absolute() {
@@ -434,13 +483,22 @@ impl Tftp {
     }
 
     fn show(&mut self, ui: &mut egui::Ui) {
+        let allow_servers = crate::enterprise_policy::current().allow_local_servers;
         ui.heading("TFTP");
-        ui.add_enabled_ui(self.server.is_none(), |ui| {
+        ui.add_enabled_ui(allow_servers && self.server.is_none(), |ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.70898575055e7311"));
-            ui.add(egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY));
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.next_auto_id(),
+                egui::TextEdit::singleline(&mut self.root).desired_width(f32::INFINITY),
+            );
             ui.horizontal_wrapped(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.aa06cd6e94aee3a4"));
-                ui.text_edit_singleline(&mut self.address);
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
+                    egui::TextEdit::singleline(&mut self.address),
+                );
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
                 ui.add(egui::DragValue::new(&mut self.minutes).range(1..=1440));
             });
@@ -449,7 +507,8 @@ impl Tftp {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        Path::new(&self.root).is_absolute()
+                        allow_servers
+                            && Path::new(&self.root).is_absolute()
                             && self.address.trim().parse::<SocketAddr>().is_ok(),
                         egui::Button::new(crate::i18n::text("msg.5f974e4efccc2b70")),
                     )
@@ -478,3 +537,5 @@ impl Tftp {
         if let Some(error) = &self.error { crate::ui_widgets::error_notification(ui, &crate::tr_format!("msg.e1a293a3897b473a", error = error)); }
     }
 }
+
+

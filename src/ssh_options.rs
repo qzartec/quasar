@@ -113,6 +113,28 @@ pub struct Options {
     pub local_echo: bool,
     pub cr_before_lf: bool,
     pub lf_after_cr: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_legacy_algorithms: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shell_only: bool,
+}
+
+pub const LEGACY_LIBSSH2_KEX: &[&str] = &[
+    "diffie-hellman-group14-sha1",
+    "diffie-hellman-group1-sha1",
+];
+
+pub const LEGACY_LIBSSH2_HOSTKEY: &[&str] = &["ssh-rsa", "ssh-dss"];
+
+pub fn legacy_openssh_args() -> &'static [&'static str] {
+    &[
+        "-o",
+        "KexAlgorithms=+diffie-hellman-group14-sha1,diffie-hellman-group1-sha1",
+        "-o",
+        "HostKeyAlgorithms=+ssh-rsa,ssh-dss",
+        "-o",
+        "PubkeyAcceptedAlgorithms=+ssh-rsa,ssh-dss",
+    ]
 }
 
 impl Default for Options {
@@ -139,6 +161,8 @@ impl Default for Options {
             local_echo: false,
             cr_before_lf: false,
             lf_after_cr: false,
+            allow_legacy_algorithms: false,
+            shell_only: false,
         }
     }
 }
@@ -212,6 +236,49 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
                 .response
                 .on_hover_text(text("msg.d83f9917feb5e403"));
         });
+        let confirm_legacy_id = egui::Id::new("ssh-confirm-legacy-algorithms");
+        let mut legacy_checked = options.allow_legacy_algorithms;
+        if ui
+            .checkbox(&mut legacy_checked, text("msg.709abb2868437438"))
+            .changed()
+        {
+            if legacy_checked {
+                ui.ctx().data_mut(|d| d.insert_temp(confirm_legacy_id, true));
+            } else {
+                options.allow_legacy_algorithms = false;
+                ui.ctx().data_mut(|d| d.insert_temp(confirm_legacy_id, false));
+            }
+        }
+        let show_legacy_confirm = ui
+            .ctx()
+            .data(|d| d.get_temp::<bool>(confirm_legacy_id).unwrap_or(false));
+        if show_legacy_confirm {
+            let mut open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            crate::ui_dialogs::Window::new("msg.d5854b332e073650")
+                .id(confirm_legacy_id)
+                .owner(ui.ctx().viewport_id())
+                .owner_modal(true)
+                .default_width(440.0)
+                .open(&mut open)
+                .show(ui.ctx(), |ui| {
+                    ui.label(text("msg.9dea9a8841acec0e"));
+                    ui.add_space(8.0);
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        cancelled = ui.button(text("msg.8fbe9b75cbdfbfa6")).clicked();
+                        confirmed =
+                            crate::ui_widgets::primary_action(ui, text("msg.19fefc7780d79c0c"))
+                                .clicked();
+                    });
+                });
+            if confirmed {
+                options.allow_legacy_algorithms = true;
+                ui.ctx().data_mut(|d| d.insert_temp(confirm_legacy_id, false));
+            } else if cancelled || !open {
+                ui.ctx().data_mut(|d| d.insert_temp(confirm_legacy_id, false));
+            }
+        }
         checkbox_enabled(ui,
             !terminal_is_openssh,
             &mut options.plain_shell,
@@ -219,7 +286,9 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
         )
         .on_hover_text(text("msg.4d3b345983a637b4"));
         connection_field(ui, text("msg.6b8c42ea15a9d393"), false, |ui| {
-            ui.add(
+            crate::ui_widgets::pasteable_multiline_with_id(
+                ui,
+                ui.next_auto_id(),
                 egui::TextEdit::multiline(&mut profile.remote_command)
                     .desired_width(f32::INFINITY)
                     .desired_rows(2)
@@ -248,7 +317,7 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
                     }
                 });
         });
-        let browser_enabled = options.browser != Browser::Disabled;
+        let browser_enabled = options.sftp_browser_enabled();
         let mut use_ssh_port = options.browser_port.is_none();
         if checkbox_enabled(ui,
             browser_enabled,
@@ -272,7 +341,7 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
 
 pub fn browser_behavior(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Session) {
     use crate::{i18n::text, ui_widgets::checkbox_enabled};
-    let browser_enabled = profile.options.browser != Browser::Disabled;
+    let browser_enabled = profile.options.sftp_browser_enabled();
     checkbox_enabled(ui,
         browser_enabled,
         &mut profile.options.follow_directory,
@@ -294,7 +363,9 @@ pub fn terminal_fields(ui: &mut eframe::egui::Ui, options: &mut Options) -> bool
         ui.set_width(ui.available_width());
         ui.heading(text("msg.44f92c34268b3f0d"));
         connection_field(ui, text("msg.28b214efcb72ed64"), false, |ui| {
-            ui.add(
+            crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.next_auto_id(),
                 egui::TextEdit::singleline(&mut options.term)
                     .desired_width(f32::INFINITY)
                     .char_limit(64),
@@ -315,7 +386,9 @@ pub fn terminal_fields(ui: &mut eframe::egui::Ui, options: &mut Options) -> bool
                     - ui.spacing().item_spacing.x
                     - 8.0)
                     .max(24.0);
-                ui.add(
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.next_auto_id(),
                     egui::TextEdit::singleline(&mut options.log_path)
                         .desired_width(width)
                         .char_limit(2048),
@@ -396,7 +469,9 @@ pub fn terminal_fields(ui: &mut eframe::egui::Ui, options: &mut Options) -> bool
         });
         if options.highlight == Highlight::Custom {
             connection_field(ui, text("msg.2dec714730db13e3"), false, |ui| {
-                ui.add(
+                crate::ui_widgets::pasteable_multiline_with_id(
+                    ui,
+                    ui.next_auto_id(),
                     egui::TextEdit::multiline(&mut options.keywords)
                         .desired_width(f32::INFINITY)
                         .desired_rows(2)
@@ -420,6 +495,15 @@ pub fn terminal_fields(ui: &mut eframe::egui::Ui, options: &mut Options) -> bool
 }
 
 impl Options {
+    pub fn sftp_browser_enabled(&self) -> bool {
+        !self.shell_only && self.browser != Browser::Disabled
+    }
+
+    #[allow(dead_code)]
+    pub fn disables_aux_channels(&self) -> bool {
+        self.shell_only
+    }
+
     pub fn validate(&self) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.browser_port != Some(0),
@@ -442,3 +526,5 @@ impl Options {
         Ok(())
     }
 }
+
+

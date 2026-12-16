@@ -6,6 +6,7 @@ pub(super) struct PreparedFiles {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub(super) enum WaylandOutcome {
     InternalDrop,
     ExternalDropStarted,
@@ -154,6 +155,7 @@ impl TempRetention {
 
 
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub(super) fn file_uri_from_path(path: &Path) -> Option<String> {
     if !path.is_absolute() {
         return None;
@@ -171,6 +173,7 @@ pub(super) fn file_uri_from_path(path: &Path) -> Option<String> {
     Some(uri)
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub(super) fn format_uri_list(paths: &[PathBuf]) -> String {
     let mut out = String::new();
     for path in paths {
@@ -182,6 +185,7 @@ pub(super) fn format_uri_list(paths: &[PathBuf]) -> String {
     out
 }
 
+#[cfg(any(target_os = "linux", all(unix, test)))]
 pub(super) fn format_gnome_copied_files(paths: &[PathBuf]) -> String {
     let mut out = String::from("copy");
     for path in paths {
@@ -193,64 +197,9 @@ pub(super) fn format_gnome_copied_files(paths: &[PathBuf]) -> String {
     out
 }
 
-pub(super) fn parse_uri_list(raw: &[u8]) -> Vec<PathBuf> {
-    let Ok(text) = std::str::from_utf8(raw) else {
-        return Vec::new();
-    };
-    let mut paths = Vec::new();
-    for line in text.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed == "copy"
-            || trimmed == "cut"
-        {
-            continue;
-        }
-        let path_part = if let Some(rest) = trimmed.strip_prefix("file://") {
-            if let Some(after_local) = rest.strip_prefix("localhost/") {
-                format!("/{after_local}")
-            } else if rest.starts_with('/') {
-                rest.to_owned()
-            } else {
-                continue;
-            }
-        } else if let Some(rest) = trimmed.strip_prefix("file:/") {
-            format!("/{rest}")
-        } else {
-            continue;
-        };
-        if let Some(decoded) = percent_decode(&path_part) {
-            let path = PathBuf::from(decoded);
-            if path.is_absolute() {
-                paths.push(path);
-            }
-        }
-    }
-    paths
-}
 
-fn percent_decode(input: &str) -> Option<String> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' {
-            let hi = char::from(*bytes.get(i + 1)?).to_digit(16)?;
-            let lo = char::from(*bytes.get(i + 2)?).to_digit(16)?;
-            let decoded = ((hi << 4) | lo) as u8;
-            if decoded == 0 {
-                return None;
-            }
-            out.push(decoded);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8(out).ok()
-}
+
+
 
 #[cfg(all(windows, not(test)))]
 pub(super) fn cursor_position() -> Option<egui::Pos2> {
@@ -332,6 +281,7 @@ pub(super) fn start(
     result
 }
 
+#[cfg(any(windows, test))]
 fn hdrop_bytes(paths: &[PathBuf]) -> Result<Vec<u8>> {
     let mut output = vec![0u8; 20];
     output[0..4].copy_from_slice(&20u32.to_le_bytes());
@@ -381,6 +331,7 @@ mod windows {
         data4: [0xc0, 0, 0, 0, 0, 0, 0, 0x46],
     };
     #[repr(C)]
+    #[allow(dead_code)]
     struct Format {
         format: u16,
         device: *mut c_void,
@@ -389,12 +340,14 @@ mod windows {
         medium: u32,
     }
     #[repr(C)]
+    #[allow(dead_code)]
     struct Medium {
         kind: u32,
         handle: *mut c_void,
         owner: *mut c_void,
     }
     #[repr(C)]
+    #[allow(dead_code)]
     struct Data {
         vtable: &'static Vtable,
         references: AtomicU32,
@@ -403,6 +356,7 @@ mod windows {
         memory: Vec<*mut c_void>,
     }
     #[repr(C)]
+    #[allow(dead_code)]
     struct Vtable {
         query: unsafe extern "system" fn(*mut Data, *const GUID, *mut *mut c_void) -> Hr,
         add: unsafe extern "system" fn(*mut Data) -> u32,
@@ -707,6 +661,7 @@ mod linux_x11 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     struct XClientMessageEvent {
         kind: c_int,
         serial: c_ulong,
@@ -720,6 +675,7 @@ mod linux_x11 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     struct XSelectionRequestEvent {
         kind: c_int,
         serial: c_ulong,
@@ -735,6 +691,7 @@ mod linux_x11 {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    #[allow(dead_code)]
     struct XSelectionEvent {
         kind: c_int,
         serial: c_ulong,
@@ -748,6 +705,7 @@ mod linux_x11 {
     }
 
     #[repr(C)]
+    #[allow(dead_code)]
     union XEvent {
         kind: c_int,
         client: XClientMessageEvent,
@@ -863,6 +821,7 @@ mod linux_x11 {
         }
     }
 
+    #[cfg(not(test))]
     pub(super) fn query_pointer() -> Option<(i32, i32, u32)> {
         let api = X11Api::load()?;
         unsafe {
@@ -904,7 +863,7 @@ mod linux_x11 {
                 0,
                 1,
                 0,
-                6, // XA_CARDINAL
+                6,
                 &mut actual_type,
                 &mut actual_format,
                 &mut nitems,
@@ -980,7 +939,7 @@ mod linux_x11 {
                     0,
                     1,
                     0,
-                    0, // AnyPropertyType
+                    0,
                     &mut actual_type,
                     &mut actual_format,
                     &mut nitems,

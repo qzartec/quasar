@@ -8,7 +8,7 @@ use std::{
     fs::{self, File},
     io::{Read, Write},
     path::Path,
-    sync::{atomic::AtomicBool, mpsc::Sender},
+    sync::atomic::AtomicBool,
 };
 
 pub(super) struct Transfer<'a> {

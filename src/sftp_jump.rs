@@ -1,6 +1,7 @@
 use super::{Event, Session};
 use anyhow::{bail, Context, Result};
 use std::{
+    collections::HashSet,
     io::{self, Read, Write},
     net::{Ipv6Addr, Shutdown, TcpListener, TcpStream},
     sync::{
@@ -12,12 +13,33 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
-    if value.trim().is_empty() {
+pub(crate) fn parse_for_target(value: &str, target: &Session) -> Result<Vec<Session>> {
+    let mut seen = HashSet::new();
+    let target_host = target.host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    let target_host_port = if !target_host.is_empty() && target.port != 0 {
+        if !target.user.is_empty() {
+            seen.insert((target.user.clone(), target_host, target.port));
+            None
+        } else {
+            Some((target_host, target.port))
+        }
+    } else {
+        None
+    };
+    parse_with_initial_seen(value, seen, target_host_port)
+}
+
+fn parse_with_initial_seen(
+    value: &str,
+    mut seen: HashSet<(String, String, u16)>,
+    target_host_port: Option<(String, u16)>,
+) -> Result<Vec<Session>> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return Ok(Vec::new());
     }
     let mut hops = Vec::new();
-    for spec in value.split(',') {
+    for spec in trimmed.split(',') {
         if hops.len() == 8 {
             bail!(crate::i18n::text("msg.a2d5d5ae7a3dacfa"));
         }
@@ -74,10 +96,13 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
             .context(crate::i18n::text("msg.8d48215c49e3cc10"))?;
         if user.is_empty()
             || user.starts_with('-')
+            || user.starts_with('/')
+            || user.ends_with('/')
+            || user.contains("..")
             || user.chars().any(|c| c.is_control() || c.is_whitespace())
             || user
                 .bytes()
-                .any(|b| !b.is_ascii_alphanumeric() && !b"._-@\\+=".contains(&b))
+                .any(|b| !b.is_ascii_alphanumeric() && !b"._-@\\+=/".contains(&b))
         {
             bail!(crate::i18n::text("msg.8aab2b670387708a"));
         }
@@ -89,6 +114,16 @@ pub(crate) fn parse(value: &str) -> Result<Vec<Session>> {
             bail!(crate::i18n::text("msg.eef4fa2c27a4924d"));
         }
         let normalized_hop_host = host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+        let hits_target_host_port = target_host_port
+            .as_ref()
+            .is_some_and(|(th, tp)| *th == normalized_hop_host && *tp == port);
+        if hits_target_host_port || !seen.insert((user.clone(), normalized_hop_host.clone(), port)) {
+            let hop_display = format!("{user}@{normalized_hop_host}:{port}");
+            bail!(crate::tr_format!(
+                "msg.4e25c0aed6804158",
+                hop = hop_display
+            ));
+        }
         let saved_key = crate::session::load().ok().and_then(|sessions| {
             sessions
                 .into_iter()

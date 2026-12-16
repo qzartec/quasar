@@ -1,0 +1,221 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitions xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                   xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                   revision="1.0"
+                   schemaVersion="1.0"
+                   xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <policyNamespaces>
+    <target prefix="quasar" namespace="QZARTEC.Policies.QuasarTerminal" />
+    <using prefix="windows" namespace="Microsoft.Policies.Windows" />
+  </policyNamespaces>
+  <resources minRequiredRevision="1.0" />
+  <categories>
+    <category name="QuasarRoot" displayName="$(string.QuasarRoot)" />
+    <category name="QuasarProtocols" displayName="$(string.QuasarProtocols)">
+      <parentCategory ref="QuasarRoot" />
+    </category>
+    <category name="QuasarTools" displayName="$(string.QuasarTools)">
+      <parentCategory ref="QuasarRoot" />
+    </category>
+    <category name="QuasarNetwork" displayName="$(string.QuasarNetwork)">
+      <parentCategory ref="QuasarRoot" />
+    </category>
+    <category name="QuasarCredentials" displayName="$(string.QuasarCredentials)">
+      <parentCategory ref="QuasarRoot" />
+    </category>
+  </categories>
+  <policies>
+    <policy name="PolicyPreset" class="Machine" displayName="$(string.PolicyPreset)" explainText="$(string.PolicyPreset_Help)" presentation="$(presentation.PolicyPreset)" key="SOFTWARE\Policies\QZARTEC\QUASAR">
+      <parentCategory ref="QuasarRoot" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <elements>
+        <enum id="PresetEnum" valueName="Preset" required="true">
+          <item displayName="$(string.Preset_None)">
+            <value><string>none</string></value>
+          </item>
+          <item displayName="$(string.Preset_SshOnly)">
+            <value><string>ssh-only</string></value>
+          </item>
+          <item displayName="$(string.Preset_Airgapped)">
+            <value><string>airgapped</string></value>
+          </item>
+        </enum>
+      </elements>
+    </policy>
+
+    <policy name="HideDisabledUi" class="Machine" displayName="$(string.HideDisabledUi)" explainText="$(string.HideDisabledUi_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="HideDisabledUi">
+      <parentCategory ref="QuasarRoot" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowSsh" class="Machine" displayName="$(string.AllowSsh)" explainText="$(string.AllowSsh_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowSsh">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowSftp" class="Machine" displayName="$(string.AllowSftp)" explainText="$(string.AllowSftp_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowSftp">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowScp" class="Machine" displayName="$(string.AllowScp)" explainText="$(string.AllowScp_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowScp">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowRdp" class="Machine" displayName="$(string.AllowRdp)" explainText="$(string.AllowRdp_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowRdp">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowVnc" class="Machine" displayName="$(string.AllowVnc)" explainText="$(string.AllowVnc_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowVnc">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowFtp" class="Machine" displayName="$(string.AllowFtp)" explainText="$(string.AllowFtp_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowFtp">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowSmb" class="Machine" displayName="$(string.AllowSmb)" explainText="$(string.AllowSmb_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowSmb">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowNfs" class="Machine" displayName="$(string.AllowNfs)" explainText="$(string.AllowNfs_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowNfs">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowS3" class="Machine" displayName="$(string.AllowS3)" explainText="$(string.AllowS3_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowS3">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowTelnet" class="Machine" displayName="$(string.AllowTelnet)" explainText="$(string.AllowTelnet_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowTelnet">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowSerial" class="Machine" displayName="$(string.AllowSerial)" explainText="$(string.AllowSerial_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowSerial">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowWinRm" class="Machine" displayName="$(string.AllowWinRm)" explainText="$(string.AllowWinRm_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowWinRm">
+      <parentCategory ref="QuasarProtocols" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowNetworkScanner" class="Machine" displayName="$(string.AllowNetworkScanner)" explainText="$(string.AllowNetworkScanner_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowNetworkScanner">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowPing" class="Machine" displayName="$(string.AllowPing)" explainText="$(string.AllowPing_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowPing">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowTraceroute" class="Machine" displayName="$(string.AllowTraceroute)" explainText="$(string.AllowTraceroute_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowTraceroute">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowWol" class="Machine" displayName="$(string.AllowWol)" explainText="$(string.AllowWol_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowWol">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowLocalServers" class="Machine" displayName="$(string.AllowLocalServers)" explainText="$(string.AllowLocalServers_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowLocalServers">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowEmbeddedBrowser" class="Machine" displayName="$(string.AllowEmbeddedBrowser)" explainText="$(string.AllowEmbeddedBrowser_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowEmbeddedBrowser">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowLocalCliCtl" class="Machine" displayName="$(string.AllowLocalCliCtl)" explainText="$(string.AllowLocalCliCtl_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowLocalCliCtl">
+      <parentCategory ref="QuasarTools" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowAiAssistant" class="Machine" displayName="$(string.AllowAiAssistant)" explainText="$(string.AllowAiAssistant_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowAiAssistant">
+      <parentCategory ref="QuasarNetwork" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowAutoUpdate" class="Machine" displayName="$(string.AllowAutoUpdate)" explainText="$(string.AllowAutoUpdate_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowAutoUpdate">
+      <parentCategory ref="QuasarNetwork" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowOnlineMaps" class="Machine" displayName="$(string.AllowOnlineMaps)" explainText="$(string.AllowOnlineMaps_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowOnlineMaps">
+      <parentCategory ref="QuasarNetwork" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowPasswordSaving" class="Machine" displayName="$(string.AllowPasswordSaving)" explainText="$(string.AllowPasswordSaving_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowPasswordSaving">
+      <parentCategory ref="QuasarCredentials" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+
+    <policy name="AllowConnectionExport" class="Machine" displayName="$(string.AllowConnectionExport)" explainText="$(string.AllowConnectionExport_Help)" key="SOFTWARE\Policies\QZARTEC\QUASAR" valueName="AllowConnectionExport">
+      <parentCategory ref="QuasarCredentials" />
+      <supportedOn ref="windows:SUPPORTED_Windows_10_0" />
+      <enabledValue><decimal value="1" /></enabledValue>
+      <disabledValue><decimal value="0" /></disabledValue>
+    </policy>
+  </policies>
+</policyDefinitions>

@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>Корпоративная политика QUASAR Terminal</displayName>
+  <description>Административный шаблон для управления протоколами, инструментами, сетевыми функциями и хранилищем учётных данных QUASAR Terminal.</description>
+  <resources>
+    <stringTable>
+      <string id="QuasarRoot">QUASAR Terminal</string>
+      <string id="QuasarProtocols">Протоколы</string>
+      <string id="QuasarTools">Сетевые и локальные инструменты</string>
+      <string id="QuasarNetwork">Внешние сетевые функции</string>
+      <string id="QuasarCredentials">Учётные данные и экспорт</string>
+
+      <string id="PolicyPreset">Базовый пресет политики</string>
+      <string id="PolicyPreset_Help">Задаёт базовый профиль ограничений (none, ssh-only или airgapped). Отдельные параметры политики переопределяют выбранный пресет.</string>
+      <string id="Preset_None">Нет (без базовых ограничений)</string>
+      <string id="Preset_SshOnly">Только SSH (SSH, SFTP, SCP, сохранение паролей, экспорт, обновления)</string>
+      <string id="Preset_Airgapped">Изолированный контур / Airgapped (только SSH, SFTP, SCP, сохранение паролей; без внешних запросов)</string>
+
+      <string id="HideDisabledUi">Скрывать отключённые политикой элементы интерфейса</string>
+      <string id="HideDisabledUi_Help">При включении элементы управления запрещённых политикой функций скрываются вместо отображения в неактивном виде.</string>
+
+      <string id="AllowSsh">Разрешить SSH-подключения (включая SSH-туннели)</string>
+      <string id="AllowSsh_Help">Определяет, разрешены ли SSH-сеансы и проброс портов через SSH-туннели.</string>
+      <string id="AllowSftp">Разрешить SFTP</string>
+      <string id="AllowSftp_Help">Определяет, разрешены ли просмотр и передача файлов по SFTP.</string>
+      <string id="AllowScp">Разрешить SCP</string>
+      <string id="AllowScp_Help">Определяет, разрешена ли передача файлов по SCP.</string>
+      <string id="AllowRdp">Разрешить RDP-подключения</string>
+      <string id="AllowRdp_Help">Определяет, разрешены ли сеансы удалённого рабочего стола RDP и файлы .rdp.</string>
+      <string id="AllowVnc">Разрешить VNC-подключения</string>
+      <string id="AllowVnc_Help">Определяет, разрешены ли сеансы удалённого рабочего стола VNC (RFB).</string>
+      <string id="AllowFtp">Разрешить FTP/FTPS</string>
+      <string id="AllowFtp_Help">Определяет, разрешены ли подключения к серверам FTP и FTPS.</string>
+      <string id="AllowSmb">Разрешить сетевые ресурсы SMB/CIFS</string>
+      <string id="AllowSmb_Help">Определяет, разрешён ли доступ к сетевым папкам SMB/CIFS.</string>
+      <string id="AllowNfs">Разрешить сетевые ресурсы NFS</string>
+      <string id="AllowNfs_Help">Определяет, разрешён ли доступ к сетевым ресурсам NFS.</string>
+      <string id="AllowS3">Разрешить хранилище S3</string>
+      <string id="AllowS3_Help">Определяет, разрешена ли работа с S3-совместимыми хранилищами.</string>
+      <string id="AllowTelnet">Разрешить Telnet</string>
+      <string id="AllowTelnet_Help">Определяет, разрешены ли нешифрованные подключения Telnet.</string>
+      <string id="AllowSerial">Разрешить последовательные порты (Serial)</string>
+      <string id="AllowSerial_Help">Определяет, разрешены ли подключения к COM/TTY-портам.</string>
+      <string id="AllowWinRm">Разрешить подключения WinRM</string>
+      <string id="AllowWinRm_Help">Определяет, разрешены ли сеансы удалённого управления Windows (WinRM).</string>
+
+      <string id="AllowNetworkScanner">Разрешить сетевой сканер и сканер портов</string>
+      <string id="AllowNetworkScanner_Help">Определяет, разрешены ли инструменты обнаружения узлов и сканирования портов.</string>
+      <string id="AllowPing">Разрешить Ping-монитор</string>
+      <string id="AllowPing_Help">Определяет, разрешён ли многохостовый Ping-монитор.</string>
+      <string id="AllowTraceroute">Разрешить Traceroute</string>
+      <string id="AllowTraceroute_Help">Определяет, разрешена ли трассировка маршрутов Traceroute.</string>
+      <string id="AllowWol">Разрешить Wake-on-LAN</string>
+      <string id="AllowWol_Help">Определяет, разрешена ли отправка пакетов Wake-on-LAN.</string>
+      <string id="AllowLocalServers">Разрешить встроенные локальные серверы</string>
+      <string id="AllowLocalServers_Help">Определяет, разрешён ли запуск встроенных серверов HTTP, FTP, TFTP, VNC, NFS, SSH/SFTP и Telnet.</string>
+      <string id="AllowEmbeddedBrowser">Разрешить встроенный браузер</string>
+      <string id="AllowEmbeddedBrowser_Help">Определяет, разрешены ли встроенный WebView-браузер и вспомогательный режим --webview.</string>
+      <string id="AllowLocalCliCtl">Разрешить локальное CLI-управление (quasar-terminal ctl)</string>
+      <string id="AllowLocalCliCtl_Help">Определяет, разрешено ли управлять запущенным экземпляром через локальные команды quasar-terminal ctl.</string>
+
+      <string id="AllowAiAssistant">Разрешить ИИ-помощник терминала</string>
+      <string id="AllowAiAssistant_Help">Определяет, может ли пользователь включать опциональный ИИ-помощник.</string>
+      <string id="AllowAutoUpdate">Разрешить проверку обновлений</string>
+      <string id="AllowAutoUpdate_Help">Определяет, разрешена ли автоматическая проверка обновлений на GitHub.</string>
+      <string id="AllowOnlineMaps">Разрешить онлайн-карты и тайлы геолокации</string>
+      <string id="AllowOnlineMaps_Help">Определяет, разрешена ли загрузка тайлов OpenStreetMap и онлайн-карт.</string>
+
+      <string id="AllowPasswordSaving">Разрешить сохранение паролей в локальном хранилище</string>
+      <string id="AllowPasswordSaving_Help">Определяет, разрешено ли сохранять пароли в локальном зашифрованном хранилище.</string>
+      <string id="AllowConnectionExport">Разрешить экспорт списка подключений</string>
+      <string id="AllowConnectionExport_Help">Определяет, разрешён ли экспорт сохранённых подключений в архив переноса.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="PolicyPreset">
+        <dropdownList refId="PresetEnum" defaultItem="0" noSort="true">Базовый пресет:</dropdownList>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

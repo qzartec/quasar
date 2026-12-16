@@ -67,6 +67,7 @@ fn scope_color(stack: &ScopeStack, colors: &crate::theme::ColorTheme) -> [u8; 3]
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub const FORMATS: &[(&str, &str)] = &[
     ("Plain text", "txt"),
     ("Rust", "rs"),
@@ -253,6 +254,7 @@ fn powershell(
     Some(job)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout(
     ctx: &egui::Context,
     text: &str,
@@ -263,6 +265,7 @@ pub fn layout(
     layout_colors(&colors, text, extension, width)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn layout_colors(
     colors: &crate::theme::ColorTheme,
     text: &str,

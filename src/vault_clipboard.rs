@@ -10,6 +10,7 @@ const RETRY: Duration = Duration::from_millis(50);
 const MAX_CLEAR_ATTEMPTS: u32 = 10;
 const MAX_CLEAR_DURATION: Duration = Duration::from_secs(10);
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[cfg(any(windows, test))]
 fn still_ours(marked: bool, current: Option<&str>, expected: &str) -> bool {
     marked && current == Some(expected)
@@ -64,7 +65,10 @@ impl Shared {
         let mut clear_attempts: u32 = 0;
         let mut clear_started: Option<Instant> = None;
         loop {
+            #[cfg(all(not(windows), not(test)))]
             let mut state = self.lock();
+            #[cfg(not(all(not(windows), not(test))))]
+            let state = self.lock();
             if state.stopping {
                 return;
             }
@@ -287,7 +291,6 @@ mod unix_backend {
             if current.as_deref().map(String::as_str) == Some(expected.as_str()) {
                 Some(expected.as_str().to_owned())
             } else {
-                // External clipboard modification (or empty/unreadable): immediately zeroize.
                 *guard = None;
                 None
             }

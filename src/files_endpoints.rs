@@ -3,9 +3,77 @@ use crate::files::ftp_adapter::{self, Profile as FtpProfile};
 use anyhow::ensure;
 use std::time::Duration;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct NetworkShareBinding {
+    label: String,
+    mount_root: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(default)]
+struct SavedNetworkShare {
+    name: String,
+    group: String,
+    protocol: crate::network_shares::Protocol,
+    host: String,
+    share: String,
+}
+
+impl Default for SavedNetworkShare {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            group: String::new(),
+            protocol: crate::network_shares::Protocol::Smb,
+            host: String::new(),
+            share: String::new(),
+        }
+    }
+}
+
+impl SavedNetworkShare {
+    fn display_label(&self) -> String {
+        let prefix = match self.protocol {
+            crate::network_shares::Protocol::Smb => "SMB",
+            crate::network_shares::Protocol::Nfs => "NFS",
+        };
+        let name = self.name.trim();
+        if name.is_empty() {
+            format!("{prefix} · {}", self.host.trim())
+        } else {
+            format!("{prefix} · {name}")
+        }
+    }
+}
+
+fn infer_network_mount_root(path: &Path) -> PathBuf {
+    let text = path.to_string_lossy();
+    for marker in ["/gvfs/", "/quasar-shares/"] {
+        if let Some(pos) = text.find(marker) {
+            let prefix_len = pos + marker.len();
+            let rest = &text[prefix_len..];
+            if let Some(share_seg) = rest.split('/').next().filter(|s| !s.is_empty()) {
+                return PathBuf::from(&text[..prefix_len + share_seg.len()]);
+            }
+        }
+    }
+    path.to_path_buf()
+}
+
+fn infer_network_share_label(mount_root: &Path) -> String {
+    let fallback = mount_root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| mount_root.to_string_lossy().into_owned());
+    format!("SMB · {fallback}")
+}
+
 #[derive(Clone, PartialEq)]
 enum Choice {
     Computer,
+    NetworkShare(NetworkShareBinding),
     ActiveSsh,
     Ssh(Session),
     Ftp(FtpProfile),
@@ -15,6 +83,31 @@ fn file_profile_choice(profile: &FtpProfile) -> Choice {
         Choice::Ssh(profile.ssh_profile())
     } else {
         Choice::Ftp(profile.clone())
+    }
+}
+
+fn choice_policy_block_key(
+    choice: &Choice,
+    policy: &crate::enterprise_policy::Policy,
+) -> Option<&'static str> {
+    match choice {
+        Choice::Computer | Choice::NetworkShare(_) => None,
+        Choice::ActiveSsh => (!policy.allow_ssh).then_some("msg.c1412715ab2ece66"),
+        Choice::Ssh(profile) => {
+            if !policy.allow_ssh {
+                return Some("msg.c1412715ab2ece66");
+            }
+            let explorer = profile.explorer_profile();
+            let is_scp = explorer.options.browser == crate::ssh_options::Browser::Scp;
+            if is_scp && !policy.allow_scp {
+                Some("msg.596ebff47c93b467")
+            } else if !is_scp && !policy.allow_sftp {
+                Some("msg.596ebff47c93b467")
+            } else {
+                None
+            }
+        }
+        Choice::Ftp(_) => (!policy.allow_ftp).then_some("msg.596ebff47c93b467"),
     }
 }
 
@@ -61,46 +154,87 @@ impl Pane {
             match &choice {
                 Choice::Computer => {
                     manager.panels.active = Side::Local;
+                    manager.panels.local.local_mount_root = None;
+                    manager.panels.local.mount_label = None;
+                }
+                Choice::NetworkShare(binding) => {
+                    manager.panels.active = Side::Local;
+                    manager.panels.local.local_mount_root = Some(binding.mount_root.clone());
+                    manager.panels.local.mount_label = Some(binding.label.clone());
                 }
                 Choice::Ssh(profile) => {
-                    let normalized = crate::ssh_session_info::normalize_profile(profile.clone())
-                        .unwrap_or_else(|_| profile.clone());
-                    let explorer = normalized.explorer_profile().into_owned();
-                    let compatibility = explorer.options.browser == crate::ssh_options::Browser::Scp;
-                    let (ssh_password, ssh_passphrase) = if !explorer.key.trim().is_empty() {
-                        (Zeroizing::new(String::new()), password)
+                    let policy = crate::enterprise_policy::current();
+                    if let Some(block_key) = choice_policy_block_key(&choice, &policy) {
+                        manager.panels.active = Side::Remote;
+                        manager.set_file_error_phrase(block_key);
                     } else {
-                        (password, Zeroizing::new(String::new()))
-                    };
-                    manager.active_profile = Some(explorer.clone());
-                    manager.connection = Some(Connection::start_with_metrics(
-                        explorer,
-                        ssh_password,
-                        ssh_passphrase,
-                        compatibility,
-                        socket.map(Path::to_owned),
-                        false,
-                    ));
-                    manager.connecting = true;
-                    manager.status = FileStatus::Phrase("msg.4728c8072e97f02e");
-                    manager.panels.active = Side::Remote;
+                        let normalized =
+                            crate::ssh_session_info::normalize_profile(profile.clone())
+                                .unwrap_or_else(|_| profile.clone());
+                        let explorer = normalized.explorer_profile().into_owned();
+                        let compatibility =
+                            explorer.options.browser == crate::ssh_options::Browser::Scp;
+                        let needs_openssh = profile_needs_openssh_sftp(&explorer);
+                        let (ssh_password, ssh_passphrase) = if !explorer.key.trim().is_empty() {
+                            (Zeroizing::new(String::new()), password)
+                        } else {
+                            (password, Zeroizing::new(String::new()))
+                        };
+                        manager.configure_ssh_browser(&explorer);
+                        manager.active_profile = Some(explorer.clone());
+                        manager.is_openssh_sftp = needs_openssh;
+                        let is_prod = manager.is_profile_prod(&explorer);
+                        let conflict_ctx =
+                            Some(manager.make_sftp_conflict_context(&explorer, is_prod));
+                        manager.connection = Some(if needs_openssh {
+                            manager.start_openssh_sftp(
+                                explorer,
+                                ssh_password,
+                                ssh_passphrase,
+                                is_prod,
+                            )
+                        } else {
+                            Connection::start_with_metrics_and_conflicts(
+                                explorer,
+                                ssh_password,
+                                ssh_passphrase,
+                                compatibility,
+                                socket.map(Path::to_owned),
+                                false,
+                                conflict_ctx,
+                            )
+                        });
+                        manager.connecting = true;
+                        manager.status = FileStatus::Phrase("msg.4728c8072e97f02e");
+                        manager.panels.active = Side::Remote;
+                    }
                 }
                 Choice::Ftp(profile) => {
-                    manager.credential_scope = Some(profile.credential_key());
-                    manager.legacy_credential_scope = Some(profile.legacy_credential_key());
-                    manager.active_profile = Some(Session {
-                        name: profile.name.clone(),
-                        host: profile.host.clone(),
-                        user: profile.user.clone(),
-                        port: profile.port,
-                        jump: format!("ftp:{}", profile.port),
-                        ..Default::default()
-                    });
-                    manager.connection = Some(ftp_adapter::start(profile.clone(), password));
-                    manager.connecting = true;
-                    manager.status = FileStatus::Phrase("msg.d497ec17a7fdd413");
-                    manager.panels.active = Side::Remote;
-                    manager.ftp_mode = true;
+                    let policy = crate::enterprise_policy::current();
+                    if let Some(block_key) = choice_policy_block_key(&choice, &policy) {
+                        manager.panels.active = Side::Remote;
+                        manager.ftp_mode = true;
+                        manager.set_file_error_phrase(block_key);
+                    } else {
+                        manager.credential_scope = Some(profile.credential_key());
+                        manager.legacy_credential_scope = Some(profile.legacy_credential_key());
+                        manager.active_profile = Some(Session {
+                            name: profile.name.clone(),
+                            environment: profile.environment.clone(),
+                            credential_id: profile.credential_id.clone(),
+                            host: profile.host.clone(),
+                            user: profile.user.clone(),
+                            port: profile.port,
+                            jump: format!("ftp:{}", profile.port),
+                            ..Default::default()
+                        });
+                        manager.connection = Some(ftp_adapter::start(profile.clone(), password));
+                        manager.connecting = true;
+                        manager.status = FileStatus::Phrase("msg.d497ec17a7fdd413");
+                        manager.panels.active = Side::Remote;
+                        manager.ftp_mode = true;
+                        manager.ftp_encrypted = profile.security != crate::ftp::Security::Plain;
+                    }
                 }
                 Choice::ActiveSsh => unreachable!(),
             }
@@ -111,7 +245,7 @@ impl Pane {
         self.choice = choice;
     }
     fn side(&self) -> Side {
-        if self.choice == Choice::Computer {
+        if matches!(self.choice, Choice::Computer | Choice::NetworkShare(_)) {
             Side::Local
         } else {
             Side::Remote
@@ -139,6 +273,7 @@ impl Pane {
     fn title(&self, parent: &Manager) -> String {
         match &self.choice {
             Choice::Computer => crate::i18n::text("msg.9329c3a242fdaae8").into(),
+            Choice::NetworkShare(binding) => binding.label.clone(),
             Choice::ActiveSsh => parent
                 .active_profile
                 .as_ref()
@@ -161,14 +296,57 @@ enum Work {
         cancel: Arc<AtomicBool>,
     },
 }
+#[derive(Clone, Copy)]
+enum ConflictNextPhase {
+    Read,
+    Write,
+    Relay,
+}
+#[derive(Default)]
+struct RelayProgress {
+    done: std::sync::atomic::AtomicU64,
+    total: std::sync::atomic::AtomicU64,
+}
+impl RelayProgress {
+    fn amounts(&self) -> (u64, u64) {
+        (
+            self.done.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+    fn set(&self, done: u64, total: u64) {
+        self.done.store(done, Ordering::Relaxed);
+        self.total.store(total, Ordering::Relaxed);
+    }
+}
+enum RelayOutcome {
+    Completed(u64),
+    TargetExists {
+        size: Option<u64>,
+        mtime: Option<u64>,
+    },
+    FallbackToStaged,
+}
+struct RelayWork {
+    receive: mpsc::Receiver<Result<RelayOutcome>>,
+    progress: Arc<RelayProgress>,
+}
 enum Phase {
     Read,
     Reading(Work),
+    Relay,
+    Relaying(RelayWork),
     Write,
     Writing(Work),
+    ResolvingConflict {
+        prompt: crate::transfer_stage::ConflictPrompt,
+        rx: mpsc::Receiver<Option<crate::transfer_stage::ConflictDecision>>,
+        next: ConflictNextPhase,
+    },
     Remove,
     Removing(Work),
 }
+#[cfg_attr(not(test), allow(dead_code))]
 struct Transfer {
     source: usize,
     source_side: Side,
@@ -177,10 +355,15 @@ struct Transfer {
     target_binding: String,
     entry: Entry,
     destination: String,
+    #[allow(dead_code)]
     temporary: Option<tempfile::TempDir>,
     staged: PathBuf,
     moving: bool,
     options: Options,
+    batch_id: u64,
+    conflict_resolved: bool,
+    skipped: Arc<AtomicBool>,
+    force_staged: bool,
     cancel: Arc<AtomicBool>,
     phase: Phase,
     read_progress: Arc<crate::file_ops::CopyProgress>,
@@ -191,7 +374,8 @@ struct Transfer {
 
 impl Transfer {
     fn direct_download(&self, target_side: Side) -> bool {
-        self.source_side == Side::Remote
+        !self.force_staged
+            && self.source_side == Side::Remote
             && target_side == Side::Local
             && (!self.moving || !self.entry.directory)
     }
@@ -260,6 +444,19 @@ pub(in crate::files) struct Commander {
     comparison: Option<Comparison>,
     compare_equal_next: bool,
     clipboard: Option<FileClipboard>,
+    pending_cut_clipboard_epoch: Option<u64>,
+    network_shares: Vec<SavedNetworkShare>,
+    network_shares_reload: Option<mpsc::Receiver<Vec<SavedNetworkShare>>>,
+    pending_network_share_pane: Option<usize>,
+    pending_network_share_launch: Option<super::super::NetworkShareLaunchRequest>,
+    wsl_places: Vec<crate::file_picker::WslDistroPlace>,
+    wsl_reload: Option<mpsc::Receiver<Vec<crate::file_picker::WslDistroPlace>>>,
+    workflows: DualPaneWorkflows,
+    workflows_loaded: bool,
+    workflows_load_rx: Option<mpsc::Receiver<PersistedWorkflows>>,
+    compare_key: Option<(u64, String, u64, String, u64)>,
+    compare_diff_cache: Option<Arc<HashMap<String, CompareDiffKind>>>,
+    last_sync_cwds: [String; 2],
 }
 
 enum CommanderError {
@@ -294,6 +491,28 @@ impl CommanderError {
 
 
 impl Commander {
+    pub(in crate::files) fn set_env_registry(&mut self, registry: &crate::env_labels::Registry) {
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                manager.set_env_registry(registry);
+            }
+        }
+    }
+
+    pub(in crate::files) fn take_rejected_credential_ids(&mut self) -> Vec<String> {
+        let mut out = Vec::new();
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                for cid in manager.take_rejected_credential_ids() {
+                    if !out.contains(&cid) {
+                        out.push(cid);
+                    }
+                }
+            }
+        }
+        out
+    }
+
     pub(in crate::files) fn collect_errors(
         &mut self,
         journal: &mut crate::connection_error_log::Journal,
@@ -372,10 +591,12 @@ impl Commander {
             parent.panels.picker_entries = None;
         }
     }
-    pub(in crate::files) fn open_network_folder(
+    pub(in crate::files) fn open_network_folder_labeled(
         &mut self,
         parent: &mut Manager,
         path: PathBuf,
+        mount_root: Option<PathBuf>,
+        label: Option<String>,
     ) -> Result<()> {
         ensure!(
             path.is_absolute(),
@@ -385,7 +606,18 @@ impl Commander {
             self.current.is_none() && self.queue.is_empty(),
             crate::i18n::text("msg.f35c809845592ec1")
         );
-        let manager = self.panes[1].manager(parent);
+        let target = self.pending_network_share_pane.take().unwrap_or_else(|| {
+            if self.active == 1
+                || matches!(self.panes[0].choice, Choice::NetworkShare(_))
+                || !matches!(self.panes[1].choice, Choice::ActiveSsh)
+                || parent.connected
+            {
+                self.active
+            } else {
+                1
+            }
+        });
+        let manager = self.panes[target].manager(parent);
         ensure!(
             manager.editor.saving.is_none()
                 && manager.editor.opening.is_none()
@@ -393,9 +625,20 @@ impl Commander {
                 && !manager.local_editor.has_unsaved_work(),
             crate::i18n::text("msg.1acc79719f0dfce8")
         );
-        self.panes[1].select(Choice::Computer, 1, None);
-        self.panes[1].manager(parent).local_list(path);
-        self.active = 1;
+        let root = mount_root.unwrap_or_else(|| infer_network_mount_root(&path));
+        let display_label = label
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| infer_network_share_label(&root));
+        self.panes[target].select(
+            Choice::NetworkShare(NetworkShareBinding {
+                label: display_label,
+                mount_root: root,
+            }),
+            target,
+            None,
+        );
+        self.panes[target].manager(parent).local_list(path);
+        self.active = target;
         Ok(())
     }
     pub(in crate::files) fn open_file_connection(
@@ -405,6 +648,12 @@ impl Commander {
         password: &mut Zeroizing<String>,
         socket: Option<&Path>,
     ) -> Result<()> {
+        let target_choice = file_profile_choice(profile);
+        let policy = crate::enterprise_policy::current();
+        if let Some(block_key) = choice_policy_block_key(&target_choice, &policy) {
+            self.set_error_phrase(block_key);
+            bail!(crate::i18n::text(block_key));
+        }
         ensure!(
             self.current.is_none() && self.queue.is_empty(),
             crate::i18n::text("msg.f35c809845592ec1")
@@ -420,8 +669,12 @@ impl Commander {
         let password = std::mem::replace(password, Zeroizing::new(String::new()));
         self.panes[1].select_password(file_profile_choice(profile), 1, socket, password);
         if let Some(manager) = &mut self.panes[1].manager {
+            manager.set_env_registry(&parent.env_registry);
             manager.credential_scope = Some(profile.credential_key());
             manager.legacy_credential_scope = Some(profile.legacy_credential_key());
+            if !profile.initial_path.is_empty() {
+                manager.pending_initial_path = Some(profile.initial_path.clone());
+            }
         }
         self.active = 1;
         Ok(())
@@ -459,7 +712,7 @@ impl Commander {
         self.active = 0;
     }
     pub(in crate::files) fn new() -> Self {
-        Self {
+        let mut commander = Self {
             panes: [
                 Pane::new(Choice::Computer, 0, None),
                 Pane::new(Choice::ActiveSsh, 1, None),
@@ -480,6 +733,588 @@ impl Commander {
             comparison: None,
             compare_equal_next: false,
             clipboard: None,
+            pending_cut_clipboard_epoch: None,
+            network_shares: Vec::new(),
+            network_shares_reload: None,
+            pending_network_share_pane: None,
+            pending_network_share_launch: None,
+            wsl_places: Vec::new(),
+            wsl_reload: None,
+            workflows: DualPaneWorkflows::default(),
+            workflows_loaded: false,
+            workflows_load_rx: None,
+            compare_key: None,
+            compare_diff_cache: None,
+            last_sync_cwds: [String::new(), String::new()],
+        };
+        commander.start_workflows_load();
+        commander
+    }
+
+    fn start_workflows_load(&mut self) {
+        if self.workflows_loaded || self.workflows_load_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if thread::Builder::new()
+            .name("file-workflows-load".into())
+            .spawn(move || {
+                let loaded = crate::storage::load::<PersistedWorkflows>("file-workflows.json")
+                    .unwrap_or_default();
+                let _ = tx.send(loaded);
+                crate::ui_widgets::wake_ui();
+            })
+            .is_ok()
+        {
+            self.workflows_load_rx = Some(rx);
+        }
+    }
+
+    fn poll_workflows_load(&mut self) {
+        let Some(rx) = &self.workflows_load_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(loaded) => {
+                self.workflows_load_rx = None;
+                self.workflows_loaded = true;
+                for bm in loaded.bookmarks {
+                    if !self
+                        .workflows
+                        .bookmarks
+                        .iter()
+                        .any(|existing| existing.scope == bm.scope && existing.path == bm.path)
+                    {
+                        self.workflows.bookmarks.push(bm);
+                    }
+                }
+                for pair in loaded.saved_pairs {
+                    if !self
+                        .workflows
+                        .saved_pairs
+                        .iter()
+                        .any(|existing| existing.id == pair.id)
+                    {
+                        self.workflows.saved_pairs.push(pair);
+                    }
+                }
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.workflows_load_rx = None;
+                self.workflows_loaded = true;
+            }
+        }
+    }
+
+    fn save_workflows_async(&self) {
+        let snapshot = PersistedWorkflows {
+            saved_pairs: self.workflows.saved_pairs.clone(),
+            bookmarks: self.workflows.bookmarks.clone(),
+        };
+        let _ = thread::Builder::new()
+            .name("file-workflows-save".into())
+            .spawn(move || {
+                let _ = crate::storage::save("file-workflows.json", &snapshot);
+            });
+    }
+
+    fn reload_wsl_places(&mut self) {
+        if self.wsl_reload.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        if thread::Builder::new()
+            .name("endpoint-wsl-places".into())
+            .spawn(move || {
+                let places = crate::file_picker::enumerate_wsl_places_from_registry();
+                let _ = tx.send(places);
+                crate::ui_widgets::wake_ui();
+            })
+            .is_ok()
+        {
+            self.wsl_reload = Some(rx);
+        }
+    }
+
+    fn poll_wsl_places(&mut self) {
+        let Some(rx) = &self.wsl_reload else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(places) => {
+                self.wsl_places = places;
+                self.wsl_reload = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.wsl_reload = None;
+            }
+        }
+    }
+
+    fn pane_cwd(&mut self, parent: &mut Manager, index: usize) -> String {
+        let side = self.panes[index].side();
+        let manager = self.panes[index].manager(parent);
+        if side == Side::Local {
+            manager.local_cwd.to_string_lossy().into_owned()
+        } else if !manager.explorer_root.is_empty() {
+            manager.explorer_root.clone()
+        } else {
+            manager.remote_cwd.clone()
+        }
+    }
+
+    fn pane_revision(&mut self, parent: &mut Manager, index: usize) -> u64 {
+        let side = self.panes[index].side();
+        let manager = self.panes[index].manager(parent);
+        if side == Side::Local {
+            manager.local_revision
+        } else {
+            manager.remote_revision
+        }
+    }
+
+    fn pane_entries(&mut self, parent: &mut Manager, index: usize) -> Vec<Entry> {
+        let side = self.panes[index].side();
+        let root = self.pane_cwd(parent, index);
+        let manager = self.panes[index].manager(parent);
+        if side == Side::Local {
+            manager
+                .panels
+                .local_tree
+                .get(&root)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            manager.tree.get(&root).cloned().unwrap_or_default()
+        }
+    }
+
+    fn pane_endpoint_spec(&mut self, parent: &mut Manager, index: usize) -> String {
+        match &self.panes[index].choice {
+            Choice::Computer => "local".to_owned(),
+            Choice::NetworkShare(binding) => format!("share:{}", binding.label),
+            Choice::Ssh(profile) => {
+                format!("sftp:{}@{}:{}", profile.user, profile.host, profile.port)
+            }
+            Choice::Ftp(profile) => {
+                format!("ftp:{}@{}:{}", profile.user, profile.host, profile.port)
+            }
+            Choice::ActiveSsh => {
+                let manager = self.panes[index].manager(parent);
+                manager
+                    .active_profile
+                    .as_ref()
+                    .map(|p| format!("sftp:{}@{}:{}", p.user, p.host, p.port))
+                    .unwrap_or_else(|| "active-ssh".to_owned())
+            }
+        }
+    }
+
+    fn pane_bookmark_scope(&mut self, parent: &mut Manager, index: usize) -> String {
+        let side = self.panes[index].side();
+        if side == Side::Local {
+            bookmark_scope(Side::Local, None)
+        } else {
+            let spec = self.pane_endpoint_spec(parent, index);
+            bookmark_scope(Side::Remote, Some(&spec))
+        }
+    }
+
+    fn navigate_pane(&mut self, parent: &mut Manager, index: usize, path: String) {
+        if path.is_empty() {
+            return;
+        }
+        let side = self.panes[index].side();
+        let manager = self.panes[index].manager(parent);
+        if side == Side::Local {
+            manager.panels.local.address = path.clone();
+            manager.panels.local.selection = Default::default();
+            manager.local_list(PathBuf::from(path));
+        } else if manager.connected {
+            manager.navigate_explorer(path, false);
+        } else {
+            manager.pending_initial_path = Some(path);
+        }
+    }
+
+    fn apply_saved_pair_endpoint(
+        &mut self,
+        parent: &mut Manager,
+        index: usize,
+        endpoint_spec: &str,
+        path: String,
+        sessions: &[Session],
+        socket: Option<&Path>,
+    ) {
+        let current_spec = self.pane_endpoint_spec(parent, index);
+        if current_spec == endpoint_spec {
+            self.navigate_pane(parent, index, path);
+            return;
+        }
+        if endpoint_spec == "local" {
+            self.select_pane_choice(parent, index, Choice::Computer, socket);
+            self.navigate_pane(parent, index, path);
+            return;
+        }
+        let target_key = endpoint_spec
+            .strip_prefix("sftp:")
+            .or_else(|| endpoint_spec.strip_prefix("ftp:"))
+            .unwrap_or(endpoint_spec);
+        let matched_choice = if endpoint_spec.starts_with("ftp:") {
+            self.ftp_profiles
+                .iter()
+                .find(|p| format!("{}@{}:{}", p.user, p.host, p.port) == target_key)
+                .map(file_profile_choice)
+        } else {
+            sessions
+                .iter()
+                .find(|p| format!("{}@{}:{}", p.user, p.host, p.port) == target_key)
+                .cloned()
+                .map(Choice::Ssh)
+                .or_else(|| {
+                    self.ftp_profiles
+                        .iter()
+                        .find(|p| format!("{}@{}:{}", p.user, p.host, p.port) == target_key)
+                        .map(file_profile_choice)
+                })
+        };
+        if let Some(choice) = matched_choice {
+            self.select_pane_choice(parent, index, choice, socket);
+            let manager = self.panes[index].manager(parent);
+            if manager.connected {
+                manager.navigate_explorer(path, false);
+            } else {
+                manager.pending_initial_path = Some(path);
+            }
+        } else {
+            self.navigate_pane(parent, index, path);
+        }
+    }
+
+    fn poll_sync_browsing(&mut self, parent: &mut Manager) {
+        let cwd0 = self.pane_cwd(parent, 0);
+        let cwd1 = self.pane_cwd(parent, 1);
+        if !self.workflows.sync_browsing.enabled {
+            self.last_sync_cwds = [cwd0, cwd1];
+            return;
+        }
+        let left_changed = cwd0 != self.last_sync_cwds[0];
+        let right_changed = cwd1 != self.last_sync_cwds[1];
+        if left_changed {
+            self.last_sync_cwds[0] = cwd0.clone();
+            let target_side = self.panes[1].side();
+            if self.panes[1].ready(parent) {
+                if let Some(target_path) = compute_synced_target_path(
+                    &self.workflows.sync_browsing.left_root,
+                    &cwd0,
+                    &self.workflows.sync_browsing.right_root,
+                    target_side,
+                ) {
+                    if target_path != cwd1 {
+                        self.last_sync_cwds[1] = target_path.clone();
+                        self.navigate_pane(parent, 1, target_path);
+                    }
+                }
+            }
+        } else if right_changed {
+            self.last_sync_cwds[1] = cwd1.clone();
+            let target_side = self.panes[0].side();
+            if self.panes[0].ready(parent) {
+                if let Some(target_path) = compute_synced_target_path(
+                    &self.workflows.sync_browsing.right_root,
+                    &cwd1,
+                    &self.workflows.sync_browsing.left_root,
+                    target_side,
+                ) {
+                    if target_path != cwd0 {
+                        self.last_sync_cwds[0] = target_path.clone();
+                        self.navigate_pane(parent, 0, target_path);
+                    }
+                }
+            }
+        }
+    }
+
+    fn sync_folder_compare(&mut self, parent: &mut Manager) {
+        if !self.workflows.compare.active {
+            self.compare_key = None;
+            self.compare_diff_cache = None;
+            for index in 0..2 {
+                let side = self.panes[index].side();
+                let manager = self.panes[index].manager(parent);
+                let view = if side == Side::Local {
+                    &mut manager.panels.local
+                } else {
+                    &mut manager.panels.remote
+                };
+                view.compare_diffs = None;
+                view.compare_hide_identical = false;
+            }
+            return;
+        }
+        let left_rev = self.pane_revision(parent, 0);
+        let right_rev = self.pane_revision(parent, 1);
+        let left_root = self.pane_cwd(parent, 0);
+        let right_root = self.pane_cwd(parent, 1);
+        let key = (
+            left_rev,
+            left_root,
+            right_rev,
+            right_root,
+            self.workflows.compare.tolerance_secs,
+        );
+        if self.compare_key.as_ref() != Some(&key) {
+            let left_entries = self.pane_entries(parent, 0);
+            let right_entries = self.pane_entries(parent, 1);
+            self.workflows.compare.recompute(&left_entries, &right_entries);
+            self.compare_diff_cache = Some(Arc::new(self.workflows.compare.diff_map()));
+            self.compare_key = Some(key);
+        }
+        let hide_identical = self.workflows.compare.hide_identical;
+        for index in 0..2 {
+            let side = self.panes[index].side();
+            let manager = self.panes[index].manager(parent);
+            let view = if side == Side::Local {
+                &mut manager.panels.local
+            } else {
+                &mut manager.panels.remote
+            };
+            view.compare_diffs = self.compare_diff_cache.clone();
+            view.compare_hide_identical = hide_identical;
+        }
+    }
+
+    fn show_workflows_bar(
+        &mut self,
+        ui: &mut egui::Ui,
+        parent: &mut Manager,
+        sessions: &[Session],
+        socket: Option<&Path>,
+    ) {
+        let left_cwd = self.pane_cwd(parent, 0);
+        let right_cwd = self.pane_cwd(parent, 1);
+        let left_ready = self.panes[0].ready(parent) && !left_cwd.is_empty();
+        let right_ready = self.panes[1].ready(parent) && !right_cwd.is_empty();
+        let left_scope = self.pane_bookmark_scope(parent, 0);
+        let right_scope = self.pane_bookmark_scope(parent, 1);
+        let left_ep_spec = self.pane_endpoint_spec(parent, 0);
+        let right_ep_spec = self.pane_endpoint_spec(parent, 1);
+        let left_title = self.panes[0].title(parent);
+        let right_title = self.panes[1].title(parent);
+
+        let mut nav_pane: Option<(usize, String)> = None;
+        let mut apply_pair: Option<SavedSftpPair> = None;
+        let mut changed = false;
+
+        ui.horizontal_wrapped(|ui| {
+            let compare_active = self.workflows.compare.active;
+            if ui
+                .selectable_label(compare_active, crate::i18n::text("msg.b28808f8ef685044"))
+                .clicked()
+            {
+                self.workflows.compare.active = !compare_active;
+                self.compare_key = None;
+            }
+            if self.workflows.compare.active {
+                ui.checkbox(
+                    &mut self.workflows.compare.hide_identical,
+                    crate::i18n::text("msg.3324ef77a591172e"),
+                );
+            }
+
+            let sync_enabled = self.workflows.sync_browsing.enabled;
+            if ui
+                .selectable_label(sync_enabled, crate::i18n::text("msg.9994e71d358b63c8"))
+                .clicked()
+            {
+                let next = !sync_enabled;
+                self.workflows.sync_browsing.enabled = next;
+                if next {
+                    self.workflows.sync_browsing.left_root = left_cwd.clone();
+                    self.workflows.sync_browsing.right_root = right_cwd.clone();
+                    self.last_sync_cwds = [left_cwd.clone(), right_cwd.clone()];
+                }
+            }
+
+            ui.menu_button(crate::i18n::text("msg.2f9306ea939c2745"), |ui| {
+                crate::ui_widgets::configure_singleline_menu(ui);
+                if ui
+                    .add_enabled(
+                        left_ready,
+                        egui::Button::new(crate::i18n::text("msg.2e3f33f0e598aaee")),
+                    )
+                    .clicked()
+                {
+                    let label = left_cwd
+                        .rsplit(['/', '\\'])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(&left_cwd)
+                        .to_owned();
+                    self.workflows
+                        .add_bookmark(left_scope.clone(), label, left_cwd.clone());
+                    changed = true;
+                    ui.close_menu();
+                }
+                if ui
+                    .add_enabled(
+                        right_ready,
+                        egui::Button::new(crate::i18n::text("msg.cec4681805e8dacb")),
+                    )
+                    .clicked()
+                {
+                    let label = right_cwd
+                        .rsplit(['/', '\\'])
+                        .find(|s| !s.is_empty())
+                        .unwrap_or(&right_cwd)
+                        .to_owned();
+                    self.workflows
+                        .add_bookmark(right_scope.clone(), label, right_cwd.clone());
+                    changed = true;
+                    ui.close_menu();
+                }
+                let left_items: Vec<(String, String)> = self
+                    .workflows
+                    .bookmarks_for_scope(&left_scope)
+                    .into_iter()
+                    .map(|b| (b.label.clone(), b.path.clone()))
+                    .collect();
+                let right_items: Vec<(String, String)> = self
+                    .workflows
+                    .bookmarks_for_scope(&right_scope)
+                    .into_iter()
+                    .map(|b| (b.label.clone(), b.path.clone()))
+                    .collect();
+                if !left_items.is_empty() || !right_items.is_empty() {
+                    ui.separator();
+                }
+                for (_label, path) in left_items {
+                    ui.horizontal(|ui| {
+                        let caption = crate::tr_format!("msg.0fcc290e0533927f", path = &path);
+                        if ui.button(caption).clicked() {
+                            nav_pane = Some((0, path.clone()));
+                            ui.close_menu();
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            crate::i18n::text("msg.49d393ecb153faa2"),
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if self.workflows.remove_bookmark(&left_scope, &path) {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+                for (_label, path) in right_items {
+                    ui.horizontal(|ui| {
+                        let caption = crate::tr_format!("msg.c903a2d9c462fa56", path = &path);
+                        if ui.button(caption).clicked() {
+                            nav_pane = Some((1, path.clone()));
+                            ui.close_menu();
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            crate::i18n::text("msg.49d393ecb153faa2"),
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if self.workflows.remove_bookmark(&right_scope, &path) {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            });
+
+            ui.menu_button(crate::i18n::text("msg.1191961920076466"), |ui| {
+                crate::ui_widgets::configure_singleline_menu(ui);
+                if ui
+                    .add_enabled(
+                        left_ready && right_ready,
+                        egui::Button::new(crate::i18n::text("msg.3a3504169574b4c8")),
+                    )
+                    .clicked()
+                {
+                    let pair_id =
+                        format!("{left_ep_spec}:{left_cwd}::{right_ep_spec}:{right_cwd}");
+                    let label = format!(
+                        "{} · {} <-> {} · {}",
+                        left_title,
+                        left_cwd,
+                        right_title,
+                        right_cwd
+                    );
+                    self.workflows.save_pair(SavedSftpPair {
+                        id: pair_id,
+                        label,
+                        left_endpoint: left_ep_spec.clone(),
+                        left_path: left_cwd.clone(),
+                        right_endpoint: right_ep_spec.clone(),
+                        right_path: right_cwd.clone(),
+                    });
+                    changed = true;
+                    ui.close_menu();
+                }
+                let pairs = self.workflows.saved_pairs.clone();
+                if !pairs.is_empty() {
+                    ui.separator();
+                }
+                for pair in pairs {
+                    ui.horizontal(|ui| {
+                        if ui.button(&pair.label).clicked() {
+                            apply_pair = Some(pair.clone());
+                            ui.close_menu();
+                        }
+                        if icon_button(
+                            ui,
+                            Icon::Close,
+                            crate::i18n::text("msg.9694f75eb55b9fa5"),
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            if self.workflows.remove_pair(&pair.id) {
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            });
+        });
+
+        if changed {
+            self.save_workflows_async();
+        }
+        if let Some((pane_idx, path)) = nav_pane {
+            self.navigate_pane(parent, pane_idx, path);
+        }
+        if let Some(pair) = apply_pair {
+            self.apply_saved_pair_endpoint(
+                parent,
+                0,
+                &pair.left_endpoint,
+                pair.left_path,
+                sessions,
+                socket,
+            );
+            self.apply_saved_pair_endpoint(
+                parent,
+                1,
+                &pair.right_endpoint,
+                pair.right_path,
+                sessions,
+                socket,
+            );
         }
     }
     fn sync_clipboard_to_pane(&mut self, index: usize, parent: &mut Manager) -> Option<u64> {
@@ -571,7 +1406,58 @@ impl Commander {
             }
         }
     }
+    fn reload_network_shares(&mut self) {
+        if self.network_shares_reload.is_some() {
+            return;
+        }
+        let Ok(path) = crate::storage::path("network-shares.json") else {
+            return;
+        };
+        let (send, receive) = mpsc::channel();
+        if thread::Builder::new()
+            .name("endpoint-shares".into())
+            .spawn(move || {
+                use std::io::Read;
+                let shares = (|| -> Result<Vec<SavedNetworkShare>> {
+                    let file = match std::fs::File::open(&path) {
+                        Ok(file) => file,
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            return Ok(Vec::new())
+                        }
+                        Err(error) => return Err(error.into()),
+                    };
+                    let mut bytes = Vec::new();
+                    file.take(4 * 1024 * 1024 + 1).read_to_end(&mut bytes)?;
+                    if bytes.len() > 4 * 1024 * 1024 {
+                        return Ok(Vec::new());
+                    }
+                    Ok(serde_json::from_slice(&bytes)?)
+                })()
+                .unwrap_or_default();
+                let _ = send.send(shares);
+            })
+            .is_ok()
+        {
+            self.network_shares_reload = Some(receive);
+        }
+    }
+    fn poll_network_shares_reload(&mut self) {
+        let Some(receive) = &self.network_shares_reload else {
+            return;
+        };
+        match receive.try_recv() {
+            Ok(shares) => {
+                self.network_shares = shares;
+                self.network_shares_reload = None;
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(_) => {
+                self.network_shares_reload = None;
+            }
+        }
+    }
     fn poll_profile_reload(&mut self) {
+        self.poll_network_shares_reload();
         let Some(receive) = &self.ftp_reload else {
             return;
         };
@@ -612,12 +1498,19 @@ impl Commander {
         sessions: &[Session],
         socket: Option<&Path>,
     ) {
+        let policy = crate::enterprise_policy::current();
         let mut entries: Vec<(String, String, Choice)> = sessions
             .iter()
             .map(|p| (p.group.clone(), p.name.clone(), Choice::Ssh(p.clone())))
+            .filter(|(_, _, c)| {
+                !policy.hide_disabled_ui || choice_policy_block_key(c, &policy).is_none()
+            })
             .collect();
         for profile in &self.ftp_profiles {
             let choice = file_profile_choice(profile);
+            if policy.hide_disabled_ui && choice_policy_block_key(&choice, &policy).is_some() {
+                continue;
+            }
             if !entries.iter().any(|(_, _, existing)| *existing == choice) {
                 entries.push((profile.group.clone(), profile.name.clone(), choice));
             }
@@ -625,6 +1518,8 @@ impl Commander {
         entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
         let mut choice = self.panes[index].choice.clone();
         let mut picked = false;
+        let mut picked_wsl: Option<PathBuf> = None;
+        let mut picked_share: Option<SavedNetworkShare> = None;
         let popup_id = ui.make_persistent_id(("endpoint-popup", index));
         let width = ui.available_width().max(40.0);
         let button_text = format!("{}  ▾", self.panes[index].title(parent));
@@ -635,6 +1530,8 @@ impl Commander {
         if button_response.clicked() {
             ui.memory_mut(|m| m.toggle_popup(popup_id));
             self.active = index;
+            self.reload_wsl_places();
+            self.reload_network_shares();
             match crate::storage::path("ftp-profiles.json") {
                 Ok(path) => self.reload_profiles(path),
                 Err(error) => {
@@ -663,6 +1560,31 @@ impl Commander {
                             picked = true;
                             ui.memory_mut(|m| m.close_popup());
                         }
+                        if !self.wsl_places.is_empty() {
+                            ui.collapsing("WSL", |ui| {
+                                for place in &self.wsl_places {
+                                    if ui.selectable_label(false, &place.name).clicked() {
+                                        picked_wsl = Some(place.unc_root.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            });
+                        }
+                        if !self.network_shares.is_empty() {
+                            ui.collapsing("SMB / NFS", |ui| {
+                                for share in &self.network_shares {
+                                    let label = share.display_label();
+                                    let selected = matches!(
+                                        &self.panes[index].choice,
+                                        Choice::NetworkShare(binding) if binding.label == label
+                                    );
+                                    if ui.selectable_label(selected, &label).clicked() {
+                                        picked_share = Some(share.clone());
+                                        ui.memory_mut(|m| m.close_popup());
+                                    }
+                                }
+                            });
+                        }
                         let groups: std::collections::BTreeSet<_> =
                             entries.iter().map(|(group, _, _)| group.clone()).collect();
                         for group in groups {
@@ -670,10 +1592,19 @@ impl Commander {
                                 for (_, name, value) in
                                     entries.iter().filter(|(g, _, _)| g == &group)
                                 {
-                                    if ui
-                                        .selectable_value(&mut choice, value.clone(), name)
-                                        .clicked()
-                                    {
+                                    let allowed =
+                                        choice_policy_block_key(value, &policy).is_none();
+                                    let resp = ui.add_enabled_ui(allowed, |ui| {
+                                        ui.selectable_value(&mut choice, value.clone(), name)
+                                    });
+                                    let item_resp = if allowed {
+                                        resp.inner
+                                    } else {
+                                        resp.inner.on_disabled_hover_text(crate::i18n::text(
+                                            "msg.7f4038cdff214ba3",
+                                        ))
+                                    };
+                                    if allowed && item_resp.clicked() {
                                         picked = true;
                                         ui.memory_mut(|m| m.close_popup());
                                     }
@@ -688,6 +1619,32 @@ impl Commander {
                     });
             },
         );
+        if let Some(share) = picked_share {
+            self.pending_network_share_pane = Some(index);
+            self.pending_network_share_launch = Some(super::super::NetworkShareLaunchRequest {
+                name: share.name,
+                group: share.group,
+                protocol: share.protocol,
+            });
+            self.active = index;
+            return;
+        }
+        if let Some(wsl_root) = picked_wsl {
+            let manager = self.panes[index].manager(parent);
+            if manager.has_unsaved_editor_work() {
+                self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
+                return;
+            }
+            if !matches!(
+            self.panes[index].choice,
+            Choice::Computer | Choice::NetworkShare(_)
+        ) {
+                self.panes[index].select(Choice::Computer, index, None);
+            }
+            self.panes[index].manager(parent).local_list(wsl_root);
+            self.active = index;
+            return;
+        }
         let disconnected_remote = self.panes[index].side() == Side::Remote && {
             let manager = self.panes[index].manager(parent);
             !manager.connected && !manager.connecting
@@ -703,6 +1660,11 @@ impl Commander {
         choice: Choice,
         socket: Option<&Path>,
     ) {
+        let policy = crate::enterprise_policy::current();
+        if let Some(block_key) = choice_policy_block_key(&choice, &policy) {
+            self.set_error_phrase(block_key);
+            return;
+        }
         let manager = self.panes[index].manager(parent);
         if manager.has_unsaved_editor_work() {
             self.error = crate::i18n::text("msg.1acc79719f0dfce8").into();
@@ -725,6 +1687,7 @@ impl Commander {
             .flatten();
         self.panes[index].select(choice, index, socket);
         if let Some(manager) = &mut self.panes[index].manager {
+            manager.set_env_registry(&parent.env_registry);
             if let Some((scope, legacy_scope)) = scopes {
                 manager.credential_scope = Some(scope);
                 manager.legacy_credential_scope = Some(legacy_scope);
@@ -741,16 +1704,14 @@ impl Commander {
     }
     fn reconnect_pane(&mut self, parent: &mut Manager, index: usize, socket: Option<&Path>) {
         let choice = self.panes[index].choice.clone();
-        if choice != Choice::Computer && choice != Choice::ActiveSsh {
+        if !matches!(
+            choice,
+            Choice::Computer | Choice::NetworkShare(_) | Choice::ActiveSsh
+        ) {
             self.select_pane_choice(parent, index, choice, socket);
         }
     }
-    fn ssh_choices(index: usize, sessions: &[Session]) -> Vec<Choice> {
-        std::iter::once(Choice::ActiveSsh)
-            .filter(|_| index == 1)
-            .chain(sessions.iter().cloned().map(Choice::Ssh))
-            .collect()
-    }
+    
     
 
     
@@ -767,6 +1728,34 @@ impl Commander {
                 manager.panel_dialogs(ctx);
             }
         }
+    }
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(in crate::files) fn take_markdown_action(
+        &mut self,
+    ) -> Option<crate::document_reader::MarkdownAction> {
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                if let Some(action) = manager.take_local_and_remote_markdown_action() {
+                    return Some(action);
+                }
+            }
+        }
+        None
+    }
+    pub(in crate::files) fn take_pending_image_open(&mut self) -> Option<PathBuf> {
+        for pane in &mut self.panes {
+            if let Some(manager) = &mut pane.manager {
+                if let Some(path) = manager.pending_image_open.take() {
+                    return Some(path);
+                }
+            }
+        }
+        None
+    }
+    pub(in crate::files) fn take_pending_network_share_launch(
+        &mut self,
+    ) -> Option<super::super::NetworkShareLaunchRequest> {
+        self.pending_network_share_launch.take()
     }
     pub(in crate::files) fn cancel_comparison(&mut self) {
         self.comparison = None;
@@ -885,6 +1874,10 @@ impl Commander {
     ) {
         let ctx = ui.ctx().clone();
         self.poll_profile_reload();
+        self.poll_wsl_places();
+        self.poll_workflows_load();
+        self.poll_sync_browsing(parent);
+        self.sync_folder_compare(parent);
         self.poll_comparison(parent);
         if self.comparison.is_some() {
             ctx.request_repaint_after(Duration::from_millis(25));
@@ -905,8 +1898,12 @@ impl Commander {
         for pane in &mut self.panes {
             if let Some(manager) = &mut pane.manager {
                 manager.transfer_options = parent.transfer_options;
+                manager.env_registry = parent.env_registry.clone();
                 manager.begin_file_frame(&ctx);
             }
+        }
+        if parent.has_pending_conflict() {
+            ctx.request_repaint_after(Duration::from_millis(30));
         }
         let list_focus = parent.has_panel_focus(&ctx)
             || self.panes.iter().any(|pane| {
@@ -958,6 +1955,8 @@ impl Commander {
                 }
             }
         }
+        self.show_workflows_bar(ui, parent, sessions, socket);
+        self.sync_folder_compare(parent);
         if ctx
             .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("commander-compare-request")))
             .unwrap_or(false)
@@ -996,7 +1995,7 @@ impl Commander {
                     let side = self.panes[index].side();
                     let choice_can_reconnect = !matches!(
                         self.panes[index].choice,
-                        Choice::Computer | Choice::ActiveSsh
+                        Choice::Computer | Choice::NetworkShare(_) | Choice::ActiveSsh
                     );
                     let target_ready = self.panes[1 - index].ready(parent);
                     let clip_before = self.sync_clipboard_to_pane(index, parent);
@@ -1102,10 +2101,50 @@ impl Commander {
         }
         let transfer_active = self.current.is_some();
         for index in 0..2 {
-            let manager = self.panes[index].manager(parent);
-            manager.external_transfer_active = transfer_active;
-            if let Some((moving, entries)) = manager.external_action.take() {
+            let (external_action, cross_paste) = {
+                let manager = self.panes[index].manager(parent);
+                manager.external_transfer_active = transfer_active;
+                (
+                    manager.external_action.take(),
+                    manager.panels.pending_cross_paste.take(),
+                )
+            };
+            if let Some((moving, entries)) = external_action {
                 self.request_transfer(parent, index, entries, moving);
+            }
+            if let Some((clip, target_dir)) = cross_paste {
+                let source_index = 1 - index;
+                let source_matches = self.panes[source_index].side() == clip.side
+                    && (clip.side == Side::Local
+                        || self.panes[source_index].manager(parent).endpoint() == clip.endpoint);
+                if source_matches
+                    && self.panes[source_index].ready(parent)
+                    && self.panes[index].ready(parent)
+                {
+                    let epoch = clip.epoch;
+                    let cut = clip.cut;
+                    self.enqueue(
+                        parent,
+                        source_index,
+                        clip.side,
+                        index,
+                        clip.items,
+                        cut,
+                        Some(target_dir),
+                    );
+                    if cut && self.clipboard.as_ref().is_some_and(|c| c.epoch == epoch) {
+                        self.pending_cut_clipboard_epoch = Some(epoch);
+                    }
+                }
+            }
+        }
+        if self.current.is_none() && self.queue.is_empty() {
+            if let Some(epoch) = self.pending_cut_clipboard_epoch.take() {
+                if self.batch_failures == 0
+                    && self.clipboard.as_ref().is_some_and(|c| c.epoch == epoch)
+                {
+                    self.clipboard = None;
+                }
             }
         }
         self.drops(parent);
@@ -1115,28 +2154,26 @@ impl Commander {
             }
         }
         if let Some(transfer) = &self.current {
-            if !transfer.moving {
-                let (done, active_total, file_done, file_total) =
-                    Self::publish_amounts(&mut self.panes, parent, transfer);
-                let finished = transfer.batch_done.load(Ordering::Relaxed);
-                let queued_bytes: u64 = self
-                    .queue
-                    .iter()
-                    .filter(|pending| Arc::ptr_eq(&pending.batch_done, &transfer.batch_done))
-                    .filter(|pending| !pending.cancel.load(Ordering::Relaxed))
-                    .filter_map(|pending| pending.entry.size.filter(|_| !pending.entry.directory))
-                    .sum();
-                let total = active_total
-                    .map(|t| t.saturating_add(queued_bytes))
-                    .or((queued_bytes > 0).then_some(queued_bytes));
-                super::copy_progress(
-                    ui,
-                    finished.saturating_add(done),
-                    total.map_or(0, |total| finished.saturating_add(total)),
-                    file_done,
-                    file_total,
-                );
-            }
+            let (done, active_total, file_done, file_total) =
+                Self::publish_amounts(&mut self.panes, parent, transfer);
+            let finished = transfer.batch_done.load(Ordering::Relaxed);
+            let queued_bytes: u64 = self
+                .queue
+                .iter()
+                .filter(|pending| Arc::ptr_eq(&pending.batch_done, &transfer.batch_done))
+                .filter(|pending| !pending.cancel.load(Ordering::Relaxed))
+                .filter_map(|pending| pending.entry.size.filter(|_| !pending.entry.directory))
+                .sum();
+            let total = active_total
+                .map(|t| t.saturating_add(queued_bytes))
+                .or((queued_bytes > 0).then_some(queued_bytes));
+            super::copy_progress(
+                ui,
+                finished.saturating_add(done),
+                total.map_or(0, |total| finished.saturating_add(total)),
+                file_done,
+                file_total,
+            );
             ui.horizontal_wrapped(|ui| {
                 ui.spinner();
                 ui.label(crate::tr_format!(
@@ -1441,12 +2478,24 @@ impl Commander {
             options.overwrite = true;
         }
         let target_profile = target_manager.active_endpoint();
-        let source_profile = self.panes[source].manager(parent).active_endpoint();
+        let target_is_sftp = !target_manager.ftp_mode
+            && !target_manager.compatibility
+            && target_manager.active_profile.is_some();
+        let source_manager = self.panes[source].manager(parent);
+        let source_profile = source_manager.active_endpoint();
+        let source_is_sftp = !source_manager.ftp_mode
+            && !source_manager.compatibility
+            && source_manager.active_profile.is_some();
+        let can_direct_relay = source_side == Side::Remote
+            && target_side == Side::Remote
+            && source_is_sftp
+            && target_is_sftp;
         let paths = crate::file_ops::reduced_paths(
             &entries.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
             source_side == Side::Remote,
         );
         let batch_done = Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let batch_id = parent.alloc_conflict_batch_id();
         for entry in entries
             .into_iter()
             .filter(|entry| paths.contains(&entry.path))
@@ -1466,12 +2515,19 @@ impl Commander {
                 {
                     bail!(crate::file_ops::LocalizedFileError("msg.523524b28a56f8af"));
                 }
-                let direct_download = source_side == Side::Remote
+                let force_staged = source_side == Side::Remote
+                    && target_side == Side::Local
+                    && entry.directory
+                    && !options.overwrite
+                    && Path::new(&destination).exists();
+                let direct_download = !force_staged
+                    && source_side == Side::Remote
                     && target_side == Side::Local
                     && (!moving || !entry.directory);
                 let direct_upload =
                     source_side == Side::Local && target_side == Side::Remote && !moving;
-                let (temporary, staged) = if direct_download || direct_upload {
+                let direct_relay = can_direct_relay && !entry.directory && entry.regular;
+                let (temporary, staged) = if direct_download || direct_upload || direct_relay {
                     (None, PathBuf::new())
                 } else {
                     let temporary = tempfile::Builder::new()
@@ -1492,8 +2548,14 @@ impl Commander {
                     staged,
                     moving,
                     options,
+                    batch_id,
+                    conflict_resolved: false,
+                    skipped: Arc::new(AtomicBool::new(false)),
+                    force_staged,
                     cancel: Arc::new(AtomicBool::new(false)),
-                    phase: if direct_upload {
+                    phase: if direct_relay {
+                        Phase::Relay
+                    } else if direct_upload {
                         Phase::Write
                     } else {
                         Phase::Read
@@ -1585,6 +2647,7 @@ impl Commander {
         pane: usize,
         operation: Operation,
         label: String,
+        batch_id: Option<u64>,
     ) -> Result<Option<Work>> {
         if !manager.connected {
             bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
@@ -1594,7 +2657,16 @@ impl Commander {
             .as_ref()
             .context(crate::file_ops::LocalizedFileError("msg.0f457867d8d8c840"))?;
         let id = manager.next_job;
-        let job = Job::new(id, label, true, None);
+        let mut job = Job::new(id, label, true, None);
+        job.batch_id = batch_id;
+        job.copying = operation.is_transfer()
+            || matches!(
+                &operation,
+                Operation::BackupDownload { .. } | Operation::CopyRemote { .. }
+            );
+        if let Some(bid) = batch_id {
+            connection.register_batch_id(id, bid);
+        }
         let completion = Arc::new(AtomicBool::new(false));
         let work = Work::Remote {
             pane,
@@ -1613,6 +2685,7 @@ impl Commander {
             Ok(()) => {
                 manager.next_job += 1;
                 manager.jobs.push(job);
+                manager.sync_transfer_keepawake();
                 Ok(Some(work))
             }
             Err(mpsc::TrySendError::Full(_)) => Ok(None),
@@ -1647,6 +2720,10 @@ impl Commander {
                 .find(|job| job.id == *id)
                 .map(|job| (job.copy_amounts(), job.file_amounts()))
                 .unwrap_or_default(),
+            Phase::Relaying(work) => {
+                let amounts = work.progress.amounts();
+                (amounts, amounts)
+            }
             Phase::Writing(Work::Local(_)) => (
                 transfer.publish_progress.amounts(),
                 transfer.publish_progress.file_amounts(),
@@ -1727,6 +2804,17 @@ impl Commander {
             }
         }
     }
+    fn remote_work_skipped(&mut self, parent: &mut Manager, work: &Work) -> bool {
+        let Work::Remote { pane, id, .. } = work else {
+            return false;
+        };
+        self.panes[*pane]
+            .manager(parent)
+            .jobs
+            .iter()
+            .find(|job| job.id == *id)
+            .is_some_and(|job| job.skipped)
+    }
     fn valid(&mut self, parent: &mut Manager, transfer: &Transfer) -> bool {
         transfer.target_binding == self.panes[transfer.target].binding(parent)
             && transfer
@@ -1738,10 +2826,23 @@ impl Commander {
     }
     pub(in crate::files) fn poll(&mut self, parent: &mut Manager) {
         self.poll_profile_reload();
+        self.poll_wsl_places();
+        self.poll_workflows_load();
         for pane in &mut self.panes {
             if let Some(manager) = &mut pane.manager {
+                while let Ok(request) = manager.worker_conflict_rx.try_recv() {
+                    parent.enqueue_worker_conflict(request);
+                }
                 manager.poll();
                 manager.poll_local_work();
+                if let Some(open_req) = manager.take_pending_terminal_open() {
+                    if parent.pending_terminal_open.is_none() {
+                        parent.pending_terminal_open = Some(open_req);
+                    }
+                }
+                for cid in manager.take_rejected_credential_ids() {
+                    parent.record_rejected_credential(&cid);
+                }
                 if let Some(cleared) = manager.panels.cleared_clipboard_epoch.take() {
                     if self.clipboard.as_ref().is_some_and(|c| c.epoch == cleared) {
                         self.clipboard = None;
@@ -1750,6 +2851,7 @@ impl Commander {
             }
         }
         parent.poll_local_work();
+        self.poll_sync_browsing(parent);
         if let Some(cleared) = parent.panels.cleared_clipboard_epoch.take() {
             if self.clipboard.as_ref().is_some_and(|c| c.epoch == cleared) {
                 self.clipboard = None;
@@ -1764,7 +2866,7 @@ impl Commander {
         let cancelled = transfer.cancel.load(Ordering::Relaxed);
         let running = matches!(
             transfer.phase,
-            Phase::Reading(_) | Phase::Writing(_) | Phase::Removing(_)
+            Phase::Reading(_) | Phase::Relaying(_) | Phase::Writing(_) | Phase::Removing(_)
         );
         if cancelled && !running {
             self.finish(
@@ -1779,7 +2881,291 @@ impl Commander {
         let target_side = self.panes[transfer.target].side();
         let result = (|| -> Result<bool> {
             match &transfer.phase {
+                Phase::ResolvingConflict { .. } => {
+                    let Phase::ResolvingConflict { prompt, rx, next } =
+                        std::mem::replace(&mut transfer.phase, Phase::Read)
+                    else {
+                        unreachable!()
+                    };
+                    match rx.try_recv() {
+                        Err(mpsc::TryRecvError::Empty) => {
+                            transfer.phase = Phase::ResolvingConflict { prompt, rx, next };
+                            return Ok(false);
+                        }
+                        Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                            bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+                        }
+                        Ok(Some(decision)) => {
+                            let resolution = if target_side == Side::Local {
+                                prompt.evaluate(decision, |candidate| Path::new(candidate).exists())?
+                            } else {
+                                let manager = self.panes[transfer.target].manager(parent);
+                                prompt.evaluate(decision, |candidate| {
+                                    manager.remote_path_exists_in_tree(candidate)
+                                })?
+                            };
+                            match resolution {
+                                crate::transfer_stage::ConflictResolution::Skip => {
+                                    transfer.skipped.store(true, Ordering::Release);
+                                    return Ok(true);
+                                }
+                                crate::transfer_stage::ConflictResolution::Overwrite => {
+                                    transfer.options.overwrite = true;
+                                    transfer.conflict_resolved = true;
+                                    transfer.phase = match next {
+                                        ConflictNextPhase::Read => Phase::Read,
+                                        ConflictNextPhase::Write => Phase::Write,
+                                        ConflictNextPhase::Relay => Phase::Relay,
+                                    };
+                                }
+                                crate::transfer_stage::ConflictResolution::RenameTo(new_path) => {
+                                    transfer.destination = new_path;
+                                    transfer.options.overwrite = false;
+                                    transfer.conflict_resolved = true;
+                                    transfer.phase = match next {
+                                        ConflictNextPhase::Read => Phase::Read,
+                                        ConflictNextPhase::Write => Phase::Write,
+                                        ConflictNextPhase::Relay => Phase::Relay,
+                                    };
+                                }
+                            }
+                            return Ok(false);
+                        }
+                    }
+                }
+                Phase::Relay => {
+                    if !transfer.options.overwrite && !transfer.conflict_resolved {
+                        let existing_target = {
+                            let target_manager = self.panes[transfer.target].manager(parent);
+                            target_manager
+                                .remote_entry_in_tree(&transfer.destination)
+                                .map(|existing| {
+                                    let host = target_manager
+                                        .active_profile
+                                        .as_ref()
+                                        .map(|p| p.host.clone())
+                                        .unwrap_or_else(|| "sftp".to_owned());
+                                    (existing, host, target_manager.is_remote_prod())
+                                })
+                        };
+                        if let Some((existing, target_host, is_prod)) = existing_target {
+                            let src_host = self.panes[transfer.source]
+                                .manager(parent)
+                                .active_profile
+                                .as_ref()
+                                .map(|p| p.host.clone())
+                                .unwrap_or_else(|| "sftp".to_owned());
+                            let prompt = crate::transfer_stage::ConflictPrompt {
+                                id: parent.next_conflict_prompt_id(),
+                                batch_id: transfer.batch_id,
+                                source: crate::transfer_stage::ConflictSideMeta {
+                                    host: src_host,
+                                    path: transfer.entry.path.clone(),
+                                    size: transfer.entry.size,
+                                    mtime: transfer.entry.modified,
+                                },
+                                target: crate::transfer_stage::ConflictSideMeta {
+                                    host: target_host,
+                                    path: transfer.destination.clone(),
+                                    size: existing.size,
+                                    mtime: existing.modified,
+                                },
+                                is_prod,
+                            };
+                            let rx = parent.push_conflict_prompt_scoped(prompt.clone(), None, None);
+                            transfer.phase = Phase::ResolvingConflict {
+                                prompt,
+                                rx,
+                                next: ConflictNextPhase::Relay,
+                            };
+                            return Ok(false);
+                        }
+                    }
+                    let (src_profile, src_pw, src_pp) = {
+                        let m = self.panes[transfer.source].manager(parent);
+                        (
+                            m.active_profile.clone(),
+                            m.relay_password(),
+                            Zeroizing::new(m.passphrase.clone()),
+                        )
+                    };
+                    let (dst_profile, dst_pw, dst_pp) = {
+                        let m = self.panes[transfer.target].manager(parent);
+                        (
+                            m.active_profile.clone(),
+                            m.relay_password(),
+                            Zeroizing::new(m.passphrase.clone()),
+                        )
+                    };
+                    let (Some(src_profile), Some(dst_profile)) = (src_profile, dst_profile) else {
+                        let temporary = tempfile::Builder::new()
+                            .prefix("qzartec-endpoint-copy-")
+                            .tempdir()?;
+                        let staged = local_child(temporary.path(), &transfer.entry.name)?;
+                        transfer.temporary = Some(temporary);
+                        transfer.staged = staged;
+                        transfer.phase = Phase::Read;
+                        return Ok(false);
+                    };
+                    let src_path = transfer.entry.path.clone();
+                    let dst_path = transfer.destination.clone();
+                    let overwrite = transfer.options.overwrite;
+                    let moving = transfer.moving;
+                    let cancel = Arc::clone(&transfer.cancel);
+                    let progress = Arc::new(RelayProgress::default());
+                    let worker_progress = Arc::clone(&progress);
+                    let expected_size = transfer.entry.size.unwrap_or(0);
+                    let (tx, rx) = mpsc::channel();
+                    thread::Builder::new()
+                        .name("sftp-commander-relay".into())
+                        .spawn(move || {
+                            let res = run_commander_sftp_relay(
+                                &src_profile,
+                                &src_pw,
+                                &src_pp,
+                                &src_path,
+                                &dst_profile,
+                                &dst_pw,
+                                &dst_pp,
+                                &dst_path,
+                                overwrite,
+                                moving,
+                                expected_size,
+                                &cancel,
+                                &worker_progress,
+                            );
+                            let _ = tx.send(res);
+                            crate::ui_widgets::wake_ui();
+                        })?;
+                    transfer.phase = Phase::Relaying(RelayWork {
+                        receive: rx,
+                        progress,
+                    });
+                }
+                Phase::Relaying(work) => {
+                    let received = match work.receive.try_recv() {
+                        Ok(res) => Some(res),
+                        Err(mpsc::TryRecvError::Empty) => None,
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            Some(Err(anyhow::anyhow!(crate::file_ops::LocalizedFileError(
+                                "msg.1fbe70d79d88be2e"
+                            ))))
+                        }
+                    };
+                    if let Some(outcome) = received {
+                        match outcome? {
+                            RelayOutcome::Completed(bytes) => {
+                                transfer.published_bytes = bytes;
+                                if cancelled {
+                                    bail!(crate::file_ops::LocalizedFileError(
+                                        "msg.545c6de56b891d13"
+                                    ));
+                                }
+                                return Ok(true);
+                            }
+                            RelayOutcome::TargetExists { size, mtime } => {
+                                let (target_host, is_prod) = {
+                                    let target_manager =
+                                        self.panes[transfer.target].manager(parent);
+                                    let host = target_manager
+                                        .active_profile
+                                        .as_ref()
+                                        .map(|p| p.host.clone())
+                                        .unwrap_or_else(|| "sftp".to_owned());
+                                    (host, target_manager.is_remote_prod())
+                                };
+                                let src_host = self.panes[transfer.source]
+                                    .manager(parent)
+                                    .active_profile
+                                    .as_ref()
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_else(|| "sftp".to_owned());
+                                let prompt = crate::transfer_stage::ConflictPrompt {
+                                    id: parent.next_conflict_prompt_id(),
+                                    batch_id: transfer.batch_id,
+                                    source: crate::transfer_stage::ConflictSideMeta {
+                                        host: src_host,
+                                        path: transfer.entry.path.clone(),
+                                        size: transfer.entry.size,
+                                        mtime: transfer.entry.modified,
+                                    },
+                                    target: crate::transfer_stage::ConflictSideMeta {
+                                        host: target_host,
+                                        path: transfer.destination.clone(),
+                                        size,
+                                        mtime,
+                                    },
+                                    is_prod,
+                                };
+                                let rx =
+                                    parent.push_conflict_prompt_scoped(prompt.clone(), None, None);
+                                transfer.phase = Phase::ResolvingConflict {
+                                    prompt,
+                                    rx,
+                                    next: ConflictNextPhase::Relay,
+                                };
+                                return Ok(false);
+                            }
+                            RelayOutcome::FallbackToStaged => {
+                                if cancelled {
+                                    bail!(crate::file_ops::LocalizedFileError(
+                                        "msg.545c6de56b891d13"
+                                    ));
+                                }
+                                let temporary = tempfile::Builder::new()
+                                    .prefix("qzartec-endpoint-copy-")
+                                    .tempdir()?;
+                                let staged =
+                                    local_child(temporary.path(), &transfer.entry.name)?;
+                                transfer.temporary = Some(temporary);
+                                transfer.staged = staged;
+                                transfer.phase = Phase::Read;
+                            }
+                        }
+                    }
+                }
                 Phase::Read => {
+                    if transfer.source_side == Side::Remote
+                        && target_side == Side::Local
+                        && !transfer.options.overwrite
+                        && !transfer.entry.directory
+                        && !transfer.conflict_resolved
+                    {
+                        if let Ok(dst_meta) = std::fs::symlink_metadata(&transfer.destination) {
+                            if dst_meta.is_file() && !sftp::local_link(&dst_meta) {
+                                let source_host = self.panes[transfer.source]
+                                    .manager(parent)
+                                    .active_profile
+                                    .as_ref()
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_else(|| "sftp".to_owned());
+                                let prompt = crate::transfer_stage::ConflictPrompt {
+                                    id: parent.next_conflict_prompt_id(),
+                                    batch_id: transfer.batch_id,
+                                    source: crate::transfer_stage::ConflictSideMeta {
+                                        host: source_host,
+                                        path: transfer.entry.path.clone(),
+                                        size: transfer.entry.size,
+                                        mtime: transfer.entry.modified,
+                                    },
+                                    target: crate::transfer_stage::ConflictSideMeta {
+                                        host: "local".to_owned(),
+                                        path: transfer.destination.clone(),
+                                        size: Some(dst_meta.len()),
+                                        mtime: system_time_secs(dst_meta.modified().ok()),
+                                    },
+                                    is_prod: false,
+                                };
+                                let rx = parent.push_conflict_prompt_scoped(prompt.clone(), None, None);
+                                transfer.phase = Phase::ResolvingConflict {
+                                    prompt,
+                                    rx,
+                                    next: ConflictNextPhase::Read,
+                                };
+                                return Ok(false);
+                            }
+                        }
+                    }
                     let work = if transfer.source_side == Side::Local {
                         let source = PathBuf::from(&transfer.entry.path);
                         let destination = transfer.staged.clone();
@@ -1848,6 +3234,7 @@ impl Commander {
                                 protocol: manager.file_protocol,
                             },
                             crate::tr_format!("msg.a3601a485efc96cd", transfer.entry.name),
+                            Some(transfer.batch_id),
                         )?
                     };
                     if let Some(work) = work {
@@ -1857,6 +3244,9 @@ impl Commander {
                 Phase::Reading(work) => {
                     if let Some(result) = self.work_result(parent, work, &transfer.cancel) {
                         result?;
+                        if self.remote_work_skipped(parent, work) {
+                            transfer.skipped.store(true, Ordering::Release);
+                        }
                         if transfer.direct_download(target_side) {
                             let (bytes, _, _, _) =
                                 Self::publish_amounts(&mut self.panes, parent, &transfer);
@@ -1864,7 +3254,7 @@ impl Commander {
                             if cancelled {
                                 bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
                             }
-                            if transfer.moving {
+                            if transfer.moving && !transfer.skipped.load(Ordering::Acquire) {
                                 transfer.phase = Phase::Remove;
                             } else {
                                 return Ok(true);
@@ -1878,6 +3268,74 @@ impl Commander {
                     }
                 }
                 Phase::Write => {
+                    if target_side == Side::Remote
+                        && !transfer.options.overwrite
+                        && !transfer.entry.directory
+                        && !transfer.conflict_resolved
+                    {
+                        let conflict_info = {
+                            let target_manager = self.panes[transfer.target].manager(parent);
+                            if !target_manager.ftp_mode && !target_manager.is_openssh_sftp {
+                                target_manager
+                                    .remote_entry_in_tree(&transfer.destination)
+                                    .map(|existing| {
+                                        let host = target_manager
+                                            .active_profile
+                                            .as_ref()
+                                            .map(|p| p.host.clone())
+                                            .unwrap_or_else(|| "sftp".to_owned());
+                                        (existing, host, target_manager.is_remote_prod())
+                                    })
+                            } else {
+                                None
+                            }
+                        };
+                        if let Some((existing, target_host, is_prod)) = conflict_info {
+                            let (src_host, src_size, src_mtime) = if transfer.source_side == Side::Local
+                            {
+                                let meta = std::fs::symlink_metadata(&transfer.entry.path).ok();
+                                (
+                                    "local".to_owned(),
+                                    meta.as_ref().map(|m| m.len()).or(transfer.entry.size),
+                                    meta.as_ref()
+                                        .and_then(|m| system_time_secs(m.modified().ok()))
+                                        .or(transfer.entry.modified),
+                                )
+                            } else {
+                                let host = self.panes[transfer.source]
+                                    .manager(parent)
+                                    .active_profile
+                                    .as_ref()
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_else(|| "sftp".to_owned());
+                                (host, transfer.entry.size, transfer.entry.modified)
+                            };
+                            let prompt = crate::transfer_stage::ConflictPrompt {
+                                id: parent.next_conflict_prompt_id(),
+                                batch_id: transfer.batch_id,
+                                source: crate::transfer_stage::ConflictSideMeta {
+                                    host: src_host,
+                                    path: transfer.entry.path.clone(),
+                                    size: src_size,
+                                    mtime: src_mtime,
+                                },
+                                target: crate::transfer_stage::ConflictSideMeta {
+                                    host: target_host,
+                                    path: transfer.destination.clone(),
+                                    size: existing.size,
+                                    mtime: existing.modified,
+                                },
+                                is_prod,
+                            };
+                            let rx = parent.push_conflict_prompt_scoped(prompt.clone(), None, None);
+                            transfer.phase = Phase::ResolvingConflict {
+                                prompt,
+                                rx,
+                                next: ConflictNextPhase::Write,
+                            };
+                            return Ok(false);
+                        }
+                    }
                     let work = if target_side == Side::Local {
                         let source = transfer.staged.clone();
                         let destination = PathBuf::from(&transfer.destination);
@@ -1885,19 +3343,61 @@ impl Commander {
                         let preserve_time = transfer.options.preserve_time;
                         let cancel = transfer.cancel.clone();
                         let progress = transfer.publish_progress.clone();
-                        Some(Self::local(move || {
-                            if cancel.load(Ordering::Relaxed) {
-                                bail!(crate::file_ops::LocalizedFileError("msg.23a2a9bfcf74c4a1"));
-                            }
-                            crate::file_ops::copy_local_with_progress(
-                                &source,
-                                &destination,
-                                overwrite,
-                                preserve_time,
-                                &cancel,
-                                Some(&progress),
-                            )
-                        })?)
+                        let use_conflicts = !overwrite
+                            && (!transfer.moving || transfer.source_side == Side::Remote);
+                        if use_conflicts {
+                            let batch_id = transfer.batch_id;
+                            let source_host = if transfer.source_side == Side::Local {
+                                "local".to_owned()
+                            } else {
+                                self.panes[transfer.source]
+                                    .manager(parent)
+                                    .active_profile
+                                    .as_ref()
+                                    .map(|p| p.host.clone())
+                                    .unwrap_or_else(|| "sftp".to_owned())
+                            };
+                            let conflict_tx = parent.worker_conflict_tx.clone();
+                            let next_conflict_id = Arc::clone(&parent.next_conflict_id);
+                            let skipped = Arc::clone(&transfer.skipped);
+                            Some(Self::local(move || {
+                                if cancel.load(Ordering::Relaxed) {
+                                    bail!(crate::file_ops::LocalizedFileError(
+                                        "msg.23a2a9bfcf74c4a1"
+                                    ));
+                                }
+                                copy_local_with_conflicts(
+                                    &source,
+                                    &destination,
+                                    overwrite,
+                                    preserve_time,
+                                    batch_id,
+                                    &source_host,
+                                    &conflict_tx,
+                                    &next_conflict_id,
+                                    &cancel,
+                                    &cancel,
+                                    Some(&progress),
+                                    Some(&skipped),
+                                )
+                            })?)
+                        } else {
+                            Some(Self::local(move || {
+                                if cancel.load(Ordering::Relaxed) {
+                                    bail!(crate::file_ops::LocalizedFileError(
+                                        "msg.23a2a9bfcf74c4a1"
+                                    ));
+                                }
+                                crate::file_ops::copy_local_with_progress(
+                                    &source,
+                                    &destination,
+                                    overwrite,
+                                    preserve_time,
+                                    &cancel,
+                                    Some(&progress),
+                                )
+                            })?)
+                        }
                     } else {
                         let manager = self.panes[transfer.target].manager(parent);
                         let direct = transfer.direct_upload(target_side);
@@ -1923,6 +3423,7 @@ impl Commander {
                                 protocol: manager.file_protocol,
                             },
                             crate::tr_format!("msg.d74e77c1082fdef9", transfer.entry.name),
+                            Some(transfer.batch_id),
                         )?
                     };
                     if let Some(work) = work {
@@ -1931,13 +3432,86 @@ impl Commander {
                 }
                 Phase::Writing(work) => {
                     if let Some(result) = self.work_result(parent, work, &transfer.cancel) {
-                        result?;
+                        if result.is_ok() && self.remote_work_skipped(parent, work) {
+                            transfer.skipped.store(true, Ordering::Release);
+                        }
+                        if let Err(error) = result {
+                            let retry_as_conflict = target_side == Side::Remote
+                                && !transfer.options.overwrite
+                                && !transfer.entry.directory
+                                && !transfer.conflict_resolved
+                                && is_already_exists_transfer_error(&error)
+                                && {
+                                    let manager = self.panes[transfer.target].manager(parent);
+                                    !manager.ftp_mode && !manager.is_openssh_sftp
+                                };
+                            if retry_as_conflict {
+                                let (target_host, is_prod, existing) = {
+                                    let manager = self.panes[transfer.target].manager(parent);
+                                    let host = manager
+                                        .active_profile
+                                        .as_ref()
+                                        .map(|p| p.host.clone())
+                                        .unwrap_or_else(|| "sftp".to_owned());
+                                    (
+                                        host,
+                                        manager.is_remote_prod(),
+                                        manager.remote_entry_in_tree(&transfer.destination),
+                                    )
+                                };
+                                let (src_host, src_size, src_mtime) =
+                                    if transfer.source_side == Side::Local {
+                                        let meta =
+                                            std::fs::symlink_metadata(&transfer.entry.path).ok();
+                                        (
+                                            "local".to_owned(),
+                                            meta.as_ref().map(|m| m.len()).or(transfer.entry.size),
+                                            meta.as_ref()
+                                                .and_then(|m| system_time_secs(m.modified().ok()))
+                                                .or(transfer.entry.modified),
+                                        )
+                                    } else {
+                                        let host = self.panes[transfer.source]
+                                            .manager(parent)
+                                            .active_profile
+                                            .as_ref()
+                                            .map(|p| p.host.clone())
+                                            .unwrap_or_else(|| "sftp".to_owned());
+                                        (host, transfer.entry.size, transfer.entry.modified)
+                                    };
+                                let prompt = crate::transfer_stage::ConflictPrompt {
+                                    id: parent.next_conflict_prompt_id(),
+                                    batch_id: transfer.batch_id,
+                                    source: crate::transfer_stage::ConflictSideMeta {
+                                        host: src_host,
+                                        path: transfer.entry.path.clone(),
+                                        size: src_size,
+                                        mtime: src_mtime,
+                                    },
+                                    target: crate::transfer_stage::ConflictSideMeta {
+                                        host: target_host,
+                                        path: transfer.destination.clone(),
+                                        size: existing.as_ref().and_then(|e| e.size),
+                                        mtime: existing.as_ref().and_then(|e| e.modified),
+                                    },
+                                    is_prod,
+                                };
+                                let rx = parent.push_conflict_prompt_scoped(prompt.clone(), None, None);
+                                transfer.phase = Phase::ResolvingConflict {
+                                    prompt,
+                                    rx,
+                                    next: ConflictNextPhase::Write,
+                                };
+                                return Ok(false);
+                            }
+                            return Err(error);
+                        }
                         let (bytes, _, _, _) = Self::publish_amounts(&mut self.panes, parent, &transfer);
                         transfer.published_bytes = bytes;
                         if cancelled {
                             bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
                         }
-                        if transfer.moving {
+                        if transfer.moving && !transfer.skipped.load(Ordering::Acquire) {
                             transfer.phase = Phase::Remove;
                         } else {
                             return Ok(true);
@@ -1968,6 +3542,7 @@ impl Commander {
                                 directory: transfer.entry.directory,
                             },
                             crate::tr_format!("msg.5bb26f9ca3f786f1", transfer.entry.name),
+                            None,
                         )?
                     };
                     if let Some(work) = work {
@@ -2033,6 +3608,9 @@ impl Commander {
                 });
             }
         }
+        if !self.queue.iter().any(|pending| pending.batch_id == transfer.batch_id) {
+            parent.clear_conflict_batch_policy(transfer.batch_id);
+        }
         if self.queue.is_empty() {
             self.batch_failures = 0;
         }
@@ -2051,6 +3629,128 @@ impl Commander {
             }
         }
     }
+}
+
+fn relay_file_with_verified_move<
+    S: crate::openssh_sftp::SftpRelayClient,
+    D: crate::openssh_sftp::SftpRelayClient,
+>(
+    src: &mut S,
+    src_path: &str,
+    dst: &mut D,
+    dst_path: &str,
+    overwrite: bool,
+    moving: bool,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    progress: &RelayProgress,
+) -> Result<RelayOutcome> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+    }
+    if !overwrite {
+        if let Some(existing_size) = dst.relay_stat_size(dst_path) {
+            return Ok(RelayOutcome::TargetExists {
+                size: Some(existing_size),
+                mtime: None,
+            });
+        }
+    }
+    let src_size = src.relay_stat_size(src_path);
+    let total_size = src_size.unwrap_or(expected_size);
+    progress.set(0, total_size);
+    let copied = crate::files::relay_sftp_file_direct(
+        src,
+        src_path,
+        dst,
+        dst_path,
+        0,
+        cancel,
+        |done| {
+            progress.set(done, total_size.max(done));
+            crate::ui_widgets::wake_ui();
+        },
+    )?;
+    if cancel.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+    }
+    if let Some(verified_dst_size) = dst.relay_stat_size(dst_path) {
+        if verified_dst_size != copied {
+            bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+        }
+    } else {
+        bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+    }
+    if moving {
+        if let Some(expected_src_size) = src_size {
+            if copied != expected_src_size {
+                bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+            }
+        }
+        src.relay_remove(src_path)?;
+    }
+    Ok(RelayOutcome::Completed(copied))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_commander_sftp_relay(
+    src_profile: &Session,
+    src_pw: &Zeroizing<String>,
+    src_pp: &Zeroizing<String>,
+    src_path: &str,
+    dst_profile: &Session,
+    dst_pw: &Zeroizing<String>,
+    dst_pp: &Zeroizing<String>,
+    dst_path: &str,
+    overwrite: bool,
+    moving: bool,
+    expected_size: u64,
+    cancel: &AtomicBool,
+    progress: &RelayProgress,
+) -> Result<RelayOutcome> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
+    }
+    let _keep_awake = crate::transfer_keepawake::KeepAwakeGuard::acquire("sftp-transfer");
+    let src_pw_opt = (!src_pw.is_empty()).then_some(src_pw.as_str());
+    let src_pp_opt = (!src_pp.is_empty()).then_some(src_pp.as_str());
+    let dst_pw_opt = (!dst_pw.is_empty()).then_some(dst_pw.as_str());
+    let dst_pp_opt = (!dst_pp.is_empty()).then_some(dst_pp.as_str());
+    let Ok(mut src_client) = crate::openssh_sftp::OpenSshSftpClient::connect_with_stop(
+        src_profile,
+        src_pw_opt,
+        src_pp_opt,
+        Some(cancel),
+    ) else {
+        return Ok(RelayOutcome::FallbackToStaged);
+    };
+    let Ok(mut dst_client) = crate::openssh_sftp::OpenSshSftpClient::connect_with_stop(
+        dst_profile,
+        dst_pw_opt,
+        dst_pp_opt,
+        Some(cancel),
+    ) else {
+        return Ok(RelayOutcome::FallbackToStaged);
+    };
+    if !overwrite {
+        if let Ok(dst_attrs) = dst_client.stat(dst_path) {
+            return Ok(RelayOutcome::TargetExists {
+                size: dst_attrs.size,
+                mtime: dst_attrs.mtime.map(u64::from),
+            });
+        }
+    }
+    relay_file_with_verified_move(
+        &mut src_client,
+        src_path,
+        &mut dst_client,
+        dst_path,
+        overwrite,
+        moving,
+        expected_size,
+        cancel,
+        progress,
+    )
 }
 
 const DROP_CLEANUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -2094,6 +3794,9 @@ impl Drop for Commander {
                     | Phase::Removing(Work::Local(receive)) => {
                         let _ = receive.recv_timeout(DROP_CLEANUP_TIMEOUT);
                     }
+                    Phase::Relaying(work) => {
+                        let _ = work.receive.recv_timeout(DROP_CLEANUP_TIMEOUT);
+                    }
                     _ => {}
                 }
                 drop(transfer);
@@ -2118,6 +3821,7 @@ fn same_listing(left: &[Entry], right: &[Entry]) -> bool {
                 && a.modified == b.modified
         })
 }
+#[cfg_attr(not(test), allow(dead_code))]
 fn compare_entries(
     left: &[Entry],
     right: &[Entry],

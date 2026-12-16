@@ -76,9 +76,95 @@ fn is_private_key(prefix: &[u8]) -> bool {
         b"-----BEGIN DSA PRIVATE KEY-----",
         b"-----BEGIN PRIVATE KEY-----",
         b"-----BEGIN ENCRYPTED PRIVATE KEY-----",
+        b"PuTTY-User-Key-File-2:",
+        b"PuTTY-User-Key-File-3:",
     ]
     .iter()
     .any(|header| prefix.starts_with(header))
+}
+
+pub fn sanitize_userauth_banner(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(8192));
+    let mut chars = raw.chars().peekable();
+    let mut lines = 0usize;
+    while let Some(ch) = chars.next() {
+        if out.len() >= 8192 || lines >= 128 {
+            break;
+        }
+        if ch == '\u{1b}' {
+            match chars.next() {
+                Some('[') => {
+                    for next in chars.by_ref() {
+                        if ('\u{40}'..='\u{7e}').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') | Some('P') | Some('X') | Some('^') | Some('_') => {
+                    while let Some(next) = chars.next() {
+                        if next == '\u{7}' {
+                            break;
+                        }
+                        if next == '\u{1b}' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch == '\r' {
+            if chars.peek() != Some(&'\n') {
+                out.push('\n');
+                lines += 1;
+            }
+            continue;
+        }
+        if ch == '\n' {
+            out.push('\n');
+            lines += 1;
+            continue;
+        }
+        if ch == '\t' {
+            out.push('\t');
+            continue;
+        }
+        if ch.is_control()
+            || matches!(
+                ch,
+                '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{feff}'
+            )
+        {
+            continue;
+        }
+        out.push(ch);
+    }
+    out.trim_matches('\n').to_owned()
+}
+
+pub fn extract_banner_urls(raw: &str) -> Vec<String> {
+    let clean = sanitize_userauth_banner(raw);
+    let mut urls = Vec::new();
+    for token in clean.split_whitespace() {
+        let trimmed = token.trim_matches(|c: char| matches!(c, '(' | ')' | '[' | ']' | '<' | '>' | '"' | '\'' | ',' | ';'));
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && url::Url::parse(trimmed).is_ok()
+            && !urls.iter().any(|existing| existing == trimmed)
+        {
+            urls.push(trimmed.to_owned());
+        }
+    }
+    urls
+}
+
+pub fn format_preauth_banner_for_terminal(raw: &str) -> Option<String> {
+    let clean = sanitize_userauth_banner(raw);
+    if clean.trim().is_empty() {
+        return None;
+    }
+    Some(format!("{}\r\n", clean.replace('\n', "\r\n")))
 }
 
 impl Info {

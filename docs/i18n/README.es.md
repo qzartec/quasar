@@ -47,12 +47,12 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
 
 ## Características principales
 
-- **SSH + SSH Explorer:** una única sesión SSH para terminal y árbol de archivos, keepalive automático cada 20 s, enrutamiento adaptativo con bypass de VPN y memoria por servidor, submenús rápidos al mantener `Shift` (Contraseñas, `Shift+1..9`) y `Alt` (Historial de comandos, `Alt+1..9`) durante 0,5 s, Drag & Drop (Windows, GNOME/Wayland, X11) con avisos claros de error, sincronización de directorios, hosts de salto y proxies.
-- **RDP y VNC (Windows y Linux):** multimonitor, control de portapapeles, redirección de discos y USB, Entra ID, entrada táctil y ratón relativo, audio, tarjetas inteligentes, RD Gateway e importación/exportación `.rdp`.
+- **SSH + SSH Explorer:** Terminal de baja latencia y árbol de archivos en una sola sesión SSH, submenús rápidos al mantener pulsado `1 s` o hacer doble toque rápido en `Shift` (Contraseñas, `Shift+1..9`) y `Alt` (Historial de comandos, `Alt+1..9`), indicador de distribución de teclado en el cursor y los campos de contraseña/Vault (verde para inglés, naranja para otros idiomas), botón `+` en cada grupo para crear conexiones rápidamente, prueba real de conexión SSH y guardado opcional en Vault, interruptor global de monitoreo SSH en la barra compacta, Smart Paste Guard, etiquetas `PROD`/`STG`/`LAB`, resaltado de salida con reglas regex, `OSC 8`/`OSC 133`, `ZMODEM` integrado, `ssh-copy-id`, `Run on N Hosts`, registro automático y exportación HTML/TXT, ventanas desacoplables (`Tear-off`), paleta de comandos `Ctrl+K`, SFTP completo sobre OpenSSH (`ssh -s sftp`) y Drag & Drop nativo (Windows, GNOME/Wayland, X11).
+- **RDP y VNC (Windows y Linux):** terminal en vivo del registro de conexión RDP (seleccionable y copiable en errores), respaldo de compatibilidad TLS 1.2, prueba real de conexión e indicadores ping en tarjetas RDP, diagnóstico de fallos y reintento sin NLA confirmado, multimonitor, control de portapapeles, redirección de discos y USB, Entra ID, entrada táctil y ratón relativo, audio, tarjetas inteligentes, RD Gateway, importación/exportación `.rdp` y VNC (RFB) con sincronización de portapapeles y pantalla completa.
 - **Gestor de archivos de doble panel:** endpoints independientes (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copia directa servidor a servidor, indicador de progreso en dos capas, búsqueda recursiva y Drag & Drop nativo en Windows, GNOME/Wayland y X11.
 - **Editor de código y registro de errores:** resaltado de sintaxis (`syntect`/`two-face`), Buscar y Reemplazar con regex, formateo JSON/XML, guardado remoto multietapa con `sudo`/`doas` y lectura `0600 root`, y tabla de errores ordenable con búsqueda, zoom persistente y copia al seleccionar.
 - **Topología de red, Traceroute y servidores locales:** topología 3D nativa unificada en Windows y Linux con protección frente a proxies VPN, nodos coloreados por severidad de puertos (naranja/rojo) con Nombre e IP, mapa Traceroute con línea roja de 5 pt (nativo en Linux), monitor Ping con gráficos RTT y CSV, escáner de puertos, Wake-on-LAN, IPv6 y servidores locales SFTP/HTTP/TFTP/VNC/NFS.
-- **Actualizaciones integradas, Vault resiliente y 6 idiomas:** actualizaciones independientes de la configuración regional (Windows ZIP y Fedora RPM, incluido `-downgrade`) con indicador pulsante sin bordes, ventana de novedades estilo web y registro completo del protocolo `UPDATE` en los registros de errores (copia en un clic); copia de seguridad y restauración automática del Vault, transferencia cifrada de conexiones, telemetría de CPU SSH en vivo y diálogos de archivos de escritorio; English, Deutsch, Español, Français, 简体中文, Русский (escalado DPI 75–250 %).
+- **Actualizaciones, Vault, políticas y 6 idiomas:** actualizaciones integradas (Windows ZIP, Fedora RPM, `.deb`, AppImage) con ventana de novedades estilo web y registro `UPDATE`; centro de Confirmaciones y decisiones recordadas, credenciales nombradas en Vault, gestor `known_hosts`, modo de políticas empresariales de solo lectura, importadores de sesiones y `ssh_config`, modos gráficos (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), modo minimalista (`0` repintados en reposo); English, Deutsch, Español, Français, 简体中文, Русский (escalado DPI 75–175 %).
 
 ## Instalación
 
@@ -77,18 +77,18 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
   ```
 - **Fedora Linux x86_64 (RPM directo):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (paquete `.deb`):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal_6.37.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.37.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64 (AppImage universal — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.37.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

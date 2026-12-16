@@ -87,7 +87,7 @@ pub fn paint(ui: &egui::Ui, rect: Rect, reduced_motion: bool) {
         painter.add(egui::Shape::line(
             pts,
             Stroke::new(
-                1.0,
+                1.0_f32,
                 Color32::from_rgba_unmultiplied(255, 132, 28, 28 + (strand as u8) * 6),
             ),
         ));

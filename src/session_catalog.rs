@@ -241,18 +241,25 @@ impl Manager {
                             {
                                 self.start_picker(ui.ctx(), broker.as_deref_mut(), None);
                             }
-                            if ui
-                                .add_enabled(
-                                    !profiles.is_empty(),
+                            let policy = crate::enterprise_policy::current();
+                            if policy.allow_connection_export || !policy.hide_disabled_ui {
+                                let export_btn = ui.add_enabled(
+                                    policy.allow_connection_export && !profiles.is_empty(),
                                     egui::Button::new(crate::i18n::text("msg.6abb8a3f6e87fae0")),
-                                )
-                                .clicked()
-                            {
-                                self.start_picker(
-                                    ui.ctx(),
-                                    broker.as_deref_mut(),
-                                    Some(profiles.clone()),
                                 );
+                                let export_btn = if !policy.allow_connection_export {
+                                    export_btn
+                                        .on_disabled_hover_text(crate::i18n::text("msg.69c467057d1cf17c"))
+                                } else {
+                                    export_btn
+                                };
+                                if export_btn.clicked() {
+                                    self.start_picker(
+                                        ui.ctx(),
+                                        broker.as_deref_mut(),
+                                        Some(profiles.clone()),
+                                    );
+                                }
                             }
                         });
                     },
@@ -347,6 +354,12 @@ impl Manager {
         broker: Option<&mut crate::file_picker_broker::Broker>,
         snapshot: Option<Vec<Session>>,
     ) {
+        if snapshot.is_some() && !crate::enterprise_policy::current().allow_connection_export {
+            self.error = Some(anyhow::Error::new(CatalogError::Text(
+                "msg.69c467057d1cf17c",
+            )));
+            return;
+        }
         let viewport = ctx.viewport_id();
         if let (Some(owner), Some(broker)) =
             (crate::ui_dialogs::owner_identity(ctx, viewport), broker)
@@ -428,10 +441,36 @@ pub(crate) fn read_catalog(path: &Path) -> Result<Vec<Session>> {
     Ok(profiles)
 }
 
+pub(crate) fn sanitize_external_import_profile(profile: &mut Session) {
+    profile.certificate.clear();
+    profile.vault_certificate = None;
+    profile.credential_id = None;
+    profile.shortcut_id = None;
+    profile.startup_macro = None;
+    profile.options.log_path.clear();
+    if let Some(proxy) = &mut profile.file_proxy {
+        proxy.ssh_key.clear();
+        proxy.program.clear();
+        proxy.arguments.clear();
+        proxy.ssh_command.clear();
+        proxy.telnet_command.clear();
+        if matches!(
+            proxy.kind,
+            crate::ssh_proxy::Kind::LocalCommand
+                | crate::ssh_proxy::Kind::SshCommand
+                | crate::ssh_proxy::Kind::Telnet
+        ) {
+            profile.file_proxy = None;
+            profile.terminal_proxy = false;
+        }
+    }
+}
+
 pub(crate) fn sanitize_profile(profile: &mut Session) {
     profile.key.clear();
     profile.certificate.clear();
     profile.vault_certificate = None;
+    profile.credential_id = None;
     profile.shortcut_id = None;
     profile.startup_macro = None;
     profile.remote_command.clear();
@@ -483,10 +522,13 @@ pub(crate) fn validate_host_endpoint(host: &str) -> Result<()> {
 
 pub(crate) fn validate_user(user: &str) -> Result<()> {
     if user.starts_with('-')
+        || user.starts_with('/')
+        || user.ends_with('/')
+        || user.contains("..")
         || user.chars().any(|ch| ch.is_whitespace() || ch.is_control())
         || user
             .bytes()
-            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-@\\+=".contains(&byte))
+            .any(|byte| !byte.is_ascii_alphanumeric() && !b"._-@\\+=/".contains(&byte))
     {
         bail!(CatalogError::Text("msg.ccda0a91822a4a55"));
     }
@@ -580,6 +622,9 @@ fn host_byte(byte: u8) -> bool {
 }
 
 fn write_catalog(path: &Path, mut profiles: Vec<Session>) -> Result<()> {
+    if !crate::enterprise_policy::current().allow_connection_export {
+        bail!(CatalogError::Text("msg.69c467057d1cf17c"));
+    }
     for profile in &mut profiles {
         sanitize_profile(profile);
     }

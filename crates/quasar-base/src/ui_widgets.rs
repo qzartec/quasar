@@ -1,0 +1,5935 @@
+use eframe::egui::{self, Response, Sense, Stroke, Ui};
+
+pub const CONTROL: f32 = 32.0;
+pub const GAP: f32 = 6.0;
+pub const PANEL_SPLITTER_PADDING: f32 = 5.0;
+pub const PANEL_SPLITTER_GAP: f32 = GAP + 2.0 * PANEL_SPLITTER_PADDING;
+pub const BUTTON_BORDER: egui::Color32 = egui::Color32::from_rgb(37, 69, 42);
+
+static REPAINT_CTX: std::sync::OnceLock<std::sync::Mutex<Option<egui::Context>>> =
+    std::sync::OnceLock::new();
+
+pub fn register_repaint_context(ctx: &egui::Context) {
+    let lock = REPAINT_CTX.get_or_init(|| std::sync::Mutex::new(None));
+    if let Ok(mut guard) = lock.lock() {
+        if guard.is_none() || cfg!(test) {
+            *guard = Some(ctx.clone());
+        }
+    }
+}
+
+pub fn wake_ui() {
+    let ctx = REPAINT_CTX
+        .get()
+        .and_then(|lock| lock.lock().ok().and_then(|guard| guard.clone()));
+    if let Some(ctx) = ctx {
+        ctx.request_repaint();
+    }
+}
+
+pub struct WakeSender<T>(std::sync::mpsc::Sender<T>);
+
+impl<T> Clone for WakeSender<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> WakeSender<T> {
+    pub fn new(tx: std::sync::mpsc::Sender<T>) -> Self {
+        Self(tx)
+    }
+
+    pub fn inner(&self) -> std::sync::mpsc::Sender<T> {
+        self.0.clone()
+    }
+
+    pub fn send(&self, value: T) -> Result<(), std::sync::mpsc::SendError<T>> {
+        let res = self.0.send(value);
+        if res.is_ok() {
+            wake_ui();
+        }
+        res
+    }
+}
+
+impl<T> std::ops::Deref for WakeSender<T> {
+    type Target = std::sync::mpsc::Sender<T>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+pub struct WakeSyncSender<T>(std::sync::mpsc::SyncSender<T>);
+
+impl<T> Clone for WakeSyncSender<T> {
+    fn clone(&self) -> Self {
+        Self(self.0.clone())
+    }
+}
+
+impl<T> WakeSyncSender<T> {
+    pub fn new(tx: std::sync::mpsc::SyncSender<T>) -> Self {
+        Self(tx)
+    }
+
+    pub fn send(&self, value: T) -> Result<(), std::sync::mpsc::SendError<T>> {
+        let res = self.0.send(value);
+        if res.is_ok() {
+            wake_ui();
+        }
+        res
+    }
+
+    pub fn try_send(&self, value: T) -> Result<(), std::sync::mpsc::TrySendError<T>> {
+        let res = self.0.try_send(value);
+        if res.is_ok() {
+            wake_ui();
+        }
+        res
+    }
+}
+
+#[derive(Clone)]
+struct NoticeItem {
+    viewport: egui::ViewportId,
+    message: String,
+    started_at: f64,
+    until: f64,
+    success: bool,
+    cursor_pos: Option<egui::Pos2>,
+    fade: bool,
+}
+
+#[derive(Clone, Default)]
+struct Notifications {
+    seen: std::collections::HashMap<(egui::ViewportId, egui::Id), String>,
+    active: Vec<NoticeItem>,
+}
+const NOTICE_SECONDS: f64 = 3.0;
+
+#[track_caller]
+pub fn error_notification(ui: &mut Ui, text: impl AsRef<str>) {
+    let caller = std::panic::Location::caller();
+    let source = ui
+        .id()
+        .with((caller.file(), caller.line(), caller.column()));
+    notify(ui.ctx(), source, text.as_ref());
+}
+
+pub fn notify(ctx: &egui::Context, source: egui::Id, text: &str) {
+    let now = ctx.input(|input| input.time);
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        let state =
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+        let key = (viewport, source);
+        if text.trim().is_empty() {
+            state.seen.remove(&key);
+            return;
+        }
+        if state
+            .seen
+            .get(&key)
+            .is_some_and(|previous| previous == text)
+        {
+            return;
+        }
+        state.seen.insert(key, text.into());
+        state.active.retain(|item| item.until > now);
+        if !state
+            .active
+            .iter()
+            .any(|item| item.viewport == viewport && item.message == text)
+        {
+            state.active.push(NoticeItem {
+                viewport,
+                message: text.into(),
+                started_at: now,
+                until: now + NOTICE_SECONDS,
+                success: false,
+                cursor_pos: None,
+                fade: false,
+            });
+        }
+        while state.active.len() > 16 {
+            state.active.remove(0);
+        }
+    });
+}
+
+pub fn success_notification(ctx: &egui::Context, key: &'static str) {
+    success_message_at(ctx, key.to_owned(), None);
+}
+
+pub fn copy_text_with_toast(ctx: &egui::Context, text: String) {
+    if text.is_empty() {
+        return;
+    }
+    ctx.copy_text(text);
+    let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+    success_message_at(ctx, "msg.cfe5de1fa143a9e5".to_owned(), cursor);
+}
+
+pub fn success_message(ctx: &egui::Context, message: String) {
+    success_message_at(ctx, message, None);
+}
+
+pub fn cursor_toast_with_fade(
+    ctx: &egui::Context,
+    key: &'static str,
+    cursor_pos: Option<egui::Pos2>,
+    duration_secs: f64,
+) {
+    let pos = cursor_pos.or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
+    let pos = pos.unwrap_or_else(|| ctx.screen_rect().center());
+    success_message_at_with_options(ctx, key.to_owned(), Some(pos), duration_secs, true);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn cursor_toast_active(ctx: &egui::Context, key: &'static str) -> bool {
+    let viewport = ctx.viewport_id();
+    ctx.data(|data| {
+        data.get_temp::<Notifications>(egui::Id::new("app-notifications"))
+            .is_some_and(|state| {
+                state
+                    .active
+                    .iter()
+                    .any(|item| item.viewport == viewport && item.success && item.message == key)
+            })
+    })
+}
+
+fn success_message_at(ctx: &egui::Context, message: String, cursor_pos: Option<egui::Pos2>) {
+    success_message_at_with_options(ctx, message, cursor_pos, NOTICE_SECONDS, false);
+}
+
+fn success_message_at_with_options(
+    ctx: &egui::Context,
+    message: String,
+    cursor_pos: Option<egui::Pos2>,
+    duration_secs: f64,
+    fade: bool,
+) {
+    let now = ctx.input(|i| i.time);
+    let viewport = ctx.viewport_id();
+    let duration = duration_secs.max(0.5);
+    ctx.data_mut(|data| {
+        let state =
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+        if let Some(existing) = state
+            .active
+            .iter_mut()
+            .find(|item| item.viewport == viewport && item.success && item.message == message)
+        {
+            existing.started_at = now;
+            existing.until = now + duration;
+            existing.fade = fade;
+            if cursor_pos.is_some() {
+                existing.cursor_pos = cursor_pos;
+            }
+        } else {
+            state.active.push(NoticeItem {
+                viewport,
+                message,
+                started_at: now,
+                until: now + duration,
+                success: true,
+                cursor_pos,
+                fade,
+            });
+        }
+        while state.active.len() > 16 {
+            state.active.remove(0);
+        }
+    });
+    ctx.request_repaint();
+}
+
+pub fn cursor_toast_position(
+    pointer: egui::Pos2,
+    box_size: egui::Vec2,
+    screen: egui::Rect,
+) -> egui::Pos2 {
+    let margin = 8.0;
+    let gap_x = 12.0;
+    let gap_y = 18.0;
+    let mut x = pointer.x - box_size.x - gap_x;
+    if x < screen.left() + margin {
+        x = pointer.x + gap_x;
+    }
+    let max_x = (screen.right() - box_size.x - margin).max(screen.left() + margin);
+    x = x.clamp(screen.left() + margin, max_x);
+
+    let mut y = pointer.y + gap_y;
+    if y + box_size.y > screen.bottom() - margin {
+        y = pointer.y - box_size.y - 10.0;
+    }
+    let max_y = (screen.bottom() - box_size.y - margin).max(screen.top() + margin);
+    y = y.clamp(screen.top() + margin, max_y);
+
+    egui::pos2(x, y)
+}
+
+pub fn show_notifications(ctx: &egui::Context) {
+    for key in crate::export_file::take_notices() {
+        success_notification(ctx, key);
+    }
+
+    let pending_label_copy_id = egui::Id::new("pending-label-copy-toast");
+    let has_label_selection =
+        egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+    let dragged_release = ctx.input(|i| {
+        i.pointer.primary_released()
+            && i.pointer
+                .press_origin()
+                .zip(i.pointer.interact_pos())
+                .is_some_and(|(a, b)| a.distance(b) > 3.0)
+    });
+    if dragged_release && has_label_selection {
+        let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+        ctx.data_mut(|d| d.insert_temp(pending_label_copy_id, cursor));
+        ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+        ctx.request_repaint();
+    }
+    let copy_event_for_label = has_label_selection
+        && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
+    if copy_event_for_label {
+        let saved_cursor = ctx
+            .data_mut(|d| d.remove_temp::<Option<egui::Pos2>>(pending_label_copy_id))
+            .flatten();
+        let cursor = saved_cursor
+            .or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
+        cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
+    } else if ctx.output(|o| !o.copied_text.is_empty()) {
+        ctx.data_mut(|d| d.remove::<Option<egui::Pos2>>(pending_label_copy_id));
+        let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+        cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
+    }
+
+    let now = ctx.input(|input| input.time);
+    let viewport = ctx.viewport_id();
+    let notices = ctx.data_mut(|data| {
+        let state =
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+        state.active.retain(|item| item.until > now);
+        state
+            .active
+            .iter()
+            .filter(|item| item.viewport == viewport)
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    if notices.is_empty() {
+        return;
+    }
+    let (cursor_notices, corner_notices): (Vec<_>, Vec<_>) =
+        notices.into_iter().partition(|item| item.cursor_pos.is_some());
+
+    if !corner_notices.is_empty() {
+        egui::Area::new(egui::Id::new("app-notification-overlay"))
+            .order(egui::Order::Tooltip)
+            .anchor(egui::Align2::RIGHT_TOP, [-12., 12.])
+            .interactable(false)
+            .show(ctx, |ui| {
+                ui.set_max_width((ctx.screen_rect().width() - 24.).clamp(80., 480.));
+                for item in &corner_notices {
+                    egui::Frame::popup(ui.style())
+                        .inner_margin(10.)
+                        .show(ui, |ui| {
+                            let visible = if item.success {
+                                crate::i18n::text(&item.message)
+                            } else {
+                                item.message.as_str()
+                            };
+                            ui.add(
+                                egui::Label::new(egui::RichText::new(visible).color(
+                                    if item.success {
+                                        egui::Color32::LIGHT_GREEN
+                                    } else {
+                                        egui::Color32::LIGHT_RED
+                                    },
+                                ))
+                                .wrap(),
+                            );
+                        });
+                    ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                        (item.until - now).max(0.001),
+                    ));
+                }
+            });
+    }
+
+    if let Some(item) = cursor_notices.last() {
+        if let Some(pointer) = item.cursor_pos {
+            let visible = if item.success {
+                crate::i18n::text(&item.message)
+            } else {
+                item.message.as_str()
+            };
+            let remaining = (item.until - now).max(0.0);
+            let alpha = if item.fade {
+                let total = (item.until - item.started_at).max(0.1);
+                let hold = (total * 0.25).min(0.7);
+                let fade_window = (total - hold).max(0.1);
+                if remaining >= fade_window {
+                    1.0_f32
+                } else {
+                    (remaining / fade_window).clamp(0.0, 1.0) as f32
+                }
+            } else {
+                1.0_f32
+            };
+            let text_color = egui::Color32::LIGHT_GREEN.gamma_multiply(alpha);
+            let screen = ctx.screen_rect();
+            let max_w = (screen.width() - 24.0).clamp(80.0, 360.0);
+            let font = egui::TextStyle::Body.resolve(&ctx.style());
+            let galley = ctx.fonts(|fonts| {
+                fonts.layout(visible.to_owned(), font, text_color, max_w - 20.0)
+            });
+            let box_size = galley.size() + egui::vec2(22.0, 22.0);
+            let pos = cursor_toast_position(pointer, box_size, screen);
+            egui::Area::new(egui::Id::new("app-cursor-notification-overlay"))
+                .order(egui::Order::Tooltip)
+                .fixed_pos(pos)
+                .interactable(false)
+                .show(ctx, |ui| {
+                    ui.set_max_width(max_w);
+                    let mut frame = egui::Frame::popup(ui.style()).inner_margin(10.);
+                    if item.fade && alpha < 1.0 {
+                        frame.fill = frame.fill.gamma_multiply(alpha);
+                        frame.stroke.color = frame.stroke.color.gamma_multiply(alpha);
+                        frame.shadow.color = frame.shadow.color.gamma_multiply(alpha);
+                    }
+                    frame.show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(visible).color(text_color),
+                            )
+                            .wrap(),
+                        );
+                    });
+                });
+            let next_delay = if item.fade {
+                std::time::Duration::from_millis(33)
+                    .min(std::time::Duration::from_secs_f64(remaining.max(0.001)))
+            } else {
+                std::time::Duration::from_secs_f64(remaining.max(0.001))
+            };
+            ctx.request_repaint_after(next_delay);
+        }
+    }
+}
+
+pub fn editor_save_badge(ui: &mut Ui, saving: bool, saved_at: Option<f64>) {
+    let now = ui.input(|i| i.time);
+    let (text, color, alpha) = if saving {
+        (
+            crate::i18n::text("msg.2fd7cd0f3d8753bf"),
+            egui::Color32::from_rgb(255, 165, 50),
+            1.0_f32,
+        )
+    } else if let Some(at) = saved_at {
+        let elapsed = (now - at).max(0.0);
+        if elapsed >= 3.0 {
+            return;
+        }
+        let alpha = if elapsed <= 1.5 {
+            1.0
+        } else {
+            ((3.0 - elapsed) / 1.5).clamp(0.0, 1.0) as f32
+        };
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(33));
+        (
+            crate::i18n::text("msg.2fe8f2fd72439d26"),
+            egui::Color32::from_rgb(80, 225, 115),
+            alpha,
+        )
+    } else {
+        return;
+    };
+    let fill = egui::Color32::from_rgba_unmultiplied(0, 0, 0, (235.0 * alpha).round() as u8);
+    let fg = color.gamma_multiply(alpha);
+    let border = fg.gamma_multiply(0.55);
+    egui::Frame::none()
+        .fill(fill)
+        .stroke(egui::Stroke::new(1.0_f32, border))
+        .rounding(5.0)
+        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).color(fg).strong());
+        });
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn notification_active(ctx: &egui::Context, text: &str) -> bool {
+    let now = ctx.input(|input| input.time);
+    ctx.data(|data| {
+        data.get_temp::<Notifications>(egui::Id::new("app-notifications"))
+            .is_some_and(|state| {
+                state.active.iter().any(|item| {
+                    item.viewport == ctx.viewport_id() && item.message == text && item.until > now
+                })
+            })
+    })
+}
+
+pub fn field_label(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
+    ui.add(
+        egui::Label::new(text)
+            .extend()
+            .sense(Sense::hover())
+            .selectable(false),
+    )
+}
+
+pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &str) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        return ui.checkbox(checked, label);
+    }
+    ui.add_enabled_ui(false, |ui| {
+        let spacing = ui.spacing();
+        let inset = spacing.icon_width + spacing.icon_spacing;
+        let galley = egui::WidgetText::from(label)
+            .into_galley(ui, None, (ui.available_width() - inset).max(0.0), egui::TextStyle::Button);
+        let size = (galley.size() + egui::vec2(inset, 0.0))
+            .max(spacing.interact_size)
+            .max(egui::vec2(0.0, spacing.icon_width));
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let visuals = ui.style().interact(&response);
+        let (mark, square) = ui.spacing().icon_rectangles(rect);
+        ui.painter().rect(square, visuals.rounding, visuals.bg_fill, visuals.bg_stroke);
+        if *checked {
+            ui.painter().add(egui::Shape::line(
+                vec![egui::pos2(mark.left(), mark.center().y), mark.center_bottom(), mark.right_top()],
+                visuals.fg_stroke,
+            ));
+        }
+        let text_pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, false, *checked, label));
+        response
+    }).inner
+}
+
+pub fn button_enabled(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetText>) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let button = egui::Button::new(label);
+    ui.add_enabled(effective, if effective { button } else { button.sense(Sense::hover()) })
+}
+
+pub fn selectable_value_enabled<Value: PartialEq>(
+    ui: &mut Ui,
+    enabled: bool,
+    current_value: &mut Value,
+    selected_value: Value,
+    text: impl Into<egui::WidgetText>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        return ui.selectable_value(current_value, selected_value, text);
+    }
+    let selected = *current_value == selected_value;
+    ui.add_enabled_ui(false, |ui| {
+        let galley = text
+            .into()
+            .into_galley(ui, None, ui.available_width().max(0.0), egui::TextStyle::Button);
+        let padding = ui.spacing().button_padding;
+        let size = (galley.size() + padding * 2.0).max(ui.spacing().interact_size);
+        let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
+        let visuals = ui.style().interact_selectable(&response, selected);
+        if selected {
+            ui.painter().rect(
+                rect,
+                visuals.rounding,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+            );
+        }
+        let text_pos = egui::pos2(
+            rect.center().x - galley.size().x * 0.5,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+        response
+    })
+    .inner
+}
+
+pub fn text_edit_enabled<'a>(
+    ui: &mut Ui,
+    enabled: bool,
+    edit: egui::TextEdit<'a>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        pasteable_singleline(ui, edit)
+    } else {
+        ui.add_enabled(
+            false,
+            edit.interactive(false).desired_width(ui.available_width()),
+        )
+    }
+}
+
+pub fn clear_secret_text_edit_state(ctx: &egui::Context, id: egui::Id) {
+    let mut state = egui::text_edit::TextEditState::default();
+    state.clear_undoer();
+    state.store(ctx, id);
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SinglelinePasteKind {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+fn is_paste_line_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+fn sanitize_singleline_segment(segment: &str, trim_end: bool) -> String {
+    let mut out: String = segment
+        .chars()
+        .filter(|&c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
+                )
+        })
+        .collect();
+    if trim_end {
+        out.truncate(out.trim_end().len());
+    }
+    out
+}
+
+pub fn classify_singleline_paste(raw: &str, masked: bool) -> SinglelinePasteKind {
+    if !raw.chars().any(is_paste_line_break) {
+        return SinglelinePasteKind::Single(sanitize_singleline_segment(raw, !masked));
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\r' {
+            if chars.peek() == Some(&'\n') {
+                let _ = chars.next();
+            }
+            lines.push(std::mem::take(&mut current));
+        } else if is_paste_line_break(ch) {
+            lines.push(std::mem::take(&mut current));
+        } else {
+            current.push(ch);
+        }
+    }
+    lines.push(current);
+
+    let non_empty: Vec<String> = lines
+        .into_iter()
+        .map(|line| sanitize_singleline_segment(&line, !masked))
+        .filter(|line| {
+            if masked {
+                !line.is_empty()
+            } else {
+                !line.trim().is_empty()
+            }
+        })
+        .collect();
+
+    match non_empty.len() {
+        0 => SinglelinePasteKind::Single(String::new()),
+        1 => SinglelinePasteKind::Single(non_empty.into_iter().next().unwrap_or_default()),
+        _ => SinglelinePasteKind::Multiple(non_empty),
+    }
+}
+
+const SINGLELINE_PASTE_PENDING_KEY: &str = "singleline-multiline-paste-pending";
+const SINGLELINE_PASTE_APPROVED_KEY: &str = "singleline-multiline-paste-approved";
+
+#[derive(Clone)]
+struct PendingSinglelinePaste {
+    target_id: egui::Id,
+    viewport_id: egui::ViewportId,
+    lines: Vec<zeroize::Zeroizing<String>>,
+    selected: usize,
+    masked: bool,
+    saved_cursor: Option<egui::text::CCursorRange>,
+}
+
+impl Default for PendingSinglelinePaste {
+    fn default() -> Self {
+        Self {
+            target_id: egui::Id::NULL,
+            viewport_id: egui::ViewportId::ROOT,
+            lines: Vec::new(),
+            selected: 0,
+            masked: false,
+            saved_cursor: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ApprovedSinglelinePaste {
+    target_id: egui::Id,
+    text: zeroize::Zeroizing<String>,
+    saved_cursor: Option<egui::text::CCursorRange>,
+}
+
+impl Default for ApprovedSinglelinePaste {
+    fn default() -> Self {
+        Self {
+            target_id: egui::Id::NULL,
+            text: zeroize::Zeroizing::new(String::new()),
+            saved_cursor: None,
+        }
+    }
+}
+
+fn restore_singleline_cursor_and_focus(
+    ctx: &egui::Context,
+    id: egui::Id,
+    saved_cursor: Option<egui::text::CCursorRange>,
+) {
+    if let Some(range) = saved_cursor {
+        if let Some(mut state) = egui::TextEdit::load_state(ctx, id) {
+            state.cursor.set_char_range(Some(range));
+            state.store(ctx, id);
+        }
+    }
+    ctx.memory_mut(|memory| memory.request_focus(id));
+}
+
+fn prepare_singleline_paste_events(ui: &Ui, id: egui::Id, masked: bool) {
+    let approved_key = egui::Id::new(SINGLELINE_PASTE_APPROVED_KEY);
+    let approved = ui.ctx().data_mut(|data| {
+        let matches = data
+            .get_temp::<ApprovedSinglelinePaste>(approved_key)
+            .is_some_and(|entry| entry.target_id == id);
+        if matches {
+            data.remove_temp::<ApprovedSinglelinePaste>(approved_key)
+        } else {
+            None
+        }
+    });
+    if let Some(entry) = approved {
+        restore_singleline_cursor_and_focus(ui.ctx(), id, entry.saved_cursor);
+        ui.input_mut(|input| {
+            input.events.push(egui::Event::Paste((*entry.text).clone()));
+        });
+        return;
+    }
+
+    if !ui.memory(|memory| memory.has_focus(id)) {
+        return;
+    }
+    let saved_cursor = egui::TextEdit::load_state(ui.ctx(), id)
+        .and_then(|state| state.cursor.char_range());
+    let mut deferred_lines: Option<Vec<String>> = None;
+    ui.input_mut(|input| {
+        let mut idx = 0;
+        while idx < input.events.len() {
+            if let egui::Event::Paste(text) = &mut input.events[idx] {
+                match classify_singleline_paste(text, masked) {
+                    SinglelinePasteKind::Single(clean) => {
+                        *text = clean;
+                        idx += 1;
+                    }
+                    SinglelinePasteKind::Multiple(lines) => {
+                        deferred_lines = Some(lines);
+                        input.events.remove(idx);
+                    }
+                }
+            } else {
+                idx += 1;
+            }
+        }
+    });
+    if let Some(lines) = deferred_lines {
+        let pending = PendingSinglelinePaste {
+            target_id: id,
+            viewport_id: ui.ctx().viewport_id(),
+            lines: lines.into_iter().map(zeroize::Zeroizing::new).collect(),
+            selected: 0,
+            masked,
+            saved_cursor,
+        };
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(SINGLELINE_PASTE_PENDING_KEY), pending);
+        });
+        ui.ctx().request_repaint();
+    }
+}
+
+fn show_singleline_paste_picker(ui: &Ui, id: egui::Id) {
+    let pending_key = egui::Id::new(SINGLELINE_PASTE_PENDING_KEY);
+    let viewport_id = ui.ctx().viewport_id();
+    let mut pending = match ui.ctx().data(|data| {
+        data.get_temp::<PendingSinglelinePaste>(pending_key)
+            .filter(|entry| entry.target_id == id && entry.viewport_id == viewport_id)
+    }) {
+        Some(entry) => entry,
+        None => return,
+    };
+
+    crate::ui_dialogs::suppress_escape_close(ui.ctx());
+    let escape = ui
+        .ctx()
+        .input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Escape));
+    let mut open = true;
+    let mut chosen: Option<usize> = None;
+    let mut cancel = false;
+
+    egui::Window::new(crate::i18n::text("msg.69bd1217fc522f4c"))
+        .id(egui::Id::new(("singleline-paste-picker-modal", id)))
+        .open(&mut open)
+        .collapsible(false)
+        .resizable(false)
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+        .default_width(420.0)
+        .show(ui.ctx(), |ui| {
+            let prompt = if pending.masked {
+                crate::tr_format!("msg.f526fed5150dc0fc", count = pending.lines.len())
+            } else {
+                crate::tr_format!("msg.43ecca263077e1ce", count = pending.lines.len())
+            };
+            ui.add(egui::Label::new(prompt).wrap());
+            ui.add_space(6.0);
+            egui::ScrollArea::vertical()
+                .id_salt(("singleline-paste-lines", id))
+                .max_height(160.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    for (idx, line) in pending.lines.iter().enumerate() {
+                        let label = if pending.masked {
+                            crate::tr_format!(
+                                "msg.7a9f34b4f394203e",
+                                index = idx + 1,
+                                chars = line.chars().count()
+                            )
+                        } else {
+                            format!("{}. {}", idx + 1, line.as_str())
+                        };
+                        if ui
+                            .selectable_label(pending.selected == idx, label)
+                            .clicked()
+                        {
+                            pending.selected = idx;
+                        }
+                    }
+                });
+            if !pending.masked {
+                if let Some(selected_line) = pending.lines.get(pending.selected) {
+                    ui.add_space(6.0);
+                    ui.small(crate::i18n::text("msg.e193d2bb223e0b9f"));
+                    egui::Frame::none()
+                        .fill(egui::Color32::from_rgb(14, 18, 15))
+                        .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 62, 48)))
+                        .inner_margin(6.0)
+                        .rounding(4.0)
+                        .show(ui, |ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(selected_line.as_str()).monospace(),
+                                )
+                                .wrap(),
+                            );
+                        });
+                }
+            }
+            ui.add_space(6.0);
+            dialog_actions(ui, |ui| {
+                if ui
+                    .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                    .clicked()
+                {
+                    cancel = true;
+                }
+                if pending.selected > 0 {
+                    if ui
+                        .button(crate::i18n::text("msg.3d37ff34a878fb6d"))
+                        .clicked()
+                    {
+                        chosen = Some(0);
+                    }
+                    if primary_action(ui, crate::i18n::text("msg.3d55703e563d6445")).clicked() {
+                        chosen = Some(pending.selected);
+                    }
+                } else if primary_action(ui, crate::i18n::text("msg.3d37ff34a878fb6d")).clicked() {
+                    chosen = Some(0);
+                }
+            });
+        });
+
+    if escape || !open || cancel {
+        ui.ctx().data_mut(|data| {
+            data.remove_temp::<PendingSinglelinePaste>(pending_key);
+        });
+        restore_singleline_cursor_and_focus(ui.ctx(), id, pending.saved_cursor);
+        ui.ctx().request_repaint();
+    } else if let Some(idx) = chosen {
+        ui.ctx().data_mut(|data| {
+            data.remove_temp::<PendingSinglelinePaste>(pending_key);
+            if let Some(line) = pending.lines.get(idx).cloned() {
+                data.insert_temp(
+                    egui::Id::new(SINGLELINE_PASTE_APPROVED_KEY),
+                    ApprovedSinglelinePaste {
+                        target_id: id,
+                        text: line,
+                        saved_cursor: pending.saved_cursor,
+                    },
+                );
+            }
+        });
+        restore_singleline_cursor_and_focus(ui.ctx(), id, pending.saved_cursor);
+        ui.ctx().request_repaint();
+    } else {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(pending_key, pending);
+        });
+    }
+}
+
+fn sanitize_multiline_paste(pasted: &mut String) {
+    let normalized = pasted.replace("\r\n", "\n").replace('\r', "\n");
+    pasted.clear();
+    for c in normalized.chars() {
+        if (c == '\n' || c == '\t' || !c.is_control())
+            && !matches!(
+                c,
+                '\u{200b}' | '\u{2028}' | '\u{2029}' | '\u{2060}' | '\u{feff}'
+            )
+        {
+            pasted.push(c);
+        }
+    }
+}
+
+fn apply_pending_text_edit_undo(ui: &Ui, id: egui::Id) {
+    let pending = ui.ctx().data_mut(|data| {
+        data.remove_temp::<bool>(egui::Id::new(("text-edit-pending-undo", id)))
+            .unwrap_or(false)
+    });
+    if pending && ui.memory(|memory| memory.has_focus(id)) {
+        ui.input_mut(|input| {
+            input.events.push(egui::Event::Key {
+                key: egui::Key::Z,
+                physical_key: Some(egui::Key::Z),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::COMMAND,
+            });
+        });
+    }
+}
+
+fn text_menu_caps_from_output(
+    output: &egui::text_edit::TextEditOutput,
+    editable: bool,
+) -> TextMenuCaps {
+    let cursor_range = output.state.cursor.char_range();
+    let has_selection = cursor_range.is_some_and(|range| range.primary != range.secondary);
+    let current_text = output.galley.text();
+    let has_text = !current_text.is_empty();
+    let can_undo = if editable {
+        let undoer = output.state.undoer();
+        let range = cursor_range.unwrap_or_else(|| {
+            egui::text::CCursorRange::one(egui::text::CCursor::new(current_text.chars().count()))
+        });
+        undoer.has_undo(&(range, current_text.to_owned()))
+    } else {
+        false
+    };
+    TextMenuCaps {
+        editable,
+        masked: false,
+        has_selection,
+        has_text,
+        can_undo,
+    }
+}
+
+pub const MAX_SPLIT_PANES: usize = 4;
+pub const SPLIT_RATIO_MIN: f32 = 0.15;
+pub const SPLIT_RATIO_MAX: f32 = 0.85;
+pub const SPLIT_RATIO_DEFAULT: f32 = 0.5;
+pub const MIN_PANE_WIDTH_PT: f32 = 120.0;
+pub const MIN_PANE_HEIGHT_PT: f32 = 72.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SplitLayout {
+    #[default]
+    Auto,
+    SideBySide,
+    Stacked,
+    OnePlusTwo,
+    TwoPlusOne,
+    Grid2x2,
+}
+
+impl SplitLayout {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => crate::i18n::text("msg.8dca2f78313073c6"),
+            Self::SideBySide => crate::i18n::text("msg.de5c415b1d45fd9f"),
+            Self::Stacked => crate::i18n::text("msg.775c45dbe242aeba"),
+            Self::OnePlusTwo => "1+2",
+            Self::TwoPlusOne => "2+1",
+            Self::Grid2x2 => "2×2",
+        }
+    }
+
+    pub fn max_panes(self) -> usize {
+        match self {
+            Self::Auto | Self::SideBySide | Self::Stacked => 2,
+            Self::OnePlusTwo | Self::TwoPlusOne => 3,
+            Self::Grid2x2 => MAX_SPLIT_PANES,
+        }
+    }
+
+    pub fn for_pane_count(self, count: usize) -> Self {
+        match count {
+            0..=2 => match self {
+                Self::Auto | Self::SideBySide | Self::Stacked => self,
+                Self::OnePlusTwo | Self::TwoPlusOne | Self::Grid2x2 => Self::Auto,
+            },
+            3 => match self {
+                Self::OnePlusTwo | Self::TwoPlusOne => self,
+                _ => Self::OnePlusTwo,
+            },
+            _ => Self::Grid2x2,
+        }
+    }
+
+    pub fn rectangles(self, area: egui::Rect) -> [egui::Rect; 2] {
+        let stacked = self == Self::Stacked || (self == Self::Auto && area.width() < 760.0);
+        let center = area.center();
+        if stacked {
+            let gap = 4.0_f32.min(area.height() / 2.0);
+            [
+                egui::Rect::from_min_max(area.min, egui::pos2(area.right(), center.y - gap)),
+                egui::Rect::from_min_max(egui::pos2(area.left(), center.y + gap), area.max),
+            ]
+        } else {
+            let gap = 4.0_f32.min(area.width() / 2.0);
+            [
+                egui::Rect::from_min_max(area.min, egui::pos2(center.x - gap, area.bottom())),
+                egui::Rect::from_min_max(egui::pos2(center.x + gap, area.top()), area.max),
+            ]
+        }
+    }
+}
+
+pub const CURSOR_ENGLISH_COLOR: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
+pub const CURSOR_NON_ENGLISH_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 148, 42);
+
+pub fn cursor_color_for_layout(is_english: bool) -> egui::Color32 {
+    if is_english {
+        CURSOR_ENGLISH_COLOR
+    } else {
+        CURSOR_NON_ENGLISH_COLOR
+    }
+}
+
+#[allow(dead_code)]
+fn hkl_is_english(hkl: usize) -> bool {
+    let lang_id = hkl & 0xFFFF;
+    let primary_lang = lang_id & 0x03FF;
+    primary_lang == 0x09
+}
+
+#[allow(dead_code)]
+fn xkb_layout_code_is_english(code: &str) -> bool {
+    let base = code
+        .split(['+', ':', '(', ','])
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "us" | "gb" | "en" | "au" | "ie" | "nz" | "za"
+    ) || base.starts_with("en_")
+        || base.starts_with("en-")
+}
+
+#[allow(dead_code)]
+fn parse_gsettings_input_sources(raw: &str) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            i += 1;
+            let mut strings = Vec::with_capacity(2);
+            while i < bytes.len() && bytes[i] != b')' {
+                if bytes[i] == b'\'' || bytes[i] == b'"' {
+                    let quote = bytes[i];
+                    i += 1;
+                    let start = i;
+                    while i < bytes.len() && bytes[i] != quote {
+                        i += 1;
+                    }
+                    if let Ok(s) = std::str::from_utf8(&bytes[start..i]) {
+                        strings.push(s.to_owned());
+                    }
+                    if i < bytes.len() {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            if strings.len() >= 2 {
+                out.push((strings[0].clone(), strings[1].clone()));
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+#[allow(dead_code)]
+fn gsettings_source_is_english(kind: &str, id: &str) -> bool {
+    if kind.eq_ignore_ascii_case("xkb") {
+        xkb_layout_code_is_english(id)
+    } else {
+        xkb_layout_code_is_english(id)
+    }
+}
+
+#[allow(dead_code)]
+fn text_layout_hint(text: &str) -> Option<bool> {
+    let mut saw_ascii_alpha = false;
+    for ch in text.chars() {
+        if ch.is_alphabetic() {
+            if !ch.is_ascii() {
+                return Some(false);
+            }
+            saw_ascii_alpha = true;
+        }
+    }
+    saw_ascii_alpha.then_some(true)
+}
+
+#[cfg(windows)]
+pub fn is_english_keyboard_layout(_ctx: &egui::Context, _focused: bool) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId,
+    };
+
+    unsafe {
+        let mut hkl = GetKeyboardLayout(0);
+        if hkl.is_null() {
+            let fg = GetForegroundWindow();
+            if !fg.is_null() {
+                let tid = GetWindowThreadProcessId(fg, std::ptr::null_mut());
+                if tid != 0 {
+                    hkl = GetKeyboardLayout(tid);
+                }
+            }
+        }
+        if hkl.is_null() {
+            true
+        } else {
+            hkl_is_english(hkl as usize)
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_layout {
+    use super::{
+        gsettings_source_is_english, parse_gsettings_input_sources, text_layout_hint,
+        xkb_layout_code_is_english,
+    };
+    use eframe::egui;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    struct Monitor {
+        is_english: Arc<AtomicBool>,
+        last_trigger_ms: AtomicU64,
+        epoch: Instant,
+        wake: Arc<(Mutex<Option<egui::Context>>, Condvar)>,
+    }
+
+    fn query_gnome_input_source_english() -> Option<bool> {
+        let run = |key: &str| -> Option<String> {
+            let out = Command::new("gsettings")
+                .args(["get", "org.gnome.desktop.input-sources", key])
+                .output()
+                .ok()?;
+            if !out.status.success() {
+                return None;
+            }
+            String::from_utf8(out.stdout).ok()
+        };
+        if let Some(mru) = run("mru-sources") {
+            let parsed = parse_gsettings_input_sources(&mru);
+            if let Some((kind, id)) = parsed.first() {
+                return Some(gsettings_source_is_english(kind, id));
+            }
+        }
+        let sources_raw = run("sources")?;
+        let sources = parse_gsettings_input_sources(&sources_raw);
+        if sources.is_empty() {
+            return None;
+        }
+        let idx = run("current")
+            .and_then(|s| s.split_whitespace().last()?.parse::<usize>().ok())
+            .unwrap_or(0);
+        let (kind, id) = sources.get(idx).or_else(|| sources.first())?;
+        Some(gsettings_source_is_english(kind, id))
+    }
+
+    fn query_x11_layout_english() -> Option<bool> {
+        if std::env::var_os("DISPLAY").is_none() {
+            return None;
+        }
+        #[repr(C)]
+        struct XkbStateRec {
+            group: u8,
+            _rest: [u8; 31],
+        }
+        type XOpenDisplay = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void;
+        type XCloseDisplay = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+        type XkbGetState = unsafe extern "C" fn(
+            *mut std::ffi::c_void,
+            std::ffi::c_uint,
+            *mut XkbStateRec,
+        ) -> std::ffi::c_int;
+
+        let group = unsafe {
+            let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+            if x11.is_null() {
+                return None;
+            }
+            let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
+            let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
+            let state_sym = libc::dlsym(x11, b"XkbGetState\0".as_ptr().cast());
+            let mut result = None;
+            if !open_sym.is_null() && !close_sym.is_null() && !state_sym.is_null() {
+                let open: XOpenDisplay = std::mem::transmute(open_sym);
+                let close: XCloseDisplay = std::mem::transmute(close_sym);
+                let get_state: XkbGetState = std::mem::transmute(state_sym);
+                let dpy = open(std::ptr::null());
+                if !dpy.is_null() {
+                    let mut st = XkbStateRec {
+                        group: 0,
+                        _rest: [0; 31],
+                    };
+                    if get_state(dpy, 0x0100, &mut st) == 0 {
+                        result = Some(usize::from(st.group));
+                    }
+                    close(dpy);
+                }
+            }
+            libc::dlclose(x11);
+            result
+        }?;
+
+        let out = Command::new("setxkbmap").arg("-query").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8(out.stdout).ok()?;
+        let layouts_line = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("layout:"))?
+            .trim();
+        let layouts: Vec<&str> = layouts_line
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        let active = layouts.get(group).or_else(|| layouts.first())?;
+        Some(xkb_layout_code_is_english(active))
+    }
+
+    fn probe_linux_layout_english() -> Option<bool> {
+        query_gnome_input_source_english().or_else(query_x11_layout_english)
+    }
+
+    fn monitor() -> &'static Monitor {
+        static MONITOR: OnceLock<Monitor> = OnceLock::new();
+        MONITOR.get_or_init(|| {
+            let is_english = Arc::new(AtomicBool::new(true));
+            let wake = Arc::new((Mutex::new(None::<egui::Context>), Condvar::new()));
+            let worker_flag = Arc::clone(&is_english);
+            let worker_wake = Arc::clone(&wake);
+            let _ = std::thread::Builder::new()
+                .name("quasar-kbd-layout".into())
+                .spawn(move || loop {
+                    let ctx = {
+                        let (lock, cv) = &*worker_wake;
+                        let mut guard = match lock.lock() {
+                            Ok(g) => g,
+                            Err(poison) => poison.into_inner(),
+                        };
+                        while guard.is_none() {
+                            guard = match cv.wait(guard) {
+                                Ok(g) => g,
+                                Err(poison) => poison.into_inner(),
+                            };
+                        }
+                        guard.take()
+                    };
+                    if let Some(eng) = probe_linux_layout_english() {
+                        let prev = worker_flag.swap(eng, Ordering::AcqRel);
+                        if prev != eng {
+                            if let Some(c) = ctx {
+                                c.request_repaint();
+                            }
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(80));
+                });
+            Monitor {
+                is_english,
+                last_trigger_ms: AtomicU64::new(0),
+                epoch: Instant::now(),
+                wake,
+            }
+        })
+    }
+
+    pub fn is_english(ctx: &egui::Context, focused: bool) -> bool {
+        let m = monitor();
+        if focused {
+            let mut has_input_activity = false;
+            ctx.input(|i| {
+                for ev in &i.events {
+                    match ev {
+                        egui::Event::Text(text) => {
+                            if let Some(hint) = text_layout_hint(text) {
+                                m.is_english.store(hint, Ordering::Release);
+                            }
+                            has_input_activity = true;
+                        }
+                        egui::Event::Key { .. } => {
+                            has_input_activity = true;
+                        }
+                        _ => {}
+                    }
+                }
+                if i.modifiers.alt || i.modifiers.shift || i.modifiers.ctrl {
+                    has_input_activity = true;
+                }
+            });
+            let now_ms = m.epoch.elapsed().as_millis() as u64;
+            let min_interval = if has_input_activity { 80 } else { 350 };
+            let last = m.last_trigger_ms.load(Ordering::Acquire);
+            if now_ms.saturating_sub(last) >= min_interval
+                && m.last_trigger_ms
+                    .compare_exchange(last, now_ms, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            {
+                let (lock, cv) = &*m.wake;
+                if let Ok(mut guard) = lock.try_lock() {
+                    *guard = Some(ctx.clone());
+                    cv.notify_one();
+                }
+            }
+        }
+        m.is_english.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn is_english_keyboard_layout(ctx: &egui::Context, focused: bool) -> bool {
+    linux_layout::is_english(ctx, focused)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn is_english_keyboard_layout(_ctx: &egui::Context, _focused: bool) -> bool {
+    true
+}
+
+pub fn command_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let response = icon_button(ui, icon, label, selected, enabled);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    reveal_focused(ui, &response);
+    response.on_disabled_hover_text(label)
+}
+
+pub fn command_menu<R>(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let menu = icon_menu(ui, icon, label, contents);
+    menu.response
+        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    reveal_focused(ui, &menu.response);
+    menu
+}
+
+pub fn take_font_zoom_with_reset_for(
+    events: &mut Vec<egui::Event>,
+    keys: bool,
+    wheel: bool,
+) -> (f32, bool) {
+    let mut steps = 0.0_f32;
+    let mut reset = false;
+    let ctrl = |m: &egui::Modifiers| m.ctrl && !m.alt && !m.mac_cmd;
+    let mut zoom_key = false;
+    events.retain(|event| {
+        let change = match event {
+            egui::Event::Key {
+                key,
+                pressed,
+                modifiers,
+                ..
+            } if keys && ctrl(modifiers) => {
+                if *key == egui::Key::Num0 {
+                    zoom_key = *pressed;
+                    if *pressed {
+                        reset = true;
+                    }
+                    0.0_f32
+                } else {
+                    let change = match key {
+                        egui::Key::Plus | egui::Key::Equals => 1.0_f32,
+                        egui::Key::Minus => -1.0_f32,
+                        _ => return true,
+                    };
+                    zoom_key = *pressed;
+                    if *pressed {
+                        change
+                    } else {
+                        0.0_f32
+                    }
+                }
+            }
+            egui::Event::Text(text)
+                if zoom_key && matches!(text.as_str(), "+" | "=" | "-" | "0") =>
+            {
+                return false;
+            }
+            egui::Event::MouseWheel {
+                unit,
+                delta,
+                modifiers,
+            } if wheel && ctrl(modifiers) && delta.y != 0.0_f32 => {
+                zoom_key = false;
+                match unit {
+                    egui::MouseWheelUnit::Point => (delta.y / 36.0_f32).clamp(-4.0_f32, 4.0_f32),
+                    _ => delta.y.clamp(-4.0_f32, 4.0_f32),
+                }
+            }
+            _ => {
+                zoom_key = false;
+                return true;
+            }
+        };
+        steps += change;
+        false
+    });
+    (steps, reset)
+}
+
+pub fn secret_field_border_color(layout_english: bool) -> egui::Color32 {
+    cursor_color_for_layout(layout_english)
+}
+
+pub fn secret_text_edit_enabled(
+    ui: &mut Ui,
+    enabled: bool,
+    id: egui::Id,
+    size: Option<egui::Vec2>,
+    text: &mut String,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        let focused = ui.memory(|memory| memory.has_focus(id));
+        if focused {
+            ui.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Cut | egui::Event::Copy));
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let layout_english = is_english_keyboard_layout(ui.ctx(), focused);
+        let border_color = secret_field_border_color(layout_english);
+        prepare_singleline_paste_events(ui, id, true);
+        let mut edit = egui::TextEdit::singleline(text)
+            .id(id)
+            .password(true)
+            .desired_width(f32::INFINITY);
+        let (mut output, outer_rect) = ui
+            .scope(|ui| {
+                let inactive_width = if focused { 1.5_f32 } else { 1.0_f32 };
+                ui.visuals_mut().widgets.inactive.bg_stroke =
+                    egui::Stroke::new(inactive_width, border_color);
+                ui.visuals_mut().widgets.hovered.bg_stroke =
+                    egui::Stroke::new(1.5_f32, border_color);
+                ui.visuals_mut().widgets.active.bg_stroke =
+                    egui::Stroke::new(1.5_f32, border_color);
+                ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5_f32, border_color);
+                if let Some(size) = size {
+                    edit = edit.min_size(size);
+                    let allocated = ui.allocate_ui_with_layout(
+                        size,
+                        egui::Layout::left_to_right(egui::Align::Center),
+                        |ui| edit.show(ui),
+                    );
+                    (allocated.inner, Some(allocated.response.rect))
+                } else {
+                    (edit.show(ui), None)
+                }
+            })
+            .inner;
+        if let Some(rect) = outer_rect {
+            output.response.rect = rect;
+        }
+        ui.painter().rect_stroke(
+            output.response.rect,
+            ui.visuals().widgets.inactive.rounding,
+            egui::Stroke::new(if focused { 1.5_f32 } else { 1.25_f32 }, border_color),
+        );
+        output.state.clear_undoer();
+        if text.is_empty() {
+            output.state.cursor.set_char_range(None);
+        }
+        output.state.store(ui.ctx(), output.response.id);
+        text_edit_context_menu_ex(
+            &output.response,
+            TextMenuCaps {
+                editable: true,
+                masked: true,
+                has_selection: false,
+                has_text: !text.is_empty(),
+                can_undo: false,
+            },
+        );
+        show_singleline_paste_picker(ui, id);
+        output.response
+    } else {
+        if text.is_empty() {
+            clear_secret_text_edit_state(ui.ctx(), id);
+        }
+        let edit = egui::TextEdit::singleline(text)
+            .id(id)
+            .password(true)
+            .interactive(false)
+            .desired_width(f32::INFINITY);
+        if let Some(size) = size {
+            ui.add_enabled_ui(false, |ui| ui.add_sized(size, edit)).inner
+        } else {
+            ui.add_enabled(false, edit)
+        }
+    }
+}
+
+pub fn secret_multiline_edit_enabled(
+    ui: &mut Ui,
+    enabled: bool,
+    id: egui::Id,
+    desired_rows: usize,
+    text: &mut String,
+) -> Response {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::new(("multiline-text-edit", id)), true));
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        let focused = ui.memory(|memory| memory.has_focus(id));
+        if focused {
+            ui.input_mut(|input| {
+                input
+                    .events
+                    .retain(|event| !matches!(event, egui::Event::Cut | egui::Event::Copy));
+                for event in &mut input.events {
+                    if let egui::Event::Paste(pasted) = event {
+                        sanitize_multiline_paste(pasted);
+                    }
+                }
+            });
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(250));
+        }
+        let layout_english = is_english_keyboard_layout(ui.ctx(), focused);
+        let border_color = secret_field_border_color(layout_english);
+        let mut output = ui
+            .scope(|ui| {
+                let inactive_width = if focused { 1.5_f32 } else { 1.0_f32 };
+                ui.visuals_mut().widgets.inactive.bg_stroke =
+                    egui::Stroke::new(inactive_width, border_color);
+                ui.visuals_mut().widgets.hovered.bg_stroke =
+                    egui::Stroke::new(1.5_f32, border_color);
+                ui.visuals_mut().widgets.active.bg_stroke =
+                    egui::Stroke::new(1.5_f32, border_color);
+                ui.visuals_mut().selection.stroke = egui::Stroke::new(1.5_f32, border_color);
+                egui::TextEdit::multiline(text)
+                    .id(id)
+                    .password(true)
+                    .desired_rows(desired_rows)
+                    .desired_width(f32::INFINITY)
+                    .show(ui)
+            })
+            .inner;
+        ui.painter().rect_stroke(
+            output.response.rect,
+            ui.visuals().widgets.inactive.rounding,
+            egui::Stroke::new(if focused { 1.5_f32 } else { 1.25_f32 }, border_color),
+        );
+        output.state.clear_undoer();
+        if text.is_empty() {
+            output.state.cursor.set_char_range(None);
+        }
+        output.state.store(ui.ctx(), output.response.id);
+        text_edit_context_menu_ex(
+            &output.response,
+            TextMenuCaps {
+                editable: true,
+                masked: true,
+                has_selection: false,
+                has_text: !text.is_empty(),
+                can_undo: false,
+            },
+        );
+        output.response
+    } else {
+        if text.is_empty() {
+            clear_secret_text_edit_state(ui.ctx(), id);
+        }
+        ui.add_enabled(
+            false,
+            egui::TextEdit::multiline(text)
+                .id(id)
+                .password(true)
+                .desired_rows(desired_rows)
+                .interactive(false)
+                .desired_width(f32::INFINITY),
+        )
+    }
+}
+
+pub fn sized_text_edit_enabled<'a>(
+    ui: &mut Ui,
+    enabled: bool,
+    size: impl Into<egui::Vec2>,
+    edit: egui::TextEdit<'a>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let size = size.into();
+    if effective {
+        let id = ui.next_auto_id();
+        apply_pending_text_edit_undo(ui, id);
+        prepare_singleline_paste_events(ui, id, false);
+        let response = ui.add_sized(size, edit.id(id).desired_width(f32::INFINITY));
+        text_edit_context_menu(&response, true);
+        show_singleline_paste_picker(ui, id);
+        response
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            ui.add_sized(size, edit.interactive(false).desired_width(f32::INFINITY))
+        })
+        .inner
+    }
+}
+
+pub fn drag_value_enabled<Num: egui::emath::Numeric>(
+    ui: &mut Ui,
+    enabled: bool,
+    value: &mut Num,
+    range: std::ops::RangeInclusive<Num>,
+    width: Option<f32>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let min_v = range.start().to_f64();
+    let max_v = range.end().to_f64();
+    let format_num = |num: f64| -> String {
+        if Num::INTEGRAL {
+            format!("{}", num.round() as i64)
+        } else {
+            format!("{num}")
+        }
+    };
+    let box_w = width.unwrap_or(72.0);
+    if !effective {
+        let mut display = format_num(value.to_f64());
+        return ui
+            .add_enabled_ui(false, |ui| {
+                ui.add_sized(
+                    [box_w, 28.],
+                    egui::TextEdit::singleline(&mut display)
+                        .interactive(false)
+                        .horizontal_align(egui::Align::Center)
+                        .desired_width(f32::INFINITY),
+                )
+            })
+            .inner;
+    }
+    let id = ui.next_auto_id();
+    apply_pending_text_edit_undo(ui, id);
+    let state_id = id.with("num-buf");
+    let focused = ui.memory(|m| m.has_focus(id));
+    let mut buf = if focused {
+        ui.data_mut(|d| {
+            d.get_temp::<String>(state_id)
+                .unwrap_or_else(|| format_num(value.to_f64()))
+        })
+    } else {
+        format_num(value.to_f64())
+    };
+    let mut stepped = false;
+    if focused {
+        let step_delta = if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp))
+        {
+            1.0
+        } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            -1.0
+        } else {
+            0.0
+        };
+        if step_delta != 0.0 {
+            let next = (value.to_f64() + step_delta).clamp(min_v, max_v);
+            *value = Num::from_f64(next);
+            buf = format_num(value.to_f64());
+            ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let end = egui::text::CCursor::new(buf.chars().count());
+                state
+                    .cursor
+                    .set_char_range(Some(egui::text::CCursorRange::one(end)));
+                state.store(ui.ctx(), id);
+            }
+            stepped = true;
+        }
+    }
+    let mut response = ui.add_sized(
+        [box_w, 28.],
+        egui::TextEdit::singleline(&mut buf)
+            .id(id)
+            .horizontal_align(egui::Align::Center)
+            .desired_width(f32::INFINITY),
+    );
+    if stepped {
+        response.mark_changed();
+    }
+    text_edit_context_menu(&response, true);
+    if response.gained_focus() {
+        buf = format_num(value.to_f64());
+        if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                egui::text::CCursor::new(0),
+                egui::text::CCursor::new(buf.chars().count()),
+            )));
+            state.store(ui.ctx(), id);
+        }
+        ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+        ui.ctx().request_repaint();
+    } else if response.has_focus() && !stepped && response.changed() {
+        let allow_minus = min_v < 0.0;
+        let allow_dot = !Num::INTEGRAL;
+        let mut filtered = String::with_capacity(buf.len());
+        for (idx, ch) in buf.chars().enumerate() {
+            if ch.is_ascii_digit()
+                || (allow_minus && ch == '-' && idx == 0)
+                || (allow_dot && ch == '.' && !filtered.contains('.'))
+            {
+                filtered.push(ch);
+            }
+        }
+        let was_filtered = filtered != buf;
+        buf = filtered;
+        if let Ok(parsed) = buf.parse::<f64>() {
+            if parsed.is_finite() {
+                let clamped = parsed.clamp(min_v, max_v);
+                *value = Num::from_f64(clamped);
+            }
+        }
+        ui.data_mut(|d| d.insert_temp(state_id, buf.clone()));
+        if was_filtered {
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
+                let len = buf.chars().count();
+                if let Some(range) = state.cursor.char_range() {
+                    let p = range.primary.index.min(len);
+                    let s = range.secondary.index.min(len);
+                    state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                        egui::text::CCursor::new(s),
+                        egui::text::CCursor::new(p),
+                    )));
+                    state.store(ui.ctx(), id);
+                }
+            }
+            ui.ctx().request_repaint();
+        }
+    }
+    if response.lost_focus() {
+        if let Ok(parsed) = buf.trim().parse::<f64>() {
+            if parsed.is_finite() {
+                let clamped = parsed.clamp(min_v, max_v);
+                *value = Num::from_f64(clamped);
+            }
+        }
+        ui.data_mut(|d| d.remove::<String>(state_id));
+        if buf != format_num(value.to_f64()) {
+            ui.ctx().request_repaint();
+        }
+    }
+    response
+}
+
+pub fn combo_box_enabled<R>(
+    ui: &mut Ui,
+    enabled: bool,
+    id_salt: impl std::hash::Hash,
+    width: Option<f32>,
+    wrap: bool,
+    selected_text: impl Into<egui::WidgetText>,
+    menu_contents: impl FnOnce(&mut Ui) -> R,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    if effective {
+        let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(selected_text);
+        if let Some(w) = width {
+            combo = combo.width(w);
+        }
+        if wrap {
+            combo = combo.wrap();
+        }
+        combo.show_ui(ui, menu_contents).response
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            let text = selected_text.into();
+            let desired_w = width.unwrap_or_else(|| ui.spacing().combo_width);
+            let icon_space = 18.0;
+            let wrap_width = (desired_w - ui.spacing().button_padding.x * 2.0 - icon_space).max(24.0);
+            let galley = text.into_galley(ui, wrap.then_some(egui::TextWrapMode::Wrap), wrap_width, egui::TextStyle::Button);
+            let height = (galley.size().y + ui.spacing().button_padding.y * 2.0).max(ui.spacing().interact_size.y);
+            let actual_w = if width.is_some() {
+                desired_w
+            } else {
+                (galley.size().x + ui.spacing().button_padding.x * 2.0 + icon_space).max(desired_w)
+            };
+            let (rect, response) = ui.allocate_exact_size(egui::vec2(actual_w, height), Sense::hover());
+            let visuals = ui.style().interact(&response);
+            ui.painter().rect(rect, visuals.rounding, visuals.bg_fill, visuals.bg_stroke);
+            let text_pos = egui::pos2(
+                rect.left() + ui.spacing().button_padding.x,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(text_pos, galley, visuals.text_color());
+            let cx = rect.right() - 10.0;
+            let cy = rect.center().y;
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(cx - 3.5, cy - 1.5),
+                    egui::pos2(cx, cy + 2.0),
+                    egui::pos2(cx + 3.5, cy - 1.5),
+                ],
+                visuals.fg_stroke,
+            ));
+            response
+        })
+        .inner
+    }
+}
+
+pub fn measure_caption_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
+    let font = egui::TextStyle::Body.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    labels
+        .iter()
+        .map(|label| {
+            ui.painter()
+                .layout_no_wrap((*label).into(), font.clone(), color)
+                .size()
+                .x
+        })
+        .fold(0_f32, f32::max)
+}
+
+pub fn connection_field_with_width(
+    ui: &mut egui::Ui,
+    label: &str,
+    caption_width: f32,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    const MIN_INPUT_WIDTH: f32 = 120.0;
+    let own_width = measure_caption_width(ui, &[label]);
+    let desired_caption = caption_width.max(own_width);
+    let available = ui.available_width();
+    let max_caption = (available * 0.40).min((available - MIN_INPUT_WIDTH - GAP).max(0.0));
+    if desired_caption > max_caption || available < MIN_INPUT_WIDTH + GAP + 40.0 {
+        ui.vertical(|ui| {
+            ui.add(
+                egui::Label::new(label)
+                    .wrap()
+                    .sense(Sense::hover())
+                    .selectable(false),
+            );
+            contents(ui);
+        });
+        return;
+    }
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = GAP;
+        ui.allocate_ui_with_layout(
+            egui::vec2(desired_caption, 28.),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                ui.set_min_width(desired_caption);
+                field_label(ui, label);
+            },
+        );
+        contents(ui);
+    });
+}
+
+pub fn connection_field(
+    ui: &mut egui::Ui,
+    label: &str,
+    right: bool,
+    contents: impl FnOnce(&mut egui::Ui),
+) {
+    let labels = if right {
+        [
+            crate::i18n::text("msg.cb1a2074b3a027ff"),
+            crate::i18n::text("msg.7ad4b7be8f9b03c5"),
+        ]
+    } else {
+        [
+            crate::i18n::text("msg.2a5c42af7c00743b"),
+            crate::i18n::text("msg.2dc15cfdf25f3ad1"),
+        ]
+    };
+    let width = measure_caption_width(ui, &labels);
+    connection_field_with_width(ui, label, width, contents);
+}
+pub fn connection_pair(
+    ui: &mut egui::Ui,
+    left: impl FnOnce(&mut egui::Ui),
+    right: impl FnOnce(&mut egui::Ui),
+) {
+    if ui.available_width() < 560. {
+        left(ui);
+        right(ui);
+        return;
+    }
+    let width = (ui.available_width() - 12.) * 0.5;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 12.;
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 28.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(width);
+                left(ui);
+            },
+        );
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 28.),
+            egui::Layout::top_down(egui::Align::Min),
+            |ui| {
+                ui.set_min_width(width);
+                right(ui);
+            },
+        );
+    });
+}
+
+#[derive(Clone, Default)]
+struct PanelPreference {
+    widths: Vec<f32>,
+    error: Option<String>,
+    generation: u64,
+}
+type PanelPreferences =
+    std::sync::Arc<std::sync::Mutex<std::collections::BTreeMap<String, PanelPreference>>>;
+enum PanelWrite {
+    Load(String, egui::Context),
+    Reload(String, egui::Context),
+    Save(String, Vec<f32>, egui::Context),
+    Flush(std::sync::mpsc::Sender<()>),
+}
+struct PanelStore {
+    cache: PanelPreferences,
+    sender: std::sync::mpsc::Sender<PanelWrite>,
+}
+static PANEL_STORE: std::sync::OnceLock<PanelStore> = std::sync::OnceLock::new();
+fn panel_store() -> &'static PanelStore {
+    PANEL_STORE.get_or_init(|| {
+        let cache: PanelPreferences = Default::default();
+        let shared = cache.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut pending = std::collections::BTreeMap::new();
+            loop {
+                let mut flush = false;
+                let mut completed = None;
+                match receiver.recv_timeout(std::time::Duration::from_millis(150)) {
+                    Ok(PanelWrite::Load(key, ctx)) => {
+                        let result =
+                            crate::storage::load::<Vec<f32>>(&format!("panel-layout-{key}.json"));
+                        let value = match result {
+                            Ok(widths) => PanelPreference {
+                                widths,
+                                error: None,
+                                generation: 1,
+                            },
+                            Err(error) => PanelPreference {
+                                widths: Vec::new(),
+                                error: Some(error.to_string()),
+                                generation: 1,
+                            },
+                        };
+                        let needs_repaint = !value.widths.is_empty() || value.error.is_some();
+                        let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let applied = if cache.get(&key).is_none_or(|value| value.widths.is_empty())
+                        {
+                            cache.insert(key, value);
+                            true
+                        } else {
+                            false
+                        };
+                        drop(cache);
+                        if applied && needs_repaint {
+                            ctx.request_repaint();
+                        }
+                    }
+                    Ok(PanelWrite::Reload(key, ctx)) => {
+                        if pending.contains_key(&key) {
+                            continue;
+                        }
+                        if let Ok(widths) =
+                            crate::storage::load::<Vec<f32>>(&format!("panel-layout-{key}.json"))
+                        {
+                            let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            let entry = cache.entry(key).or_default();
+                            let changed = entry.widths != widths;
+                            if changed {
+                                entry.widths = widths;
+                                entry.error = None;
+                                entry.generation = entry.generation.wrapping_add(1);
+                            }
+                            drop(cache);
+                            if changed {
+                                ctx.request_repaint();
+                            }
+                        }
+                    }
+                    Ok(PanelWrite::Save(key, widths, ctx)) => {
+                        pending.insert(key, (widths, ctx));
+                    }
+                    Ok(PanelWrite::Flush(answer)) => {
+                        flush = true;
+                        completed = Some(answer);
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => flush = true,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                if flush {
+                    for (key, (widths, ctx)) in std::mem::take(&mut pending) {
+                        let error =
+                            crate::storage::save(&format!("panel-layout-{key}.json"), &widths)
+                                .err()
+                                .map(|error| error.to_string());
+                        let mut cache = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        let mut changed = false;
+                        if let Some(value) = cache.get_mut(&key) {
+                            if value.error != error {
+                                value.error = error;
+                                changed = true;
+                            }
+                        }
+                        drop(cache);
+                        if changed {
+                            ctx.request_repaint();
+                        }
+                    }
+                }
+                if let Some(answer) = completed {
+                    let _ = answer.send(());
+                }
+            }
+        });
+        PanelStore { cache, sender }
+    })
+}
+pub fn reload_panel_preference(ctx: &egui::Context, key: &str) {
+    if let Some(store) = PANEL_STORE.get() {
+        let _ = store
+            .sender
+            .send(PanelWrite::Reload(key.into(), ctx.clone()));
+    }
+}
+
+pub fn flush_panel_preferences() {
+    if let Some(store) = PANEL_STORE.get() {
+        let (send, receive) = std::sync::mpsc::channel();
+        if store.sender.send(PanelWrite::Flush(send)).is_ok() {
+            let _ = receive.recv_timeout(std::time::Duration::from_secs(3));
+        }
+    }
+    crate::ui_dialogs::flush_window_placements();
+}
+fn panel_preference(ctx: &egui::Context, key: &str) -> PanelPreference {
+    let store = panel_store();
+    let mut cache = store.cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(value) = cache.get(key) {
+        return value.clone();
+    }
+    cache.insert(key.into(), PanelPreference::default());
+    drop(cache);
+    let _ = store.sender.send(PanelWrite::Load(key.into(), ctx.clone()));
+    PanelPreference::default()
+}
+fn save_panel_preference(ctx: &egui::Context, key: &str, widths: Vec<f32>) {
+    let store = panel_store();
+    {
+        let mut cache = store.cache.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = cache.entry(key.into()).or_default();
+        entry.widths = widths.clone();
+        entry.generation = entry.generation.wrapping_add(1);
+    }
+    let _ = store
+        .sender
+        .send(PanelWrite::Save(key.into(), widths, ctx.clone()));
+}
+
+pub fn restore_side_panel(ctx: &egui::Context, id: &str) {
+    let key = format!("sidebar-{id}");
+    let done = egui::Id::new((&key, "restored-gen"));
+    if ctx.input(|input| input.pointer.is_decidedly_dragging()) {
+        return;
+    }
+    let value = panel_preference(ctx, &key);
+    if ctx.data(|data| data.get_temp::<Option<u64>>(done).flatten()) == Some(value.generation) {
+        return;
+    }
+    if let Some(width) = value
+        .widths
+        .first()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 32.)
+    {
+        let panel_id = egui::Id::new(id);
+        let mut rect = egui::containers::panel::PanelState::load(ctx, panel_id)
+            .map(|state| state.rect)
+            .unwrap_or(ctx.screen_rect());
+        rect.max.x = rect.min.x + width.min(ctx.screen_rect().width() * 0.8);
+        ctx.data_mut(|data| {
+            data.insert_persisted(panel_id, egui::containers::panel::PanelState { rect });
+            data.insert_temp(done, Some(value.generation));
+        });
+    }
+}
+pub fn set_side_panel_width(ctx: &egui::Context, id: &str, width: f32) {
+    if !width.is_finite() || width < 32. {
+        return;
+    }
+    let panel_id = egui::Id::new(id);
+    let mut rect = egui::containers::panel::PanelState::load(ctx, panel_id)
+        .map(|state| state.rect)
+        .unwrap_or(ctx.screen_rect());
+    rect.max.x = rect.min.x + width.min(ctx.screen_rect().width() * 0.8);
+    ctx.data_mut(|data| {
+        data.insert_persisted(panel_id, egui::containers::panel::PanelState { rect });
+    });
+}
+pub fn remember_side_panel(ctx: &egui::Context, id: &str, width: f32) {
+    if ctx.input(|input| input.pointer.is_decidedly_dragging()) {
+        let key = format!("sidebar-{id}");
+        let previous = panel_preference(ctx, &key)
+            .widths
+            .first()
+            .copied()
+            .unwrap_or(0.);
+        if width.is_finite() && (width - previous).abs() > 0.5 {
+            save_panel_preference(ctx, &key, vec![width]);
+        }
+    }
+}
+
+pub fn resizable_pair(ui: &mut Ui, key: &str, area: egui::Rect, stacked: bool) -> [egui::Rect; 2] {
+    let key = format!("{key}-{}", if stacked { "vertical" } else { "horizontal" });
+    let preference = panel_preference(ui.ctx(), &key);
+    let length = if stacked { area.height() } else { area.width() };
+    let gap = PANEL_SPLITTER_GAP.min(length * 0.1);
+    let usable = (length - gap).max(0.);
+    let minimum = 96_f32.min(usable * 0.25);
+    let ratio = preference
+        .widths
+        .first()
+        .copied()
+        .filter(|v| v.is_finite())
+        .unwrap_or(0.5)
+        .clamp(0., 1.);
+    let mut first = (usable * ratio).clamp(minimum, (usable - minimum).max(minimum));
+    let divider = if stacked {
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(0., first),
+            egui::vec2(area.width(), gap),
+        )
+    } else {
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(first, 0.),
+            egui::vec2(gap, area.height()),
+        )
+    };
+    let padding = ((gap - GAP) * 0.5).max(0.);
+    let divider = divider.shrink2(if stacked {
+        egui::vec2(0., padding)
+    } else {
+        egui::vec2(padding, 0.)
+    });
+    let response = ui
+        .interact(
+            divider,
+            ui.id().with(&key),
+            Sense {
+                focusable: false,
+                ..Sense::click_and_drag()
+            },
+        )
+        .on_hover_cursor(if stacked {
+            egui::CursorIcon::ResizeVertical
+        } else {
+            egui::CursorIcon::ResizeHorizontal
+        });
+    if response.dragged() || response.double_clicked() {
+        let delta = ui.input(|input| {
+            if stacked {
+                input.pointer.delta().y
+            } else {
+                input.pointer.delta().x
+            }
+        });
+        first = if response.double_clicked() {
+            usable * 0.5
+        } else {
+            (first + delta).clamp(minimum, (usable - minimum).max(minimum))
+        };
+        if usable > 0. {
+            save_panel_preference(ui.ctx(), &key, vec![first / usable]);
+        }
+    }
+    let stroke = Stroke::new(
+        if response.hovered() || response.dragged() {
+            2.0_f32
+        } else {
+            1.0_f32
+        },
+        ui.visuals().selection.stroke.color,
+    );
+    response.on_hover_text(crate::i18n::text("msg.6b48e4f60857c06d"));
+    if stacked {
+        let middle = area.top() + first + gap * 0.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(area.left(), middle),
+                egui::pos2(area.right(), middle),
+            ],
+            stroke,
+        );
+        [
+            egui::Rect::from_min_max(area.min, egui::pos2(area.right(), area.top() + first)),
+            egui::Rect::from_min_max(egui::pos2(area.left(), area.top() + first + gap), area.max),
+        ]
+    } else {
+        let middle = area.left() + first + gap * 0.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(middle, area.top()),
+                egui::pos2(middle, area.bottom()),
+            ],
+            stroke,
+        );
+        [
+            egui::Rect::from_min_max(area.min, egui::pos2(area.left() + first, area.bottom())),
+            egui::Rect::from_min_max(egui::pos2(area.left() + first + gap, area.top()), area.max),
+        ]
+    }
+}
+
+fn clamp_multi_split_ratio(value: f32) -> f32 {
+    if value.is_finite() {
+        value.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    } else {
+        SPLIT_RATIO_DEFAULT
+    }
+}
+
+fn multi_split_divider(
+    ui: &mut Ui,
+    divider_id: egui::Id,
+    area: egui::Rect,
+    stacked: bool,
+    ratio: &mut f32,
+    min_pane: f32,
+) -> ([egui::Rect; 2], bool) {
+    let length = if stacked { area.height() } else { area.width() }.max(2.0);
+    let gap = PANEL_SPLITTER_GAP.min(length * 0.1).min((length - 2.0).max(0.0));
+    let usable = (length - gap).max(2.0);
+    let minimum = min_pane.min(usable * 0.45).max(1.0);
+    *ratio = clamp_multi_split_ratio(*ratio);
+    let mut first = (usable * *ratio).clamp(minimum, (usable - minimum).max(minimum));
+    let divider = if stacked {
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(0.0, first),
+            egui::vec2(area.width(), gap),
+        )
+    } else {
+        egui::Rect::from_min_size(
+            area.min + egui::vec2(first, 0.0),
+            egui::vec2(gap, area.height()),
+        )
+    };
+    let padding = ((gap - GAP) * 0.5).max(0.0);
+    let hit_rect = divider.shrink2(if stacked {
+        egui::vec2(0.0, padding)
+    } else {
+        egui::vec2(padding, 0.0)
+    });
+    let response = ui
+        .interact(
+            hit_rect,
+            divider_id,
+            Sense {
+                focusable: false,
+                ..Sense::click_and_drag()
+            },
+        )
+        .on_hover_cursor(if stacked {
+            egui::CursorIcon::ResizeVertical
+        } else {
+            egui::CursorIcon::ResizeHorizontal
+        });
+    let mut changed = false;
+    if response.double_clicked() {
+        *ratio = SPLIT_RATIO_DEFAULT;
+        first = (usable * *ratio).clamp(minimum, (usable - minimum).max(minimum));
+        changed = true;
+    } else if response.dragged() {
+        let delta = ui.input(|input| {
+            if stacked {
+                input.pointer.delta().y
+            } else {
+                input.pointer.delta().x
+            }
+        });
+        let next_first = (first + delta).clamp(minimum, (usable - minimum).max(minimum));
+        let next_ratio = clamp_multi_split_ratio(next_first / usable);
+        if (next_ratio - *ratio).abs() > f32::EPSILON {
+            *ratio = next_ratio;
+        }
+        first = (usable * *ratio).clamp(minimum, (usable - minimum).max(minimum));
+        changed = true;
+    }
+    let stroke = Stroke::new(
+        if response.hovered() || response.dragged() {
+            2.0_f32
+        } else {
+            1.0_f32
+        },
+        ui.visuals().selection.stroke.color,
+    );
+    response.on_hover_text(crate::i18n::text("msg.6b48e4f60857c06d"));
+    let rects = if stacked {
+        let middle = area.top() + first + gap * 0.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(area.left(), middle),
+                egui::pos2(area.right(), middle),
+            ],
+            stroke,
+        );
+        [
+            egui::Rect::from_min_max(area.min, egui::pos2(area.right(), area.top() + first)),
+            egui::Rect::from_min_max(
+                egui::pos2(area.left(), (area.top() + first + gap).min(area.bottom() - 1.0)),
+                area.max,
+            ),
+        ]
+    } else {
+        let middle = area.left() + first + gap * 0.5;
+        ui.painter().line_segment(
+            [
+                egui::pos2(middle, area.top()),
+                egui::pos2(middle, area.bottom()),
+            ],
+            stroke,
+        );
+        [
+            egui::Rect::from_min_max(area.min, egui::pos2(area.left() + first, area.bottom())),
+            egui::Rect::from_min_max(
+                egui::pos2((area.left() + first + gap).min(area.right() - 1.0), area.top()),
+                area.max,
+            ),
+        ]
+    };
+    (rects, changed)
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn resizable_multi_split(
+    ui: &mut Ui,
+    id: &str,
+    area: egui::Rect,
+    layout: SplitLayout,
+    ratio: &mut f32,
+    secondary_ratio: &mut f32,
+) -> (Vec<egui::Rect>, bool) {
+    if area.width() <= 0.0 || area.height() <= 0.0 {
+        return (Vec::new(), false);
+    }
+    let primary_id = ui.id().with((id, "primary"));
+    let secondary_id = ui.id().with((id, "secondary"));
+    match layout {
+        SplitLayout::Auto | SplitLayout::SideBySide | SplitLayout::Stacked => {
+            let stacked = layout == SplitLayout::Stacked
+                || (layout == SplitLayout::Auto && area.width() < 760.0);
+            let min_pane = if stacked {
+                MIN_PANE_HEIGHT_PT
+            } else {
+                MIN_PANE_WIDTH_PT
+            };
+            let ([first, second], changed) =
+                multi_split_divider(ui, primary_id, area, stacked, ratio, min_pane);
+            (vec![first, second], changed)
+        }
+        SplitLayout::OnePlusTwo => {
+            let ([left, right], changed_primary) =
+                multi_split_divider(ui, primary_id, area, false, ratio, MIN_PANE_WIDTH_PT);
+            let ([top_right, bottom_right], changed_secondary) = multi_split_divider(
+                ui,
+                secondary_id,
+                right,
+                true,
+                secondary_ratio,
+                MIN_PANE_HEIGHT_PT,
+            );
+            (
+                vec![left, top_right, bottom_right],
+                changed_primary || changed_secondary,
+            )
+        }
+        SplitLayout::TwoPlusOne => {
+            let ([left, right], changed_primary) =
+                multi_split_divider(ui, primary_id, area, false, ratio, MIN_PANE_WIDTH_PT);
+            let ([top_left, bottom_left], changed_secondary) = multi_split_divider(
+                ui,
+                secondary_id,
+                left,
+                true,
+                secondary_ratio,
+                MIN_PANE_HEIGHT_PT,
+            );
+            (
+                vec![top_left, bottom_left, right],
+                changed_primary || changed_secondary,
+            )
+        }
+        SplitLayout::Grid2x2 => {
+            let ([left, right], changed_primary) =
+                multi_split_divider(ui, primary_id, area, false, ratio, MIN_PANE_WIDTH_PT);
+            let ([top_band, bottom_band], changed_secondary) = multi_split_divider(
+                ui,
+                secondary_id,
+                area,
+                true,
+                secondary_ratio,
+                MIN_PANE_HEIGHT_PT,
+            );
+            let top_left = egui::Rect::from_min_max(
+                egui::pos2(left.left(), top_band.top()),
+                egui::pos2(left.right(), top_band.bottom()),
+            );
+            let top_right = egui::Rect::from_min_max(
+                egui::pos2(right.left(), top_band.top()),
+                egui::pos2(right.right(), top_band.bottom()),
+            );
+            let bottom_left = egui::Rect::from_min_max(
+                egui::pos2(left.left(), bottom_band.top()),
+                egui::pos2(left.right(), bottom_band.bottom()),
+            );
+            let bottom_right = egui::Rect::from_min_max(
+                egui::pos2(right.left(), bottom_band.top()),
+                egui::pos2(right.right(), bottom_band.bottom()),
+            );
+            (
+                vec![top_left, top_right, bottom_left, bottom_right],
+                changed_primary || changed_secondary,
+            )
+        }
+    }
+}
+
+pub fn resizable_columns<R>(
+    ui: &mut Ui,
+    key: &str,
+    count: usize,
+    contents: impl FnOnce(&mut [Ui]) -> R,
+) -> R {
+    resizable_columns_with_defaults(ui, key, count, &[], contents)
+}
+
+pub fn resizable_columns_with_defaults<R>(
+    ui: &mut Ui,
+    key: &str,
+    count: usize,
+    default_proportions: &[f32],
+    contents: impl FnOnce(&mut [Ui]) -> R,
+) -> R {
+    assert!(count > 0);
+    let key = format!("{key}-{count}");
+    let preference = panel_preference(ui.ctx(), &key);
+    let width = ui.available_width().max(1.);
+    let gap = PANEL_SPLITTER_GAP.min(width / (count * 2) as f32);
+    let usable = (width - gap * count.saturating_sub(1) as f32).max(1.);
+    let mut widths = preference.widths;
+    if widths.len() != count || widths.iter().any(|v| !v.is_finite() || *v <= 0.) {
+        widths = if default_proportions.len() == count {
+            default_proportions.to_vec()
+        } else {
+            vec![1. / count as f32; count]
+        };
+    }
+    let sum: f32 = widths.iter().sum();
+    if !sum.is_finite() || sum <= 0. {
+        widths.fill(1. / count as f32);
+    }
+    let sum: f32 = widths.iter().sum();
+    for value in &mut widths {
+        *value = *value / sum * usable;
+    }
+    let minimum = if default_proportions.len() == count {
+        120_f32.min(usable / count as f32 * 0.75)
+    } else {
+        320_f32.min(usable / count as f32 * 0.75)
+    };
+    for value in &mut widths {
+        *value = value.max(minimum);
+    }
+    let excess = widths.iter().sum::<f32>() - usable;
+    if excess > 0. {
+        let spare: f32 = widths.iter().map(|v| v - minimum).sum();
+        for value in &mut widths {
+            *value -= excess * (*value - minimum) / spare.max(1.);
+        }
+    }
+    let origin = ui.cursor().min;
+    let height_id = ui.id().with((&key, "panel-height"));
+    let previous_height = ui
+        .ctx()
+        .data(|data| data.get_temp::<f32>(height_id))
+        .unwrap_or(ui.available_height().min(ui.ctx().screen_rect().height()))
+        .max(CONTROL);
+    let mut x = origin.x;
+    let mut changed = false;
+    let mut dividers = Vec::new();
+    for index in 0..count.saturating_sub(1) {
+        x += widths[index];
+        let padding = ((gap - GAP) * 0.5).max(0.);
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(x + padding, origin.y),
+            egui::vec2(gap - 2. * padding, previous_height),
+        );
+        let response = ui
+            .interact(
+                rect,
+                ui.id().with((&key, index)),
+                Sense { focusable: false, ..Sense::click_and_drag() },
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if response.dragged() {
+            let delta = ui
+                .input(|input| input.pointer.delta().x)
+                .clamp(minimum - widths[index], widths[index + 1] - minimum);
+            widths[index] += delta;
+            widths[index + 1] -= delta;
+            changed = true;
+        }
+        if response.double_clicked() {
+            let half = (widths[index] + widths[index + 1]) * 0.5;
+            widths[index] = half;
+            widths[index + 1] = half;
+            changed = true;
+        }
+        let active = response.hovered() || response.dragged();
+        if let Some(error) = &preference.error {
+            response.on_hover_text(crate::tr_format!("msg.32d77a30cb43a509", error = error));
+        } else {
+            response.on_hover_text(crate::i18n::text("msg.936ec52d5afa54f2"));
+        }
+        dividers.push((index, active));
+        x += gap;
+    }
+    if changed {
+        save_panel_preference(ui.ctx(), &key, widths.iter().map(|v| v / usable).collect());
+    }
+    let mut x = origin.x;
+    let mut panels: Vec<Ui> = widths
+        .iter()
+        .enumerate()
+        .map(|(index, width)| {
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(x, origin.y),
+                egui::pos2(x + width, ui.max_rect().bottom()),
+            );
+            x += width + gap;
+            let mut panel = ui.new_child(
+                egui::UiBuilder::new()
+                    .id_salt((&key, index))
+                    .max_rect(rect)
+                    .layout(egui::Layout::top_down_justified(egui::Align::Min)),
+            );
+            panel.set_width(*width);
+            panel.set_clip_rect(ui.clip_rect().intersect(egui::Rect::from_min_max(
+                rect.min,
+                egui::pos2(rect.right(), ui.clip_rect().bottom()),
+            )));
+            panel.spacing_mut().text_edit_width = *width;
+            panel.spacing_mut().slider_width = (*width - 80.).max(40.);
+            panel.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            panel
+        })
+        .collect();
+    let result = contents(&mut panels);
+    let height = panels
+        .iter()
+        .map(|panel| panel.min_size().y)
+        .fold(0_f32, f32::max);
+    let clamped_height = height.max(CONTROL);
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(height_id, clamped_height));
+    if (clamped_height - previous_height).abs() > 1.0 {
+        ui.ctx().request_repaint();
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    let mut separator_lines = Vec::with_capacity(dividers.len());
+    for (index, active) in dividers {
+        let x = origin.x + widths[..=index].iter().sum::<f32>() + gap * index as f32 + gap * 0.5;
+        #[cfg(any(test, feature = "test-support"))]
+        separator_lines.push(x);
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, origin.y),
+                egui::pos2(x, origin.y + height.max(CONTROL)),
+            ],
+            Stroke::new(
+                if active { 2.0_f32 } else { 1.0_f32 },
+                ui.visuals()
+                    .selection
+                    .stroke
+                    .color
+                    .gamma_multiply(if active { 1.0_f32 } else { 0.45_f32 }),
+            ),
+        );
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("qa-panel-divider-lines", &key)),
+            std::mem::take(&mut separator_lines),
+        )
+    });
+    ui.advance_cursor_after_rect(egui::Rect::from_min_size(origin, egui::vec2(width, height)));
+    result
+}
+
+pub fn reveal_focused(ui: &Ui, response: &Response) {
+    if response.has_focus() && !ui.clip_rect().contains_rect(response.rect) {
+        response.scroll_to_me(None);
+    }
+}
+
+#[allow(dead_code)]
+pub fn reveal_focused_child(ui: &Ui) {
+    if let Some(response) = ui
+        .ctx()
+        .memory(|memory| memory.focused())
+        .and_then(|id| ui.ctx().read_response(id))
+    {
+        if response.layer_id == ui.layer_id() && ui.min_rect().contains_rect(response.rect) {
+            reveal_focused(ui, &response);
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Icon {
+    Compare,
+    Vault,
+    NewConnection,
+    DualPane,
+    SplitTerminals,
+    Tools,
+    Settings,
+    Schedule,
+    Copy,
+    Paste,
+    Cut,
+    Undo,
+    Redo,
+    ChevronLeft,
+    ChevronRight,
+    Record,
+    Stop,
+    Play,
+    Search,
+    Tabs,
+    HistoryBubble,
+    Encoding,
+    Break,
+    Ai,
+    Explorer,
+    Folder,
+    Drive,
+    File,
+    Log,
+    Macros,
+    Connections,
+    Up,
+    Down,
+    ArrowLeft,
+    ArrowRight,
+    SortAZ,
+    SortZA,
+    Eye,
+    DocumentStart,
+    DocumentEnd,
+    Refresh,
+    NewFolder,
+    Transfer,
+    Upload,
+    Download,
+    Save,
+    Spreadsheet,
+    Edit,
+    Rename,
+    Delete,
+    Archive,
+    Extract,
+    Power,
+    SelectAll,
+    Permissions,
+    Plus,
+    Minimize,
+    Maximize,
+    Restore,
+    FitScreen,
+    Pin,
+    Close,
+}
+
+pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, enabled: bool) -> Response {
+    sized_icon_button(ui, icon, tip, selected, enabled, CONTROL, 0.)
+}
+
+pub fn pulsing_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    selected: bool,
+    enabled: bool,
+    animate: bool,
+) -> Response {
+    let pulse = if animate {
+        ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        let phase = ui.input(|input| input.time) * std::f64::consts::PI / 1.4;
+        0.25 + 0.75 * phase.sin().powi(2) as f32
+    } else {
+        0.0
+    };
+    sized_icon_button(ui, icon, tip, selected, enabled, CONTROL, pulse)
+}
+
+pub fn sliding_chevron(ui: &mut Ui, tip: &str, animate: bool) -> Response {
+    pulsing_icon_button(ui, Icon::ChevronLeft, tip, false, true, animate)
+}
+
+pub fn sized_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    selected: bool,
+    enabled: bool,
+    size: f32,
+    pulse: f32,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    ui.add_enabled(effective, |ui: &mut Ui| {
+        let sense = if effective { Sense::click() } else { Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
+        #[cfg(any(test, feature = "test-support"))]
+        if matches!(icon, Icon::Stop) {
+            let key = egui::Id::new(("qa-visible-stop-icons", ui.ctx().viewport_id()));
+            let frame = ui.input(|input| input.time.to_bits());
+            let visible = ui.is_rect_visible(rect);
+            ui.ctx().data_mut(|data| {
+                let (previous, mut icons) =
+                    data.get_temp::<(u64, Vec<egui::Id>)>(key).unwrap_or_default();
+                if previous != frame {
+                    icons.clear();
+                }
+                if visible && !icons.contains(&response.id) {
+                    icons.push(response.id);
+                }
+                data.insert_temp(key, (frame, icons));
+            });
+        }
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact_selectable(&response, selected);
+            let background = rect.shrink(1.5);
+            ui.painter()
+                .rect(background, 5.0, visuals.weak_bg_fill, visuals.bg_stroke);
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(background, 5.0, ui.visuals().selection.stroke);
+            }
+            let icon_rect = rect
+                .shrink(size * (0.25 - 0.07 * pulse))
+                .translate(egui::vec2(
+                    if matches!(icon, Icon::ChevronLeft) { -3.0 * pulse } else { 0.0 },
+                    0.0,
+                ));
+            let mut stroke = visuals.fg_stroke;
+            if pulse > 0.0 {
+                let highlight = ui.visuals().selection.stroke.color;
+                stroke.color = (egui::Rgba::from(stroke.color) * (1.0 - pulse)
+                    + egui::Rgba::from(highlight) * pulse)
+                    .into();
+                stroke.width += 0.8 * pulse;
+            }
+            paint_icon(ui, icon_rect, icon, stroke);
+        }
+        response.on_hover_text(tip)
+    })
+}
+
+#[allow(dead_code)]
+pub fn labeled_icon_button(
+    ui: &mut Ui,
+    icon: Icon,
+    label: &str,
+    enabled: bool,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    ui.add_enabled(effective, |ui: &mut Ui| {
+        let text = egui::WidgetText::from(label);
+        let galley = text.into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, egui::TextStyle::Body);
+        let icon_size = 16.;
+        let gap = 6.;
+        let width = (CONTROL + gap + galley.size().x).ceil();
+        let sense = if effective { Sense::click() } else { Sense::hover() };
+        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), sense);
+        if ui.is_rect_visible(rect) {
+            let visuals = ui.style().interact(&response);
+            let background = rect.shrink(1.5);
+            ui.painter()
+                .rect(background, 5.0, visuals.weak_bg_fill, visuals.bg_stroke);
+            if response.has_focus() {
+                ui.painter()
+                    .rect_stroke(background, 5.0, ui.visuals().selection.stroke);
+            }
+            let icon_rect = egui::Rect::from_center_size(
+                egui::pos2(rect.left() + 1.5 + CONTROL / 2., rect.center().y),
+                egui::Vec2::splat(icon_size),
+            );
+            paint_icon(ui, icon_rect, icon, visuals.fg_stroke);
+            let text_pos = egui::pos2(
+                icon_rect.right() + gap,
+                rect.center().y - galley.size().y / 2.,
+            );
+            ui.painter().galley(text_pos, galley, visuals.fg_stroke.color);
+        }
+        response.on_hover_text(label)
+    })
+}
+
+#[derive(Clone, Default)]
+struct UpwardMenuState {
+    open: bool,
+    active_submenu: Option<egui::Id>,
+    submenu_rect: Option<egui::Rect>,
+    parent_right: f32,
+    hovered_submenu: Option<egui::Id>,
+    opened_explicitly: bool,
+    close_requested: bool,
+}
+
+const UPWARD_MENU_CURRENT_KEY: &str = "quasar-upward-menu-current";
+
+pub fn close_upward_menu(ctx: &egui::Context) {
+    let current = ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
+    if let Some(popup) = current {
+        ctx.data_mut(|data| {
+            let mut state = data.get_temp::<UpwardMenuState>(popup).unwrap_or_default();
+            state.close_requested = true;
+            data.insert_temp(popup, state);
+        });
+    }
+}
+
+pub fn menu_popup_frame(style: &egui::Style) -> egui::Frame {
+    egui::Frame::popup(style)
+        .inner_margin(egui::Margin {
+            left: 6.0,
+            right: 6.0,
+            top: 6.0,
+            bottom: 8.0,
+        })
+        .outer_margin(egui::Margin::same(4.0))
+}
+
+pub fn configure_singleline_menu(ui: &mut Ui) {
+    ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
+    ui.style_mut().spacing.menu_margin = egui::Margin {
+        left: 6.0,
+        right: 6.0,
+        top: 6.0,
+        bottom: 8.0,
+    };
+}
+
+pub fn measure_menu_width(
+    ui: &Ui,
+    items: &[(&str, &str)],
+    extra_horizontal: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let small_font = egui::TextStyle::Small.resolve(ui.style());
+    let color = ui.visuals().text_color();
+    let mut widest = min_width;
+    for &(label, shortcut) in items {
+        let label_w = ui
+            .painter()
+            .layout_no_wrap(label.to_owned(), font.clone(), color)
+            .size()
+            .x;
+        let shortcut_w = if shortcut.is_empty() {
+            0.0
+        } else {
+            16.0
+                + ui.painter()
+                    .layout_no_wrap(shortcut.to_owned(), small_font.clone(), color)
+                    .size()
+                    .x
+        };
+        widest = widest.max((label_w + shortcut_w + extra_horizontal).ceil());
+    }
+    widest.min(max_width.max(min_width))
+}
+
+pub fn measure_ctx_menu_width(
+    ctx: &egui::Context,
+    items: &[(&str, &str)],
+    extra_horizontal: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    let style = ctx.style();
+    let font = egui::TextStyle::Button.resolve(&style);
+    let small_font = egui::TextStyle::Small.resolve(&style);
+    let color = style.visuals.text_color();
+    let mut widest = min_width;
+    ctx.fonts(|fonts| {
+        for &(label, shortcut) in items {
+            let label_w = fonts
+                .layout_no_wrap(label.to_owned(), font.clone(), color)
+                .size()
+                .x;
+            let shortcut_w = if shortcut.is_empty() {
+                0.0
+            } else {
+                18.0
+                    + fonts
+                        .layout_no_wrap(shortcut.to_owned(), small_font.clone(), color)
+                        .size()
+                        .x
+            };
+            widest = widest.max((label_w + shortcut_w + extra_horizontal).ceil());
+        }
+    });
+    widest.min(max_width.max(min_width))
+}
+
+pub fn upward_submenu_with_width(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash,
+    label: &str,
+    sub_min_width: f32,
+    contents: impl FnOnce(&mut Ui),
+) -> Response {
+    let popup = ui
+        .ctx()
+        .data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
+    let sub_id = ui.id().with(id_salt);
+    let state = popup
+        .and_then(|id| ui.ctx().data(|data| data.get_temp::<UpwardMenuState>(id)))
+        .unwrap_or_default();
+    let is_open = state.active_submenu == Some(sub_id);
+
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let text_galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, ui.visuals().text_color());
+    let min_row_width = (text_galley.size().x + 48.0).ceil();
+    let desired_width = ui.available_width().max(min_row_width);
+    let height = ui
+        .spacing()
+        .interact_size
+        .y
+        .max(text_galley.size().y + 6.0)
+        .max(24.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(desired_width, height), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), is_open, label)
+    });
+
+    if ui.is_rect_visible(rect) {
+        let visuals = if is_open && !response.hovered() {
+            &ui.style().visuals.widgets.open
+        } else {
+            ui.style().interact(&response)
+        };
+        if response.hovered() || response.has_focus() || is_open {
+            ui.painter()
+                .rect_filled(rect, visuals.rounding, visuals.weak_bg_fill);
+        }
+
+        let amount = ui.ctx().animate_bool_with_time(
+            response.id.with("tree-dot"),
+            is_open || response.hovered(),
+            0.10,
+        );
+        let x = rect.left() + 7.;
+        let weak = ui.visuals().weak_text_color();
+        ui.painter().line_segment(
+            [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+            Stroke::new(1.0_f32, weak.gamma_multiply(0.45)),
+        );
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, rect.center().y),
+                egui::pos2(x + 7., rect.center().y),
+            ],
+            Stroke::new(1.0_f32, weak.gamma_multiply(0.45)),
+        );
+        let highlight = ui.visuals().selection.stroke.color;
+        let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount) as u8;
+        let dot = egui::Color32::from_rgb(
+            mix(weak.r(), highlight.r()),
+            mix(weak.g(), highlight.g()),
+            mix(weak.b(), highlight.b()),
+        );
+        ui.painter()
+            .circle_filled(egui::pos2(x + 7., rect.center().y), 2.3 + amount, dot);
+
+        let text_left = rect.left() + 22.0;
+        let galley = ui.painter().layout_no_wrap(
+            label.to_owned(),
+            egui::TextStyle::Button.resolve(ui.style()),
+            visuals.text_color(),
+        );
+        let text_pos = egui::pos2(text_left, rect.center().y - galley.size().y * 0.5);
+        ui.painter().galley(text_pos, galley, visuals.text_color());
+
+        let cx = rect.right() - 9.0;
+        let cy = rect.center().y;
+        let half_h = 4.0;
+        let half_w = 2.5;
+        let arrow_color = if is_open || response.hovered() {
+            visuals.text_color()
+        } else {
+            weak
+        };
+        let arrow = egui::Shape::convex_polygon(
+            vec![
+                egui::pos2(cx - half_w, cy - half_h),
+                egui::pos2(cx + half_w, cy),
+                egui::pos2(cx - half_w, cy + half_h),
+            ],
+            arrow_color,
+            Stroke::NONE,
+        );
+        ui.painter().add(arrow);
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                sub_id.with("qa-arrow-rect"),
+                egui::Rect::from_center_size(
+                    egui::pos2(cx, cy),
+                    egui::vec2(half_w * 2.0, half_h * 2.0),
+                ),
+            );
+        });
+    }
+
+    reveal_focused(ui, &response);
+
+    let open_key = response.has_focus()
+        && ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Enter));
+    let close_key = is_open && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
+
+    let mut now_open = is_open;
+    if let Some(popup_id) = popup {
+        if response.hovered() || response.clicked() || open_key {
+            now_open = true;
+            ui.ctx().data_mut(|data| {
+                let mut st = data.get_temp::<UpwardMenuState>(popup_id).unwrap_or_default();
+                st.active_submenu = Some(sub_id);
+                if response.hovered() {
+                    st.hovered_submenu = Some(sub_id);
+                }
+                if response.clicked() || open_key {
+                    st.opened_explicitly = true;
+                }
+                data.insert_temp(popup_id, st);
+            });
+        } else if close_key {
+            now_open = false;
+            ui.ctx().data_mut(|data| {
+                let mut st = data.get_temp::<UpwardMenuState>(popup_id).unwrap_or_default();
+                if st.active_submenu == Some(sub_id) {
+                    st.active_submenu = None;
+                    st.submenu_rect = None;
+                }
+                data.insert_temp(popup_id, st);
+            });
+        }
+    }
+
+    if now_open {
+        let screen = ui.ctx().screen_rect();
+        let max_sub = (screen.width() - 24.0).max(180.0);
+        let sub_width = sub_min_width.clamp(180.0, max_sub);
+        let parent_right = if state.parent_right > rect.right() {
+            state.parent_right
+        } else {
+            rect.right() + 6.0
+        };
+        let open_right = parent_right + sub_width + 16.0 <= screen.max.x;
+        let x = if open_right {
+            parent_right - 2.0
+        } else {
+            (rect.left() - sub_width - 18.0).max(screen.min.x + 4.0)
+        };
+        let y = (rect.top() - 6.0).clamp(
+            screen.min.y + 4.0,
+            (screen.max.y - 64.0).max(screen.min.y + 4.0),
+        );
+        let sub_area = egui::Area::new(sub_id.with("side-popup"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(egui::pos2(x, y))
+            .constrain_to(screen.shrink(4.0))
+            .show(ui.ctx(), |ui| {
+                menu_popup_frame(ui.style()).show(ui, |ui| {
+                    configure_singleline_menu(ui);
+                    ui.set_min_width(sub_width);
+                    contents(ui);
+                });
+            });
+        if let Some(popup_id) = popup {
+            ui.ctx().data_mut(|data| {
+                let mut st = data.get_temp::<UpwardMenuState>(popup_id).unwrap_or_default();
+                if st.active_submenu == Some(sub_id) {
+                    st.submenu_rect = Some(sub_area.response.rect);
+                }
+                data.insert_temp(popup_id, st);
+            });
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(sub_id.with("qa-submenu-rect"), sub_area.response.rect);
+        });
+    }
+
+    response
+}
+
+pub fn upward_icon_menu<R>(
+    ui: &mut Ui, icon: Icon, tip: &str, contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let response = icon_button(ui, icon, tip, false, true);
+    let popup = response.id.with("upward-menu");
+    let mut state = ui
+        .ctx()
+        .data(|data| data.get_temp::<UpwardMenuState>(popup).unwrap_or_default());
+    if response.clicked() {
+        state.open = !state.open;
+        if !state.open {
+            state.active_submenu = None;
+            state.submenu_rect = None;
+        }
+    }
+    state.hovered_submenu = None;
+    state.opened_explicitly = false;
+    state.close_requested = false;
+    ui.ctx().data_mut(|data| data.insert_temp(popup, state.clone()));
+
+    let inner = state.open.then(|| {
+        let nested = ui.memory(|memory| memory.any_popup_open());
+        let screen = ui.ctx().screen_rect();
+        let max_popup_width = (screen.width() - 16.).max(180.);
+        let available_above = (response.rect.top() - screen.top() - 12.).max(64.);
+        let popup_bounds = egui::Rect::from_min_max(
+            egui::pos2(screen.min.x + 4., screen.min.y + 4.),
+            egui::pos2(screen.max.x - 4., response.rect.top()),
+        );
+        let prev_current = ui
+            .ctx()
+            .data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(UPWARD_MENU_CURRENT_KEY), popup);
+        });
+        let area = egui::Area::new(popup)
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(response.rect.left_top())
+            .constrain_to(popup_bounds)
+            .default_size(egui::vec2(max_popup_width.min(320.), available_above))
+            .show(ui.ctx(), |ui| {
+                menu_popup_frame(ui.style()).show(ui, |ui| {
+                    configure_singleline_menu(ui);
+                    ui.set_max_width(max_popup_width);
+                    contents(ui)
+                }).inner
+            });
+        ui.ctx().data_mut(|data| {
+            if let Some(prev) = prev_current {
+                data.insert_temp(egui::Id::new(UPWARD_MENU_CURRENT_KEY), prev);
+            } else {
+                data.remove::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY));
+            }
+        });
+
+        let mut latest = ui
+            .ctx()
+            .data(|data| data.get_temp::<UpwardMenuState>(popup).unwrap_or_default());
+        latest.parent_right = area.response.rect.right();
+
+        let pointer_pos = ui.ctx().input(|i| i.pointer.hover_pos().or(i.pointer.interact_pos()));
+        let pointer_moved = ui.ctx().input(|i| i.pointer.delta().length_sq() > 0.0);
+        let in_submenu = latest
+            .submenu_rect
+            .is_some_and(|r| pointer_pos.is_some_and(|p| r.expand(6.0).contains(p)));
+        let in_parent = pointer_pos.is_some_and(|p| area.response.rect.contains(p));
+        if latest.hovered_submenu.is_none()
+            && !latest.opened_explicitly
+            && pointer_moved
+            && in_parent
+            && !in_submenu
+        {
+            latest.active_submenu = None;
+            latest.submenu_rect = None;
+        }
+        let clicked_in_submenu = latest.submenu_rect.is_some_and(|r| {
+            ui.ctx()
+                .input(|i| i.pointer.interact_pos().is_some_and(|p| r.expand(2.0).contains(p)))
+        });
+        if latest.close_requested
+            || (!nested
+                && ((response.clicked_elsewhere()
+                    && area.response.clicked_elsewhere()
+                    && !clicked_in_submenu)
+                    || ui.input(|i| i.key_pressed(egui::Key::Escape))))
+        {
+            latest.open = false;
+            latest.active_submenu = None;
+            latest.submenu_rect = None;
+            latest.close_requested = false;
+        }
+        state = latest;
+        area.inner
+    });
+    ui.ctx().data_mut(|data| data.insert_temp(popup, state));
+    egui::InnerResponse::new(inner, response)
+}
+
+pub fn icon_menu<R>(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    sized_icon_menu(ui, icon, tip, CONTROL, contents)
+}
+
+pub fn sized_icon_menu<R>(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    size: f32,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let bar_id = ui.id();
+    let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
+    let response = sized_icon_button(ui, icon, tip, false, true, size, 0.);
+    let inner = bar_state
+        .bar_menu(&response, |ui| {
+            configure_singleline_menu(ui);
+            contents(ui)
+        })
+        .map(|menu| menu.inner);
+    bar_state.store(ui.ctx(), bar_id);
+    egui::InnerResponse::new(inner, response)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextMenuCaps {
+    pub editable: bool,
+    pub masked: bool,
+    pub has_selection: bool,
+    pub has_text: bool,
+    pub can_undo: bool,
+}
+
+pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
+    response.context_menu(|ui| {
+        configure_singleline_menu(ui);
+        if !caps.masked && caps.editable {
+            if ui
+                .add_enabled(
+                    caps.can_undo,
+                    egui::Button::new(crate::i18n::text("msg.7c47f7292ba4f2ae"))
+                        .shortcut_text("Ctrl+Z"),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                response.request_focus();
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(egui::Id::new(("text-edit-pending-undo", response.id)), true);
+                });
+                ui.ctx().request_repaint();
+            }
+            ui.separator();
+        }
+        if !caps.masked {
+            if ui
+                .add_enabled(
+                    caps.editable && caps.has_selection,
+                    egui::Button::new(crate::i18n::text("msg.1ea87aea0a4f1c25"))
+                        .shortcut_text("Ctrl+X"),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                response.request_focus();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCut);
+            }
+            if ui
+                .add_enabled(
+                    caps.has_selection,
+                    egui::Button::new(crate::i18n::text("msg.1ecddf40bfeb28ab"))
+                        .shortcut_text("Ctrl+C"),
+                )
+                .clicked()
+            {
+                ui.close_menu();
+                response.request_focus();
+                ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCopy);
+            }
+        }
+        if ui
+            .add_enabled(
+                caps.editable,
+                egui::Button::new(crate::i18n::text("msg.ec79f4d0c884351f"))
+                    .shortcut_text("Ctrl+V"),
+            )
+            .clicked()
+        {
+            ui.close_menu();
+            response.request_focus();
+            ui.ctx()
+                .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
+        }
+        ui.separator();
+        if ui
+            .add_enabled(
+                caps.has_text,
+                egui::Button::new(crate::i18n::text("msg.694df0097fdefe5a"))
+                    .shortcut_text("Ctrl+A"),
+            )
+            .clicked()
+        {
+            ui.close_menu();
+            response.request_focus();
+            if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
+                state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                    egui::text::CCursor::new(0),
+                    egui::text::CCursor::new(usize::MAX),
+                )));
+                state.store(ui.ctx(), response.id);
+            }
+        }
+    });
+}
+
+pub fn text_edit_context_menu(response: &Response, editable: bool) {
+    let has_selection = egui::TextEdit::load_state(&response.ctx, response.id)
+        .and_then(|state| state.cursor.char_range())
+        .is_some_and(|range| range.primary != range.secondary);
+    text_edit_context_menu_ex(
+        response,
+        TextMenuCaps {
+            editable,
+            masked: false,
+            has_selection,
+            has_text: true,
+            can_undo: editable,
+        },
+    );
+}
+
+pub fn pasteable_singleline_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    field: egui::TextEdit<'_>,
+) -> Response {
+    apply_pending_text_edit_undo(ui, id);
+    prepare_singleline_paste_events(ui, id, false);
+    let output = field.id(id).show(ui);
+    let caps = text_menu_caps_from_output(&output, ui.is_enabled());
+    text_edit_context_menu_ex(&output.response, caps);
+    show_singleline_paste_picker(ui, id);
+    output.response
+}
+
+pub fn pasteable_singleline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    pasteable_singleline_with_id(
+        ui,
+        ui.next_auto_id(),
+        field.desired_width(ui.available_width()),
+    )
+}
+
+pub fn pasteable_multiline_with_id(
+    ui: &mut Ui,
+    id: egui::Id,
+    field: egui::TextEdit<'_>,
+) -> Response {
+    ui.ctx()
+        .data_mut(|data| data.insert_temp(egui::Id::new(("multiline-text-edit", id)), true));
+    apply_pending_text_edit_undo(ui, id);
+    if ui.memory(|memory| memory.has_focus(id)) {
+        ui.input_mut(|input| {
+            for event in &mut input.events {
+                if let egui::Event::Paste(text) = event {
+                    sanitize_multiline_paste(text);
+                }
+            }
+        });
+    }
+    let output = field.id(id).show(ui);
+    let caps = text_menu_caps_from_output(&output, ui.is_enabled());
+    text_edit_context_menu_ex(&output.response, caps);
+    output.response
+}
+
+pub fn pasteable_multiline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    pasteable_multiline_with_id(
+        ui,
+        ui.next_auto_id(),
+        field.desired_width(ui.available_width()),
+    )
+}
+
+pub fn pasteable_readonly_multiline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
+    let output = field.show(ui);
+    let cursor_range = output.state.cursor.char_range();
+    let has_selection = cursor_range.is_some_and(|range| range.primary != range.secondary);
+    let has_text = !output.galley.text().is_empty();
+    text_edit_context_menu_ex(
+        &output.response,
+        TextMenuCaps {
+            editable: false,
+            masked: false,
+            has_selection,
+            has_text,
+            can_undo: false,
+        },
+    );
+    output.response
+}
+
+pub fn copyable_monospace(ui: &mut Ui, text: &str) -> Response {
+    ui.horizontal_wrapped(|ui| {
+        let copy_tip = crate::i18n::text("msg.ac848ea8ff2381e6");
+        let label = ui.add(egui::Label::new(egui::RichText::new(text).monospace()).selectable(true));
+        label.context_menu(|ui| {
+            configure_singleline_menu(ui);
+            if ui
+                .add_enabled(!text.is_empty(), egui::Button::new(copy_tip))
+                .clicked()
+            {
+                copy_text_with_toast(ui.ctx(), text.to_owned());
+                ui.close_menu();
+            }
+        });
+        if !text.is_empty()
+            && sized_icon_button(ui, Icon::Copy, copy_tip, false, true, 22.0, 0.0).clicked()
+        {
+            copy_text_with_toast(ui.ctx(), text.to_owned());
+        }
+        label
+    })
+    .inner
+}
+
+pub fn copyable_table_cell(ui: &mut Ui, full_text: &str, display_text: &str) -> Response {
+    let mut response = ui.add(
+        egui::Label::new(display_text)
+            .truncate()
+            .sense(Sense::click()),
+    );
+    if !full_text.is_empty() {
+        response = response.on_hover_text(full_text);
+    }
+    response.context_menu(|ui| {
+        configure_singleline_menu(ui);
+        if ui
+            .add_enabled(
+                !full_text.is_empty(),
+                egui::Button::new(crate::i18n::text("msg.ac848ea8ff2381e6")),
+            )
+            .clicked()
+        {
+            copy_text_with_toast(ui.ctx(), full_text.to_owned());
+            ui.close_menu();
+        }
+    });
+    response
+}
+
+pub fn tooltip_with_shortcut(label: &str, shortcut: &str) -> String {
+    if shortcut.is_empty() {
+        label.to_owned()
+    } else {
+        format!("{label} ({shortcut})")
+    }
+}
+
+fn modifiers_match_exact(actual: egui::Modifiers, expected: egui::Modifiers) -> bool {
+    let actual_ctrl = actual.ctrl || actual.command;
+    let expected_ctrl = expected.ctrl || expected.command;
+    actual.alt == expected.alt
+        && actual.shift == expected.shift
+        && actual.mac_cmd == expected.mac_cmd
+        && actual_ctrl == expected_ctrl
+}
+
+pub fn consume_key_exact(
+    input: &mut egui::InputState,
+    modifiers: egui::Modifiers,
+    key: egui::Key,
+) -> bool {
+    let mut matched = false;
+    input.events.retain(|event| {
+        if !matched {
+            if let egui::Event::Key {
+                key: event_key,
+                pressed: true,
+                modifiers: event_modifiers,
+                ..
+            } = event
+            {
+                if *event_key == key && modifiers_match_exact(*event_modifiers, modifiers) {
+                    matched = true;
+                    return false;
+                }
+            }
+        }
+        true
+    });
+    matched
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct ListCursorState {
+    pub index: Option<usize>,
+    type_ahead: String,
+    last_type_time: f64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ListKeyAction {
+    None,
+    Moved(usize),
+    Activate(usize),
+}
+
+impl ListCursorState {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn handle_keys_for_focus(
+        &mut self,
+        ui: &egui::Ui,
+        focus_id: egui::Id,
+        count: usize,
+        page_size: usize,
+        labels: impl Fn(usize) -> String,
+    ) -> ListKeyAction {
+        if !ui.memory(|memory| memory.has_focus(focus_id)) {
+            if count == 0 {
+                self.index = None;
+            } else if let Some(current) = self.index {
+                if current >= count {
+                    self.index = Some(count - 1);
+                }
+            }
+            return ListKeyAction::None;
+        }
+        self.handle_keys(ui, count, page_size, labels)
+    }
+
+    pub fn handle_keys(
+        &mut self,
+        ui: &egui::Ui,
+        count: usize,
+        page_size: usize,
+        labels: impl Fn(usize) -> String,
+    ) -> ListKeyAction {
+        if count == 0 {
+            self.index = None;
+            return ListKeyAction::None;
+        }
+        if let Some(current) = self.index {
+            if current >= count {
+                self.index = Some(count - 1);
+            }
+        }
+        if ui.memory(|memory| memory.any_popup_open()) {
+            return ListKeyAction::None;
+        }
+        let text_edit_focused = ui
+            .ctx()
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        if text_edit_focused {
+            return ListKeyAction::None;
+        }
+        let page = page_size.max(1);
+        let now = ui.input(|input| input.time);
+        if now - self.last_type_time > 0.8 && !self.type_ahead.is_empty() {
+            self.type_ahead.clear();
+        }
+        let move_to = |cursor: &mut Self, next: usize| {
+            cursor.index = Some(next);
+            ListKeyAction::Moved(next)
+        };
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::ArrowDown)) {
+            let next = self.index.map_or(0, |i| (i + 1).min(count - 1));
+            return move_to(self, next);
+        }
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::ArrowUp)) {
+            let next = self.index.map_or(count - 1, |i| i.saturating_sub(1));
+            return move_to(self, next);
+        }
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Home)) {
+            return move_to(self, 0);
+        }
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::End)) {
+            return move_to(self, count - 1);
+        }
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::PageDown)) {
+            let next = self.index.map_or(0, |i| (i + page).min(count - 1));
+            return move_to(self, next);
+        }
+        if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::PageUp)) {
+            let next = self.index.map_or(0, |i| i.saturating_sub(page));
+            return move_to(self, next);
+        }
+        if let Some(current) = self.index.filter(|&i| i < count) {
+            if ui.input_mut(|input| consume_key_exact(input, egui::Modifiers::NONE, egui::Key::Enter)) {
+                return ListKeyAction::Activate(current);
+            }
+        }
+        let typed = ui.input(|input| {
+            if input.modifiers.ctrl || input.modifiers.alt || input.modifiers.mac_cmd {
+                return String::new();
+            }
+            let mut buf = String::new();
+            for event in &input.events {
+                if let egui::Event::Text(text) = event {
+                    for ch in text.chars() {
+                        if !ch.is_control() {
+                            buf.push(ch);
+                        }
+                    }
+                }
+            }
+            buf
+        });
+        if !typed.is_empty() && !(self.type_ahead.is_empty() && typed.trim().is_empty()) {
+            if now - self.last_type_time > 0.8 {
+                self.type_ahead.clear();
+            }
+            self.type_ahead.push_str(&typed.to_lowercase());
+            self.last_type_time = now;
+            let start = self.index.map_or(0, |i| {
+                if self.type_ahead.chars().count() == 1 {
+                    (i + 1) % count
+                } else {
+                    i
+                }
+            });
+            for offset in 0..count {
+                let candidate = (start + offset) % count;
+                if labels(candidate)
+                    .to_lowercase()
+                    .starts_with(&self.type_ahead)
+                {
+                    return move_to(self, candidate);
+                }
+            }
+        }
+        ListKeyAction::None
+    }
+}
+
+pub fn vertical_splitter(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    id: egui::Id,
+    height: &mut f32,
+    available: f32,
+    accent: egui::Color32,
+) -> Response {
+    let response = ui
+        .interact(
+            rect.shrink2(egui::vec2(
+                0.,
+                ((rect.height() - GAP) * 0.5).clamp(0., PANEL_SPLITTER_PADDING),
+            )),
+            id,
+            Sense {
+                focusable: false,
+                ..Sense::drag()
+            },
+        )
+        .on_hover_cursor(egui::CursorIcon::ResizeVertical)
+        .on_hover_text(crate::i18n::text("msg.5dd1d9ae4b71efe9"));
+    if response.dragged() {
+        *height = (*height - ui.input(|i| i.pointer.delta().y))
+            .max(32.)
+            .min((available - 80.).max(0.));
+    }
+    ui.painter().line_segment(
+        [rect.left_center(), rect.right_center()],
+        Stroke::new(
+            if response.hovered() || response.dragged() {
+                2_f32
+            } else {
+                1_f32
+            },
+            accent.gamma_multiply(0.55),
+        ),
+    );
+    response
+}
+
+#[allow(dead_code)]
+pub fn session_tab(ui: &mut Ui, title: &str, selected: bool) -> (Response, Response) {
+    let (response, close, _) = plaque(
+        ui,
+        title,
+        selected,
+        Icon::Close,
+        &crate::tr_format!("msg.147a87cb48aaad0b", title = title),
+        None,
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    (response, close)
+}
+
+#[derive(Default)]
+pub struct TabAction {
+    pub selected: Option<usize>,
+    pub double_clicked: Option<usize>,
+    pub close: Option<usize>,
+    pub duplicate: bool,
+    pub toggle_pin: Option<usize>,
+    pub rename: Option<usize>,
+    pub connect: Option<usize>,
+    pub disconnect: Option<usize>,
+    pub duplicate_tab: Option<usize>,
+    pub detach: Option<usize>,
+    pub copy_host: Option<usize>,
+    pub copy_ssh_command: Option<usize>,
+    pub close_others: Option<usize>,
+    pub close_right: Option<usize>,
+    pub close_ended: bool,
+    pub reorder: Option<(usize, usize)>,
+    pub reopen_closed: bool,
+}
+
+#[allow(dead_code)]
+pub fn tab_strip(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+) -> TabAction {
+    tab_strip_with_activity(ui, tabs, selected, offset, duplicate, &[], &[])
+}
+
+pub fn tab_picker(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    reduced_motion: bool,
+    endpoint: impl Fn(usize) -> Option<String>,
+) -> Option<usize> {
+    let id = ui.make_persistent_id("open-tab-search");
+    let tip = crate::i18n::text("msg.84520e055a5ad339");
+    let open = ui.memory(|m| m.is_popup_open(id));
+    let button = icon_button(ui, Icon::Search, tip, open, true);
+    let request = ui.make_persistent_id("open-tab-search-request");
+    if ui
+        .data_mut(|d| d.remove_temp::<bool>(request))
+        .unwrap_or(false)
+    {
+        ui.memory_mut(|m| m.open_popup(id));
+    } else if button.clicked() {
+        ui.memory_mut(|m| m.toggle_popup(id));
+    }
+    egui::popup_below_widget(
+        ui,
+        id,
+        &button,
+        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
+        |ui| {
+            ui.set_width(760.0_f32.min(ui.ctx().screen_rect().width() - 16.).max(1.));
+            let cursor_id = id.with("cursor");
+            let mut query = if open {
+                ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let mut cursor = if open {
+                ui.data(|d| d.get_temp::<ListCursorState>(cursor_id))
+                    .unwrap_or_default()
+            } else {
+                ListCursorState::default()
+            };
+            let nav_down =
+                ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::ArrowDown));
+            let nav_up =
+                ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::ArrowUp));
+            let nav_page_down =
+                ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::PageDown));
+            let nav_page_up =
+                ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::PageUp));
+            let escape_pressed =
+                ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::Escape));
+            if escape_pressed {
+                ui.memory_mut(|m| m.close_popup());
+                return None;
+            }
+            let input = pasteable_singleline_with_id(
+                ui,
+                id.with("query"),
+                egui::TextEdit::singleline(&mut query)
+                    .hint_text(tip)
+                    .desired_width(f32::INFINITY),
+            );
+            if !open {
+                input.request_focus();
+            }
+            let enter = (input.lost_focus() || input.has_focus())
+                && ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::Enter));
+            let filter = query.to_lowercase();
+            ui.data_mut(|d| d.insert_temp(id, query));
+            let matches = tabs
+                .iter()
+                .enumerate()
+                .filter_map(|(index, (_, title))| {
+                    if filter.trim().is_empty() {
+                        return Some(index);
+                    }
+                    let text = format!(
+                        "{} {} {}",
+                        index + 1,
+                        title,
+                        endpoint(index).unwrap_or_default()
+                    )
+                    .to_lowercase();
+                    filter
+                        .split_whitespace()
+                        .all(|term| text.contains(term))
+                        .then_some(index)
+                })
+                .collect::<Vec<_>>();
+            let width = 760.0_f32
+                .min(ui.ctx().screen_rect().width() - 16.)
+                .max(1.);
+            let columns = ((width / 195.) as usize).clamp(1, 3).max(1);
+            if matches.is_empty() {
+                cursor.index = None;
+            } else if input.changed() {
+                cursor.index = Some(0);
+            } else if !open || cursor.index.is_none() {
+                cursor.index = matches
+                    .iter()
+                    .position(|&idx| idx == selected)
+                    .or(Some(0));
+            } else if let Some(pos) = cursor.index {
+                if pos >= matches.len() {
+                    cursor.index = Some(matches.len() - 1);
+                }
+            }
+            let mut moved = false;
+            if !matches.is_empty() {
+                let page_step = (columns * 3).max(1);
+                if nav_down {
+                    let next = cursor
+                        .index
+                        .map_or(0, |i| (i + 1).min(matches.len() - 1));
+                    cursor.index = Some(next);
+                    moved = true;
+                } else if nav_up {
+                    let next = cursor
+                        .index
+                        .map_or(matches.len() - 1, |i| i.saturating_sub(1));
+                    cursor.index = Some(next);
+                    moved = true;
+                } else if nav_page_down {
+                    let next = cursor
+                        .index
+                        .map_or(0, |i| (i + page_step).min(matches.len() - 1));
+                    cursor.index = Some(next);
+                    moved = true;
+                } else if nav_page_up {
+                    let next = cursor.index.map_or(0, |i| i.saturating_sub(page_step));
+                    cursor.index = Some(next);
+                    moved = true;
+                }
+                if moved {
+                    input.request_focus();
+                }
+            }
+            let active_match = cursor.index;
+            ui.data_mut(|d| d.insert_temp(cursor_id, cursor));
+            let mut choice = if enter {
+                active_match
+                    .and_then(|pos| matches.get(pos).copied())
+                    .or_else(|| matches.first().copied())
+            } else {
+                None
+            };
+            let stable_rows = tabs.len().div_ceil(columns);
+            let body_height = (stable_rows as f32 * 60.)
+                .min((ui.ctx().screen_rect().height() * 0.5).min(380.))
+                .max(70.);
+            let (body, _) =
+                ui.allocate_exact_size(egui::vec2(width, body_height), Sense::hover());
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(egui::Id::new("tab-picker-body-height"), body.height())
+            });
+            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body), |ui| {
+                if matches.is_empty() {
+                    ui.label(crate::i18n::text("msg.74ebc564da570583"));
+                    return;
+                }
+                let card_columns = columns.min(matches.len());
+                let card_width = (body.width()
+                    - ui.spacing().item_spacing.x * (card_columns - 1) as f32)
+                    / card_columns as f32;
+                let mut scroll = egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .max_height(body.height())
+                    .min_scrolled_height(body.height());
+                if input.changed() || !open {
+                    scroll = scroll.vertical_scroll_offset(0.);
+                }
+                scroll.show_rows(
+                    ui,
+                    60.,
+                    matches.len().div_ceil(card_columns),
+                    |ui, rows| {
+                        for row in rows {
+                            ui.horizontal(|ui| {
+                                let row_start = row * card_columns;
+                                let row_end = ((row + 1) * card_columns).min(matches.len());
+                                for (col_offset, &index) in
+                                    matches[row_start..row_end].iter().enumerate()
+                                {
+                                    let match_pos = row_start + col_offset;
+                                    let (tab_id, title) = &tabs[index];
+                                    let address = endpoint(index);
+                                    let subtitle = match address {
+                                        Some(address) => format!("#{}  {}", index + 1, address),
+                                        None => format!("#{}", index + 1),
+                                    };
+                                    let (rect, _) = ui.allocate_exact_size(
+                                        egui::vec2(card_width, 60.),
+                                        Sense::hover(),
+                                    );
+                                    let response =
+                                        ui.interact(rect, id.with(tab_id), Sense::click());
+                                    let is_cursor = active_match == Some(match_pos);
+                                    if moved && is_cursor {
+                                        response.scroll_to_me(None);
+                                    }
+                                    let visuals = ui.style().interact_selectable(
+                                        &response,
+                                        index == selected || is_cursor,
+                                    );
+                                    ui.painter().rect(
+                                        rect.shrink(1.),
+                                        9.,
+                                        visuals.weak_bg_fill,
+                                        if is_cursor {
+                                            ui.visuals().selection.stroke
+                                        } else {
+                                            visuals.bg_stroke
+                                        },
+                                    );
+                                    let motion = if reduced_motion {
+                                        0.
+                                    } else {
+                                        ui.ctx().animate_bool(
+                                            response.id.with("hover"),
+                                            response.hovered(),
+                                        )
+                                    };
+                                    let center = egui::pos2(
+                                        rect.left() + 21.,
+                                        rect.center().y - 2. * motion,
+                                    );
+                                    paint_icon(
+                                        ui,
+                                        egui::Rect::from_center_size(
+                                            center,
+                                            egui::Vec2::splat(19. + 6. * motion),
+                                        ),
+                                        Icon::Tabs,
+                                        Stroke::new(1.5_f32, visuals.text_color()),
+                                    );
+                                    let left = rect.left() + 41.;
+                                    let painter = ui.painter_at(egui::Rect::from_min_max(
+                                        egui::pos2(left, rect.top()),
+                                        rect.right_bottom() - egui::vec2(7., 0.),
+                                    ));
+                                    for (y, label, style) in [
+                                        (18., title.as_str(), egui::TextStyle::Button),
+                                        (41., subtitle.as_str(), egui::TextStyle::Small),
+                                    ] {
+                                        painter.text(
+                                            egui::pos2(left, rect.top() + y),
+                                            egui::Align2::LEFT_CENTER,
+                                            label,
+                                            style.resolve(ui.style()),
+                                            visuals.text_color(),
+                                        );
+                                    }
+                                    if response
+                                        .on_hover_text(format!("{title}\n{subtitle}"))
+                                        .clicked()
+                                    {
+                                        choice = Some(index);
+                                    }
+                                }
+                            });
+                        }
+                    },
+                );
+            });
+            if choice.is_some() {
+                ui.memory_mut(|m| m.close_popup());
+            }
+            choice
+        },
+    )
+    .flatten()
+}
+
+
+
+
+
+
+
+
+
+
+
+#[allow(dead_code)]
+pub fn tab_strip_with_activity(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+) -> TabAction {
+    tab_strip_with_status(ui, tabs, selected, offset, duplicate, active, ended, &[], &[])
+}
+
+#[allow(dead_code)]
+pub fn tab_strip_with_status(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+    reconnected: &[bool],
+    pinned: &[bool],
+) -> TabAction {
+    tab_strip_with_capabilities(
+        ui,
+        tabs,
+        selected,
+        offset,
+        duplicate,
+        active,
+        ended,
+        reconnected,
+        pinned,
+        &[],
+    )
+}
+
+#[allow(dead_code)]
+pub fn tab_strip_with_capabilities(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+    reconnected: &[bool],
+    pinned: &[bool],
+    supports_terminal_actions: &[bool],
+) -> TabAction {
+    tab_strip_with_environments(
+        ui,
+        tabs,
+        selected,
+        offset,
+        duplicate,
+        active,
+        ended,
+        reconnected,
+        pinned,
+        supports_terminal_actions,
+        &[],
+        &[],
+        &[],
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tab_strip_with_environments(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+    reconnected: &[bool],
+    pinned: &[bool],
+    supports_terminal_actions: &[bool],
+    environments: &[crate::env_labels::ResolvedEnvironment],
+    can_copy_host: &[bool],
+    can_copy_ssh: &[bool],
+    can_reopen_closed: bool,
+) -> TabAction {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let reserved = if duplicate { CONTROL + GAP } else { 0.0 };
+    const MIN_TAB_WIDTH: f32 = 148.;
+    let cap = (ui.available_width() - reserved - 2.0 * (CONTROL + GAP)).max(MIN_TAB_WIDTH);
+    let widths: Vec<_> = tabs
+        .iter()
+        .enumerate()
+        .map(|(idx, (_, title))| {
+            let env_extra = environments
+                .get(idx)
+                .filter(|e| !e.is_none())
+                .map_or(0.0_f32, |e| {
+                    (crate::env_labels::badge_size(ui, e).x + 6.0_f32).min(86.0_f32)
+                });
+            (ui.painter()
+                .layout_no_wrap(title.clone(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+                + 46.0
+                + env_extra)
+                .clamp(MIN_TAB_WIDTH, cap)
+        })
+        .collect();
+    let total = widths.iter().sum::<f32>() + GAP * tabs.len().saturating_sub(1) as f32;
+    let overflow = total > ui.available_width() - reserved;
+    let width = if overflow {
+        (ui.available_width() - reserved - 2.0 * (CONTROL + GAP)).max(64.0)
+    } else {
+        total.max(1.0)
+    };
+    let max_offset = (total - width).max(0.0);
+    *offset = offset.clamp(0.0, max_offset);
+    let selected_id = tabs.get(selected).map(|tab| tab.0);
+    let id = ui.id().with("visible-terminal-tab");
+    let previous = ui.ctx().data_mut(|data| {
+        let old = data.get_temp::<Option<u64>>(id).flatten();
+        data.insert_temp(id, selected_id);
+        old
+    });
+    if previous != selected_id && selected < widths.len() {
+        let left = widths[..selected].iter().sum::<f32>() + GAP * selected as f32;
+        if widths[selected] > width {
+            *offset = left;
+        } else if left < *offset {
+            *offset = left;
+        } else if left + widths[selected] > *offset + width {
+            *offset = left + widths[selected] - width;
+        }
+    }
+    let mut action = TabAction::default();
+    ui.horizontal(|ui| {
+        if overflow {
+            if *offset > 1.0 {
+                if icon_button(
+                    ui,
+                    Icon::ChevronLeft,
+                    crate::i18n::text("msg.9c67ed79ee761e03"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    *offset = (*offset - width * 0.7).max(0.0);
+                }
+            } else {
+                ui.allocate_space(egui::vec2(CONTROL, 36.0));
+            }
+        }
+        ui.allocate_ui_with_layout(
+            egui::vec2(width, 36.0),
+            egui::Layout::left_to_right(egui::Align::Center),
+            |ui| {
+                let strip_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 36.0));
+                if overflow && ui.rect_contains_pointer(strip_rect) {
+                    let wheel = ui.input(|input| {
+                        let raw = input.raw_scroll_delta;
+                        let smooth = input.smooth_scroll_delta;
+                        if raw.x.abs() > 0.01 {
+                            0.0
+                        } else if raw.y.abs() > 0.01 {
+                            raw.y
+                        } else if smooth.x.abs() <= 0.01 {
+                            smooth.y
+                        } else {
+                            0.0
+                        }
+                    });
+                    if wheel.abs() > 0.01 {
+                        *offset = (*offset - wheel).clamp(0.0, max_offset);
+                    }
+                }
+                let drag_key = ui.id().with("terminal-tab-drag");
+                let mut dragging = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<Option<usize>>(drag_key).flatten())
+                    .filter(|&idx| idx < tabs.len());
+                let mut tab_rects = Vec::with_capacity(tabs.len());
+                let has_ended = ended
+                    .iter()
+                    .enumerate()
+                    .any(|(i, &is_ended)| is_ended && !pinned.get(i).copied().unwrap_or(false));
+                let output = egui::ScrollArea::horizontal()
+                    .id_salt("terminal-tab-scroll")
+                    .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::AlwaysHidden)
+                    .horizontal_scroll_offset(*offset)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, (id, title)) in tabs.iter().enumerate() {
+                                ui.push_id(id, |ui| {
+                                    let is_ended = ended.get(index).copied().unwrap_or(false);
+                                    let is_pinned = pinned.get(index).copied().unwrap_or(false);
+                                    let env = environments.get(index).filter(|e| !e.is_none());
+                                    let (response, close, pin_resp) = plaque_with_env(
+                                        ui,
+                                        title,
+                                        index == selected,
+                                        Icon::Close,
+                                        &crate::tr_format!("msg.147a87cb48aaad0b", title = title),
+                                        Some(widths[index]),
+                                        active.get(index).copied().unwrap_or(false),
+                                        is_ended,
+                                        reconnected.get(index).copied().unwrap_or(false),
+                                        is_pinned,
+                                        true,
+                                        env,
+                                    );
+                                    tab_rects.push(response.rect);
+                                    if tabs.len() > 1
+                                        && response.drag_started_by(egui::PointerButton::Primary)
+                                    {
+                                        dragging = Some(index);
+                                    }
+                                    if response.double_clicked_by(egui::PointerButton::Primary) {
+                                        action.double_clicked = Some(index);
+                                    } else if response.clicked() {
+                                        action.selected = Some(index);
+                                    }
+                                    if pin_resp.is_some_and(|r| r.clicked()) {
+                                        action.toggle_pin = Some(index);
+                                    }
+                                    if !is_pinned && (close.clicked() || response.middle_clicked())
+                                    {
+                                        action.close = Some(index);
+                                    }
+                                    response.context_menu(|ui| {
+                                        configure_singleline_menu(ui);
+                                        let can_manage = supports_terminal_actions
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(true);
+                                        if is_ended {
+                                            if ui
+                                                .button(crate::i18n::text("msg.36b4c0b07f08c596"))
+                                                .clicked()
+                                            {
+                                                action.connect = Some(index);
+                                                ui.close_menu();
+                                            }
+                                        } else if ui
+                                            .button(crate::i18n::text("msg.dd8dcdb10a840eae"))
+                                            .clicked()
+                                        {
+                                            action.disconnect = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.00fea8a656bd30e2",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.duplicate_tab = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .button(crate::i18n::text("msg.97ad9275535df287"))
+                                            .clicked()
+                                        {
+                                            action.detach = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        let host_copy_ok = can_copy_host
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(false);
+                                        let ssh_copy_ok = can_copy_ssh
+                                            .get(index)
+                                            .copied()
+                                            .unwrap_or(false);
+                                        if ui
+                                            .add_enabled(
+                                                host_copy_ok,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.c740fb7dd53b3b78",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.copy_host = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                ssh_copy_ok,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.f04b024eb9d46185",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.copy_ssh_command = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        let pin_key = if is_pinned {
+                                            "msg.9fb423fbc9181142"
+                                        } else {
+                                            "msg.22d1d6cdd386d5ff"
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(pin_key)),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.toggle_pin = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                can_reopen_closed,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.4ea37f68f868f7df",
+                                                ))
+                                                .shortcut_text("Ctrl+Shift+T"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.reopen_closed = true;
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.194306e20807e8a7",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.rename = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                !is_pinned,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.adeace01fc3b5269",
+                                                ))
+                                                .shortcut_text("Ctrl+Shift+W"),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.close = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                tabs.len() > 1,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.a8fa5135f7f6eb95",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.close_others = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                index + 1 < tabs.len(),
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.d97496166470b2d9",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            action.close_right = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        if has_ended
+                                            && ui
+                                                .button(crate::i18n::text("msg.fb029cfa6272f837"))
+                                                .clicked()
+                                        {
+                                            action.close_ended = true;
+                                            ui.close_menu();
+                                        }
+                                    });
+                                });
+                            }
+                        });
+                    });
+                *offset = output.state.offset.x;
+                if let Some(from_idx) = dragging {
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        dragging = None;
+                    } else if let Some(pointer_pos) =
+                        ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
+                    {
+                        if !tab_rects.is_empty() {
+                            let insert_slot = tab_rects
+                                .iter()
+                                .enumerate()
+                                .find(|(_, r)| pointer_pos.x < r.center().x)
+                                .map(|(i, _)| i)
+                                .unwrap_or(tab_rects.len());
+                            let marker_x = if insert_slot < tab_rects.len() {
+                                tab_rects[insert_slot].left()
+                            } else {
+                                tab_rects[tab_rects.len() - 1].right()
+                            };
+                            let top = tab_rects[0].top() + 2.0;
+                            let bottom = tab_rects[0].bottom() - 2.0;
+                            ui.painter().line_segment(
+                                [egui::pos2(marker_x, top), egui::pos2(marker_x, bottom)],
+                                Stroke::new(2.5_f32, ui.visuals().selection.stroke.color),
+                            );
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                let target = if insert_slot > from_idx {
+                                    insert_slot.saturating_sub(1)
+                                } else {
+                                    insert_slot
+                                }
+                                .min(tabs.len() - 1);
+                                if target != from_idx {
+                                    action.reorder = Some((from_idx, target));
+                                }
+                                dragging = None;
+                            }
+                        } else if !ui.input(|i| i.pointer.primary_down()) {
+                            dragging = None;
+                        }
+                    } else if !ui.input(|i| i.pointer.primary_down()) {
+                        dragging = None;
+                    }
+                }
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(drag_key, dragging));
+            },
+        );
+        if overflow {
+            if *offset < max_offset - 1.0 {
+                if icon_button(
+                    ui,
+                    Icon::ChevronRight,
+                    crate::i18n::text("msg.2a5f87bdb0ee0487"),
+                    false,
+                    true,
+                )
+                .clicked()
+                {
+                    *offset = (*offset + width * 0.7).min(max_offset);
+                }
+            } else {
+                ui.allocate_space(egui::vec2(CONTROL, 36.0));
+            }
+        }
+        if duplicate {
+            action.duplicate = icon_button(
+                ui,
+                Icon::Plus,
+                crate::i18n::text("msg.5f3ac69f1d595651"),
+                false,
+                true,
+            )
+            .clicked();
+        }
+    });
+    action
+}
+
+#[allow(dead_code)]
+pub fn connection_card(ui: &mut Ui, title: &str) -> (Response, Response) {
+    let (response, close, _) = plaque(
+        ui,
+        title,
+        false,
+        Icon::Edit,
+        crate::i18n::text("msg.4bc581e8d7c99bc8"),
+        Some(ui.available_width()),
+        false,
+        false,
+        false,
+        false,
+        false,
+    );
+    (response, close)
+}
+
+pub fn primary_button(ui: &Ui, label: &str) -> egui::Button<'static> {
+    let accent = ui.visuals().selection.stroke.color;
+    egui::Button::new(
+        egui::RichText::new(label.to_owned()).color(egui::Color32::from_rgb(12, 20, 12)),
+    )
+    .fill(accent)
+    .stroke(Stroke::new(1.0_f32, BUTTON_BORDER))
+}
+
+pub fn primary_action(ui: &mut Ui, label: &str) -> Response {
+    let button = primary_button(ui, label);
+    ui.add(button)
+}
+
+pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let button = primary_button(ui, label);
+    ui.add_enabled(
+        effective,
+        if effective {
+            button
+        } else {
+            button.sense(Sense::hover())
+        },
+    )
+}
+
+pub fn modal_enter_pressed(ui: &egui::Ui) -> bool {
+    if ui.memory(|memory| memory.any_popup_open()) {
+        return false;
+    }
+    if let Some(focused) = ui.memory(|memory| memory.focused()) {
+        let is_text_edit = egui::TextEdit::load_state(ui.ctx(), focused).is_some();
+        if !is_text_edit {
+            return false;
+        }
+        let is_multiline = ui.ctx().data(|data| {
+            data.get_temp::<bool>(egui::Id::new(("multiline-text-edit", focused)))
+                .unwrap_or(false)
+        });
+        if is_multiline {
+            return false;
+        }
+    }
+    ui.input(|input| {
+        input.events.iter().any(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::Enter,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } if modifiers.is_none()
+            )
+        })
+    })
+}
+
+pub fn confirm_save(ctx: &egui::Context, id: egui::Id, requested: bool) -> bool {
+    let key = id.with("save-confirmation-pending");
+    if requested {
+        ctx.data_mut(|d| d.insert_temp(key, true));
+    }
+    if !ctx.data(|d| d.get_temp::<bool>(key).unwrap_or(false)) {
+        return false;
+    }
+    let mut open = true;
+    let mut accepted = false;
+    let mut cancelled = false;
+    crate::ui_dialogs::Window::new("msg.f961ceb26b51f0c7")
+        .id(key)
+        .open(&mut open)
+        .modal(true)
+        .resizable(false)
+        .show(ctx, |ui| {
+            ui.label(crate::i18n::text("msg.a7cee260fe3249f8"));
+            dialog_actions(ui, |ui| {
+                cancelled = ui
+                    .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                    .clicked();
+                let accept = primary_action(ui, crate::i18n::text("msg.727bd1986c9db3fd"));
+                accepted = accept.clicked();
+                #[cfg(any(test, feature = "test-support"))]
+                ui.ctx()
+                    .data_mut(|d| d.insert_temp(id.with("qa-save-confirm-accept"), accept.rect));
+            });
+            cancelled |= ui.input(|i| i.key_pressed(egui::Key::Escape));
+            if !requested && !cancelled && modal_enter_pressed(ui) {
+                accepted = true;
+            }
+        });
+    if accepted || cancelled || !open {
+        ctx.data_mut(|d| d.remove::<bool>(key));
+    }
+    accepted
+}
+
+pub fn save_button(ui: &mut Ui, label: &str, enabled: bool) -> bool {
+    profile_save_button(ui, true, label, enabled)
+}
+
+pub fn profile_save_button(ui: &mut Ui, existing: bool, label: &str, enabled: bool) -> bool {
+    profile_save_button_with_hover(ui, existing, label, enabled, None)
+}
+
+pub fn profile_save_button_with_hover(
+    ui: &mut Ui,
+    existing: bool,
+    label: &str,
+    enabled: bool,
+    disabled_hover: Option<&str>,
+) -> bool {
+    let mut response = primary_enabled(ui, label, enabled);
+    if let Some(hover) = disabled_hover {
+        response = response.on_disabled_hover_text(hover);
+    }
+    #[cfg(any(test, feature = "test-support"))]
+    ui.ctx().data_mut(|data| {
+        let key = egui::Id::new("qa-save-button-rects");
+        let mut rects = data
+            .get_temp::<Vec<(egui::Id, egui::Rect, bool, egui::Rect)>>(key)
+            .unwrap_or_default();
+        rects.retain(|(id, ..)| id != &response.id);
+        rects.push((response.id, response.rect, enabled, ui.clip_rect()));
+        data.insert_temp(key, rects);
+    });
+    if existing {
+        confirm_save(ui.ctx(), response.id, response.clicked())
+    } else {
+        response.clicked()
+    }
+}
+
+fn action_wrap(ui: &Ui) -> bool {
+    if ui.available_width() + 40. < ui.ctx().screen_rect().width() {
+        return true;
+    }
+    let maximum = ui.ctx().data(|data| {
+        data.get_temp::<f32>(egui::Id::new((
+            "dialog-max-inner-width",
+            ui.ctx().viewport_id(),
+        )))
+    });
+    maximum.is_none_or(|maximum| ui.ctx().screen_rect().width() >= maximum - 2.)
+}
+
+fn remember_action_width(ui: &Ui, rect: egui::Rect) {
+    let screen = ui.ctx().screen_rect();
+    let overflow = screen.left() + 12. - rect.left();
+    if overflow <= 1. {
+        return;
+    }
+    let width = screen.width() + overflow;
+    let key = egui::Id::new(("dialog-action-width", ui.ctx().viewport_id()));
+    ui.ctx().data_mut(|data| {
+        let previous = data.get_temp::<f32>(key).unwrap_or(0.);
+        data.insert_temp(key, previous.max(width));
+    });
+}
+
+fn run_rtl_focus_ordered<R>(
+    row_ui: &mut Ui,
+    focus_key: egui::Id,
+    base_salt: u64,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> R {
+    let order_key = focus_key.with("rtl-focus-order");
+    let ordered = row_ui
+        .ctx()
+        .data(|data| data.get_temp::<Vec<egui::Id>>(order_key))
+        .unwrap_or_default();
+    let tab_pressed = row_ui.input(|input| input.key_pressed(egui::Key::Tab));
+    let shift = row_ui.input(|input| input.modifiers.shift);
+    let mut exit_guard: Option<egui::Id> = None;
+    if ordered.len() >= 2 {
+        let focused = row_ui.ctx().memory(|memory| memory.focused());
+        if let Some(pos) = focused.and_then(|id| ordered.iter().position(|item| *item == id)) {
+            if tab_pressed && !shift {
+                let cur = ordered[pos];
+                if pos + 1 < ordered.len() {
+                    let next = ordered[pos + 1];
+                    row_ui.ctx().memory_mut(|memory| {
+                        memory.interested_in_focus(cur);
+                        memory.interested_in_focus(next);
+                    });
+                } else {
+                    let sentinel = focus_key.with("rtl-focus-exit");
+                    row_ui.ctx().memory_mut(|memory| {
+                        memory.interested_in_focus(cur);
+                        memory.interested_in_focus(sentinel);
+                    });
+                    exit_guard = Some(sentinel);
+                }
+            } else if tab_pressed && shift {
+                let cur = ordered[pos];
+                if pos > 0 {
+                    let prev = ordered[pos - 1];
+                    row_ui.ctx().memory_mut(|memory| {
+                        memory.interested_in_focus(prev);
+                        memory.interested_in_focus(cur);
+                    });
+                } else {
+                    row_ui.ctx().memory_mut(|memory| {
+                        memory.interested_in_focus(cur);
+                    });
+                }
+                row_ui.ctx().request_repaint();
+            }
+        } else if tab_pressed && !shift {
+            row_ui.ctx().memory_mut(|memory| {
+                memory.interested_in_focus(ordered[0]);
+            });
+        }
+    }
+    let inner = contents(row_ui);
+    if let Some(sentinel) = exit_guard {
+        row_ui
+            .ctx()
+            .memory_mut(|memory| memory.surrender_focus(sentinel));
+    } else if !tab_pressed {
+        if let Some(&last) = ordered.last() {
+            row_ui
+                .ctx()
+                .memory_mut(|memory| memory.interested_in_focus(last));
+        }
+    }
+    let end_id = row_ui.next_auto_id();
+    let mut items: Vec<(i32, i32, egui::Id)> = Vec::new();
+    for k in 0..32u64 {
+        let candidate = egui::Id::new(base_salt.wrapping_add(k));
+        if candidate == end_id {
+            break;
+        }
+        if let Some(resp) = row_ui.ctx().read_response(candidate) {
+            if resp.enabled() && resp.sense.focusable {
+                items.push((
+                    resp.rect.top().round() as i32,
+                    resp.rect.left().round() as i32,
+                    candidate,
+                ));
+            }
+        }
+    }
+    items.sort_by_key(|&(top, left, _)| (top, left));
+    let next_order: Vec<egui::Id> = items.into_iter().map(|(_, _, id)| id).collect();
+    row_ui
+        .ctx()
+        .data_mut(|data| data.insert_temp(order_key, next_order));
+    inner
+}
+
+pub fn right_actions<R>(
+    ui: &mut Ui,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    let wrap = action_wrap(ui);
+    ui.horizontal_wrapped(|ui| {
+        let row = ui.with_layout(
+            egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(wrap),
+            |ui| {
+                let base_salt = ui.unique_id().value().wrapping_add(1);
+                run_rtl_focus_ordered(ui, ui.unique_id(), base_salt, contents)
+            },
+        );
+        remember_action_width(ui, row.response.rect);
+        row.inner
+    })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SnapshotRecoveryAction {
+    pub reset: bool,
+    pub reload: bool,
+}
+
+pub fn snapshot_recovery_actions_with_label(
+    ui: &mut Ui,
+    reload_label: &str,
+) -> SnapshotRecoveryAction {
+    let mut action = SnapshotRecoveryAction::default();
+    right_actions(ui, |ui| {
+        let read = ui.add(egui::Button::new(reload_label).wrap());
+        let create = ui.add(egui::Button::new(crate::i18n::text("msg.ad9a55c3de21fc4d")).wrap());
+        action.reload = read.clicked();
+        action.reset = create.clicked();
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx().data_mut(|d| {
+            d.insert_temp(
+                egui::Id::new("audit-recovery-rects"),
+                vec![create.rect, read.rect],
+            )
+        });
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx()
+            .data_mut(|d| d.insert_temp(egui::Id::new("audit-recovery-clip"), ui.clip_rect()));
+    });
+    action
+}
+
+pub fn snapshot_recovery_actions(ui: &mut Ui) -> (bool, bool) {
+    let action = snapshot_recovery_actions_with_label(ui, crate::i18n::text("msg.9098b3954e7253ed"));
+    (action.reset, action.reload)
+}
+
+pub fn application_exit_actions(ui: &mut Ui) -> (bool, bool) {
+    let mut exit = false;
+    let mut cancel = false;
+    dialog_actions(ui, |ui| {
+        let back = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
+        let action = primary_action(ui, crate::i18n::text("msg.5690c2e63b9da5a0"));
+        exit = action.clicked();
+        cancel = back.clicked();
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("application-exit-action-rects"),
+                (back.rect, action.rect),
+            )
+        });
+    });
+    (cancel, exit)
+}
+
+pub fn dialog_actions<R>(
+    ui: &mut Ui,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    action_row(ui, contents, crate::ui_dialogs::native_modal(ui.ctx()))
+}
+
+pub fn bottom_actions<R>(
+    ui: &mut Ui,
+    contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<R> {
+    action_row(
+        ui,
+        contents,
+        ui.ctx().viewport_id() != egui::ViewportId::ROOT,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct FooterLayoutState {
+    height: f32,
+    width: f32,
+    retries: u8,
+}
+
+const FOOTER_HEIGHT_HYSTERESIS: f32 = 4.0;
+const FOOTER_MAX_RETRIES: u8 = 3;
+
+fn action_row<R>(
+    ui: &mut Ui,
+    contents: impl FnOnce(&mut Ui) -> R,
+    bottom: bool,
+) -> egui::InnerResponse<R> {
+    if bottom {
+        let viewport = ui.ctx().viewport_id();
+        let screen = ui.ctx().screen_rect();
+        let id = ui.next_auto_id().with("dialog-footer");
+        let height_key = id.with(viewport);
+        let mut state = ui
+            .ctx()
+            .data(|data| data.get_temp::<FooterLayoutState>(height_key))
+            .unwrap_or(FooterLayoutState {
+                height: CONTROL,
+                width: screen.width(),
+                retries: 0,
+            });
+        if (screen.width() - state.width).abs() > 2.0 {
+            state.width = screen.width();
+            state.retries = 0;
+        }
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(("dialog-footer-seen", viewport)), true);
+        });
+        let slot_rect = ui.ctx().data(|data| {
+            data.get_temp::<egui::Rect>(egui::Id::new(("dialog-footer-rect", viewport)))
+        });
+        let (rect, layer_order, height) = if let Some(slot) = slot_rect {
+            (slot, egui::Order::Middle, slot.height())
+        } else {
+            let height = state.height.min((screen.height() - 24.).max(CONTROL));
+            ui.allocate_space(egui::vec2(ui.available_width(), height + GAP));
+            let rect = egui::Rect::from_min_max(
+                egui::pos2(screen.left() + 12., screen.bottom() - height - 12.),
+                egui::pos2(screen.right() - 12., screen.bottom() - 12.),
+            );
+            (rect, egui::Order::Foreground, height)
+        };
+        let layout = egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(action_wrap(ui));
+        let mut footer = egui::Ui::new(
+            ui.ctx().clone(),
+            egui::LayerId::new(layer_order, id),
+            id,
+            egui::UiBuilder::new()
+                .max_rect(rect)
+                .style(ui.style().clone())
+                .layout(layout),
+        );
+        if !ui.is_enabled() {
+            footer.disable();
+        }
+        footer.set_clip_rect(rect.expand(6.));
+        footer
+            .painter()
+            .rect_filled(rect.expand(6.), 0., ui.visuals().window_fill);
+        footer.interact(rect, id.with("background"), egui::Sense { focusable: false, ..egui::Sense::click() });
+        let base_salt = id.with("auto").value();
+        let inner = run_rtl_focus_ordered(&mut footer, id, base_salt, contents);
+        remember_action_width(&footer, footer.min_rect());
+        let response = egui::InnerResponse {
+            inner,
+            response: footer.response(),
+        };
+        let needed = footer.min_rect().height().max(CONTROL);
+        let reserved_key = egui::Id::new(("dialog-footer-reserved", viewport));
+        let prev_reserved = ui.ctx().data(|data| data.get_temp::<f32>(reserved_key));
+        let needs_slot_init = slot_rect.is_none() && prev_reserved.is_none();
+        let height_delta = (needed - height).abs();
+        if (needs_slot_init || height_delta > FOOTER_HEIGHT_HYSTERESIS)
+            && state.retries < FOOTER_MAX_RETRIES
+        {
+            state.height = needed;
+            state.retries = state.retries.saturating_add(1);
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(height_key, state);
+                data.insert_temp(reserved_key, needed);
+            });
+            ui.ctx().request_repaint();
+        } else {
+            ui.ctx().data_mut(|data| {
+                data.insert_temp(height_key, state);
+                if prev_reserved.is_none() {
+                    data.insert_temp(reserved_key, needed);
+                }
+            });
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(egui::Id::new(("qa-dialog-footer-rect", viewport)), rect);
+        });
+        response
+    } else {
+        right_actions(ui, contents)
+    }
+}
+
+#[allow(dead_code)]
+fn plaque(
+    ui: &mut Ui,
+    title: &str,
+    selected: bool,
+    action: Icon,
+    tip: &str,
+    width: Option<f32>,
+    activity: bool,
+    ended: bool,
+    reconnected: bool,
+    pinned: bool,
+    show_pin: bool,
+) -> (Response, Response, Option<Response>) {
+    plaque_with_env(
+        ui,
+        title,
+        selected,
+        action,
+        tip,
+        width,
+        activity,
+        ended,
+        reconnected,
+        pinned,
+        show_pin,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn plaque_with_env(
+    ui: &mut Ui,
+    title: &str,
+    selected: bool,
+    action: Icon,
+    tip: &str,
+    width: Option<f32>,
+    activity: bool,
+    ended: bool,
+    reconnected: bool,
+    pinned: bool,
+    show_pin: bool,
+    env: Option<&crate::env_labels::ResolvedEnvironment>,
+) -> (Response, Response, Option<Response>) {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(title.to_owned(), font, ui.visuals().text_color());
+    let pin_reserve = if show_pin { 22.0_f32 } else { 0.0_f32 };
+    let env_reserve = env
+        .filter(|e| !e.is_none())
+        .map_or(0.0_f32, |e| {
+            (crate::env_labels::badge_size(ui, e).x + 6.0_f32).min(86.0_f32)
+        });
+    let width = width
+        .unwrap_or_else(|| (galley.size().x + 46.0_f32 + pin_reserve + env_reserve).min(280.0_f32));
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::hover());
+    let pin_rect = show_pin.then(|| {
+        egui::Rect::from_min_size(
+            egui::pos2(rect.left() + 4.0, rect.center().y - 10.0),
+            egui::vec2(20.0, 20.0),
+        )
+    });
+    let close_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.right() - 26.0, rect.top() + 3.0),
+        egui::vec2(22.0, 22.0),
+    );
+    let title_left = pin_rect.map_or(rect.left(), |r| r.right() + 2.0);
+    let title_rect = egui::Rect::from_min_max(
+        egui::pos2(title_left, rect.top()),
+        egui::pos2(close_rect.left() - 2.0, rect.bottom()),
+    );
+    let pin_resp = pin_rect.map(|r| {
+        ui.interact(r, ui.id().with("pin"), Sense::click())
+            .on_hover_text(crate::i18n::text(if pinned {
+                "msg.9fb423fbc9181142"
+            } else {
+                "msg.22d1d6cdd386d5ff"
+            }))
+    });
+    let response = ui.interact(
+        title_rect,
+        ui.id().with("select"),
+        if show_pin {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        },
+    );
+    let close = ui
+        .interact(
+            close_rect,
+            ui.id().with("close"),
+            if pinned { Sense::hover() } else { Sense::click() },
+        )
+        .on_hover_text(tip);
+    let visuals = ui.style().interact_selectable(&response, selected);
+    let ended_fill = egui::Color32::from_rgb(58, 60, 64);
+    let ended_ink = egui::Color32::from_rgb(138, 142, 148);
+    let pulse_green = reconnected && !selected && !ended;
+    let (fill, stroke, text_color) = if pulse_green {
+        let reduced_motion = ui.style().animation_time <= 0.0;
+        let phase = if reduced_motion {
+            0.5
+        } else {
+            let t = ui.input(|i| i.time);
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+            ((t * 3.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0)
+        };
+        let lerp = |a: u8, b: u8| -> u8 {
+            (a as f32 + (b as f32 - a as f32) * phase).round().clamp(0.0, 255.0) as u8
+        };
+        (
+            egui::Color32::from_rgb(lerp(20, 42), lerp(74, 158), lerp(36, 76)),
+            Stroke::new(
+                1.5_f32,
+                egui::Color32::from_rgb(lerp(62, 118), lerp(196, 255), lerp(104, 150)),
+            ),
+            egui::Color32::WHITE,
+        )
+    } else if ended {
+        (
+            ended_fill,
+            Stroke::new(1.0_f32, egui::Color32::from_rgb(96, 100, 106)),
+            ended_ink,
+        )
+    } else if env.is_some_and(|e| e.is_prod()) && selected {
+        (
+            visuals.weak_bg_fill,
+            Stroke::new(1.5_f32, env.unwrap().border_color()),
+            visuals.text_color(),
+        )
+    } else if activity {
+        (
+            visuals.weak_bg_fill,
+            Stroke::new(1.0_f32, egui::Color32::from_rgb(79, 175, 240)),
+            visuals.text_color(),
+        )
+    } else {
+        (visuals.weak_bg_fill, visuals.bg_stroke, visuals.text_color())
+    };
+    ui.painter().rect(rect.shrink(1.0), 5.0, fill, stroke);
+    if let (Some(r), Some(pr)) = (pin_rect, &pin_resp) {
+        if pr.hovered() {
+            let pvis = ui.style().interact(pr);
+            ui.painter().rect(r.shrink(1.0), 4.0, pvis.weak_bg_fill, pvis.bg_stroke);
+        }
+        let pin_color = if pinned {
+            egui::Color32::from_rgb(245, 168, 72)
+        } else if pr.hovered() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        };
+        paint_icon(ui, r.shrink(3.5), Icon::Pin, Stroke::new(1.4_f32, pin_color));
+    }
+    let mut text_rect = title_rect.shrink2(egui::vec2(6.0, 0.0));
+    if let Some(env_badge) = env.filter(|e| !e.is_none()) {
+        let max_badge_w = (text_rect.width() * 0.48_f32)
+            .min(text_rect.width() - 18.0_f32)
+            .max(0.0_f32);
+        if max_badge_w >= 20.0_f32 {
+            let slot = egui::Rect::from_min_size(
+                egui::pos2(text_rect.left(), rect.center().y - 9.0_f32),
+                egui::vec2(max_badge_w, 18.0_f32),
+            );
+            if let Some(badge_rect) =
+                crate::env_labels::draw_badge_at(ui, slot, false, env_badge)
+            {
+                text_rect.min.x = badge_rect.right() + 4.0_f32;
+            }
+        }
+    }
+    ui.painter_at(text_rect).galley(
+        egui::pos2(text_rect.left(), rect.center().y - galley.size().y * 0.5),
+        galley,
+        text_color,
+    );
+    if !pinned && (close.hovered() || close.has_focus()) {
+        let close_visuals = ui.style().interact(&close);
+        ui.painter().rect(
+            close_rect.shrink(1.0),
+            4.0,
+            close_visuals.weak_bg_fill,
+            close_visuals.bg_stroke,
+        );
+    }
+    let close_stroke = if pinned {
+        Stroke::new(1.2_f32, ui.visuals().weak_text_color().gamma_multiply(0.35))
+    } else {
+        ui.style().interact(&close).fg_stroke
+    };
+    paint_icon(ui, close_rect.shrink(4.0), action, close_stroke);
+    (response.on_hover_text(title), close, pin_resp)
+}
+
+pub fn icon_label(ui: &mut Ui, icon: Icon, text: &str, selected: bool) -> Response {
+    icon_label_height(ui, icon, text, selected, CONTROL)
+}
+
+pub fn icon_label_height(
+    ui: &mut Ui,
+    icon: Icon,
+    text: &str,
+    selected: bool,
+    height: f32,
+) -> Response {
+    icon_label_elided(ui, icon, text, selected, height).0
+}
+
+pub fn icon_label_elided(
+    ui: &mut Ui,
+    icon: Icon,
+    text: &str,
+    selected: bool,
+    height: f32,
+) -> (Response, bool) {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        Sense::click_and_drag(),
+    );
+    let visuals = ui.style().interact_selectable(&response, selected);
+    let painter = ui.painter_at(rect.shrink(0.5));
+    if selected || response.hovered() {
+        painter.rect(
+            rect.shrink(1.5),
+            4.0,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+        );
+    }
+    let icon_rect = egui::Rect::from_min_size(
+        egui::pos2(rect.left() + 7.0, rect.center().y - 8.0),
+        egui::vec2(16.0, 16.0),
+    );
+    paint_icon(ui, icon_rect, icon, visuals.fg_stroke);
+    let text_max_width = (rect.width() - 36.0).max(1.0);
+    let mut job = egui::text::LayoutJob::simple_singleline(
+        text.to_owned(),
+        egui::TextStyle::Body.resolve(ui.style()),
+        visuals.text_color(),
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: text_max_width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let elided = galley.elided;
+    painter.galley(
+        egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        visuals.text_color(),
+    );
+    (response, elided)
+}
+
+pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
+    let p =
+        |x: f32, y: f32| rect.min + egui::vec2(x * rect.width() / 16.0, y * rect.height() / 16.0);
+    let line = |points: &[(f32, f32)]| {
+        ui.painter().add(egui::Shape::line(
+            points.iter().map(|&(x, y)| p(x, y)).collect(),
+            Stroke::new(1.5_f32, stroke.color),
+        ))
+    };
+    let box_at = |left: f32, top: f32, right: f32, bottom: f32| {
+        ui.painter().rect_stroke(
+            egui::Rect::from_min_max(p(left, top), p(right, bottom)),
+            1.0,
+            Stroke::new(1.5_f32, stroke.color),
+        )
+    };
+    match icon {
+        Icon::NewConnection => {
+            box_at(1., 2., 15., 13.);
+            line(&[(3., 5.), (6., 8.), (3., 11.)]);
+            line(&[(8., 10.), (12., 10.)]);
+            line(&[(12., 0.), (12., 5.)]);
+            line(&[(9.5, 2.5), (14.5, 2.5)]);
+        }
+        Icon::DualPane => {
+            box_at(1., 1., 15., 15.);
+            line(&[(8., 1.), (8., 15.)]);
+            line(&[(1., 4.), (15., 4.)]);
+            for x in [3., 10.] {
+                for y in [7., 10., 13.] {
+                    line(&[(x, y), (x + 3., y)]);
+                }
+            }
+        }
+        Icon::Compare => {
+            box_at(0., 1., 6., 15.);
+            box_at(10., 1., 16., 15.);
+            line(&[(3., 5.), (13., 5.)]);
+            line(&[(10., 3.), (13., 5.), (10., 7.)]);
+            line(&[(13., 11.), (3., 11.)]);
+            line(&[(6., 9.), (3., 11.), (6., 13.)]);
+        }
+        Icon::Vault => {
+            box_at(1., 6., 15., 15.);
+            line(&[
+                (4., 6.),
+                (4., 3.),
+                (6., 1.),
+                (10., 1.),
+                (12., 3.),
+                (12., 6.),
+            ]);
+            line(&[(8., 9.), (8., 12.)]);
+        }
+        Icon::Tools => {
+            line(&[
+                (1., 15.),
+                (8., 8.),
+                (6., 6.),
+                (6., 2.),
+                (8., 0.),
+                (8., 4.),
+                (11., 5.),
+                (13., 3.),
+                (13., 7.),
+                (10., 10.),
+                (3., 16.),
+                (1., 15.),
+            ]);
+            box_at(9., 10., 16., 16.);
+            line(&[(10., 10.), (10., 8.), (15., 8.), (15., 10.)]);
+            for x in [10.5, 12., 13.5, 15.] {
+                line(&[(x, 12.), (x, 15.)]);
+            }
+        }
+        Icon::Settings => {
+            let points: Vec<_> = (0..32)
+                .map(|i| {
+                    let angle = i as f32 * std::f32::consts::TAU / 32.;
+                    let radius = if i % 4 == 0 || i % 4 == 3 { 7. } else { 5.5 };
+                    p(8. + radius * angle.cos(), 8. + radius * angle.sin())
+                })
+                .collect();
+            ui.painter().add(egui::Shape::closed_line(points, stroke));
+            ui.painter()
+                .circle_stroke(p(8., 8.), rect.width() * 0.17, stroke);
+        }
+        Icon::Schedule => {
+            ui.painter()
+                .circle_stroke(p(8., 8.), rect.width() * 0.43, stroke);
+            line(&[(8., 3.), (8., 8.), (12., 10.)]);
+        }
+
+        Icon::SplitTerminals => {
+            box_at(0., 2., 7., 14.);
+            box_at(9., 2., 16., 14.);
+            line(&[(1.5, 5.), (3.5, 7.), (1.5, 9.)]);
+            line(&[(4., 11.), (6., 11.)]);
+            line(&[(10.5, 5.), (12.5, 7.), (10.5, 9.)]);
+            line(&[(13., 11.), (15., 11.)]);
+        }
+        Icon::Copy => {
+            line(&[(2., 11.), (2., 2.), (11., 2.)]);
+            line(&[(5., 5.), (14., 5.), (14., 14.), (5., 14.), (5., 5.)]);
+        }
+        Icon::Cut => {
+            line(&[(2., 9.), (2., 1.), (10., 1.), (14., 5.), (14., 10.)]);
+            line(&[(10., 1.), (10., 5.), (14., 5.)]);
+            ui.painter()
+                .circle_stroke(p(3.5, 13.), rect.width() * 0.13, stroke);
+            ui.painter()
+                .circle_stroke(p(9., 13.), rect.width() * 0.13, stroke);
+            line(&[(4.7, 11.4), (10., 6.)]);
+            line(&[(7.8, 11.4), (3., 6.)]);
+        }
+        Icon::Paste => {
+            line(&[(4.0, 2.5), (2.0, 2.5), (2.0, 13.5), (6.5, 13.5)]);
+            line(&[(9.0, 2.5), (11.0, 2.5), (11.0, 5.5)]);
+            ui.painter().rect_stroke(
+                egui::Rect::from_min_max(p(4.0, 1.0), p(9.0, 3.6)),
+                1.0,
+                stroke,
+            );
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    p(6.5, 5.5),
+                    p(11.5, 5.5),
+                    p(14.5, 8.5),
+                    p(14.5, 15.0),
+                    p(6.5, 15.0),
+                ],
+                stroke,
+            ));
+            line(&[(11.5, 5.5), (11.5, 8.5), (14.5, 8.5)]);
+            line(&[(8.2, 9.8), (12.6, 9.8)]);
+            line(&[(8.2, 12.6), (11.8, 12.6)]);
+        }
+        Icon::Undo => {
+            line(&[
+                (12.0, 12.8),
+                (13.2, 10.4),
+                (12.8, 7.6),
+                (10.8, 5.6),
+                (7.8, 5.2),
+                (4.6, 6.2),
+                (3.0, 7.4),
+            ]);
+            line(&[(3.0, 3.8), (3.0, 7.4), (6.6, 7.4)]);
+        }
+        Icon::Redo => {
+            line(&[
+                (4.0, 12.8),
+                (2.8, 10.4),
+                (3.2, 7.6),
+                (5.2, 5.6),
+                (8.2, 5.2),
+                (11.4, 6.2),
+                (13.0, 7.4),
+            ]);
+            line(&[(13.0, 3.8), (13.0, 7.4), (9.4, 7.4)]);
+        }
+        Icon::ChevronLeft => {
+            line(&[(11., 2.), (5., 8.), (11., 14.)]);
+        }
+        Icon::ChevronRight => {
+            line(&[(5., 2.), (11., 8.), (5., 14.)]);
+        }
+        Icon::Record => {
+            ui.painter()
+                .circle_filled(p(8., 8.), rect.width() * 0.32, stroke.color);
+        }
+        Icon::Stop => {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(p(3., 3.), p(13., 13.)),
+                1.0,
+                stroke.color,
+            );
+        }
+        Icon::Play => {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![p(4., 2.), p(14., 8.), p(4., 14.)],
+                stroke.color,
+                Stroke::NONE,
+            ));
+        }
+        Icon::Search => {
+            ui.painter().circle_stroke(
+                p(6.5, 6.5),
+                rect.width() * 5.0 / 16.0,
+                Stroke::new(1.5_f32, stroke.color),
+            );
+            line(&[(10., 10.), (15., 15.)]);
+        }
+        Icon::Encoding => {
+            let center = rect.center();
+            let peak = egui::pos2(center.x, rect.top());
+            ui.painter().add(egui::Shape::line(
+                vec![rect.left_bottom(), peak, rect.right_bottom()], stroke,
+            ));
+            ui.painter().line_segment([
+                egui::pos2(center.x - rect.width() * 0.27, center.y + 2.),
+                egui::pos2(center.x + rect.width() * 0.27, center.y + 2.),
+            ], stroke);
+        }
+        Icon::Break => {
+            let center = rect.center();
+            ui.painter().add(egui::Shape::line(vec![
+                egui::pos2(center.x + 3., rect.top()),
+                egui::pos2(center.x - 4., center.y + 1.),
+                egui::pos2(center.x + 4., center.y + 1.),
+                egui::pos2(center.x - 3., rect.bottom()),
+            ], stroke));
+        }
+        Icon::Ai => {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "AI",
+                egui::FontId::proportional(rect.height()),
+                stroke.color,
+            );
+        }
+        Icon::HistoryBubble => {
+            box_at(1., 2., 15., 12.);
+            line(&[(4., 12.), (4., 15.), (8., 12.)]);
+            for x in [5., 8., 11.] {
+                ui.painter().circle_filled(p(x, 7.), 0.9, stroke.color);
+            }
+        }
+        Icon::Tabs => {
+            box_at(1., 4., 12., 15.);
+            line(&[(4., 4.), (4., 1.), (15., 1.), (15., 12.), (12., 12.)]);
+        }
+        Icon::Explorer => {
+            line(&[(2., 2.), (2., 11.), (6., 11.)]);
+            line(&[(2., 5.), (6., 5.)]);
+            box_at(6., 2., 14., 7.);
+            box_at(6., 9., 14., 14.);
+            line(&[(9., 11.5), (11., 11.5)]);
+        }
+        Icon::Drive => {
+            box_at(2., 4., 14., 12.);
+            line(&[(2., 8.), (14., 8.)]);
+            ui.painter().circle_filled(p(11., 10.), 0.9, stroke.color);
+        }
+        Icon::Folder | Icon::NewFolder => {
+            line(&[
+                (1., 13.),
+                (1., 3.),
+                (6., 3.),
+                (8., 5.),
+                (15., 5.),
+                (15., 13.),
+                (1., 13.),
+            ]);
+            if matches!(icon, Icon::NewFolder) {
+                line(&[(8., 9.), (12., 9.)]);
+                line(&[(10., 7.), (10., 11.)]);
+            }
+        }
+        Icon::File => {
+            line(&[
+                (3., 1.),
+                (10., 1.),
+                (14., 5.),
+                (14., 15.),
+                (3., 15.),
+                (3., 1.),
+            ]);
+            line(&[(10., 1.), (10., 5.), (14., 5.)]);
+        }
+        Icon::Log => {
+            line(&[
+                (3., 1.),
+                (10., 1.),
+                (14., 5.),
+                (14., 15.),
+                (3., 15.),
+                (3., 1.),
+            ]);
+            line(&[(10., 1.), (10., 5.), (14., 5.)]);
+            line(&[(5., 8.), (12., 8.)]);
+            line(&[(5., 10.5), (12., 10.5)]);
+            line(&[(5., 13.), (9.5, 13.)]);
+        }
+        Icon::Macros => paint_icon(ui, rect, Icon::Play, stroke),
+        Icon::Connections => {
+            for x in [1., 6., 11.] {
+                box_at(x, 2., x + 4., 15.);
+                line(&[(x + 1., 5.), (x + 3., 5.)]);
+                line(&[(x + 1., 12.), (x + 3., 12.)]);
+            }
+        }
+        Icon::Up | Icon::Upload => {
+            line(&[(8., 13.), (8., 2.)]);
+            line(&[(3., 7.), (8., 2.), (13., 7.)]);
+            if matches!(icon, Icon::Upload) {
+                line(&[(2., 12.), (2., 15.), (14., 15.), (14., 12.)]);
+            }
+        }
+        Icon::Down | Icon::Download => {
+            line(&[(8., 2.), (8., 13.)]);
+            line(&[(3., 8.), (8., 13.), (13., 8.)]);
+            if matches!(icon, Icon::Download) {
+                line(&[(2., 12.), (2., 15.), (14., 15.), (14., 12.)]);
+            }
+        }
+        Icon::ArrowLeft => {
+            line(&[(13.5, 8.), (2.5, 8.)]);
+            line(&[(7.2, 3.3), (2.5, 8.), (7.2, 12.7)]);
+        }
+        Icon::ArrowRight => {
+            line(&[(2.5, 8.), (13.5, 8.)]);
+            line(&[(8.8, 3.3), (13.5, 8.), (8.8, 12.7)]);
+        }
+        Icon::SortAZ => {
+            let letter = Stroke::new(1.35_f32, stroke.color);
+            ui.painter().add(egui::Shape::line(
+                vec![p(1.8, 7.2), p(4.5, 1.6), p(7.2, 7.2)],
+                letter,
+            ));
+            ui.painter().line_segment([p(2.8, 5.2), p(6.2, 5.2)], letter);
+            ui.painter().add(egui::Shape::line(
+                vec![p(2.0, 9.4), p(7.0, 9.4), p(2.0, 14.6), p(7.0, 14.6)],
+                letter,
+            ));
+            line(&[(12.2, 2.0), (12.2, 14.0)]);
+            line(&[(9.6, 11.2), (12.2, 14.0), (14.8, 11.2)]);
+        }
+        Icon::SortZA => {
+            let letter = Stroke::new(1.35_f32, stroke.color);
+            ui.painter().add(egui::Shape::line(
+                vec![p(1.8, 7.2), p(4.5, 1.6), p(7.2, 7.2)],
+                letter,
+            ));
+            ui.painter().line_segment([p(2.8, 5.2), p(6.2, 5.2)], letter);
+            ui.painter().add(egui::Shape::line(
+                vec![p(2.0, 9.4), p(7.0, 9.4), p(2.0, 14.6), p(7.0, 14.6)],
+                letter,
+            ));
+            line(&[(12.2, 14.0), (12.2, 2.0)]);
+            line(&[(9.6, 4.8), (12.2, 2.0), (14.8, 4.8)]);
+        }
+        Icon::Eye => {
+            line(&[(1.5, 8.), (4.5, 4.2), (8., 3.2), (11.5, 4.2), (14.5, 8.)]);
+            line(&[(1.5, 8.), (4.5, 11.8), (8., 12.8), (11.5, 11.8), (14.5, 8.)]);
+            ui.painter().circle_stroke(
+                p(8., 8.),
+                rect.width() * 0.17,
+                Stroke::new(1.4_f32, stroke.color),
+            );
+        }
+        Icon::DocumentStart => {
+            line(&[(2., 2.), (14., 2.)]);
+            line(&[(8., 14.), (8., 5.)]);
+            line(&[(3.5, 9.5), (8., 5.), (12.5, 9.5)]);
+        }
+        Icon::DocumentEnd => {
+            line(&[(8., 2.), (8., 11.)]);
+            line(&[(3.5, 6.5), (8., 11.), (12.5, 6.5)]);
+            line(&[(2., 14.), (14., 14.)]);
+        }
+        Icon::Save => {
+            box_at(2., 1., 14., 15.);
+            line(&[(5., 1.), (5., 6.), (11., 6.), (11., 1.)]);
+            box_at(5., 9., 11., 15.);
+        }
+        Icon::Spreadsheet => {
+            box_at(1., 1., 11., 14.);
+            line(&[(1., 5.), (11., 5.)]);
+            line(&[(1., 9.), (11., 9.)]);
+            line(&[(5., 1.), (5., 14.)]);
+            line(&[(13., 2.), (13., 11.)]);
+            line(&[(10., 8.), (13., 11.), (16., 8.)]);
+            ui.painter().rect_filled(
+                egui::Rect::from_min_max(p(1., 9.), p(11., 16.)),
+                0.,
+                ui.visuals().extreme_bg_color,
+            );
+            ui.painter().text(
+                p(6., 12.5),
+                egui::Align2::CENTER_CENTER,
+                "XLS",
+                egui::FontId::monospace(rect.height() * 0.29),
+                stroke.color,
+            );
+        }
+        Icon::Refresh => {
+            line(&[
+                (14., 6.),
+                (12., 3.),
+                (8., 2.),
+                (4., 4.),
+                (2., 8.),
+                (4., 12.),
+                (8., 14.),
+                (12., 12.),
+            ]);
+            line(&[(10., 6.), (14., 6.), (14., 2.)]);
+        }
+        Icon::Transfer => {
+            line(&[(1., 5.), (14., 5.), (11., 2.)]);
+            line(&[(15., 11.), (2., 11.), (5., 14.)]);
+        }
+        Icon::Rename => {
+            line(&[(1., 12.), (3., 4.), (5., 12.)]);
+            line(&[(2., 9.), (4., 9.)]);
+            line(&[(8., 2.), (14., 2.)]);
+            line(&[(11., 2.), (11., 14.)]);
+            line(&[(8., 14.), (14., 14.)]);
+        }
+        Icon::Edit => {
+            line(&[
+                (2., 14.),
+                (3., 10.),
+                (11., 2.),
+                (14., 5.),
+                (6., 13.),
+                (2., 14.),
+            ]);
+            line(&[(9., 4.), (12., 7.)]);
+        }
+        Icon::Delete => {
+            line(&[(2., 4.), (14., 4.)]);
+            line(&[(5., 4.), (5., 2.), (11., 2.), (11., 4.)]);
+            line(&[(3., 4.), (4., 14.), (12., 14.), (13., 4.)]);
+            line(&[(7., 7.), (7., 11.)]);
+            line(&[(10., 7.), (10., 11.)]);
+        }
+        Icon::Archive | Icon::Extract => {
+            box_at(2., 6., 14., 14.);
+            box_at(1., 3., 15., 6.);
+            if matches!(icon, Icon::Extract) {
+                line(&[(8., 12.), (8., 7.)]);
+                line(&[(5., 10.), (8., 7.), (11., 10.)]);
+            } else {
+                line(&[(6., 9.), (10., 9.)]);
+            }
+        }
+        Icon::Power => {
+            line(&[(8., 1.), (8., 8.)]);
+            line(&[
+                (4., 3.),
+                (2., 6.),
+                (2., 10.),
+                (5., 14.),
+                (11., 14.),
+                (14., 10.),
+                (14., 6.),
+                (12., 3.),
+            ]);
+        }
+        Icon::SelectAll => {
+            line(&[(2., 6.), (2., 2.), (6., 2.)]);
+            line(&[(10., 2.), (14., 2.), (14., 6.)]);
+            line(&[(14., 10.), (14., 14.), (10., 14.)]);
+            line(&[(6., 14.), (2., 14.), (2., 10.)]);
+            line(&[(5., 8.), (7., 10.), (11., 6.)]);
+        }
+        Icon::Permissions => {
+            for (y, knob) in [(3., 5.), (8., 11.), (13., 7.)] {
+                line(&[(2., y), (14., y)]);
+                ui.painter().circle_filled(p(knob, y), rect.width() / 9., stroke.color);
+            }
+        }
+        Icon::Plus => {
+            line(&[(2., 8.), (14., 8.)]);
+            line(&[(8., 2.), (8., 14.)]);
+        }
+        Icon::Minimize => {
+            line(&[(3., 12.), (13., 12.)]);
+        }
+        Icon::Maximize => {
+            line(&[(3., 3.), (13., 3.), (13., 13.), (3., 13.), (3., 3.)]);
+        }
+        Icon::FitScreen => {
+            box_at(2., 2., 14., 14.);
+            box_at(4., 5., 12., 11.);
+        }
+        Icon::Pin => {
+            line(&[(7., 10.), (3., 14.)]);
+            line(&[
+                (5., 8.),
+                (8., 11.),
+                (10., 9.),
+                (10., 7.),
+                (13., 4.),
+                (11., 2.),
+                (8., 5.),
+                (6., 5.),
+                (5., 8.),
+            ]);
+        }
+        Icon::Restore => {
+            line(&[(6., 3.), (13., 3.), (13., 10.)]);
+            line(&[(3., 6.), (10., 6.), (10., 13.), (3., 13.), (3., 6.)]);
+        }
+        Icon::Close => {
+            line(&[(3., 3.), (13., 13.)]);
+            line(&[(13., 3.), (3., 13.)]);
+        }
+    }
+}
+
+
+
+
+
+pub fn tree_menu_item(ui: &mut Ui, label: &str, enabled: bool) -> Response {
+    tree_menu_item_with_shortcut(ui, label, enabled, None)
+}
+
+pub fn tree_menu_item_with_shortcut(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    shortcut: Option<&str>,
+) -> Response {
+    tree_menu_item_selected_with_shortcut(ui, label, enabled, false, shortcut)
+}
+
+pub fn tree_menu_item_selected_with_shortcut(
+    ui: &mut Ui,
+    label: &str,
+    enabled: bool,
+    selected: bool,
+    shortcut: Option<&str>,
+) -> Response {
+    let mut button = egui::Button::new(format!("      {label}"))
+        .wrap_mode(egui::TextWrapMode::Extend)
+        .frame(false)
+        .selected(selected);
+    if let Some(shortcut) = shortcut.filter(|s| !s.is_empty()) {
+        button = button.shortcut_text(
+            egui::RichText::new(shortcut)
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        );
+    }
+    let response = ui.add_enabled(enabled, button);
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
+    });
+    let amount = ui.ctx().animate_bool_with_time(
+        response.id.with("tree-dot"),
+        selected || response.hovered(),
+        0.10,
+    );
+    let rect = response.rect;
+    let x = rect.left() + 7.;
+    let color = ui.visuals().weak_text_color();
+    ui.painter().line_segment(
+        [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+        Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(x, rect.center().y),
+            egui::pos2(x + 7., rect.center().y),
+        ],
+        Stroke::new(1.0_f32, color.gamma_multiply(0.45)),
+    );
+    let highlight = ui.visuals().selection.stroke.color;
+    let mix = |a: u8, b: u8| (a as f32 + (b as f32 - a as f32) * amount) as u8;
+    let dot = egui::Color32::from_rgb(
+        mix(color.r(), highlight.r()),
+        mix(color.g(), highlight.g()),
+        mix(color.b(), highlight.b()),
+    );
+    ui.painter()
+        .circle_filled(egui::pos2(x + 7., rect.center().y), 2.3 + amount, dot);
+    reveal_focused(ui, &response);
+    if response.clicked() {
+        close_upward_menu(ui.ctx());
+    }
+    response
+}
+
+#[derive(Default)]
+pub struct ValueFilter {
+    selected: std::collections::BTreeSet<String>,
+    search: String,
+}
+impl ValueFilter {
+    pub fn matches(&self, value: &str) -> bool {
+        self.selected.is_empty() || self.selected.contains(value)
+    }
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        values: impl Iterator<Item = String>,
+    ) {
+        self.show_mapped(ui, id, label, values, |value| value.to_owned());
+    }
+    pub fn show_mapped(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        label: &str,
+        values: impl Iterator<Item = String>,
+        display: impl Fn(&str) -> String,
+    ) {
+        let values: std::collections::BTreeSet<_> = values.collect();
+        self.selected.retain(|v| values.contains(v));
+        let mut values: Vec<_> = values.into_iter().collect();
+        values.sort_by_key(|v| display(v).to_lowercase());
+        egui::ComboBox::from_id_salt(id)
+            .selected_text(format!(
+                "{}: {}",
+                label,
+                if self.selected.is_empty() {
+                    crate::i18n::text("msg.215816bf42103f1f").into()
+                } else {
+                    self.selected.len().to_string()
+                }
+            ))
+            .show_ui(ui, |ui| {
+                pasteable_singleline(
+                    ui,
+                    egui::TextEdit::singleline(&mut self.search)
+                        .hint_text(crate::i18n::text("msg.180f58ab975323f9")),
+                );
+                if ui
+                    .button(crate::i18n::text("msg.215816bf42103f1f"))
+                    .clicked()
+                {
+                    self.selected.clear();
+                }
+                let needle = self.search.to_lowercase();
+                for value in values
+                    .iter()
+                    .filter(|v| display(v).to_lowercase().contains(&needle))
+                {
+                    let mut checked = self.selected.contains(value);
+                    if ui.checkbox(&mut checked, display(value)).changed() {
+                        if checked {
+                            self.selected.insert(value.clone());
+                        } else {
+                            self.selected.remove(value);
+                        }
+                    }
+                }
+            });
+    }
+}
+
+
+
+

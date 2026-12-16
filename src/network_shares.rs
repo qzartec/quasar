@@ -2,11 +2,14 @@ use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
+    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
     path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc, Arc,
     },
+    time::{Duration, Instant},
 };
 use zeroize::{Zeroize, Zeroizing};
 #[cfg(windows)]
@@ -17,6 +20,7 @@ mod native;
 mod native;
 
 const FILE: &str = "network-shares.json";
+const MAX_ABANDONED_PENDING: usize = 4;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) enum Protocol {
     #[default]
@@ -87,6 +91,60 @@ impl Default for Profile {
     }
 }
 impl Profile {
+    fn normalize(&mut self) {
+        self.name = self.name.trim().into();
+        self.group = self.group.trim().into();
+        self.host = self.host.trim().into();
+        self.share = self.share.trim().into();
+        self.user = self.user.trim().into();
+        self.domain = self.domain.trim().into();
+        self.drive = self.drive.trim().into();
+        if self.protocol == Protocol::Smb {
+            self.apply_pasted_smb_address();
+        }
+    }
+    fn apply_pasted_smb_address(&mut self) -> bool {
+        if self.protocol != Protocol::Smb {
+            return false;
+        }
+        if let Some(parsed) = parse_smb_address(&self.host) {
+            self.host = parsed.host;
+            if self.share.trim().is_empty() {
+                if let Some(share) = parsed.share {
+                    self.share = share;
+                }
+            }
+            if self.user.trim().is_empty() {
+                if let Some(user) = parsed.user {
+                    self.user = user;
+                }
+            }
+            if self.domain.trim().is_empty() {
+                if let Some(domain) = parsed.domain {
+                    self.domain = domain;
+                }
+            }
+            return true;
+        }
+        if self.host.trim().is_empty() {
+            if let Some(parsed) = parse_smb_address(&self.share) {
+                self.host = parsed.host;
+                self.share = parsed.share.unwrap_or_default();
+                if self.user.trim().is_empty() {
+                    if let Some(user) = parsed.user {
+                        self.user = user;
+                    }
+                }
+                if self.domain.trim().is_empty() {
+                    if let Some(domain) = parsed.domain {
+                        self.domain = domain;
+                    }
+                }
+                return true;
+            }
+        }
+        false
+    }
     fn canonical_host(&self) -> Option<&str> {
         if self.host.is_empty()
             || self
@@ -118,23 +176,36 @@ impl Profile {
             None
         }
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    fn validate_fields(&self, require_name: bool) -> Result<()> {
+        if require_name {
+            ensure!(
+                !self.name.trim().is_empty(),
+                ShareText("msg.be6e502c9ef15a0d")
+            );
+        }
         ensure!(
-            !self.name.trim().is_empty(),
+            self.name.len() <= 256
+                && self.group.len() <= 256
+                && !self
+                    .name
+                    .chars()
+                    .chain(self.group.chars())
+                    .any(char::is_control),
             ShareText("msg.be6e502c9ef15a0d")
         );
         ensure!(
-            self.canonical_host().is_some(),
+            self.host.len() <= 512 && self.canonical_host().is_some(),
             ShareText("msg.552a7333152a4482")
         );
-        let parts = self
-            .share
+        ensure!(self.share.len() <= 512, ShareText("msg.07122c8f87ec9afd"));
+        let share_trimmed = self.share.trim();
+        let parts = share_trimmed
             .trim_matches(['/', '\\'])
             .split(['/', '\\'])
             .collect::<Vec<_>>();
         ensure!(
-            (self.protocol == Protocol::Nfs && self.share == "/")
-                || (!self.share.is_empty()
+            (self.protocol == Protocol::Nfs && share_trimmed == "/")
+                || (!share_trimmed.is_empty()
                     && parts.iter().all(|part| !part.is_empty()
                         && *part != "."
                         && *part != ".."
@@ -144,26 +215,32 @@ impl Profile {
             ShareText("msg.07122c8f87ec9afd")
         );
         ensure!(
-            !self
-                .user
-                .chars()
-                .chain(self.domain.chars())
-                .any(char::is_control),
+            self.user.len() <= 256
+                && self.domain.len() <= 256
+                && !self
+                    .user
+                    .chars()
+                    .chain(self.domain.chars())
+                    .any(char::is_control),
             ShareText("msg.3225b341eaa47ea9")
+        );
+        ensure!(
+            self.drive.len() <= 16 && !self.drive.chars().any(char::is_control),
+            ShareText("msg.abf05b6b9c8215c0")
         );
         if self.protocol == Protocol::Smb {
             ensure!(
-                !self.share.starts_with("\\\\") && !self.share.starts_with("//"),
+                !share_trimmed.starts_with("\\\\") && !share_trimmed.starts_with("//"),
                 ShareText("msg.36a9a62a963c7d7b")
             );
             ensure!(
-                self.domain.is_empty() || !self.user.is_empty(),
+                self.anonymous || self.domain.trim().is_empty() || !self.user.trim().is_empty(),
                 ShareText("msg.5c0fa91a0cd03e2d")
             );
         }
         if self.protocol == Protocol::Nfs {
             ensure!(
-                self.share.starts_with('/') && !self.share.contains('\\'),
+                share_trimmed.starts_with('/') && !share_trimmed.contains('\\'),
                 ShareText("msg.3c7e36780ddf363a")
             );
             ensure!(
@@ -174,16 +251,31 @@ impl Profile {
                 !self.anonymous || self.security == Security::Sys,
                 ShareText("msg.12fc496872e1c3d6")
             );
-            if !self.drive.is_empty() {
+            if !self.drive.trim().is_empty() {
                 ensure!(
-                    parse_drive(&self.drive).is_some(),
+                    parse_drive(self.drive.trim()).is_some(),
                     ShareText("msg.abf05b6b9c8215c0")
                 );
             }
         }
         Ok(())
     }
+    pub(crate) fn validate(&self) -> Result<()> {
+        self.validate_fields(true)
+    }
+    pub(super) fn validate_for_connect(&self) -> Result<()> {
+        self.validate_fields(false)
+    }
     fn account(&self) -> String {
+        let user = self.user.trim();
+        let domain = self.domain.trim();
+        if user.is_empty() || domain.is_empty() || user.contains(['\\', '@']) {
+            user.to_owned()
+        } else {
+            format!("{domain}\\{user}")
+        }
+    }
+    fn legacy_account(&self) -> String {
         if self.user.is_empty() || self.domain.is_empty() || self.user.contains(['\\', '@']) {
             self.user.clone()
         } else {
@@ -209,28 +301,21 @@ impl Profile {
         } else {
             host.to_owned()
         };
-        format!("{nfs_host}:{}", self.share)
+        format!("{nfs_host}:{}", self.share.trim())
     }
     fn unc(&self) -> String {
         format!(
             r"\\{}\{}",
             self.smb_host(),
-            self.share.trim_matches(['/', '\\']).replace('/', "\\")
+            self.share.trim().trim_matches(['/', '\\']).replace('/', "\\")
         )
     }
     fn smb_root(&self) -> String {
-        format!(
-            r"\\{}\{}",
-            self.smb_host(),
-            self.share
-                .trim_matches(['/', '\\'])
-                .split(['/', '\\'])
-                .next()
-                .unwrap_or("")
-        )
+        let (root_share, _) = split_smb_share(&self.share);
+        format!(r"\\{}\{}", self.smb_host(), root_share)
     }
     fn mount_args(&self, drive: char) -> Result<Vec<String>> {
-        self.validate()?;
+        self.validate_for_connect()?;
         ensure!(
             self.protocol == Protocol::Nfs,
             ShareText("msg.974d4465ebf6425e")
@@ -254,6 +339,228 @@ impl Profile {
         }
         args.extend([self.nfs_target(), format!("{drive}:")]);
         Ok(args)
+    }
+}
+
+struct ParsedSmbAddress {
+    host: String,
+    share: Option<String>,
+    user: Option<String>,
+    domain: Option<String>,
+}
+
+fn percent_decode_uri_component(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hi = (bytes[i + 1] as char).to_digit(16);
+            let lo = (bytes[i + 2] as char).to_digit(16);
+            if let (Some(h), Some(l)) = (hi, lo) {
+                out.push(((h << 4) | l) as u8);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn strip_smb_host_port(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(after_open) = trimmed.strip_prefix('[') {
+        let (ipv6, tail) = after_open.split_once(']')?;
+        ipv6.parse::<std::net::Ipv6Addr>().ok()?;
+        if !tail.is_empty() {
+            let port_str = tail.strip_prefix(':')?;
+            port_str.parse::<u16>().ok()?;
+        }
+        return Some(ipv6.to_owned());
+    }
+    if trimmed.parse::<std::net::Ipv6Addr>().is_ok() {
+        return Some(trimmed.to_owned());
+    }
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if !host.is_empty() && !host.contains(':') && port_str.parse::<u16>().is_ok() {
+            return Some(host.to_owned());
+        }
+    }
+    Some(trimmed.to_owned())
+}
+
+fn parse_smb_address(raw: &str) -> Option<ParsedSmbAddress> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+        return None;
+    }
+    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("smb://") {
+        let rest = &trimmed[6..];
+        let (authority, path_raw) = match rest.find(['/', '\\']) {
+            Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),
+            None => (rest, None),
+        };
+        let (userinfo, hostport) = match authority.rsplit_once('@') {
+            Some((info, host)) => (Some(info), host),
+            None => (None, authority),
+        };
+        let host = strip_smb_host_port(hostport)?;
+        let (domain, user) = match userinfo {
+            Some(info) if !info.is_empty() => {
+                let info_no_pass = info.split_once(':').map_or(info, |(u, _)| u);
+                if let Some((dom, usr)) = info_no_pass.split_once(';') {
+                    (
+                        (!dom.is_empty()).then(|| percent_decode_uri_component(dom)),
+                        (!usr.is_empty()).then(|| percent_decode_uri_component(usr)),
+                    )
+                } else if let Some((dom, usr)) = info_no_pass.split_once('\\') {
+                    (
+                        (!dom.is_empty()).then(|| percent_decode_uri_component(dom)),
+                        (!usr.is_empty()).then(|| percent_decode_uri_component(usr)),
+                    )
+                } else {
+                    (None, Some(percent_decode_uri_component(info_no_pass)))
+                }
+            }
+            _ => (None, None),
+        };
+        let share = path_raw.and_then(|p| {
+            let decoded: Vec<String> = p
+                .trim_matches(['/', '\\'])
+                .split(['/', '\\'])
+                .filter(|seg| !seg.is_empty())
+                .map(percent_decode_uri_component)
+                .collect();
+            (!decoded.is_empty()).then(|| decoded.join("/"))
+        });
+        return Some(ParsedSmbAddress {
+            host,
+            share,
+            user,
+            domain,
+        });
+    }
+    let unc_rest = trimmed
+        .strip_prefix("\\\\")
+        .or_else(|| trimmed.strip_prefix("//"))?;
+    let (host_raw, path_raw) = match unc_rest.find(['\\', '/']) {
+        Some(pos) => (&unc_rest[..pos], Some(&unc_rest[pos + 1..])),
+        None => (unc_rest, None),
+    };
+    let host = strip_smb_host_port(host_raw)?;
+    let share = path_raw.and_then(|p| {
+        let joined = p
+            .trim_matches(['/', '\\'])
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        (!joined.is_empty()).then_some(joined)
+    });
+    Some(ParsedSmbAddress {
+        host,
+        share,
+        user: None,
+        domain: None,
+    })
+}
+
+pub(super) fn split_smb_share(share: &str) -> (String, Option<PathBuf>) {
+    let mut parts = share
+        .trim()
+        .trim_matches(['/', '\\'])
+        .split(['/', '\\'])
+        .filter(|segment| !segment.is_empty());
+    let root = parts.next().unwrap_or("").to_owned();
+    let mut sub = PathBuf::new();
+    for segment in parts {
+        sub.push(segment);
+    }
+    let subdir = (!sub.as_os_str().is_empty()).then_some(sub);
+    (root, subdir)
+}
+
+pub(super) fn tcp_preflight(
+    host: &str,
+    port: u16,
+    budget: Duration,
+    cancel: &AtomicBool,
+    timeout_key: &'static str,
+) -> Result<()> {
+    ensure!(
+        !cancel.load(Ordering::Acquire),
+        ShareText("msg.efdfb28539c04e04")
+    );
+    let target_host = host.trim().trim_matches(['[', ']']).to_owned();
+    let worker_cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel_ref = worker_cancel.clone();
+    let (tx, rx) = mpsc::channel::<Result<()>>();
+    std::thread::Builder::new()
+        .name("network-share-preflight".into())
+        .spawn(move || {
+            let addrs: Vec<SocketAddr> = if let Ok(ip) = target_host.parse::<IpAddr>() {
+                vec![SocketAddr::new(ip, port)]
+            } else {
+                match (target_host.as_str(), port).to_socket_addrs() {
+                    Ok(iter) => iter.take(4).collect(),
+                    Err(err) => {
+                        let _ = tx.send(Err(err.into()));
+                        return;
+                    }
+                }
+            };
+            if addrs.is_empty() {
+                let _ = tx.send(Err(anyhow::anyhow!(ShareText("msg.552a7333152a4482"))));
+                return;
+            }
+            let started = Instant::now();
+            let mut last_err: Option<std::io::Error> = None;
+            for addr in addrs {
+                if worker_cancel_ref.load(Ordering::Acquire) {
+                    return;
+                }
+                let remaining = budget.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    break;
+                }
+                let step = remaining.min(Duration::from_secs(2));
+                match TcpStream::connect_timeout(&addr, step) {
+                    Ok(stream) => {
+                        drop(stream);
+                        let _ = tx.send(Ok(()));
+                        return;
+                    }
+                    Err(err) => last_err = Some(err),
+                }
+            }
+            let _ = tx.send(match last_err {
+                Some(err) if err.kind() != std::io::ErrorKind::TimedOut => Err(err.into()),
+                _ => Err(anyhow::anyhow!(ShareText(timeout_key))),
+            });
+        })?;
+    let started = Instant::now();
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            worker_cancel.store(true, Ordering::Release);
+            bail!(ShareText("msg.efdfb28539c04e04"));
+        }
+        match rx.recv_timeout(Duration::from_millis(25)) {
+            Ok(res) => return res,
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if started.elapsed() >= budget {
+                    worker_cancel.store(true, Ordering::Release);
+                    bail!(ShareText(timeout_key));
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                bail!(ShareText(timeout_key));
+            }
+        }
     }
 }
 fn parse_drive(value: &str) -> Option<char> {
@@ -326,14 +633,114 @@ pub fn release_all_leases_with_timeout(timeout: std::time::Duration) {
     let _ = timeout;
 }
 fn nfs_button(ui: &mut egui::Ui, available: bool) -> egui::Response {
+    #[cfg(windows)]
+    let disabled_hover = crate::i18n::text("msg.3fb683f36513dd99");
+    #[cfg(not(windows))]
+    let disabled_hover = crate::i18n::text("msg.4622763183c09b76");
     crate::ui_widgets::tree_menu_item(ui, crate::i18n::text("msg.faac003e19c039cd"), available)
-        .on_disabled_hover_text(crate::i18n::text("msg.3fb683f36513dd99"))
+        .on_disabled_hover_text(disabled_hover)
 }
 struct Connected {
     profile: Profile,
     path: PathBuf,
     #[cfg(any(windows, target_os = "linux"))]
     _lease: native::Lease,
+}
+enum ConnectOutcome {
+    New(Connected),
+    Reused(PathBuf),
+}
+struct ConnectWorkerResult {
+    result: Result<ConnectOutcome>,
+    existing_dead: bool,
+    attempted: Profile,
+}
+struct PendingConnect {
+    receiver: mpsc::Receiver<ConnectWorkerResult>,
+    cancel: Arc<AtomicBool>,
+    #[allow(dead_code)]
+    profile: Profile,
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TestTarget {
+    protocol: Protocol,
+    host: String,
+    port: u16,
+    share: String,
+}
+
+impl TestTarget {
+    fn from_profile(profile: &Profile) -> Self {
+        let mut normalized = profile.clone();
+        normalized.normalize();
+        let host = normalized
+            .canonical_host()
+            .unwrap_or(normalized.host.trim())
+            .trim()
+            .to_ascii_lowercase();
+        let port = if normalized.protocol == Protocol::Smb {
+            445
+        } else {
+            2049
+        };
+        let share = if normalized.protocol == Protocol::Smb {
+            normalized
+                .share
+                .trim_matches(['/', '\\'])
+                .replace('\\', "/")
+                .to_ascii_lowercase()
+        } else {
+            normalized.share.trim().to_owned()
+        };
+        Self {
+            protocol: normalized.protocol,
+            host,
+            port,
+            share,
+        }
+    }
+}
+
+fn format_host_port(host: &str, port: u16) -> String {
+    let trimmed = host.trim().trim_matches(['[', ']']);
+    if trimmed.contains(':') {
+        format!("[{trimmed}]:{port}")
+    } else {
+        format!("{trimmed}:{port}")
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ShareStatus {
+    Phrase(&'static str),
+    TestingPort { address: String, revision: u64 },
+    PortReachable { address: String, revision: u64 },
+}
+
+impl ShareStatus {
+    fn is_test_status(&self) -> bool {
+        matches!(self, Self::TestingPort { .. } | Self::PortReachable { .. })
+    }
+
+    fn display(&self) -> String {
+        match self {
+            Self::Phrase(key) => crate::i18n::text(key).to_owned(),
+            Self::TestingPort { address, .. } => {
+                crate::tr_format!("msg.b3023b049be7b658", address = address)
+            }
+            Self::PortReachable { address, .. } => {
+                crate::tr_format!("msg.bb2bfc5d2f674f8e", address = address)
+            }
+        }
+    }
+}
+
+struct PendingTest {
+    receiver: mpsc::Receiver<Result<()>>,
+    cancel: Arc<AtomicBool>,
+    revision: u64,
+    target: TestTarget,
+    address: String,
 }
 enum Ready {
     New(Connected),
@@ -357,14 +764,18 @@ impl std::fmt::Display for ShareText {
 impl std::error::Error for ShareText {}
 enum ShareError {
     Empty,
-    Load(anyhow::Error),
+    Local(anyhow::Error),
     Detailed(anyhow::Error),
+    PortUnreachable {
+        address: String,
+        error: anyhow::Error,
+    },
     External(String),
 }
 fn validate_smb_password(password: &str) -> Result<()> {
     ensure!(
-        !password.chars().any(|c| matches!(c, '\0' | '\r' | '\n')),
-        ShareText("msg.3225b341eaa47ea9")
+        !password.chars().any(char::is_control),
+        ShareText("msg.a93a27d70c8baccd")
     );
     Ok(())
 }
@@ -373,153 +784,645 @@ impl ShareError {
     fn clear(&mut self) {
         *self = Self::Empty;
     }
+    fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+    fn is_network(&self) -> bool {
+        matches!(
+            self,
+            Self::Detailed(_) | Self::PortUnreachable { .. } | Self::External(_)
+        )
+    }
     fn display(&self) -> String {
         match self {
             Self::Empty => String::new(),
-            Self::Load(error) => crate::tr_format!("msg.8dd6e13256606bb2", error = error),
-            Self::Detailed(error) => format!("{error:#}"),
+            Self::Local(error) | Self::Detailed(error) => format!("{error:#}"),
+            Self::PortUnreachable { address, error } => {
+                let prefix = crate::tr_format!("msg.1bdb94f4c5e33a9d", address = address);
+                format!("{prefix} ({error:#})")
+            }
             Self::External(error) => error.clone(),
         }
     }
+}
+struct PendingKeyMigration {
+    old_key: String,
+    old_legacy_key: String,
+    new_key: String,
+    label: String,
+    clone_source: bool,
+    legacy_clone_source: bool,
+}
+struct LoggedShareError {
+    protocol: Protocol,
+    profile: String,
+    endpoint: String,
+    details: String,
 }
 pub(crate) struct Manager {
     credentials: crate::saved_connections::PasswordState,
     pub visible: bool,
     pub(crate) profiles: Vec<Profile>,
+    snapshot: crate::storage::JsonSnapshot,
+    load_error: Option<String>,
+    pending_peer_reload: bool,
     draft: Profile,
+    draft_revision: u64,
+    last_observed_target: TestTarget,
     editing: Option<crate::saved_connections::Entry>,
+    editing_original: Option<Profile>,
     password: Zeroizing<String>,
-    pending: Option<mpsc::Receiver<Result<Connected>>>,
-    cancel: Arc<AtomicBool>,
+    pending: Option<PendingConnect>,
+    abandoned_pending: Vec<mpsc::Receiver<ConnectWorkerResult>>,
+    test_pending: Option<PendingTest>,
     ready: Option<Ready>,
+    ready_profile: Option<Profile>,
+    last_opened_profile: Option<Profile>,
     open_requested: bool,
     connections: Vec<Connected>,
     error: ShareError,
-    status: Option<&'static str>,
+    error_from_test: bool,
+    status: Option<ShareStatus>,
     nfs_available: bool,
-    pending_key_migration: Option<(String, String, String, bool)>,
+    pending_key_migration: Option<PendingKeyMigration>,
+    pending_legacy_migration: Option<PendingKeyMigration>,
+    pending_logged_errors: VecDeque<LoggedShareError>,
 }
 impl Manager {
     pub(crate) fn has_active_connection(&self) -> bool {
         !self.connections.is_empty() || self.pending.is_some() || self.ready.is_some()
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn active_connection_count(&self) -> usize {
+        self.connections.len()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn startup_load_error(&self) -> Option<String> {
+        self.load_error.clone()
+    }
+
     const WINDOW_ID: &'static str = "network-share-profile";
+
+    fn same_connection_profile(left: &Profile, right: &Profile) -> bool {
+        let mut a = left.clone();
+        let mut b = right.clone();
+        a.normalize();
+        b.normalize();
+        if a.protocol != b.protocol || a.anonymous != b.anonymous {
+            return false;
+        }
+        let host_a = a
+            .canonical_host()
+            .unwrap_or(a.host.as_str())
+            .to_ascii_lowercase();
+        let host_b = b
+            .canonical_host()
+            .unwrap_or(b.host.as_str())
+            .to_ascii_lowercase();
+        if host_a != host_b {
+            return false;
+        }
+        if a.protocol == Protocol::Smb {
+            let share_a = a
+                .share
+                .trim_matches(['/', '\\'])
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            let share_b = b
+                .share
+                .trim_matches(['/', '\\'])
+                .replace('\\', "/")
+                .to_ascii_lowercase();
+            share_a == share_b && a.account() == b.account()
+        } else {
+            a.share == b.share
+        }
+    }
+
+    pub(crate) fn is_profile_connected(&self, profile: &Profile) -> bool {
+        self.connections
+            .iter()
+            .any(|c| Self::same_connection_profile(&c.profile, profile))
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn is_saved_connected(&self, index: usize) -> bool {
+        self.profiles
+            .get(index)
+            .is_some_and(|profile| self.is_profile_connected(profile))
+    }
+
+    pub(crate) fn disconnect_profile(&mut self, profile: &Profile) -> bool {
+        let mut disconnected = false;
+        let mut remaining = Vec::with_capacity(self.connections.len());
+        for mut conn in self.connections.drain(..) {
+            if Self::same_connection_profile(&conn.profile, profile) {
+                #[cfg(any(windows, target_os = "linux"))]
+                conn._lease.set_interactive_release(true);
+                drop(conn);
+                disconnected = true;
+            } else {
+                remaining.push(conn);
+            }
+        }
+        self.connections = remaining;
+        if self
+            .ready_profile
+            .as_ref()
+            .is_some_and(|p| Self::same_connection_profile(p, profile))
+        {
+            if let Some(Ready::New(mut conn)) = self.ready.take() {
+                #[cfg(any(windows, target_os = "linux"))]
+                conn._lease.set_interactive_release(true);
+                drop(conn);
+            } else {
+                self.ready = None;
+            }
+            self.ready_profile = None;
+            self.open_requested = false;
+            disconnected = true;
+        }
+        if disconnected {
+            self.error.clear();
+            self.error_from_test = false;
+            self.status = None;
+        }
+        disconnected
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn disconnect_saved(&mut self, index: usize) -> bool {
+        let Some(profile) = self.profiles.get(index).cloned() else {
+            return false;
+        };
+        self.disconnect_profile(&profile)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn disconnect_all(&mut self) -> usize {
+        let mut count = 0usize;
+        for mut conn in self.connections.drain(..) {
+            #[cfg(any(windows, target_os = "linux"))]
+            conn._lease.set_interactive_release(true);
+            drop(conn);
+            count += 1;
+        }
+        if let Some(Ready::New(mut conn)) = self.ready.take() {
+            #[cfg(any(windows, target_os = "linux"))]
+            conn._lease.set_interactive_release(true);
+            drop(conn);
+            count += 1;
+        } else {
+            self.ready = None;
+        }
+        self.ready_profile = None;
+        self.open_requested = false;
+        if count > 0 {
+            self.error.clear();
+            self.error_from_test = false;
+            self.status = None;
+        }
+        count
+    }
+
+    fn rebind_editing_after_reload(&mut self) {
+        let Some(orig) = &self.editing_original else {
+            self.editing = None;
+            return;
+        };
+        if let Some(index) = self.profiles.iter().position(|p| p == orig).or_else(|| {
+            self.profiles.iter().position(|p| {
+                p.protocol == orig.protocol
+                    && p.group.trim() == orig.group.trim()
+                    && p.name.trim() == orig.name.trim()
+            })
+        }) {
+            self.editing_original = Some(self.profiles[index].clone());
+            self.editing = Some(self.entry(index));
+        } else {
+            self.editing = None;
+            self.editing_original = None;
+        }
+    }
+
+    fn sync_profiles_from_disk(&mut self) -> bool {
+        let (snapshot, loaded) = crate::storage::JsonSnapshot::load::<Vec<Profile>>(FILE);
+        match loaded {
+            Ok(profiles) => {
+                self.snapshot = snapshot;
+                self.profiles = profiles;
+                self.load_error = None;
+                self.rebind_editing_after_reload();
+                true
+            }
+            Err(error) => {
+                self.snapshot = snapshot;
+                self.load_error = Some(crate::tr_format!("msg.8dd6e13256606bb2", error = error));
+                false
+            }
+        }
+    }
+
+    fn reset_snapshot_with_backup(&mut self) {
+        let empty: Vec<Profile> = Vec::new();
+        match self.snapshot.replace_with_backup(FILE, &empty) {
+            Ok(_) => {
+                self.profiles.clear();
+                self.editing = None;
+                self.editing_original = None;
+                self.load_error = None;
+            }
+            Err(error) => {
+                self.load_error = Some(crate::tr_format!("msg.8dd6e13256606bb2", error = error));
+            }
+        }
+    }
 
     pub(crate) fn reload_external_profiles(&mut self) {
         if self.visible {
+            if !self.sync_profiles_from_disk() {
+                self.pending_peer_reload = true;
+            }
             return;
         }
-        if let Ok(profiles) = crate::storage::load::<Vec<Profile>>(FILE) {
-            self.profiles = profiles;
-            self.editing = None;
-            if matches!(self.error, ShareError::Load(_)) {
-                self.error = ShareError::Empty;
-            }
+        self.pending_peer_reload = false;
+        let _ = self.sync_profiles_from_disk();
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn append_transferred_profiles(&mut self, imported: Vec<Profile>) {
+        if imported.is_empty() {
+            return;
         }
+        self.profiles.extend(imported);
+        let (snapshot, loaded) = crate::storage::JsonSnapshot::load::<Vec<Profile>>(FILE);
+        if let Ok(disk_profiles) = loaded {
+            self.snapshot = snapshot;
+            if !disk_profiles.is_empty() {
+                self.profiles = disk_profiles;
+            }
+            self.rebind_editing_after_reload();
+        }
+        self.load_error = None;
     }
 
     pub(crate) fn focus_form(ctx: &egui::Context) {
         crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(Self::WINDOW_ID));
     }
 
-    pub(crate) fn collect_errors(&self, journal: &mut crate::connection_error_log::Journal) {
+    pub(crate) fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
         use crate::connection_error_log::Protocol as Log;
-        let protocol = if matches!(self.draft.protocol, Protocol::Nfs) {
-            Log::Nfs
-        } else {
-            Log::Smb
-        };
-        if !self.draft.host.is_empty() {
-            journal.observe(
-                protocol,
-                0,
-                &self.draft.name,
-                &format!("{}/{}", self.draft.host, self.draft.share),
-                &self.error.display(),
-            );
+        while let Some(item) = self.pending_logged_errors.pop_front() {
+            let protocol = if item.protocol == Protocol::Nfs {
+                Log::Nfs
+            } else {
+                Log::Smb
+            };
+            journal.record(protocol, &item.profile, &item.endpoint, &item.details);
         }
     }
 
-    pub fn new() -> Self {
-        let (profiles, error) = match crate::storage::load(FILE) {
-            Ok(profiles) => (profiles, ShareError::Empty),
-            Err(error) => (Vec::new(), ShareError::Load(error)),
+    fn record_network_error(&mut self, profile: &Profile, details: String) {
+        if details.trim().is_empty() || profile.host.trim().is_empty() {
+            return;
+        }
+        let name = if profile.name.trim().is_empty() {
+            profile.host.trim().to_owned()
+        } else {
+            profile.name.trim().to_owned()
         };
+        let endpoint = format!("{}/{}", profile.host.trim(), profile.share.trim());
+        self.pending_logged_errors.push_back(LoggedShareError {
+            protocol: profile.protocol,
+            profile: name,
+            endpoint,
+            details,
+        });
+    }
+
+    pub fn new() -> Self {
+        let (snapshot, loaded) = crate::storage::JsonSnapshot::load::<Vec<Profile>>(FILE);
+        let (profiles, load_error) = match loaded {
+            Ok(profiles) => (profiles, None),
+            Err(error) => (
+                Vec::new(),
+                Some(crate::tr_format!("msg.8dd6e13256606bb2", error = error)),
+            ),
+        };
+        let draft = Profile::default();
+        let last_observed_target = TestTarget::from_profile(&draft);
         Self {
             credentials: Default::default(),
             visible: false,
             profiles,
-            draft: Profile::default(),
+            snapshot,
+            load_error,
+            pending_peer_reload: false,
+            draft,
+            draft_revision: 0,
+            last_observed_target,
             editing: None,
+            editing_original: None,
             password: Zeroizing::new(String::new()),
             pending: None,
-            cancel: Arc::new(AtomicBool::new(false)),
+            abandoned_pending: Vec::new(),
+            test_pending: None,
             ready: None,
+            ready_profile: None,
+            last_opened_profile: None,
             open_requested: false,
             connections: Vec::new(),
-            error,
+            error: ShareError::Empty,
+            error_from_test: false,
             status: None,
             nfs_available: nfs_tools().is_some(),
             pending_key_migration: None,
+            pending_legacy_migration: None,
+            pending_logged_errors: VecDeque::new(),
         }
     }
+
     fn profile_credential_key(profile: &Profile) -> String {
+        let host = profile
+            .canonical_host()
+            .unwrap_or_else(|| profile.host.trim().trim_matches(['[', ']']))
+            .to_ascii_lowercase();
+        let share = profile
+            .share
+            .trim()
+            .trim_matches(['/', '\\'])
+            .replace('\\', "/");
+        crate::saved_connections::credential_key("smb", (host, profile.account(), share))
+    }
+
+    fn legacy_profile_credential_key(profile: &Profile) -> String {
         crate::saved_connections::credential_key(
             "smb",
             (
                 profile.host.trim(),
-                profile.account(),
+                profile.legacy_account(),
                 profile.share.trim(),
             ),
         )
     }
+
     fn credential_key(&self) -> String {
         Self::profile_credential_key(&self.draft)
     }
+
+    fn legacy_credential_key(&self) -> String {
+        Self::legacy_profile_credential_key(&self.draft)
+    }
+
+    fn draft_uses_vault(&self) -> bool {
+        self.draft.protocol == Protocol::Smb
+            && !self.draft.anonymous
+            && (!self.draft.user.trim().is_empty() || !self.password.is_empty())
+    }
+
     pub(crate) fn saved_launch_pending(&self) -> bool {
         self.credentials.connect
     }
 
+    fn protocol_allowed_by_policy(protocol: Protocol) -> bool {
+        let policy = crate::enterprise_policy::current();
+        match protocol {
+            Protocol::Smb => policy.allow_smb,
+            Protocol::Nfs => policy.allow_nfs,
+        }
+    }
+
     pub(crate) fn connect_saved(&mut self) {
+        if !Self::protocol_allowed_by_policy(self.draft.protocol) {
+            self.credentials.connect = false;
+            self.error = ShareError::Local(ShareText("msg.596ebff47c93b467").into());
+            self.error_from_test = false;
+            return;
+        }
         self.credentials.arm_connect();
     }
+
+    fn build_key_migration(
+        &self,
+        old: &Profile,
+        exclude_index: Option<usize>,
+    ) -> Option<PendingKeyMigration> {
+        if old.protocol != Protocol::Smb || self.draft.protocol != Protocol::Smb || self.draft.anonymous {
+            return None;
+        }
+        let old_key = Self::profile_credential_key(old);
+        let old_legacy_key = Self::legacy_profile_credential_key(old);
+        let new_key = self.credential_key();
+        if old_key == new_key && old_legacy_key == new_key {
+            return None;
+        }
+        let clone_source = self.profiles.iter().enumerate().any(|(i, p)| {
+            Some(i) != exclude_index
+                && p.protocol == Protocol::Smb
+                && Self::profile_credential_key(p) == old_key
+        });
+        let legacy_clone_source = self.profiles.iter().enumerate().any(|(i, p)| {
+            Some(i) != exclude_index
+                && p.protocol == Protocol::Smb
+                && Self::legacy_profile_credential_key(p) == old_legacy_key
+        });
+        Some(PendingKeyMigration {
+            old_key,
+            old_legacy_key,
+            new_key,
+            label: format!("SMB · {} · {}", self.draft.name.trim(), self.draft.host.trim()),
+            clone_source,
+            legacy_clone_source,
+        })
+    }
+
+    fn flush_key_migrations(&mut self, vault: &mut crate::vault::Manager) {
+        if let Some(migration) = self.pending_key_migration.take() {
+            if vault.is_unlocked() {
+                if migration.old_key != migration.new_key && vault.has_key(&migration.old_key) {
+                    vault.offer_key_migration(
+                        migration.old_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.clone_source,
+                    );
+                } else if migration.old_legacy_key != migration.new_key
+                    && vault.has_key(&migration.old_legacy_key)
+                {
+                    vault.offer_key_migration(
+                        migration.old_legacy_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.legacy_clone_source,
+                    );
+                }
+            } else if vault.may_have_vault() {
+                if migration.old_key != migration.new_key {
+                    vault.offer_key_migration(
+                        migration.old_key.clone(),
+                        migration.new_key.clone(),
+                        migration.label.clone(),
+                        migration.clone_source,
+                    );
+                }
+                if migration.old_legacy_key != migration.old_key
+                    && migration.old_legacy_key != migration.new_key
+                {
+                    self.pending_legacy_migration = Some(migration);
+                }
+            }
+        }
+        if vault.is_unlocked() && !vault.is_busy() && !vault.has_pending_writes() {
+            if let Some(migration) = self.pending_legacy_migration.take() {
+                if !vault.has_key(&migration.new_key)
+                    && !vault.has_key(&migration.old_key)
+                    && vault.has_key(&migration.old_legacy_key)
+                {
+                    vault.offer_key_migration(
+                        migration.old_legacy_key,
+                        migration.new_key,
+                        migration.label,
+                        migration.legacy_clone_source,
+                    );
+                }
+            }
+        }
+    }
+
     pub(crate) fn process_vault(&mut self, vault: &mut crate::vault::Manager) {
-        if let Some((old_key, new_key, label, clone_source)) = self.pending_key_migration.take() {
-            vault.offer_key_migration(old_key, new_key, label, clone_source);
+        self.flush_key_migrations(vault);
+        if !self.draft_uses_vault() {
+            let connect = std::mem::take(&mut self.credentials.connect);
+            self.credentials = Default::default();
+            if connect {
+                let mut check = self.draft.clone();
+                check.normalize();
+                if let Err(e) = check.validate_for_connect() {
+                    self.error = ShareError::Local(e);
+                    self.error_from_test = false;
+                    return;
+                }
+                if let Err(error) = self.connect() {
+                    self.error = ShareError::Local(error);
+                    self.error_from_test = false;
+                }
+            }
+            return;
         }
         if self.credentials.connect {
-            if let Err(e) = self.draft.validate() {
-                self.error = ShareError::Detailed(e);
+            let mut check = self.draft.clone();
+            check.normalize();
+            if let Err(e) = check.validate_for_connect() {
+                self.error = ShareError::Local(e);
+                self.error_from_test = false;
                 self.credentials.connect = false;
                 return;
             }
         }
-        let key = self.credential_key();
-        if self.credentials.prepare(
+        let new_key = self.credential_key();
+        let legacy_key = self.legacy_credential_key();
+        let editing_old_keys = self
+            .editing_original
+            .as_ref()
+            .filter(|orig| orig.protocol == Protocol::Smb && !orig.anonymous)
+            .map(|orig| {
+                (
+                    Self::profile_credential_key(orig),
+                    Self::legacy_profile_credential_key(orig),
+                )
+            });
+        let fallback_key = if vault.is_unlocked() {
+            if legacy_key != new_key && vault.has_key(&legacy_key) {
+                Some(legacy_key.clone())
+            } else if let Some((ref old_k, ref old_legacy)) = editing_old_keys {
+                if old_k != &new_key && vault.has_key(old_k) {
+                    Some(old_k.clone())
+                } else if old_legacy != &new_key && vault.has_key(old_legacy) {
+                    Some(old_legacy.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else if legacy_key != new_key {
+            Some(legacy_key.clone())
+        } else {
+            editing_old_keys
+                .as_ref()
+                .and_then(|(old_k, _)| (old_k != &new_key).then(|| old_k.clone()))
+        };
+        let label = format!(
+            "SMB · {} · {}",
+            self.draft.name.trim(),
+            self.draft.host.trim()
+        );
+        let save_clicked = self.credentials.save;
+        let ready_to_open = self.credentials.prepare_without_store_with_fallback(
             vault,
             self.visible,
-            key,
-            format!("SMB · {} · {}", self.draft.name, self.draft.host),
+            new_key.clone(),
+            fallback_key.as_deref(),
             &mut self.password,
-        ) {
+        );
+        if self.visible && (save_clicked || ready_to_open) {
+            if let Some(orig) = self.editing_original.clone() {
+                let exclude = self.editing.as_ref().map(|e| e.index);
+                if self.pending_key_migration.is_none() {
+                    self.pending_key_migration = self.build_key_migration(&orig, exclude);
+                }
+            }
+            self.flush_key_migrations(vault);
+            if !self.password.is_empty() {
+                vault.store_other_password(
+                    new_key,
+                    label,
+                    Zeroizing::new((*self.password).clone()),
+                );
+            }
+        }
+        if ready_to_open {
             if let Err(error) = self.connect() {
-                self.error = ShareError::Detailed(error);
+                self.error = ShareError::Local(error);
+                self.error_from_test = false;
             }
         }
     }
+
     pub(crate) fn fill_saved(&mut self, key: &str, credentials: &crate::vault::Credentials) {
-        if self.visible && self.credential_key() == key {
+        if !self.visible {
+            return;
+        }
+        let matches_draft =
+            self.credential_key() == key || self.legacy_credential_key() == key;
+        let matches_editing_old = self.editing_original.as_ref().is_some_and(|orig| {
+            orig.protocol == Protocol::Smb
+                && (Self::profile_credential_key(orig) == key
+                    || Self::legacy_profile_credential_key(orig) == key)
+        });
+        if matches_draft || matches_editing_old {
             self.credentials.fill(key, credentials, &mut self.password);
         }
     }
+
     pub(crate) fn can_open(&self, protocol: Protocol) -> bool {
-        self.pending.is_none() || self.draft.protocol == protocol
+        Self::protocol_allowed_by_policy(protocol)
+            && self.abandoned_pending.len() < MAX_ABANDONED_PENDING
+            && (self.pending.is_none() || self.draft.protocol == protocol)
     }
+
     pub(crate) fn can_open_nfs(&self) -> bool {
         self.can_open(Protocol::Nfs) && self.nfs_available
     }
+
     pub fn open(&mut self, protocol: Protocol) {
+        if !Self::protocol_allowed_by_policy(protocol) {
+            self.error = ShareError::Local(ShareText("msg.596ebff47c93b467").into());
+            self.error_from_test = false;
+            return;
+        }
         if !self.can_open(protocol) {
             return;
         }
@@ -527,26 +1430,90 @@ impl Manager {
             self.visible = true;
             return;
         }
+        self.cancel_test();
         self.ready = None;
+        self.ready_profile = None;
         self.open_requested = false;
         self.editing = None;
+        self.editing_original = None;
         self.password.zeroize();
+        self.credentials = Default::default();
+        self.error.clear();
+        self.error_from_test = false;
+        self.status = None;
         self.draft = Profile {
             protocol,
             ..Default::default()
         };
+        self.bump_draft_revision();
         self.visible = true;
     }
+
+    pub(crate) fn set_draft_group(&mut self, group: &str) {
+        self.draft.group = group.to_owned();
+    }
+
     pub fn nfs_menu_button(&mut self, ui: &mut egui::Ui) -> egui::Response {
         self.nfs_available = nfs_tools().is_some();
         if self.nfs_available && !self.can_open(Protocol::Nfs) {
-            return crate::ui_widgets::tree_menu_item(ui, crate::i18n::text("msg.faac003e19c039cd"), false);
+            let reason = if self.abandoned_pending.len() >= MAX_ABANDONED_PENDING {
+                "msg.75af6e2cdf055573"
+            } else if self.pending.is_some() {
+                "msg.021fc68cb9c9fcd8"
+            } else {
+                "msg.596ebff47c93b467"
+            };
+            return crate::ui_widgets::tree_menu_item(
+                ui,
+                crate::i18n::text("msg.faac003e19c039cd"),
+                false,
+            )
+            .on_disabled_hover_text(crate::i18n::text(reason));
         }
         nfs_button(ui, self.nfs_available)
     }
+
+    fn persist_profiles(&mut self, updated: &[Profile]) -> Result<()> {
+        match self.snapshot.save(FILE, &updated) {
+            Ok(()) => {
+                self.load_error = None;
+                Ok(())
+            }
+            Err(error) => {
+                if self.snapshot.is_blocked() {
+                    self.load_error = Some(crate::tr_format!("msg.8dd6e13256606bb2", error = error));
+                }
+                Err(error)
+            }
+        }
+    }
+
+    fn draft_is_valid_for_save(&self) -> bool {
+        let mut normalized = self.draft.clone();
+        normalized.normalize();
+        normalized.validate().is_ok()
+    }
+
+    fn draft_can_connect(&self) -> bool {
+        let mut normalized = self.draft.clone();
+        normalized.normalize();
+        normalized.validate_for_connect().is_ok()
+    }
+
+    fn is_dirty_for_save(&self) -> bool {
+        let mut cur = self.draft.clone();
+        cur.normalize();
+        if let Some(orig) = &self.editing_original {
+            let mut base = orig.clone();
+            base.normalize();
+            cur != base || (!self.password.is_empty() && !self.credentials.is_autofilled())
+        } else {
+            !cur.name.is_empty() || !cur.host.is_empty() || !cur.share.is_empty()
+        }
+    }
+
     fn save(&mut self) -> Result<()> {
-        self.draft.name = self.draft.name.trim().into();
-        self.draft.group = self.draft.group.trim().into();
+        self.draft.normalize();
         self.draft.validate()?;
         let mut profiles = self.profiles.clone();
         let index = if let Some(entry) = &self.editing {
@@ -578,31 +1545,21 @@ impl Manager {
         } else {
             profiles[index] = self.draft.clone();
         }
-        crate::saved_connections::save(FILE, &self.profiles, &profiles)?;
+        self.persist_profiles(&profiles)?;
         self.profiles = profiles;
+        self.editing_original = Some(self.draft.clone());
         self.editing = Some(self.entry(index));
-        self.status = Some("msg.2fe8f2fd72439d26");
+        self.status = Some(ShareStatus::Phrase("msg.2fe8f2fd72439d26"));
         if let Some(old) = old_profile {
-            if old.protocol == Protocol::Smb && self.draft.protocol == Protocol::Smb {
-                let old_key = Self::profile_credential_key(&old);
-                let new_key = self.credential_key();
-                if old_key != new_key && self.password.is_empty() {
-                    let clone_source = self
-                        .profiles
-                        .iter()
-                        .enumerate()
-                        .any(|(i, p)| i != index && Self::profile_credential_key(p) == old_key);
-                    self.pending_key_migration = Some((
-                        old_key,
-                        new_key,
-                        format!("SMB · {} · {}", self.draft.name, self.draft.host),
-                        clone_source,
-                    ));
+            if self.password.is_empty() {
+                if let Some(migration) = self.build_key_migration(&old, Some(index)) {
+                    self.pending_key_migration = Some(migration);
                 }
             }
         }
         Ok(())
     }
+
     fn entry(&self, index: usize) -> crate::saved_connections::Entry {
         let profile = &self.profiles[index];
         crate::saved_connections::entry(
@@ -620,134 +1577,441 @@ impl Manager {
             },
         )
     }
+
     pub fn saved_entries(&self) -> Vec<crate::saved_connections::Entry> {
         (0..self.profiles.len())
             .map(|index| self.entry(index))
             .collect()
     }
+
     pub fn edit_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
         self.credentials = Default::default();
         ensure!(self.pending.is_none(), ShareText("msg.021fc68cb9c9fcd8"));
-        self.draft = crate::saved_connections::checked(&self.profiles, entry)?;
+        let draft = crate::saved_connections::checked(&self.profiles, entry)?;
+        ensure!(
+            Self::protocol_allowed_by_policy(draft.protocol),
+            ShareText("msg.596ebff47c93b467")
+        );
+        self.cancel_test();
+        self.editing_original = Some(draft.clone());
+        self.draft = draft;
         self.editing = Some(entry.clone());
         self.password.zeroize();
         self.ready = None;
+        self.ready_profile = None;
         self.open_requested = false;
+        self.error.clear();
+        self.error_from_test = false;
+        self.status = None;
+        self.bump_draft_revision();
         self.nfs_available = nfs_tools().is_some();
         self.visible = true;
         Ok(())
     }
-    pub(crate) fn duplicate_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<crate::saved_connections::Entry> {
-        ensure!(self.pending.is_none(), ShareText("msg.021fc68cb9c9fcd8"));
-        crate::saved_connections::duplicate(FILE, &mut self.profiles, entry)
+
+    pub(crate) fn duplicate_saved(
+        &mut self,
+        entry: &crate::saved_connections::Entry,
+    ) -> Result<crate::saved_connections::Entry> {
+        let (updated, duplicate) =
+            crate::saved_connections::duplicate_profiles(&self.profiles, entry)?;
+        self.persist_profiles(&updated)?;
+        self.profiles = updated;
+        Ok(duplicate)
     }
+
     pub fn remove_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
-        ensure!(self.pending.is_none(), ShareText("msg.021fc68cb9c9fcd8"));
-        self.profiles = crate::saved_connections::remove(FILE, &self.profiles, entry)?;
-        self.editing = None;
-        Ok(())
-    }
-    fn connect(&mut self) -> Result<()> {
-        ensure!(self.pending.is_none(), ShareText("msg.e49ac61e5228c63d"));
-        self.save()?;
-        if self.draft.protocol == Protocol::Nfs {
-            ensure!(self.nfs_available, ShareText("msg.26a3ff08e6e63d06"));
-        }
-        if self.password.is_empty() {
-            if let Some(connection) = self.connections.iter().find(|c| c.profile == self.draft) {
-                self.ready = Some(Ready::Existing(connection.path.clone()));
-                self.open_requested = true;
-                return Ok(());
+        let removed = crate::saved_connections::checked(&self.profiles, entry)?;
+        let mut updated = self.profiles.clone();
+        updated.remove(entry.index);
+        self.persist_profiles(&updated)?;
+        self.profiles = updated;
+        self.disconnect_profile(&removed);
+        if let Some(editing_index) = self.editing.as_ref().map(|e| e.index) {
+            if editing_index == entry.index {
+                self.editing = None;
+                self.editing_original = None;
+            } else if editing_index > entry.index {
+                self.editing = Some(self.entry(editing_index - 1));
             }
         }
+        Ok(())
+    }
+
+    fn detach_pending(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            pending.cancel.store(true, Ordering::Release);
+            self.abandoned_pending.push(pending.receiver);
+            self.status = Some(ShareStatus::Phrase("msg.23a2a9bfcf74c4a1"));
+        }
+    }
+
+    fn cancel_test(&mut self) {
+        if let Some(test) = self.test_pending.take() {
+            test.cancel.store(true, Ordering::Release);
+        }
+    }
+
+    fn bump_draft_revision(&mut self) {
+        self.last_observed_target = TestTarget::from_profile(&self.draft);
+        self.draft_revision = self.draft_revision.wrapping_add(1);
+    }
+
+    fn sync_draft_revision(&mut self) {
+        let current = TestTarget::from_profile(&self.draft);
+        if current != self.last_observed_target {
+            self.last_observed_target = current;
+            self.draft_revision = self.draft_revision.wrapping_add(1);
+            self.cancel_test();
+            if self.status.as_ref().is_some_and(ShareStatus::is_test_status) {
+                self.status = None;
+            }
+            if self.error_from_test {
+                self.error.clear();
+                self.error_from_test = false;
+            }
+        }
+    }
+
+    fn start_test_connection(&mut self) {
+        self.sync_draft_revision();
+        self.error.clear();
+        self.error_from_test = false;
+        self.status = None;
+        self.draft.normalize();
+        self.sync_draft_revision();
+        if !Self::protocol_allowed_by_policy(self.draft.protocol) {
+            self.error = ShareError::Local(ShareText("msg.596ebff47c93b467").into());
+            self.error_from_test = false;
+            return;
+        }
+        if let Err(err) = self.draft.validate_for_connect() {
+            self.error = ShareError::Local(err);
+            self.error_from_test = false;
+            return;
+        }
+        let host = self
+            .draft
+            .canonical_host()
+            .unwrap_or(self.draft.host.trim())
+            .to_owned();
+        let protocol = self.draft.protocol;
+        let port = if protocol == Protocol::Smb { 445 } else { 2049 };
+        let address = format_host_port(&host, port);
+        let target = TestTarget::from_profile(&self.draft);
+        let revision = self.draft_revision;
+        let timeout_key = if protocol == Protocol::Smb {
+            "msg.2666fcef2984ebf0"
+        } else {
+            "msg.ddc88f42005876ae"
+        };
+        self.cancel_test();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
+        let (tx, rx) = mpsc::channel();
+        if let Err(err) = std::thread::Builder::new()
+            .name("network-share-test".into())
+            .spawn(move || {
+                let res = (|| -> Result<()> {
+                    crate::network_proxy::require_direct_transport(&host, protocol.label())?;
+                    tcp_preflight(&host, port, Duration::from_secs(5), &worker_cancel, timeout_key)
+                })();
+                let _ = tx.send(res);
+            })
+        {
+            self.error = ShareError::Local(err.into());
+            self.error_from_test = true;
+            return;
+        }
+        self.test_pending = Some(PendingTest {
+            receiver: rx,
+            cancel,
+            revision,
+            target,
+            address: address.clone(),
+        });
+        self.status = Some(ShareStatus::TestingPort { address, revision });
+    }
+
+    fn connect(&mut self) -> Result<()> {
         ensure!(
-            self.password.is_empty() || !self.draft.user.is_empty(),
-            ShareText("msg.979b9feb891a0902")
+            Self::protocol_allowed_by_policy(self.draft.protocol),
+            ShareText("msg.596ebff47c93b467")
         );
-        validate_smb_password(&self.password)?;
+        ensure!(self.pending.is_none(), ShareText("msg.e49ac61e5228c63d"));
+        ensure!(
+            self.abandoned_pending.len() < MAX_ABANDONED_PENDING,
+            ShareText("msg.75af6e2cdf055573")
+        );
+        self.cancel_test();
+        self.error.clear();
+        self.error_from_test = false;
+        self.status = None;
+        self.draft.normalize();
+        self.sync_draft_revision();
+        self.draft.validate_for_connect()?;
+        if !self.snapshot.is_blocked()
+            && !self.draft.name.trim().is_empty()
+            && self.is_dirty_for_save()
+        {
+            self.save()?;
+        }
+        if self.draft.protocol == Protocol::Nfs {
+            #[cfg(windows)]
+            ensure!(self.nfs_available, ShareText("msg.26a3ff08e6e63d06"));
+            #[cfg(not(windows))]
+            ensure!(self.nfs_available, ShareText("msg.d97084bf3ba2cf66"));
+        }
+        if !self.draft.anonymous {
+            ensure!(
+                self.password.is_empty() || !self.draft.user.is_empty(),
+                ShareText("msg.979b9feb891a0902")
+            );
+            validate_smb_password(&self.password)?;
+        }
+        let can_reuse = self.password.is_empty()
+            || self.credentials.is_autofilled()
+            || self.draft.anonymous;
+        #[cfg(any(windows, target_os = "linux"))]
+        let existing_probe = if can_reuse {
+            self.connections
+                .iter()
+                .find(|c| Self::same_connection_profile(&c.profile, &self.draft))
+                .map(|c| c._lease.reuse_candidate(&c.path))
+        } else {
+            None
+        };
+        #[cfg(not(any(windows, target_os = "linux")))]
+        let _ = can_reuse;
         let profile = self.draft.clone();
-        let password = std::mem::replace(&mut self.password, Zeroizing::new(String::new()));
-        self.cancel = Arc::new(AtomicBool::new(false));
-        let cancel = self.cancel.clone();
+        let worker_profile = profile.clone();
+        let password = if self.draft.anonymous {
+            self.password.zeroize();
+            Zeroizing::new(String::new())
+        } else {
+            std::mem::replace(&mut self.password, Zeroizing::new(String::new()))
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let worker_cancel = cancel.clone();
         let (send, receive) = mpsc::channel();
         std::thread::Builder::new()
             .name("network-share-connect".into())
             .spawn(move || {
                 #[cfg(any(windows, target_os = "linux"))]
-                let result = native::connect(profile, password, &cancel);
-                #[cfg(not(any(windows, target_os = "linux")))]
-                let result = {
-                    let _ = (profile, password, cancel);
-                    Err(anyhow::anyhow!(ShareText("msg.32fb748422777f72")))
+                let outcome = {
+                    if let Some(candidate) = existing_probe {
+                        if native::is_connection_alive(&candidate, &worker_cancel) {
+                            ConnectWorkerResult {
+                                result: Ok(ConnectOutcome::Reused(candidate.path)),
+                                existing_dead: false,
+                                attempted: worker_profile,
+                            }
+                        } else {
+                            let res = native::connect(
+                                worker_profile.clone(),
+                                password,
+                                &worker_cancel,
+                            )
+                            .map(ConnectOutcome::New);
+                            ConnectWorkerResult {
+                                result: res,
+                                existing_dead: true,
+                                attempted: worker_profile,
+                            }
+                        }
+                    } else {
+                        let res =
+                            native::connect(worker_profile.clone(), password, &worker_cancel)
+                                .map(ConnectOutcome::New);
+                        ConnectWorkerResult {
+                            result: res,
+                            existing_dead: false,
+                            attempted: worker_profile,
+                        }
+                    }
                 };
-                let _ = send.send(result);
+                #[cfg(not(any(windows, target_os = "linux")))]
+                let outcome = {
+                    let _ = (password, worker_cancel);
+                    ConnectWorkerResult {
+                        result: Err(anyhow::anyhow!(ShareText("msg.32fb748422777f72"))),
+                        existing_dead: false,
+                        attempted: worker_profile,
+                    }
+                };
+                let _ = send.send(outcome);
             })?;
-        self.pending = Some(receive);
-        self.status = Some("msg.e2449ea8e46ec3c3");
+        self.pending = Some(PendingConnect {
+            receiver: receive,
+            cancel,
+            profile,
+        });
+        self.status = Some(ShareStatus::Phrase("msg.e2449ea8e46ec3c3"));
         Ok(())
     }
+
     fn poll(&mut self) {
-        let Some(receive) = &self.pending else {
+        self.sync_draft_revision();
+        self.abandoned_pending.retain(|rx| match rx.try_recv() {
+            Ok(finished) => {
+                drop(finished);
+                false
+            }
+            Err(mpsc::TryRecvError::Empty) => true,
+            Err(mpsc::TryRecvError::Disconnected) => false,
+        });
+        if let Some(test) = &self.test_pending {
+            match test.receiver.try_recv() {
+                Ok(res) => {
+                    let test = self.test_pending.take().expect("test pending");
+                    let cancelled = test.cancel.load(Ordering::Acquire);
+                    let current_target = TestTarget::from_profile(&self.draft);
+                    let matches_current = !cancelled
+                        && test.revision == self.draft_revision
+                        && test.target == current_target;
+                    if matches_current {
+                        match res {
+                            Ok(()) => {
+                                self.error.clear();
+                                self.error_from_test = false;
+                                self.status = Some(ShareStatus::PortReachable {
+                                    address: test.address,
+                                    revision: test.revision,
+                                });
+                            }
+                            Err(err) => {
+                                self.status = None;
+                                self.error_from_test = true;
+                                self.error = ShareError::PortUnreachable {
+                                    address: test.address,
+                                    error: err,
+                                };
+                            }
+                        }
+                    }
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    let test = self.test_pending.take().expect("test pending");
+                    if !test.cancel.load(Ordering::Acquire)
+                        && test.revision == self.draft_revision
+                        && self.status.as_ref().is_some_and(ShareStatus::is_test_status)
+                    {
+                        self.status = None;
+                    }
+                }
+            }
+        }
+        let Some(pending) = &self.pending else {
             return;
         };
-        let result = match receive.try_recv() {
+        let worker_result = match pending.receiver.try_recv() {
             Ok(result) => result,
             Err(mpsc::TryRecvError::Empty) => return,
-            Err(_) => Err(anyhow::anyhow!(ShareText("msg.531f51a0667e6b04"))),
+            Err(_) => ConnectWorkerResult {
+                result: Err(anyhow::anyhow!(ShareText("msg.531f51a0667e6b04"))),
+                existing_dead: false,
+                attempted: pending.profile.clone(),
+            },
         };
+        let cancelled = pending.cancel.load(Ordering::Acquire);
         self.pending = None;
-        if self.cancel.load(Ordering::Relaxed) {
-            drop(result);
-            self.status = Some("msg.23a2a9bfcf74c4a1");
+        if worker_result.existing_dead {
+            self.connections.retain_mut(|conn| {
+                if Self::same_connection_profile(&conn.profile, &worker_result.attempted) {
+                    #[cfg(any(windows, target_os = "linux"))]
+                    conn._lease.disarm();
+                    false
+                } else {
+                    true
+                }
+            });
+        }
+        if cancelled {
+            drop(worker_result);
+            self.status = Some(ShareStatus::Phrase("msg.23a2a9bfcf74c4a1"));
             return;
         }
-        match result {
-            Ok(connection) => {
+        match worker_result.result {
+            Ok(ConnectOutcome::New(connection)) => {
+                self.ready_profile = Some(connection.profile.clone());
                 self.ready = Some(Ready::New(connection));
                 self.open_requested = true;
-                self.status = Some("msg.105fe2f786c38e99");
+                self.error.clear();
+                self.error_from_test = false;
+                self.status = Some(ShareStatus::Phrase("msg.105fe2f786c38e99"));
             }
-            Err(error) => self.error = ShareError::Detailed(error),
+            Ok(ConnectOutcome::Reused(path)) => {
+                self.ready_profile = Some(worker_result.attempted);
+                self.ready = Some(Ready::Existing(path));
+                self.open_requested = true;
+                self.error.clear();
+                self.error_from_test = false;
+                self.status = Some(ShareStatus::Phrase("msg.105fe2f786c38e99"));
+            }
+            Err(error) => {
+                self.status = None;
+                self.error_from_test = false;
+                let details = format!("{error:#}");
+                self.record_network_error(&worker_result.attempted, details);
+                self.error = ShareError::Detailed(error);
+            }
         }
     }
+
     pub fn take_open_path(&mut self) -> Option<PathBuf> {
         if !self.open_requested {
             return None;
         }
         self.open_requested = false;
+        self.last_opened_profile = self.ready_profile.clone();
         self.ready.as_ref().map(|ready| ready.path().to_owned())
     }
+
     pub fn opened(&mut self) {
-        if let Some(Ready::New(connection)) = self.ready.take() {
-            if !self
-                .connections
-                .iter()
-                .any(|existing| existing.profile == connection.profile)
-            {
-                self.connections.push(connection);
+        if let Some(Ready::New(mut connection)) = self.ready.take() {
+            if let Some(pos) = self.connections.iter().position(|existing| {
+                Self::same_connection_profile(&existing.profile, &connection.profile)
+            }) {
+                let mut old = self.connections.remove(pos);
+                #[cfg(any(windows, target_os = "linux"))]
+                connection._lease.adopt_from(&mut old._lease);
+                drop(old);
             }
+            self.connections.push(connection);
         }
+        self.ready_profile = None;
         self.visible = false;
+        self.error.clear();
+        self.error_from_test = false;
+        self.status = None;
     }
+
     pub fn open_failed(&mut self, error: String) {
+        let profile = self
+            .last_opened_profile
+            .clone()
+            .unwrap_or_else(|| self.draft.clone());
+        self.record_network_error(&profile, error.clone());
         self.error = ShareError::External(error);
+        self.error_from_test = false;
         self.visible = true;
     }
+
     fn connection_fields(&mut self, ui: &mut egui::Ui) {
+        use crate::ui_widgets::{
+            connection_field_with_width as field_w, connection_pair as pair,
+            measure_caption_width, pasteable_singleline,
+        };
         ui.add_enabled_ui(self.pending.is_none() && self.ready.is_none(), |ui| {
             if self.draft.protocol == Protocol::Smb {
-                use crate::ui_widgets::{
-                    connection_field_with_width as field_w, connection_pair as pair,
-                    measure_caption_width,
-                };
                 let left_w = measure_caption_width(
                     ui,
                     &[
                         crate::i18n::text("msg.907efbd4ce48253b"),
-                        crate::i18n::text("msg.d4a6795c199fb461"),
                         crate::i18n::text("msg.5a03382f1926059f"),
                         crate::i18n::text("msg.2a5c42af7c00743b"),
-                        crate::i18n::text("msg.6d0b5e48e0409bb4"),
+                        crate::i18n::text("msg.d4a6795c199fb461"),
                     ],
                 );
                 let right_w = measure_caption_width(
@@ -755,6 +2019,7 @@ impl Manager {
                     &[
                         crate::i18n::text("msg.1da7e9372e2f45a2"),
                         crate::i18n::text("msg.7ad4b7be8f9b03c5"),
+                        crate::i18n::text("msg.6d0b5e48e0409bb4"),
                         crate::i18n::text("msg.cb1a2074b3a027ff"),
                     ],
                 );
@@ -762,115 +2027,238 @@ impl Manager {
                     ui,
                     |ui| {
                         field_w(ui, crate::i18n::text("msg.907efbd4ce48253b"), left_w, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft.group)
-                                    .hint_text(crate::i18n::text("msg.9ed5aecdd190af4c"))
-                                    .desired_width(f32::INFINITY),
-                            );
+                            crate::saved_connections::group_selector(ui, &mut self.draft.group);
                         })
                     },
                     |ui| {
                         field_w(ui, crate::i18n::text("msg.1da7e9372e2f45a2"), right_w, |ui| {
-                            ui.add(
+                            let resp = pasteable_singleline(
+                                ui,
                                 egui::TextEdit::singleline(&mut self.draft.name)
                                     .desired_width(f32::INFINITY),
                             );
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &resp);
                         })
                     },
                 );
-                field_w(ui, crate::i18n::text("msg.d4a6795c199fb461"), left_w, |ui| {
-                    ui.label("SMB");
-                });
+                let mut host_changed = false;
+                let mut share_changed = false;
                 pair(
                     ui,
                     |ui| {
                         field_w(ui, crate::i18n::text("msg.5a03382f1926059f"), left_w, |ui| {
-                            ui.add(
+                            let resp = pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.draft.host)
+                                    .desired_width(f32::INFINITY),
+                            );
+                            host_changed = resp.changed() || resp.lost_focus();
+                        })
+                    },
+                    |ui| {
+                        field_w(ui, crate::i18n::text("msg.7ad4b7be8f9b03c5"), right_w, |ui| {
+                            let resp = pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.draft.share)
+                                    .hint_text(crate::i18n::text("msg.d4358d250dc47060"))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            share_changed = resp.changed() || resp.lost_focus();
+                        })
+                    },
+                );
+                if host_changed || share_changed {
+                    self.draft.apply_pasted_smb_address();
+                }
+                if ui
+                    .checkbox(
+                        &mut self.draft.anonymous,
+                        crate::i18n::text("msg.f95e21724dc8e9d8"),
+                    )
+                    .changed()
+                    && self.draft.anonymous
+                {
+                    self.password.zeroize();
+                    self.credentials.mark_manual();
+                }
+                #[cfg(windows)]
+                let user_hint = crate::i18n::text("msg.56140d90193c0122");
+                #[cfg(not(windows))]
+                let user_hint = crate::i18n::text("msg.f2362d9a41a76d57");
+                ui.add_enabled_ui(!self.draft.anonymous, |ui| {
+                    pair(
+                        ui,
+                        |ui| {
+                            field_w(ui, crate::i18n::text("msg.2a5c42af7c00743b"), left_w, |ui| {
+                                pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.draft.user)
+                                        .hint_text(user_hint)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            })
+                        },
+                        |ui| {
+                            field_w(ui, crate::i18n::text("msg.6d0b5e48e0409bb4"), right_w, |ui| {
+                                pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut self.draft.domain)
+                                        .hint_text(crate::i18n::text("msg.f6d959d4c72b589e"))
+                                        .desired_width(f32::INFINITY),
+                                );
+                            })
+                        },
+                    );
+                });
+                pair(
+                    ui,
+                    |ui| {
+                        field_w(ui, crate::i18n::text("msg.d4a6795c199fb461"), left_w, |ui| {
+                            ui.label("SMB");
+                        })
+                    },
+                    |ui| {
+                        ui.add_enabled_ui(!self.draft.anonymous, |ui| {
+                            field_w(ui, crate::i18n::text("msg.cb1a2074b3a027ff"), right_w, |ui| {
+                                self.credentials.field(ui, &mut self.password);
+                            });
+                        });
+                    },
+                );
+            } else {
+                #[cfg(windows)]
+                let left_w = measure_caption_width(
+                    ui,
+                    &[
+                        crate::i18n::text("msg.907efbd4ce48253b"),
+                        crate::i18n::text("msg.5a03382f1926059f"),
+                        crate::i18n::text("msg.c32bb1037683f7be"),
+                    ],
+                );
+                #[cfg(not(windows))]
+                let left_w = measure_caption_width(
+                    ui,
+                    &[
+                        crate::i18n::text("msg.907efbd4ce48253b"),
+                        crate::i18n::text("msg.5a03382f1926059f"),
+                        crate::i18n::text("msg.d90121745924a07f"),
+                    ],
+                );
+                let right_w = measure_caption_width(
+                    ui,
+                    &[
+                        crate::i18n::text("msg.1da7e9372e2f45a2"),
+                        crate::i18n::text("msg.0a9d626e88d256de"),
+                        crate::i18n::text("msg.d90121745924a07f"),
+                    ],
+                );
+                pair(
+                    ui,
+                    |ui| {
+                        field_w(ui, crate::i18n::text("msg.907efbd4ce48253b"), left_w, |ui| {
+                            crate::saved_connections::group_selector(ui, &mut self.draft.group);
+                        })
+                    },
+                    |ui| {
+                        field_w(ui, crate::i18n::text("msg.1da7e9372e2f45a2"), right_w, |ui| {
+                            let resp = pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.draft.name)
+                                    .hint_text(crate::i18n::text("msg.024b3a8953487c5b"))
+                                    .desired_width(f32::INFINITY),
+                            );
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &resp);
+                        })
+                    },
+                );
+                pair(
+                    ui,
+                    |ui| {
+                        field_w(ui, crate::i18n::text("msg.5a03382f1926059f"), left_w, |ui| {
+                            pasteable_singleline(
+                                ui,
                                 egui::TextEdit::singleline(&mut self.draft.host)
                                     .desired_width(f32::INFINITY),
                             );
                         })
                     },
                     |ui| {
-                        field_w(ui, crate::i18n::text("msg.7ad4b7be8f9b03c5"), right_w, |ui| {
-                            ui.add(
+                        field_w(ui, crate::i18n::text("msg.0a9d626e88d256de"), right_w, |ui| {
+                            pasteable_singleline(
+                                ui,
                                 egui::TextEdit::singleline(&mut self.draft.share)
-                                    .hint_text(crate::i18n::text("msg.d4358d250dc47060"))
+                                    .hint_text("/export/data")
                                     .desired_width(f32::INFINITY),
                             );
                         })
                     },
                 );
+                #[cfg(windows)]
                 pair(
                     ui,
                     |ui| {
-                        field_w(ui, crate::i18n::text("msg.2a5c42af7c00743b"), left_w, |ui| {
-                            ui.add(
-                                egui::TextEdit::singleline(&mut self.draft.user)
-                                    .hint_text(crate::i18n::text("msg.56140d90193c0122"))
+                        field_w(ui, crate::i18n::text("msg.c32bb1037683f7be"), left_w, |ui| {
+                            pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.draft.drive)
+                                    .hint_text(crate::i18n::text("msg.353cf589e95b3c85"))
                                     .desired_width(f32::INFINITY),
                             );
                         })
                     },
                     |ui| {
-                        field_w(ui, crate::i18n::text("msg.cb1a2074b3a027ff"), right_w, |ui| {
-                            self.credentials.field(ui, &mut self.password);
+                        field_w(ui, crate::i18n::text("msg.d90121745924a07f"), right_w, |ui| {
+                            egui::ComboBox::from_id_salt("nfs-security")
+                                .width(ui.available_width().max(80.0))
+                                .selected_text(self.draft.security.value())
+                                .show_ui(ui, |ui| {
+                                    for security in [
+                                        Security::Sys,
+                                        Security::Krb5,
+                                        Security::Krb5i,
+                                        Security::Krb5p,
+                                    ] {
+                                        ui.selectable_value(
+                                            &mut self.draft.security,
+                                            security,
+                                            security.value(),
+                                        );
+                                    }
+                                });
                         })
                     },
                 );
-                ui.separator();
-                field_w(ui, crate::i18n::text("msg.6d0b5e48e0409bb4"), left_w, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.draft.domain)
-                            .hint_text(crate::i18n::text("msg.f6d959d4c72b589e"))
-                            .desired_width(f32::INFINITY),
+                #[cfg(not(windows))]
+                field_w(ui, crate::i18n::text("msg.d90121745924a07f"), left_w, |ui| {
+                    egui::ComboBox::from_id_salt("nfs-security")
+                        .width(ui.available_width().max(80.0))
+                        .selected_text(self.draft.security.value())
+                        .show_ui(ui, |ui| {
+                            for security in [
+                                Security::Sys,
+                                Security::Krb5,
+                                Security::Krb5i,
+                                Security::Krb5p,
+                            ] {
+                                ui.selectable_value(
+                                    &mut self.draft.security,
+                                    security,
+                                    security.value(),
+                                );
+                            }
+                        });
+                });
+                ui.horizontal_wrapped(|ui| {
+                    ui.checkbox(
+                        &mut self.draft.anonymous,
+                        crate::i18n::text("msg.62d04fc64c901e56"),
+                    );
+                    ui.checkbox(
+                        &mut self.draft.hard,
+                        crate::i18n::text("msg.d2009473a4e92d34"),
                     );
                 });
-            } else {
-                crate::saved_connections::metadata(ui, &mut self.draft.group, &mut self.draft.name);
-                crate::ui_widgets::field_label(ui, crate::i18n::text("msg.5a03382f1926059f"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.host).desired_width(f32::INFINITY),
-                );
-                crate::ui_widgets::field_label(ui, crate::i18n::text("msg.0a9d626e88d256de"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.share)
-                        .hint_text("/export/data")
-                        .desired_width(f32::INFINITY),
-                );
-                crate::ui_widgets::field_label(ui, crate::i18n::text("msg.c32bb1037683f7be"));
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.draft.drive)
-                        .hint_text(crate::i18n::text("msg.353cf589e95b3c85"))
-                        .desired_width(f32::INFINITY),
-                );
-                crate::ui_widgets::field_label(ui, crate::i18n::text("msg.d90121745924a07f"));
-                egui::ComboBox::from_id_salt("nfs-security")
-                    .width(ui.available_width())
-                    .selected_text(self.draft.security.value())
-                    .show_ui(ui, |ui| {
-                        for security in [
-                            Security::Sys,
-                            Security::Krb5,
-                            Security::Krb5i,
-                            Security::Krb5p,
-                        ] {
-                            ui.selectable_value(
-                                &mut self.draft.security,
-                                security,
-                                security.value(),
-                            );
-                        }
-                    });
-                ui.checkbox(
-                    &mut self.draft.anonymous,
-                    crate::i18n::text("msg.62d04fc64c901e56"),
-                );
-                ui.checkbox(
-                    &mut self.draft.hard,
-                    crate::i18n::text("msg.d2009473a4e92d34"),
-                );
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.da774b21d828751b"));
                     ui.add(
                         egui::DragValue::new(&mut self.draft.timeout)
@@ -880,16 +2268,36 @@ impl Manager {
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.68c9613d06369b6f"));
                     ui.add(egui::DragValue::new(&mut self.draft.retry).range(1..=10));
                 });
-                ui.weak(crate::i18n::text("msg.6d174d6e0f02f358"));
+                #[cfg(windows)]
+                let nfs_note = crate::i18n::text("msg.6d174d6e0f02f358");
+                #[cfg(not(windows))]
+                let nfs_note = crate::i18n::text("msg.4d3dc06178c27e73");
+                ui.add(egui::Label::new(egui::RichText::new(nfs_note).weak()).wrap());
                 if !self.nfs_available {
-                    ui.weak(crate::i18n::text("msg.e5e73a5bf6e9a673"));
+                    #[cfg(windows)]
+                    let missing_note = crate::i18n::text("msg.e5e73a5bf6e9a673");
+                    #[cfg(not(windows))]
+                    let missing_note = crate::i18n::text("msg.d97084bf3ba2cf66");
+                    ui.add(egui::Label::new(egui::RichText::new(missing_note).weak()).wrap());
                 }
             }
         });
+        self.sync_draft_revision();
     }
+
     pub fn show(&mut self, ctx: &egui::Context) {
         self.poll();
         if !self.visible {
+            if self.pending_peer_reload {
+                self.pending_peer_reload = false;
+                let _ = self.sync_profiles_from_disk();
+            }
+            if self.pending.is_some()
+                || !self.abandoned_pending.is_empty()
+                || self.test_pending.is_some()
+            {
+                ctx.request_repaint_after(Duration::from_millis(50));
+            }
             return;
         }
         let mut open = true;
@@ -906,15 +2314,67 @@ impl Manager {
             720.
         })
         .show(ctx, |ui| {
-            self.connection_fields(ui);
-            crate::ui_widgets::error_notification(
-                ui,
-                &crate::connection_errors::describe("SMB / NFS", &self.error.display()),
-            );
-            if let Some(status) = self.status {
-                ui.label(crate::i18n::text(status));
+            if self.snapshot.is_blocked() || self.load_error.is_some() {
+                if let Some(load_error) = self.load_error.clone() {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(load_error).color(ui.visuals().error_fg_color),
+                        )
+                        .wrap(),
+                    );
+                }
+                let recovery = crate::ui_widgets::snapshot_recovery_actions_with_label(
+                    ui,
+                    crate::i18n::text("msg.f9e6ac1b8a435aaf"),
+                );
+                if recovery.reload {
+                    let _ = self.sync_profiles_from_disk();
+                }
+                if recovery.reset {
+                    self.reset_snapshot_with_backup();
+                }
+                ui.separator();
             }
-            let available = self.draft.protocol == Protocol::Smb || self.nfs_available;
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, true])
+                .show(ui, |ui| {
+                    self.connection_fields(ui);
+                    crate::ui_widgets::reveal_focused_child(ui);
+                });
+            if !self.error.is_empty() {
+                let text = if self.error.is_network() {
+                    crate::connection_errors::describe("SMB / NFS", &self.error.display())
+                } else {
+                    self.error.display()
+                };
+                crate::ui_widgets::error_notification(ui, &text);
+            }
+            if let Some(status) = &self.status {
+                match status {
+                    ShareStatus::TestingPort { revision, .. }
+                    | ShareStatus::PortReachable { revision, .. }
+                        if *revision != self.draft_revision => {}
+                    other => {
+                        ui.label(other.display());
+                    }
+                }
+            }
+            let available = (self.draft.protocol == Protocol::Smb || self.nfs_available)
+                && Self::protocol_allowed_by_policy(self.draft.protocol);
+            let cap_reached = self.abandoned_pending.len() >= MAX_ABANDONED_PENDING;
+            let can_connect = available && self.pending.is_none() && !cap_reached;
+            let can_save = self.pending.is_none()
+                && self.ready.is_none()
+                && !self.snapshot.is_blocked()
+                && self.draft_is_valid_for_save()
+                && self.is_dirty_for_save();
+            let can_test = available
+                && self.pending.is_none()
+                && self.test_pending.is_none()
+                && self.ready.is_none()
+                && self.draft_can_connect();
+            let is_connected =
+                self.pending.is_none() && self.is_profile_connected(&self.draft);
             crate::ui_widgets::dialog_actions(ui, |ui| {
                 if ui
                     .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -922,7 +2382,14 @@ impl Manager {
                 {
                     self.visible = false;
                 }
-                if self.ready.is_some() {
+                if self.pending.is_some() {
+                    if ui
+                        .button(crate::i18n::text("msg.0343402ba682c036"))
+                        .clicked()
+                    {
+                        self.detach_pending();
+                    }
+                } else if self.ready.is_some() {
                     if crate::ui_widgets::primary_action(
                         ui,
                         crate::i18n::text("msg.c3ce8af18a39b4c6"),
@@ -931,45 +2398,92 @@ impl Manager {
                     {
                         self.open_requested = true;
                     }
-                } else if crate::ui_widgets::primary_enabled(
-                    ui,
-                    crate::i18n::text("msg.36b4c0b07f08c596"),
-                    available && self.pending.is_none(),
-                )
-                .on_hover_text(crate::i18n::text("msg.03aca69eeb54b98b"))
-                .clicked()
-                {
-                    self.credentials.arm_connect();
+                } else {
+                    let mut connect_btn = crate::ui_widgets::primary_enabled(
+                        ui,
+                        crate::i18n::text("msg.36b4c0b07f08c596"),
+                        can_connect,
+                    )
+                    .on_hover_text(crate::i18n::text("msg.03aca69eeb54b98b"));
+                    if cap_reached {
+                        connect_btn = connect_btn
+                            .on_disabled_hover_text(crate::i18n::text("msg.75af6e2cdf055573"));
+                    }
+                    if connect_btn.clicked() {
+                        self.credentials.arm_connect();
+                    }
                 }
                 if crate::ui_widgets::profile_save_button(
                     ui,
                     self.editing.is_some(),
                     crate::i18n::text("msg.45c18dd6b9035529"),
-                    self.pending.is_none() && self.ready.is_none(),
+                    can_save,
                 ) {
                     self.error.clear();
+                    self.error_from_test = false;
                     match self.save() {
                         Ok(()) => self.credentials.save = true,
-                        Err(error) => self.error = ShareError::Detailed(error),
+                        Err(error) => {
+                            self.error = ShareError::Local(error);
+                            self.error_from_test = false;
+                        }
                     }
                 }
+                if ui
+                    .add_enabled(
+                        can_test,
+                        egui::Button::new(crate::i18n::text("msg.f938a731f61dc215")),
+                    )
+                    .on_hover_text(crate::i18n::text("msg.5b4ab67d2a6c0f1c"))
+                    .clicked()
+                {
+                    self.start_test_connection();
+                }
+                if is_connected
+                    && ui
+                        .button(crate::i18n::text("msg.bb5bdd176cdf98df"))
+                        .clicked()
+                {
+                    let profile = self.draft.clone();
+                    self.disconnect_profile(&profile);
+                }
             });
+            if can_connect && crate::ui_widgets::modal_enter_pressed(ui) {
+                if self.ready.is_some() {
+                    self.open_requested = true;
+                } else {
+                    self.credentials.arm_connect();
+                }
+            }
         });
         self.visible &= open;
         if !self.visible {
-            self.cancel.store(true, Ordering::Relaxed);
+            self.detach_pending();
+            self.cancel_test();
             self.ready = None;
+            self.ready_profile = None;
             self.open_requested = false;
             self.password.zeroize();
+            self.error.clear();
+            self.error_from_test = false;
+            self.status = None;
+            if self.pending_peer_reload {
+                self.pending_peer_reload = false;
+                let _ = self.sync_profiles_from_disk();
+            }
         }
-        if self.pending.is_some() {
-            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        if self.pending.is_some()
+            || !self.abandoned_pending.is_empty()
+            || self.test_pending.is_some()
+        {
+            ctx.request_repaint_after(Duration::from_millis(50));
         }
     }
 }
 impl Drop for Manager {
     fn drop(&mut self) {
-        self.cancel.store(true, Ordering::Relaxed);
+        self.detach_pending();
+        self.cancel_test();
     }
 }
 

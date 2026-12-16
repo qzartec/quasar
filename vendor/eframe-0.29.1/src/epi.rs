@@ -240,6 +240,27 @@ pub enum HardwareAcceleration {
     Off,
 }
 
+/// Selects whether `eframe` creates a new [`wgpu`] setup or reuses an existing one.
+#[cfg(feature = "wgpu")]
+#[derive(Clone, Default)]
+pub enum WgpuSetup {
+    /// Let `egui_wgpu` create the [`wgpu`] instance, adapter, device, and queue on first window creation.
+    #[default]
+    CreateNew,
+
+    /// Reuse a pre-created [`wgpu`] instance, adapter, device, and queue (for example, Microsoft D3D12 WARP).
+    Existing {
+        /// Pre-created [`wgpu::Instance`].
+        instance: std::sync::Arc<wgpu::Instance>,
+        /// Pre-created [`wgpu::Adapter`].
+        adapter: std::sync::Arc<wgpu::Adapter>,
+        /// Pre-created [`wgpu::Device`].
+        device: std::sync::Arc<wgpu::Device>,
+        /// Pre-created [`wgpu::Queue`].
+        queue: std::sync::Arc<wgpu::Queue>,
+    },
+}
+
 /// Options controlling the behavior of a native window.
 ///
 /// Additional windows can be opened using (egui viewports)[`egui::viewport`].
@@ -348,6 +369,10 @@ pub struct NativeOptions {
     #[cfg(feature = "wgpu")]
     pub wgpu_options: egui_wgpu::WgpuConfiguration,
 
+    /// Selects whether `eframe` creates a new [`wgpu`] setup or reuses an existing one.
+    #[cfg(feature = "wgpu")]
+    pub wgpu_setup: WgpuSetup,
+
     /// Controls whether or not the native window position and size will be
     /// persisted (only if the "persistence" feature is enabled).
     pub persist_window: bool,
@@ -380,6 +405,9 @@ impl Clone for NativeOptions {
 
             #[cfg(feature = "wgpu")]
             wgpu_options: self.wgpu_options.clone(),
+
+            #[cfg(feature = "wgpu")]
+            wgpu_setup: self.wgpu_setup.clone(),
 
             persistence_path: self.persistence_path.clone(),
 
@@ -419,6 +447,9 @@ impl Default for NativeOptions {
             #[cfg(feature = "wgpu")]
             wgpu_options: egui_wgpu::WgpuConfiguration::default(),
 
+            #[cfg(feature = "wgpu")]
+            wgpu_setup: WgpuSetup::default(),
+
             persist_window: true,
 
             persistence_path: None,
@@ -449,6 +480,10 @@ pub struct WebOptions {
     #[cfg(feature = "wgpu")]
     pub wgpu_options: egui_wgpu::WgpuConfiguration,
 
+    /// Selects whether `eframe` creates a new [`wgpu`] setup or reuses an existing one.
+    #[cfg(feature = "wgpu")]
+    pub wgpu_setup: WgpuSetup,
+
     /// Controls whether to apply dithering to minimize banding artifacts.
     ///
     /// Dithering assumes an sRGB output and thus will apply noise to any input value that lies between
@@ -478,6 +513,9 @@ impl Default for WebOptions {
 
             #[cfg(feature = "wgpu")]
             wgpu_options: egui_wgpu::WgpuConfiguration::default(),
+
+            #[cfg(feature = "wgpu")]
+            wgpu_setup: WgpuSetup::default(),
 
             dithering: true,
 
@@ -799,6 +837,7 @@ pub trait Storage {
 }
 
 /// Stores nothing.
+#[allow(dead_code)]
 #[derive(Clone, Default)]
 pub(crate) struct DummyStorage {}
 

@@ -57,17 +57,38 @@ pub struct Request {
     pub answer: Sender<Trust>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustedCertificate {
+    pub key: String,
+    pub endpoint: String,
+    pub route: Option<String>,
+    pub fingerprint: String,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Pin {
     endpoint: String,
     fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<String>,
 }
 
 fn normalize_endpoint(endpoint: &str) -> String {
     endpoint.trim().to_ascii_lowercase()
 }
 
-pub(super) fn pin_key(
+fn split_pin_key(key: &str) -> (String, Option<String>) {
+    let normalized = normalize_endpoint(key);
+    match normalized.split_once('#') {
+        Some((base, route)) if !route.trim().is_empty() => {
+            (base.to_owned(), Some(route.trim().to_owned()))
+        }
+        Some((base, _)) => (base.to_owned(), None),
+        None => (normalized, None),
+    }
+}
+
+pub(crate) fn pin_key(
     host: &str,
     port: u16,
     ssh: Option<&crate::session::Session>,
@@ -95,6 +116,51 @@ pub(super) fn pin_key(
     }
 }
 
+pub fn list_trusted_certs() -> Result<Vec<TrustedCertificate>> {
+    let pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
+    Ok(pins
+        .into_iter()
+        .map(|pin| {
+            let key = normalize_endpoint(&pin.endpoint);
+            let (endpoint, parsed_route) = split_pin_key(&key);
+            TrustedCertificate {
+                key,
+                endpoint,
+                route: pin.route.filter(|r| !r.trim().is_empty()).or(parsed_route),
+                fingerprint: pin.fingerprint,
+            }
+        })
+        .collect())
+}
+
+pub fn revoke_trusted_cert(exact_key: &str) -> Result<bool> {
+    let target = normalize_endpoint(exact_key);
+    if target.is_empty() {
+        return Ok(false);
+    }
+    let lock_path = crate::storage::path("vnc-certificates.lock")?;
+    std::fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::rfb::RfbText("msg.63e2d4693277bbdb"))?,
+    )?;
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, Duration::from_secs(2))?;
+    let mut pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
+    let before = pins.len();
+    pins.retain(|pin| normalize_endpoint(&pin.endpoint) != target);
+    if pins.len() == before {
+        return Ok(false);
+    }
+    crate::storage::save(CERTIFICATES, &pins)?;
+    Ok(true)
+}
+
 pub fn pinned(endpoint: &str) -> Result<Option<String>> {
     let target = normalize_endpoint(endpoint);
     let pins: Vec<Pin> = crate::storage::load(CERTIFICATES)?;
@@ -104,7 +170,9 @@ pub fn pinned(endpoint: &str) -> Result<Option<String>> {
         .map(|pin| pin.fingerprint))
 }
 
-fn remember(endpoint: &str, fingerprint: &str) -> Result<()> {
+
+
+fn remember_with_route(endpoint: &str, fingerprint: &str, route: Option<&str>) -> Result<()> {
     let lock_path = crate::storage::path("vnc-certificates.lock")?;
     std::fs::create_dir_all(
         lock_path
@@ -124,6 +192,10 @@ fn remember(endpoint: &str, fingerprint: &str) -> Result<()> {
     pins.push(Pin {
         endpoint: normalized,
         fingerprint: fingerprint.into(),
+        route: route
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .map(str::to_owned),
     });
     crate::storage::save(CERTIFICATES, &pins)
 }
@@ -242,7 +314,12 @@ impl ServerCertVerifier for Verifier {
                 match wait_for_trust(&receive, &self.stop, TRUST_TIMEOUT) {
                     Some(Trust::Once) => Ok(ServerCertVerified::assertion()),
                     Some(Trust::Remember) => {
-                        remember(&self.pin_key, &fingerprint).map_err(save_error)?;
+                        let route = self
+                            .pin_key
+                            .contains("#ssh:")
+                            .then(|| self.endpoint.as_str());
+                        remember_with_route(&self.pin_key, &fingerprint, route)
+                            .map_err(save_error)?;
                         Ok(ServerCertVerified::assertion())
                     }
                     _ => Err(error),
@@ -384,6 +461,7 @@ fn pump<F: Fn(String)>(
     let mut incoming = Zeroizing::new(Vec::<u8>::new());
     let mut tls_closed = false;
     let mut relay_closed = false;
+    let mut idle_spins = 0u32;
     while !stop.load(Ordering::Relaxed) && !tls_closed && !relay_closed {
         let mut progress = false;
         if outgoing.is_empty() {
@@ -479,7 +557,14 @@ fn pump<F: Fn(String)>(
             }
         }
         if !progress {
-            thread::sleep(Duration::from_millis(1));
+            idle_spins = idle_spins.saturating_add(1);
+            if idle_spins <= 8 {
+                thread::yield_now();
+            } else {
+                thread::sleep(Duration::from_millis(1));
+            }
+        } else {
+            idle_spins = 0;
         }
     }
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);

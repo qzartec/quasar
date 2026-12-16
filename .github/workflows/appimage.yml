@@ -35,7 +35,7 @@ jobs:
       - name: Build QUASAR Terminal (release)
         env:
           OPENSSL_NO_VENDOR: "1"
-        run: cargo build --release --locked
+        run: cargo build --release -p quasar-terminal --locked
 
       - name: Assemble AppDir & build AppImage
         run: |

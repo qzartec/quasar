@@ -1,6 +1,6 @@
 use crate::globe::{canvas_rgba as rgba, scene_random};
 use eframe::egui::{self, epaint, Align2, Color32, FontId, Pos2, Rect, Stroke, Vec2};
-use std::{collections::{BTreeMap, HashSet}, sync::mpsc, time::Duration};
+use std::{collections::BTreeMap, sync::mpsc, time::Duration};
 
 const LAYOUT: &str = "welcome-server-layout.json";
 
@@ -12,6 +12,88 @@ pub struct ServerTarget {
     pub address: String,
     pub group: String,
     pub ping_host: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub enum CardContextAction {
+    Connect(usize),
+    Edit(usize),
+    Duplicate(usize),
+    Delete(usize),
+    ResetPosition(usize),
+}
+
+const DEFAULT_PING_PORT: u16 = 22;
+
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn format_ping_endpoint(host: &str, port: u16) -> String {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let effective_port = if port == 0 { DEFAULT_PING_PORT } else { port };
+    if trimmed.starts_with('[') && trimmed.ends_with(']') {
+        format!("{trimmed}:{effective_port}")
+    } else if trimmed.contains(':') {
+        format!("[{trimmed}]:{effective_port}")
+    } else {
+        format!("{trimmed}:{effective_port}")
+    }
+}
+
+fn split_host_and_port(raw: &str) -> Option<(String, Option<u16>)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let without_user = match trimmed.rsplit_once('@') {
+        Some((_, right)) if !right.is_empty() => right.trim(),
+        _ => trimmed,
+    };
+    if let Some(rest) = without_user.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let host = host.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .filter(|&p| p != 0);
+            return Some((host.to_owned(), port));
+        }
+    }
+    let colon_count = without_user.bytes().filter(|&b| b == b':').count();
+    if colon_count == 1 {
+        if let Some((host, port_str)) = without_user.rsplit_once(':') {
+            let host = host.trim();
+            if !host.is_empty() {
+                if let Ok(port) = port_str.trim().parse::<u16>() {
+                    return Some((host.to_owned(), (port != 0).then_some(port)));
+                }
+            }
+        }
+    }
+    Some((without_user.to_owned(), None))
+}
+
+impl ServerTarget {
+    pub fn ping_endpoint(&self) -> Option<(String, u16)> {
+        let raw = self.ping_host.as_deref()?;
+        let (host, explicit_port) = split_host_and_port(raw)?;
+        let port = explicit_port
+            .or_else(|| {
+                split_host_and_port(&self.address).and_then(|(addr_host, addr_port)| {
+                    addr_host
+                        .eq_ignore_ascii_case(&host)
+                        .then_some(addr_port)
+                        .flatten()
+                })
+            })
+            .unwrap_or(DEFAULT_PING_PORT);
+        Some((host, port))
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -42,6 +124,7 @@ impl Reachability {
 
 enum LayoutCommand {
     Save(String, [f32; 2]),
+    Remove(String),
     Reload,
 }
 
@@ -70,6 +153,24 @@ impl LayoutWorker {
                                 crate::storage::JsonSnapshot::load::<Positions>(LAYOUT);
                             if let Ok(mut data) = data {
                                 data.insert(key, position);
+                                positions = data;
+                                snapshot = fresh;
+                                result = snapshot.save(LAYOUT, &positions);
+                            }
+                        }
+                        if let Err(error) = result {
+                            let _ = updates.send(Err(error.to_string()));
+                            ctx.request_repaint();
+                        }
+                    }
+                    LayoutCommand::Remove(key) => {
+                        positions.remove(&key);
+                        let mut result = snapshot.save(LAYOUT, &positions);
+                        if result.is_err() && snapshot.is_blocked() {
+                            let (fresh, data) =
+                                crate::storage::JsonSnapshot::load::<Positions>(LAYOUT);
+                            if let Ok(mut data) = data {
+                                data.remove(&key);
                                 positions = data;
                                 snapshot = fresh;
                                 result = snapshot.save(LAYOUT, &positions);
@@ -182,6 +283,13 @@ impl Hover {
 }
 
 impl Scene {
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn set_reachability_mode(&mut self, mode: crate::ssh_reachability::MonitorMode) {
+        self.reachability.set_mode(mode);
+    }
+
+    
+
     pub fn reload_layout(&self) {
         if let Some(worker) = &self.storage {
             if let Some(sender) = &worker.send {
@@ -190,13 +298,15 @@ impl Scene {
         }
     }
 
-    pub fn show(
+    
+
+    pub fn show_with_actions(
         &mut self,
         ui: &mut egui::Ui,
         reduced: bool,
         glow: bool,
         servers: &[ServerTarget],
-    ) -> Option<usize> {
+    ) -> Option<CardContextAction> {
         if self.storage.is_none() {
             self.storage = Some(LayoutWorker::start(ui.ctx().clone()));
         }
@@ -220,10 +330,12 @@ impl Scene {
             return egui::ScrollArea::vertical()
                 .id_salt("welcome-scroll")
                 .auto_shrink([false, false])
-                .show(ui, |ui| self.draw(ui, 200., reduced, glow, servers))
+                .show(ui, |ui| {
+                    self.draw_with_actions(ui, 200., reduced, glow, servers)
+                })
                 .inner;
         }
-        self.draw(ui, ui.available_height(), reduced, glow, servers)
+        self.draw_with_actions(ui, ui.available_height(), reduced, glow, servers)
     }
 
     fn change_plane(
@@ -256,14 +368,16 @@ impl Scene {
         }
     }
 
-    fn draw(
+    
+
+    fn draw_with_actions(
         &mut self,
         ui: &mut egui::Ui,
         height: f32,
         reduced: bool,
         glow: bool,
         servers: &[ServerTarget],
-    ) -> Option<usize> {
+    ) -> Option<CardContextAction> {
         let now = ui.input(|input| input.time);
         let minimized = ui
             .ctx()
@@ -377,26 +491,26 @@ impl Scene {
                 }
                 let search_width = ui.available_width().min(280.);
                 if !narrow {
-                    search_changed = ui
-                        .add(
-                            egui::TextEdit::singleline(&mut self.query)
-                                .id_salt("welcome-server-search")
-                                .desired_width(search_width - 10.)
-                                .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
-                        )
-                        .changed();
+                    search_changed = crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        ui.make_persistent_id("welcome-server-search"),
+                        egui::TextEdit::singleline(&mut self.query)
+                            .desired_width((search_width - 10.).max(24.))
+                            .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
+                    )
+                    .changed();
                 }
             });
         });
         if narrow {
-            search_changed |= ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.query)
-                        .id_salt("welcome-server-search-narrow")
-                        .desired_width(width - 10.)
-                        .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
-                )
-                .changed();
+            search_changed |= crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                ui.make_persistent_id("welcome-server-search-narrow"),
+                egui::TextEdit::singleline(&mut self.query)
+                    .desired_width((width - 10.).max(24.))
+                    .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
+            )
+            .changed();
         }
         if search_changed {
             self.search_at = Some(now + 0.18);
@@ -465,19 +579,24 @@ impl Scene {
             .skip(self.page * capacity)
             .take(capacity)
             .collect();
-        let hosts: HashSet<_> = items.iter().filter_map(|&index| servers[index].ping_host.as_deref())
-            .filter(|host| !host.is_empty()).collect();
-        self.reachability.watch(&hosts);
-        if quasar_active && !hosts.is_empty() {
+        let endpoints: Vec<(String, u16)> = items
+            .iter()
+            .filter_map(|&index| servers[index].ping_endpoint())
+            .collect();
+        self.reachability.watch_endpoints(&endpoints);
+        if quasar_active && !endpoints.is_empty() {
             ui.ctx().request_repaint_after(Duration::from_millis(500));
         }
         let mut cards = Vec::with_capacity(items.len());
-        let mut launch = None;
+        let mut card_action = None;
         let pointer = ui.input(|input| input.pointer.hover_pos());
         for (slot, index) in items.into_iter().enumerate() {
             let server = &servers[index];
-            let status = Reachability::from_probe(server.ping_host.as_deref()
-                .and_then(|host| self.reachability.state(host)));
+            let status = Reachability::from_probe(
+                server
+                    .ping_endpoint()
+                    .and_then(|(host, port)| self.reachability.state_endpoint(&host, port)),
+            );
             let column = slot % columns;
             let row = slot / columns;
             let jitter = (scene_random(index + 260) - 0.5) * 0.055;
@@ -556,15 +675,76 @@ impl Scene {
                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                     }
                 }
-                if response.clicked() {
+                if response.clicked() || response.secondary_clicked() {
                     self.selected = Some(key.clone());
-                    self.ripple = Some((key.clone(), self.time));
+                    if response.clicked() {
+                        self.ripple = Some((key.clone(), self.time));
+                    }
                 }
-                if response.double_clicked()
-                    || (response.has_focus()
-                        && ui.input(|input| input.key_pressed(egui::Key::Enter)))
+                let has_custom_position = self.positions.contains_key(key);
+                let mut reset_position = false;
+                response.context_menu(|ui| {
+                    crate::ui_widgets::configure_singleline_menu(ui);
+                    if ui
+                        .add(
+                            egui::Button::new(crate::i18n::text("msg.36b4c0b07f08c596"))
+                                .shortcut_text("Enter"),
+                        )
+                        .clicked()
+                    {
+                        card_action = Some(CardContextAction::Connect(index));
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(crate::i18n::text("msg.4bc581e8d7c99bc8"))
+                        .clicked()
+                    {
+                        card_action = Some(CardContextAction::Edit(index));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .button(crate::i18n::text("msg.405d7000d00d7ca6"))
+                        .clicked()
+                    {
+                        card_action = Some(CardContextAction::Duplicate(index));
+                        ui.close_menu();
+                    }
+                    if ui
+                        .add_enabled(
+                            has_custom_position,
+                            egui::Button::new(crate::i18n::text("msg.bb6e35d7e4333b2f")),
+                        )
+                        .clicked()
+                    {
+                        reset_position = true;
+                        ui.close_menu();
+                    }
+                    ui.separator();
+                    if ui
+                        .button(crate::i18n::text("msg.2dc5cc03535b33b3"))
+                        .clicked()
+                    {
+                        card_action = Some(CardContextAction::Delete(index));
+                        ui.close_menu();
+                    }
+                });
+                if reset_position {
+                    self.positions.remove(key);
+                    top_left = normalized_to_pixel(move_area, [x + jitter, y + jitter]);
+                    if let Some(worker) = &self.storage {
+                        if let Some(sender) = &worker.send {
+                            let _ = sender.send(LayoutCommand::Remove(key.clone()));
+                        }
+                    }
+                    card_action = Some(CardContextAction::ResetPosition(index));
+                }
+                if card_action.is_none()
+                    && (response.double_clicked()
+                        || (response.has_focus()
+                            && ui.input(|input| input.key_pressed(egui::Key::Enter))))
                 {
-                    launch = Some(index);
+                    card_action = Some(CardContextAction::Connect(index));
                 }
                 response
                     .on_hover_cursor(if self.drag.is_some_and(|(owner, _, _)| owner == id) {
@@ -618,7 +798,7 @@ impl Scene {
             center,
             hit.width() * 0.5,
             Stroke::new(
-                1.,
+                1_f32,
                 rgba(
                     [255, 162, 100],
                     if core_hovered {
@@ -644,7 +824,7 @@ impl Scene {
                         .collect();
                     painter.add(egui::Shape::line(
                         points,
-                        Stroke::new(1., rgba([156, 255, 182], (1. - progress) * 0.56)),
+                        Stroke::new(1_f32, rgba([156, 255, 182], (1. - progress) * 0.56)),
                     ));
                 }
             }
@@ -682,7 +862,7 @@ impl Scene {
                 painter.extend(shapes);
             }
         }
-        launch
+        card_action
     }
 }
 
@@ -860,7 +1040,7 @@ fn paint_link(
         (Reachability::Replied, false) => [55, 195, 100],
     };
     let points: Vec<_> = (0..=24).map(|i| point(i as f32 / 24.)).collect();
-    let stroke = Stroke::new(3., rgba(color, strength * if active { 0.6 } else { 0.28 }));
+    let stroke = Stroke::new(3_f32, rgba(color, strength * if active { 0.6 } else { 0.28 }));
     if active {
         painter.add(egui::Shape::line(points, stroke));
     } else {

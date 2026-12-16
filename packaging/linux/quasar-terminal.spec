@@ -1,6 +1,6 @@
 Name:           quasar-terminal
 Version:        %{quasar_version}
-Release:        1%{?dist}
+Release:        %{?quasar_rpm_release}%{!?quasar_rpm_release:1}%{?dist}
 Summary:        QUASAR Terminal — native Rust remote access workspace
 
 License:        Apache-2.0
@@ -47,7 +47,7 @@ tunnels, and network utilities in a single native Rust workspace.
 %build
 export OPENSSL_NO_VENDOR=1
 export QUASAR_RPM_RELEASE="%{release}"
-cargo build --release --locked --offline --target-dir "%{quasar_target_dir}"
+cargo build --release -p quasar-terminal --locked --offline --target-dir "%{quasar_target_dir}"
 
 %install
 install -Dm0755 "%{quasar_target_dir}/release/quasar-terminal" %{buildroot}%{_bindir}/quasar-terminal

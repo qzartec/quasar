@@ -1,5 +1,5 @@
 Name:           quasar-terminal
-Version:        6.37.0
+Version:        6.39.0
 Release:        1%{?dist}
 Summary:        QUASAR Terminal - native Rust remote access workspace
 
@@ -48,7 +48,7 @@ tunnels, and network utilities in a single native Rust workspace.
 %build
 export OPENSSL_NO_VENDOR=1
 export QUASAR_RPM_RELEASE="%{release}"
-cargo build --release --locked
+cargo build --release -p quasar-terminal --locked
 
 %install
 install -Dm0755 target/release/quasar-terminal %{buildroot}%{_bindir}/quasar-terminal
@@ -84,6 +84,9 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Wed Dec 16 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.39.0-1
+- Release QUASAR Terminal 6.39.0 for Fedora COPR (Apache-2.0).
+
 * Sun Dec 13 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.37.0-1
 - Release QUASAR Terminal 6.37.0 for Fedora COPR (Apache-2.0).
 

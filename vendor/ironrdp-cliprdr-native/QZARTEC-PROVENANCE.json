@@ -39,6 +39,8 @@
   },
   "modifications": [
     "Standalone manifest with internal dependencies pinned to the original Git revision",
-    "Resolve Windows format-data requests with a protocol error reply when clipboard access fails permanently or retry scheduling fails"
+    "Resolve Windows format-data requests with a protocol error reply when clipboard access fails permanently or retry scheduling fails",
+    "Add Linux file clipboard support (text/uri-list and x-special/gnome-copied-files) with STREAM_FILECLIP_ENABLED, FILECLIP_NO_FILE_PATHS, and HUGE_FILE_SUPPORT_ENABLED",
+    "Add X11 text/uri-list and x-special/gnome-copied-files atoms, LinuxClipboard::with_file_transfer gating, CAN_LOCK_CLIPDATA snapshot isolation, O_NOFOLLOW offloaded file reads, and bidirectional Remote-to-Local file clipboard staging in a private 0700 temp directory"
   ]
 }

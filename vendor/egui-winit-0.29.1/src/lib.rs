@@ -171,6 +171,94 @@ fn terminal_keyboard_capture(ctx: &egui::Context, viewport: ViewportId) -> bool 
     ctx.data_mut(|data| data.get_temp::<bool>(egui::Id::new(("codebase-terminal-keyboard-capture", viewport))).unwrap_or(false))
 }
 
+/// Records whether the most recent alphabetic input on this viewport used a non-Latin layout.
+pub fn set_terminal_non_latin_layout(ctx: &egui::Context, non_latin: bool) {
+    let viewport = ctx.viewport_id();
+    set_terminal_non_latin_layout_for(ctx, viewport, non_latin);
+}
+
+fn set_terminal_non_latin_layout_for(ctx: &egui::Context, viewport: ViewportId, non_latin: bool) {
+    ctx.data_mut(|data| {
+        data.insert_temp(
+            egui::Id::new(("codebase-terminal-non-latin-layout", viewport)),
+            non_latin,
+        );
+    });
+}
+
+/// Returns whether the most recent alphabetic input on this viewport used a non-Latin layout.
+pub fn terminal_non_latin_layout(ctx: &egui::Context) -> bool {
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| {
+        data.get_temp::<bool>(egui::Id::new(("codebase-terminal-non-latin-layout", viewport)))
+            .unwrap_or(false)
+    })
+}
+
+fn is_ascii_letter_key(key: Option<egui::Key>) -> bool {
+    matches!(
+        key,
+        Some(
+            egui::Key::A
+                | egui::Key::B
+                | egui::Key::C
+                | egui::Key::D
+                | egui::Key::E
+                | egui::Key::F
+                | egui::Key::G
+                | egui::Key::H
+                | egui::Key::I
+                | egui::Key::J
+                | egui::Key::K
+                | egui::Key::L
+                | egui::Key::M
+                | egui::Key::N
+                | egui::Key::O
+                | egui::Key::P
+                | egui::Key::Q
+                | egui::Key::R
+                | egui::Key::S
+                | egui::Key::T
+                | egui::Key::U
+                | egui::Key::V
+                | egui::Key::W
+                | egui::Key::X
+                | egui::Key::Y
+                | egui::Key::Z
+        )
+    )
+}
+
+fn resolve_terminal_active_key(
+    logical_key: Option<egui::Key>,
+    physical_key: Option<egui::Key>,
+    logical_is_non_latin: bool,
+    non_latin_layout: bool,
+    modifiers: egui::Modifiers,
+    terminal_capture: bool,
+) -> Option<egui::Key> {
+    if terminal_capture && modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd {
+        if let Some(phys) = physical_key {
+            let cyrillic_slash_chord = phys == egui::Key::Slash
+                && matches!(logical_key, Some(egui::Key::Period | egui::Key::Comma));
+            let non_latin_punct_chord = non_latin_layout
+                && !is_ascii_letter_key(logical_key)
+                && matches!(
+                    phys,
+                    egui::Key::Slash
+                        | egui::Key::OpenBracket
+                        | egui::Key::CloseBracket
+                        | egui::Key::Backslash
+                        | egui::Key::Minus
+                );
+            if logical_is_non_latin || cyrillic_slash_chord || non_latin_punct_chord {
+                return Some(phys);
+            }
+        }
+    }
+    logical_key.or(physical_key)
+}
+
 /// Route clipboard shortcuts on the focused remote desktop without reading the
 /// local clipboard. File and image formats may have no plain-text representation.
 pub fn set_remote_clipboard_capture(ctx: &egui::Context, capture: bool) {
@@ -213,6 +301,7 @@ pub struct State {
     start_time: web_time::Instant,
     egui_input: egui::RawInput,
     terminal_key_presses: Vec<TerminalKeyPress>,
+    non_latin_layout: bool,
     rdp_keyboard: RdpKeyboardBatch,
     rdp_right_alt: bool,
     rdp_composing: bool,
@@ -286,6 +375,7 @@ impl State {
             start_time: web_time::Instant::now(),
             egui_input,
             terminal_key_presses: Vec::new(),
+            non_latin_layout: false,
             rdp_keyboard: RdpKeyboardBatch::default(),
             rdp_right_alt: false,
             rdp_composing: false,
@@ -1008,6 +1098,24 @@ impl State {
             None
         };
 
+        let logical_is_non_latin = match logical_key {
+            winit::keyboard::Key::Character(s) => s
+                .chars()
+                .any(|ch| ch.is_alphabetic() && !ch.is_ascii_alphabetic()),
+            _ => false,
+        };
+        if pressed {
+            if logical_is_non_latin {
+                self.non_latin_layout = true;
+                set_terminal_non_latin_layout_for(&self.egui_ctx, self.viewport_id, true);
+            } else if let winit::keyboard::Key::Character(s) = logical_key {
+                if s.chars().any(|ch| ch.is_ascii_alphabetic()) {
+                    self.non_latin_layout = false;
+                    set_terminal_non_latin_layout_for(&self.egui_ctx, self.viewport_id, false);
+                }
+            }
+        }
+
         let logical_key = key_from_winit_key(logical_key);
 
         // Helpful logging to enable when adding new key support
@@ -1019,12 +1127,21 @@ impl State {
             physical_key
         );
 
+        let terminal_capture = terminal_keyboard_capture(&self.egui_ctx, self.viewport_id);
+
         // "Logical OR physical key" is a fallback mechanism for keyboard layouts without Latin characters: it lets them
         // emit events as if the corresponding keys from the Latin layout were pressed. In this case, clipboard shortcuts
         // are mapped to the physical keys that normally contain C, X, V, etc.
         // See also: https://github.com/emilk/egui/issues/3653
-        if let Some(active_key) = logical_key.or(physical_key) {
-            if pressed && !terminal_keyboard_capture(&self.egui_ctx, self.viewport_id) {
+        if let Some(active_key) = resolve_terminal_active_key(
+            logical_key,
+            physical_key,
+            logical_is_non_latin,
+            self.non_latin_layout,
+            self.egui_input.modifiers,
+            terminal_capture,
+        ) {
+            if pressed && !terminal_capture {
                 if is_cut_command(self.egui_input.modifiers, active_key) {
                     self.egui_input.events.push(egui::Event::Cut);
                     return;

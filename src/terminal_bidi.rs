@@ -19,6 +19,17 @@ impl Layout {
         }
     }
 
+    pub fn new_if_needed(screen: &vt100::Screen, rows: u16, cols: u16) -> Option<Self> {
+        let mut layout_rows: Option<Vec<Option<Row>>> = None;
+        for row in 0..rows {
+            if let Some(bidi_row) = Row::new(screen, row, cols) {
+                let list = layout_rows.get_or_insert_with(|| (0..rows).map(|_| None).collect());
+                list[usize::from(row)] = Some(bidi_row);
+            }
+        }
+        layout_rows.map(|rows| Self { rows })
+    }
+
     pub fn logical(&self, row: u16, visual: u16) -> u16 {
         self.rows
             .get(usize::from(row))

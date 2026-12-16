@@ -1,12 +1,28 @@
 use crate::{
-    connection_list_transfer::{self as exchange, ImportOutcome, Profiles},
+    connection_list_transfer::{self as exchange, ExternalImportPreview, ImportOutcome, Profiles},
     file_picker::{self, Filter, Mode, Request},
     file_picker_broker::{self as picker, Broker},
     i18n::text,
+    session_importers::ImportFormat,
     ui_dialogs::{self, Window},
     ui_widgets::{self, Icon},
     App,
 };
+
+const PHRASE_IMPORT_FORMAT: &str = "msg.802ece426c016436";
+const PHRASE_ROOT_GROUP_PREFIX: &str = "msg.2a2abf255ad92acf";
+const PHRASE_ROOT_GROUP_HINT: &str = "msg.de31542ddf2cffd4";
+const PHRASE_IMPORT_NO_PASSWORDS_NOTE: &str = "msg.a16ceab224db5c84";
+const PHRASE_CHOOSE_FILE: &str = "msg.b47314f4829a0e43";
+const PHRASE_CHOOSE_FOLDER: &str = "msg.582804fbabc59b32";
+const PHRASE_IMPORT_DEFAULT_SSH_CONFIG: &str = "msg.6b472569c61f7a5d";
+const PHRASE_PREVIEW_READY: &str = "msg.05be3932d260e9ec";
+const PHRASE_PREVIEW_DUPLICATES: &str = "msg.e8560c60c2959a81";
+const PHRASE_PREVIEW_SKIPPED: &str = "msg.4c414dbf180037ec";
+const PHRASE_PREVIEW_UNSUPPORTED_FIELDS: &str = "msg.40370526f5fca8c6";
+const PHRASE_PREVIEW_NO_PROFILES: &str = "msg.5bb63d06d58ab01d";
+const PHRASE_IMPORT_ACTION: &str = "msg.848ed368817d3399";
+const PHRASE_EXPORT_OPENSSH_CONFIG: &str = "msg.1ca8ca77a42cd01f";
 use eframe::egui;
 use std::{
     collections::BTreeSet,
@@ -54,12 +70,32 @@ impl Drop for Password {
 
 enum Work {
     Export(Profiles, BTreeSet<String>, bool),
-    Import,
+    ExportOpenSsh(Vec<crate::session::Session>),
+    ImportJson,
+    ImportExternal {
+        format: ImportFormat,
+        root_prefix: String,
+        folder: bool,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GroupsAction {
+    Continue,
+    ExportJson,
+    ExportOpenSsh,
 }
 
 enum Complete {
     Exported { with_vault: bool },
     Imported(ImportOutcome),
+    Previewed(ExternalImportPreview, BTreeSet<String>),
+}
+
+enum ImportSourceAction {
+    PickFile,
+    PickFolder,
+    DefaultOpenSsh(PathBuf),
 }
 
 enum Stage {
@@ -70,6 +106,17 @@ enum Stage {
         groups: BTreeSet<String>,
         selected: BTreeSet<String>,
         include_vault: bool,
+    },
+    ImportSource {
+        format: ImportFormat,
+        root_prefix: String,
+        default_ssh_config: Option<PathBuf>,
+        default_ssh_probe: Option<Receiver<Option<PathBuf>>>,
+    },
+    ImportPreview {
+        preview: ExternalImportPreview,
+        selected_ssh: Vec<bool>,
+        security_partial_hosts: BTreeSet<String>,
     },
     Picker(picker::Ticket, Work),
     File(Receiver<Result<Complete, String>>),
@@ -95,19 +142,36 @@ impl Manager {
         vault: &crate::vault::Manager,
         has_profiles: bool,
     ) {
+        let policy = crate::enterprise_policy::current();
         for (operation, icon, enabled) in [
-            (Operation::Export, Icon::Upload, has_profiles),
+            (
+                Operation::Export,
+                Icon::Upload,
+                has_profiles && policy.allow_connection_export,
+            ),
             (Operation::Import, Icon::Download, true),
         ] {
+            let is_export = matches!(operation, Operation::Export);
+            if is_export && !policy.allow_connection_export && policy.hide_disabled_ui {
+                continue;
+            }
+            let tip = if is_export && !policy.allow_connection_export {
+                text("msg.7f4038cdff214ba3")
+            } else {
+                text(operation.label())
+            };
             if ui_widgets::icon_button(
                 ui,
                 icon,
-                text(operation.label()),
+                tip,
                 false,
                 enabled && self.transfer.is_none(),
             )
             .clicked()
             {
+                if is_export && !policy.allow_connection_export {
+                    continue;
+                }
                 let stage = if vault.may_have_vault() {
                     let mut password = Password::default();
                     password.focus = true;
@@ -148,17 +212,7 @@ impl Manager {
                             include_vault: false,
                         }
                     }
-                    Operation::Import => match start_picker(
-                        ctx,
-                        app.file_picker_broker.as_mut(),
-                        Work::Import,
-                    ) {
-                        Some(stage) => stage,
-                        None => {
-                            app.error = text("msg.1a74e45d37d452c6").to_owned();
-                            return;
-                        }
-                    },
+                    Operation::Import => enter_import_source(ctx),
                 },
             },
             Stage::Password(mut password) => {
@@ -183,17 +237,7 @@ impl Manager {
                                     include_vault: false,
                                 }
                             }
-                            Operation::Import => match start_picker(
-                                ctx,
-                                app.file_picker_broker.as_mut(),
-                                Work::Import,
-                            ) {
-                                Some(stage) => stage,
-                                None => {
-                                    app.error = text("msg.1a74e45d37d452c6").to_owned();
-                                    return;
-                                }
-                            },
+                            Operation::Import => enter_import_source(ctx),
                         }
                     }
                     Some(Ok(false) | Err(TryRecvError::Disconnected)) => {
@@ -212,31 +256,184 @@ impl Manager {
                 groups,
                 mut selected,
                 mut include_vault,
-            } => match show_groups(
+            } => {
+                let has_selected_ssh = profiles
+                    .ssh
+                    .iter()
+                    .any(|session| selected.contains(session.group.trim()));
+                match show_groups(
+                    ctx,
+                    &groups,
+                    &mut selected,
+                    app.vault.may_have_vault(),
+                    &mut include_vault,
+                    has_selected_ssh,
+                ) {
+                    None => return,
+                    Some(GroupsAction::Continue) => Stage::Groups {
+                        profiles,
+                        groups,
+                        selected,
+                        include_vault,
+                    },
+                    Some(GroupsAction::ExportJson) => {
+                        if !crate::enterprise_policy::current().allow_connection_export {
+                            app.error = text("msg.7f4038cdff214ba3").to_owned();
+                            return;
+                        }
+                        match start_picker(
+                            ctx,
+                            app.file_picker_broker.as_mut(),
+                            Work::Export(profiles, selected, include_vault),
+                        ) {
+                            Some(stage) => stage,
+                            None => {
+                                app.error = text("msg.1a74e45d37d452c6").to_owned();
+                                return;
+                            }
+                        }
+                    }
+                    Some(GroupsAction::ExportOpenSsh) => {
+                        if !crate::enterprise_policy::current().allow_connection_export {
+                            app.error = text("msg.7f4038cdff214ba3").to_owned();
+                            return;
+                        }
+                        let ssh_sessions: Vec<crate::session::Session> = profiles
+                            .ssh
+                            .into_iter()
+                            .filter(|session| selected.contains(session.group.trim()))
+                            .collect();
+                        match start_picker(
+                            ctx,
+                            app.file_picker_broker.as_mut(),
+                            Work::ExportOpenSsh(ssh_sessions),
+                        ) {
+                            Some(stage) => stage,
+                            None => {
+                                app.error = text("msg.1a74e45d37d452c6").to_owned();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Stage::ImportSource {
+                mut format,
+                mut root_prefix,
+                mut default_ssh_config,
+                mut default_ssh_probe,
+            } => {
+                if let Some(rx) = default_ssh_probe.as_ref() {
+                    match rx.try_recv() {
+                        Ok(found) => {
+                            default_ssh_config = found;
+                            default_ssh_probe = None;
+                        }
+                        Err(TryRecvError::Disconnected) => {
+                            default_ssh_probe = None;
+                        }
+                        Err(TryRecvError::Empty) => {}
+                    }
+                }
+                match show_import_source(
+                    ctx,
+                    &mut format,
+                    &mut root_prefix,
+                    default_ssh_config.as_deref(),
+                ) {
+                    None => return,
+                    Some(None) => Stage::ImportSource {
+                        format,
+                        root_prefix,
+                        default_ssh_config,
+                        default_ssh_probe,
+                    },
+                    Some(Some(ImportSourceAction::DefaultOpenSsh(path))) => {
+                        let job = FileJob::PreviewExternal {
+                            format: ImportFormat::OpenSsh,
+                            root_prefix,
+                            existing: app.saved_list_snapshot(),
+                        };
+                        match job.start(ctx, path) {
+                            Ok(receiver) => Stage::File(receiver),
+                            Err(message) => {
+                                app.error = message;
+                                return;
+                            }
+                        }
+                    }
+                    Some(Some(ImportSourceAction::PickFile)) => {
+                        let work = if format == ImportFormat::QuasarJson {
+                            Work::ImportJson
+                        } else {
+                            Work::ImportExternal {
+                                format,
+                                root_prefix,
+                                folder: false,
+                            }
+                        };
+                        match start_picker(ctx, app.file_picker_broker.as_mut(), work) {
+                            Some(stage) => stage,
+                            None => {
+                                app.error = text("msg.1a74e45d37d452c6").to_owned();
+                                return;
+                            }
+                        }
+                    }
+                    Some(Some(ImportSourceAction::PickFolder)) => {
+                        let work = Work::ImportExternal {
+                            format,
+                            root_prefix,
+                            folder: true,
+                        };
+                        match start_picker(ctx, app.file_picker_broker.as_mut(), work) {
+                            Some(stage) => stage,
+                            None => {
+                                app.error = text("msg.1a74e45d37d452c6").to_owned();
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            Stage::ImportPreview {
+                mut preview,
+                mut selected_ssh,
+                security_partial_hosts,
+            } => match show_import_preview(
                 ctx,
-                &groups,
-                &mut selected,
-                app.vault.may_have_vault(),
-                &mut include_vault,
+                &preview,
+                &mut selected_ssh,
+                &security_partial_hosts,
             ) {
                 None => return,
-                Some(false) => Stage::Groups {
-                    profiles,
-                    groups,
-                    selected,
-                    include_vault,
+                Some(false) => Stage::ImportPreview {
+                    preview,
+                    selected_ssh,
+                    security_partial_hosts,
                 },
-                Some(true) => match start_picker(
-                    ctx,
-                    app.file_picker_broker.as_mut(),
-                    Work::Export(profiles, selected, include_vault),
-                ) {
-                    Some(stage) => stage,
-                    None => {
-                        app.error = text("msg.1a74e45d37d452c6").to_owned();
-                        return;
+                Some(true) => {
+                    if preview.format == ImportFormat::OpenSsh {
+                        let mut idx = 0usize;
+                        preview.profiles.ssh.retain(|_| {
+                            let keep = selected_ssh.get(idx).copied().unwrap_or(true);
+                            idx += 1;
+                            keep
+                        });
                     }
-                },
+                    let job = FileJob::CommitExternal {
+                        profiles: preview.profiles,
+                        existing: app.saved_list_snapshot(),
+                        prior_duplicates: preview.duplicates,
+                    };
+                    match job.start(ctx, PathBuf::new()) {
+                        Ok(receiver) => Stage::File(receiver),
+                        Err(message) => {
+                            app.error = message;
+                            return;
+                        }
+                    }
+                }
             },
             Stage::Picker(ticket, work) => match ticket.try_take() {
                 None => Stage::Picker(ticket, work),
@@ -248,7 +445,17 @@ impl Manager {
                         Work::Export(profiles, groups, include_vault) => {
                             FileJob::Export(profiles, groups, include_vault)
                         }
-                        Work::Import => FileJob::Import(app.saved_list_snapshot()),
+                        Work::ExportOpenSsh(sessions) => FileJob::ExportOpenSsh(sessions),
+                        Work::ImportJson => FileJob::ImportJson(app.saved_list_snapshot()),
+                        Work::ImportExternal {
+                            format,
+                            root_prefix,
+                            ..
+                        } => FileJob::PreviewExternal {
+                            format,
+                            root_prefix,
+                            existing: app.saved_list_snapshot(),
+                        },
                     };
                     match job.start(ctx, path) {
                         Ok(receiver) => Stage::File(receiver),
@@ -275,6 +482,21 @@ impl Manager {
                         },
                     );
                     return;
+                }
+                Ok(Ok(Complete::Previewed(preview, security_partial_hosts))) => {
+                    let selected_ssh = if preview.format == ImportFormat::OpenSsh {
+                        crate::session_importers::default_openssh_host_selection(
+                            &preview.profiles.ssh,
+                            &security_partial_hosts,
+                        )
+                    } else {
+                        vec![true; preview.profiles.ssh.len()]
+                    };
+                    Stage::ImportPreview {
+                        preview,
+                        selected_ssh,
+                        security_partial_hosts,
+                    }
                 }
                 Ok(Ok(Complete::Imported(outcome))) => {
                     let added = outcome.appended.len();
@@ -523,20 +745,22 @@ fn show_groups(
     selected: &mut BTreeSet<String>,
     can_include_vault: bool,
     include_vault: &mut bool,
-) -> Option<bool> {
+    has_selected_ssh: bool,
+) -> Option<GroupsAction> {
     let mut open = true;
     let mut cancel = false;
-    let mut accept = false;
+    let mut action = GroupsAction::Continue;
+    let allow_export = crate::enterprise_policy::current().allow_connection_export;
     Window::new("msg.855490106f945d2b")
         .id(egui::Id::new("saved-list-export-groups"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
         .body_scroll(false)
-        .default_width(480.)
+        .default_width(540.)
         .collapsible(false)
         .show(ctx, |ui| {
-            clamp_dialog_content_width(ctx, ui, 480.0);
+            clamp_dialog_content_width(ctx, ui, 540.0);
             let available_body = (if ctx.embed_viewports() {
                 ctx.screen_rect().height() - 162.0
             } else {
@@ -560,7 +784,7 @@ fn show_groups(
                 egui::Frame::none()
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
                     .rounding(egui::Rounding::same(6.0))
@@ -623,7 +847,7 @@ fn show_groups(
                         egui::Frame::none()
                             .fill(ui.visuals().extreme_bg_color)
                             .stroke(egui::Stroke::new(
-                                1.0,
+                                1.0_f32,
                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                             ))
                             .rounding(egui::Rounding::same(6.0))
@@ -642,7 +866,7 @@ fn show_groups(
                 egui::Frame::none()
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(
-                        1.0,
+                        1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
                     .rounding(egui::Rounding::same(6.0))
@@ -661,15 +885,364 @@ fn show_groups(
                 ui.add_space(2.0);
             }
             ui_widgets::dialog_actions(ui, |ui| {
+                let openssh_label = if compact {
+                    egui::RichText::new(text(PHRASE_EXPORT_OPENSSH_CONFIG)).small()
+                } else {
+                    egui::RichText::new(text(PHRASE_EXPORT_OPENSSH_CONFIG))
+                };
+                let mut openssh_btn = egui::Button::new(openssh_label);
+                if compact {
+                    openssh_btn = openssh_btn.small();
+                }
+                if ui
+                    .add_enabled(
+                        allow_export && !selected.is_empty() && has_selected_ssh,
+                        openssh_btn,
+                    )
+                    .clicked()
+                {
+                    action = GroupsAction::ExportOpenSsh;
+                }
+                cancel = ui.button(text("msg.8fbe9b75cbdfbfa6")).clicked();
+                if ui_widgets::primary_enabled(
+                    ui,
+                    text("msg.a42aee58d60a7d2a"),
+                    allow_export && !selected.is_empty(),
+                )
+                .clicked()
+                {
+                    action = GroupsAction::ExportJson;
+                }
+            });
+            if !compact && !ui_dialogs::native_modal(ctx) {
+                ui.add_space(6.0);
+            }
+        });
+    (open && !cancel).then_some(action)
+}
+
+fn enter_import_source(ctx: &egui::Context) -> Stage {
+    let (tx, rx) = mpsc::channel();
+    let repaint = ctx.clone();
+    let probe = std::thread::Builder::new()
+        .name("import-default-ssh-probe".into())
+        .spawn(move || {
+            let found = crate::ssh_config::default_config_path().filter(|p| p.is_file());
+            let _ = tx.send(found);
+            repaint.request_repaint();
+            ui_widgets::wake_ui();
+        })
+        .ok()
+        .map(|_| rx);
+    Stage::ImportSource {
+        format: ImportFormat::QuasarJson,
+        root_prefix: String::new(),
+        default_ssh_config: None,
+        default_ssh_probe: probe,
+    }
+}
+
+fn show_import_source(
+    ctx: &egui::Context,
+    format: &mut ImportFormat,
+    root_prefix: &mut String,
+    default_ssh_config: Option<&std::path::Path>,
+) -> Option<Option<ImportSourceAction>> {
+    let mut open = true;
+    let mut cancel = false;
+    let mut action: Option<ImportSourceAction> = None;
+    let default_ssh = (*format == ImportFormat::OpenSsh)
+        .then_some(default_ssh_config)
+        .flatten();
+    Window::new("msg.dd03d1ff8eff2d89")
+        .id(egui::Id::new("saved-list-import-source"))
+        .open(&mut open)
+        .owner_modal(true)
+        .resizable(false)
+        .body_scroll(false)
+        .default_width(500.)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            clamp_dialog_content_width(ctx, ui, 500.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.strong(text(PHRASE_IMPORT_FORMAT));
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = ui_widgets::GAP;
+                for &candidate in ImportFormat::ALL {
+                    if ui
+                        .selectable_label(*format == candidate, candidate.label())
+                        .clicked()
+                    {
+                        *format = candidate;
+                    }
+                }
+            });
+            if *format != ImportFormat::QuasarJson {
+                let prefix_caption = text(PHRASE_ROOT_GROUP_PREFIX);
+                let width = ui_widgets::measure_caption_width(ui, &[prefix_caption]);
+                ui_widgets::connection_field_with_width(
+                    ui,
+                    prefix_caption,
+                    width,
+                    |ui| {
+                        ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(root_prefix)
+                                .hint_text(text(PHRASE_ROOT_GROUP_HINT)),
+                        );
+                    },
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text(PHRASE_IMPORT_NO_PASSWORDS_NOTE))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+                if let Some(ssh_path) = default_ssh {
+                    if ui.button(text(PHRASE_IMPORT_DEFAULT_SSH_CONFIG)).clicked() {
+                        action = Some(ImportSourceAction::DefaultOpenSsh(ssh_path.to_path_buf()));
+                    }
+                }
+            }
+            ui.add_space(4.0);
+            ui_widgets::dialog_actions(ui, |ui| {
+                cancel = ui.button(text("msg.8fbe9b75cbdfbfa6")).clicked();
+                if format.supports_folder() && ui.button(text(PHRASE_CHOOSE_FOLDER)).clicked() {
+                    action = Some(ImportSourceAction::PickFolder);
+                }
+                if ui_widgets::primary_enabled(ui, text(PHRASE_CHOOSE_FILE), true).clicked() {
+                    action = Some(ImportSourceAction::PickFile);
+                }
+            });
+            if !ui_dialogs::native_modal(ctx) {
+                ui.add_space(6.0);
+            }
+        });
+    (open && !cancel).then_some(action)
+}
+
+fn show_import_preview(
+    ctx: &egui::Context,
+    preview: &ExternalImportPreview,
+    selected_ssh: &mut Vec<bool>,
+    security_partial_hosts: &BTreeSet<String>,
+) -> Option<bool> {
+    let mut open = true;
+    let mut cancel = false;
+    let mut accept = false;
+    if selected_ssh.len() != preview.profiles.ssh.len() {
+        *selected_ssh = if preview.format == ImportFormat::OpenSsh {
+            crate::session_importers::default_openssh_host_selection(
+                &preview.profiles.ssh,
+                security_partial_hosts,
+            )
+        } else {
+            vec![true; preview.profiles.ssh.len()]
+        };
+    }
+    let selected_ready = if preview.format == ImportFormat::OpenSsh {
+        let non_ssh = preview.profiles.len().saturating_sub(preview.profiles.ssh.len());
+        non_ssh + selected_ssh.iter().filter(|&&checked| checked).count()
+    } else {
+        preview.profiles.len()
+    };
+    Window::new("msg.dd03d1ff8eff2d89")
+        .id(egui::Id::new("saved-list-import-preview"))
+        .open(&mut open)
+        .owner_modal(true)
+        .resizable(false)
+        .body_scroll(false)
+        .default_width(520.)
+        .collapsible(false)
+        .show(ctx, |ui| {
+            clamp_dialog_content_width(ctx, ui, 520.0);
+            let available_body = (if ctx.embed_viewports() {
+                ctx.screen_rect().height() - 168.0
+            } else {
+                ctx.input(|input| input.viewport().monitor_size.map(|size| size.y))
+                    .unwrap_or(720.0)
+                    - 168.0
+            })
+            .max(100.0);
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.horizontal_wrapped(|ui| {
+                ui.strong(preview.format.label());
+                ui.label("·");
+                ui.label(format!("{}: {selected_ready}", text(PHRASE_PREVIEW_READY)));
+                ui.label("·");
+                ui.label(format!(
+                    "{}: {}",
+                    text(PHRASE_PREVIEW_DUPLICATES),
+                    preview.duplicates
+                ));
+                ui.label("·");
+                ui.label(format!(
+                    "{}: {}",
+                    text(PHRASE_PREVIEW_SKIPPED),
+                    preview.skipped.len()
+                ));
+            });
+            let pairs = preview.counts.non_zero_pairs();
+            if !pairs.is_empty() {
+                let breakdown = pairs
+                    .iter()
+                    .map(|(proto, count)| format!("{proto}: {count}"))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                ui.add(egui::Label::new(egui::RichText::new(breakdown).strong()).wrap());
+            } else {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text(PHRASE_PREVIEW_NO_PROFILES))
+                            .color(ui.visuals().warn_fg_color),
+                    )
+                    .wrap(),
+                );
+            }
+            if preview.format == ImportFormat::OpenSsh && !preview.profiles.ssh.is_empty() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = ui_widgets::GAP;
+                    let all_checked = selected_ssh.iter().all(|&c| c);
+                    let none_checked = selected_ssh.iter().all(|&c| !c);
+                    if ui
+                        .add_enabled(
+                            !all_checked,
+                            egui::Button::new(text("msg.9a6e498b21abe2a3")).small(),
+                        )
+                        .clicked()
+                    {
+                        selected_ssh.fill(true);
+                    }
+                    if ui
+                        .add_enabled(
+                            !none_checked,
+                            egui::Button::new(text("msg.8f51ce8cd7c6f479")).small(),
+                        )
+                        .clicked()
+                    {
+                        selected_ssh.fill(false);
+                    }
+                });
+                let host_list_h = (available_body - 140.0).clamp(54.0, 150.0);
+                egui::Frame::none()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("saved-list-import-preview-openssh-hosts")
+                            .auto_shrink([false, true])
+                            .max_height(host_list_h)
+                            .show(ui, |ui| {
+                                for (idx, session) in preview.profiles.ssh.iter().enumerate() {
+                                    let is_partial =
+                                        crate::session_importers::is_security_partial_host(
+                                            &session.name,
+                                            security_partial_hosts,
+                                        );
+                                    let label = if is_partial {
+                                        format!(
+                                            "{} ({}:{}) [!]",
+                                            session.name, session.host, session.port
+                                        )
+                                    } else {
+                                        format!(
+                                            "{} ({}:{})",
+                                            session.name, session.host, session.port
+                                        )
+                                    };
+                                    let text_val = if is_partial {
+                                        egui::RichText::new(label)
+                                            .small()
+                                            .color(ui.visuals().warn_fg_color)
+                                    } else {
+                                        egui::RichText::new(label).small()
+                                    };
+                                    if let Some(checked) = selected_ssh.get_mut(idx) {
+                                        ui.checkbox(checked, text_val);
+                                    }
+                                }
+                            });
+                    });
+            }
+            if !preview.unsupported_fields.is_empty() {
+                let list = preview
+                    .unsupported_fields
+                    .iter()
+                    .take(12)
+                    .cloned()
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format!(
+                            "{}: {list}",
+                            text(PHRASE_PREVIEW_UNSUPPORTED_FIELDS)
+                        ))
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+            }
+            if !preview.warnings.is_empty() || !preview.skipped.is_empty() {
+                let max_h = (available_body - 110.0).clamp(54.0, 180.0);
+                egui::Frame::none()
+                    .fill(ui.visuals().extreme_bg_color)
+                    .stroke(egui::Stroke::new(
+                        1.0_f32,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    ))
+                    .rounding(egui::Rounding::same(6.0))
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .show(ui, |ui| {
+                        egui::ScrollArea::vertical()
+                            .id_salt("saved-list-import-preview-skipped")
+                            .auto_shrink([false, true])
+                            .max_height(max_h)
+                            .show(ui, |ui| {
+                                for warning in &preview.warnings {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(warning)
+                                                .small()
+                                                .color(ui.visuals().warn_fg_color),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                                for item in preview.skipped.iter().take(200) {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(format!(
+                                                "{}: {}",
+                                                item.name, item.reason
+                                            ))
+                                            .small(),
+                                        )
+                                        .wrap(),
+                                    );
+                                }
+                            });
+                    });
+            }
+            ui.add_space(4.0);
+            ui_widgets::dialog_actions(ui, |ui| {
                 cancel = ui.button(text("msg.8fbe9b75cbdfbfa6")).clicked();
                 accept = ui_widgets::primary_enabled(
                     ui,
-                    text("msg.a42aee58d60a7d2a"),
-                    !selected.is_empty(),
+                    text(PHRASE_IMPORT_ACTION),
+                    selected_ready > 0,
                 )
                 .clicked();
             });
-            if !compact && !ui_dialogs::native_modal(ctx) {
+            if !ui_dialogs::native_modal(ctx) {
                 ui.add_space(6.0);
             }
         });
@@ -680,7 +1253,87 @@ fn start_picker(ctx: &egui::Context, broker: Option<&mut Broker>, work: Work) ->
     let broker = broker?;
     let viewport = egui::ViewportId::ROOT;
     let owner = ui_dialogs::owner_identity(ctx, viewport)?;
-    let export = matches!(&work, Work::Export(..));
+    let export = matches!(&work, Work::Export(..) | Work::ExportOpenSsh(..));
+    let suggested_name = match &work {
+        Work::Export(..) => "quasar-connections.json".into(),
+        Work::ExportOpenSsh(..) => "quasar-ssh-config".into(),
+        _ => Default::default(),
+    };
+    let (mode, directory, filters) = match &work {
+        Work::Export(..) => (
+            Mode::SaveFile,
+            directories::BaseDirs::new()
+                .map(|dirs| dirs.home_dir().to_path_buf())
+                .unwrap_or_default(),
+            vec![Filter {
+                label: "JSON",
+                extensions: vec!["json".into()],
+            }],
+        ),
+        Work::ExportOpenSsh(..) => (
+            Mode::SaveFile,
+            directories::BaseDirs::new()
+                .map(|dirs| {
+                    let ssh = dirs.home_dir().join(".ssh");
+                    if ssh.is_dir() {
+                        ssh
+                    } else {
+                        dirs.home_dir().to_path_buf()
+                    }
+                })
+                .unwrap_or_default(),
+            Vec::new(),
+        ),
+        Work::ImportJson => (
+            Mode::OpenFile,
+            directories::BaseDirs::new()
+                .map(|dirs| dirs.home_dir().to_path_buf())
+                .unwrap_or_default(),
+            vec![Filter {
+                label: "JSON",
+                extensions: vec!["json".into()],
+            }],
+        ),
+        Work::ImportExternal { format, folder, .. } => {
+            let dir = if *format == ImportFormat::OpenSsh {
+                directories::BaseDirs::new()
+                    .map(|dirs| {
+                        let ssh = dirs.home_dir().join(".ssh");
+                        if ssh.is_dir() {
+                            ssh
+                        } else {
+                            dirs.home_dir().to_path_buf()
+                        }
+                    })
+                    .unwrap_or_default()
+            } else {
+                directories::BaseDirs::new()
+                    .map(|dirs| dirs.home_dir().to_path_buf())
+                    .unwrap_or_default()
+            };
+            let filters = if *folder || *format == ImportFormat::OpenSsh {
+                Vec::new()
+            } else {
+                vec![Filter {
+                    label: format.label(),
+                    extensions: format
+                        .file_extensions()
+                        .iter()
+                        .map(|ext| (*ext).into())
+                        .collect(),
+                }]
+            };
+            (
+                if *folder {
+                    Mode::Folder
+                } else {
+                    Mode::OpenFile
+                },
+                dir,
+                filters,
+            )
+        }
+    };
     broker.activate_owner(owner);
     let request = Request {
         id: egui::Id::new("saved-list-file-picker"),
@@ -690,23 +1343,10 @@ fn start_picker(ctx: &egui::Context, broker: Option<&mut Broker>, work: Work) ->
         } else {
             "msg.dd03d1ff8eff2d89"
         }),
-        mode: if export {
-            Mode::SaveFile
-        } else {
-            Mode::OpenFile
-        },
-        directory: directories::BaseDirs::new()
-            .map(|dirs| dirs.home_dir().to_path_buf())
-            .unwrap_or_default(),
-        suggested_name: if export {
-            "quasar-connections.json".into()
-        } else {
-            Default::default()
-        },
-        filters: vec![Filter {
-            label: "JSON",
-            extensions: vec!["json".into()],
-        }],
+        mode,
+        directory,
+        suggested_name,
+        filters,
     };
     let options = file_picker::Options {
         exclusive_save: export,
@@ -721,7 +1361,18 @@ fn start_picker(ctx: &egui::Context, broker: Option<&mut Broker>, work: Work) ->
 
 enum FileJob {
     Export(Profiles, BTreeSet<String>, bool),
-    Import(Profiles),
+    ExportOpenSsh(Vec<crate::session::Session>),
+    ImportJson(Profiles),
+    PreviewExternal {
+        format: ImportFormat,
+        root_prefix: String,
+        existing: Profiles,
+    },
+    CommitExternal {
+        profiles: Profiles,
+        existing: Profiles,
+        prior_duplicates: usize,
+    },
 }
 
 impl FileJob {
@@ -731,8 +1382,10 @@ impl FileJob {
         path: PathBuf,
     ) -> Result<Receiver<Result<Complete, String>>, String> {
         let key = match &self {
-            Self::Export(..) => "msg.d59192c3a76cd5dc",
-            Self::Import(_) => "msg.1391f9d46507c8e1",
+            Self::Export(..) | Self::ExportOpenSsh(_) => "msg.d59192c3a76cd5dc",
+            Self::ImportJson(_)
+            | Self::PreviewExternal { .. }
+            | Self::CommitExternal { .. } => "msg.1391f9d46507c8e1",
         };
         let base = text(key).to_owned();
         let spawn_base = base.clone();
@@ -746,9 +1399,38 @@ impl FileJob {
                         exchange::export_with_vault(&path, profiles, &groups, include_vault)
                             .map(|()| Complete::Exported { with_vault: include_vault })
                     }
-                    Self::Import(existing) => {
+                    Self::ExportOpenSsh(sessions) => {
+                        if !crate::enterprise_policy::current().allow_connection_export {
+                            Err(anyhow::anyhow!("{}", text("msg.7f4038cdff214ba3")))
+                        } else {
+                            write_openssh_config_exclusive(&path, &sessions)
+                                .map(|()| Complete::Exported { with_vault: false })
+                        }
+                    }
+                    Self::ImportJson(existing) => {
                         exchange::import(&path, &existing).map(Complete::Imported)
                     }
+                    Self::PreviewExternal {
+                        format,
+                        root_prefix,
+                        existing,
+                    } => {
+                        let security_partial = if format == ImportFormat::OpenSsh {
+                            crate::session_importers::detect_openssh_security_partial_hosts(&path)
+                        } else {
+                            BTreeSet::new()
+                        };
+                        exchange::preview_external(format, &path, &root_prefix, &existing)
+                            .map(|preview| Complete::Previewed(preview, security_partial))
+                    }
+                    Self::CommitExternal {
+                        profiles,
+                        existing,
+                        prior_duplicates,
+                    } => exchange::commit_external(profiles, &existing).map(|mut outcome| {
+                        outcome.duplicates = outcome.duplicates.saturating_add(prior_duplicates);
+                        Complete::Imported(outcome)
+                    }),
                 };
                 let _ = send.send(result.map_err(|error| format!("{base}: {error:#}")));
                 repaint.request_repaint();
@@ -756,6 +1438,25 @@ impl FileJob {
             .map_err(|error| format!("{spawn_base}: {error:#}"))?;
         Ok(receiver)
     }
+}
+
+fn write_openssh_config_exclusive(
+    path: &std::path::Path,
+    sessions: &[crate::session::Session],
+) -> anyhow::Result<()> {
+    use std::io::Write;
+    let content = crate::session_importers::export_sessions_to_openssh_config(sessions);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    file.write_all(content.as_bytes())?;
+    file.sync_all()?;
+    Ok(())
 }
 
 impl App {
@@ -780,10 +1481,10 @@ impl App {
     fn append_saved_list(&mut self, profiles: Profiles) {
         self.sessions.extend(profiles.ssh);
         self.ftp.profiles.extend(profiles.ftp);
-        self.rdp.profiles.extend(profiles.rdp);
-        self.vnc.profiles.extend(profiles.vnc);
-        self.network_shares.profiles.extend(profiles.shares);
-        self.ports.profiles.extend(profiles.ports);
+        self.rdp.append_transferred_profiles(profiles.rdp);
+        self.vnc.append_transferred_profiles(profiles.vnc);
+        self.network_shares.append_transferred_profiles(profiles.shares);
+        self.ports.append_transferred_profiles(profiles.ports);
         self.s3.append_transferred_profiles(profiles.s3);
     }
 }

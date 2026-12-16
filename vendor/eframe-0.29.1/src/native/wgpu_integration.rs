@@ -67,7 +67,7 @@ struct WgpuWinitRunning<'app> {
 pub struct SharedState {
     egui_ctx: egui::Context,
     viewports: Viewports,
-    painter: egui_wgpu::winit::Painter,
+    painter: NativeWgpuPainter,
     viewport_from_window: HashMap<WindowId, ViewportId>,
     /// Tracks which viewports currently have a live wgpu surface in `painter`.
     /// Guards `on_window_resized` against panicking on uninitialized/torn-down viewports.
@@ -208,17 +208,41 @@ impl<'app> WgpuWinitApp<'app> {
     ) -> crate::Result<&mut WgpuWinitRunning<'app>> {
         crate::profile_function!();
 
-        #[allow(unsafe_code, unused_mut, unused_unsafe)]
-        let mut painter = egui_wgpu::winit::Painter::new(
-            self.native_options.wgpu_options.clone(),
-            self.native_options.multisampling.max(1) as _,
-            egui_wgpu::depth_format_from_bits(
-                self.native_options.depth_buffer,
-                self.native_options.stencil_buffer,
-            ),
-            self.native_options.viewport.transparent.unwrap_or(false),
-            self.native_options.dithering,
+        let msaa_samples = self.native_options.multisampling.max(1) as _;
+        let depth_format = egui_wgpu::depth_format_from_bits(
+            self.native_options.depth_buffer,
+            self.native_options.stencil_buffer,
         );
+        let transparent = self.native_options.viewport.transparent.unwrap_or(false);
+        let dithering = self.native_options.dithering;
+        #[allow(unsafe_code, unused_mut, unused_unsafe)]
+        let mut painter = match &self.native_options.wgpu_setup {
+            crate::WgpuSetup::CreateNew => NativeWgpuPainter::CreateNew(
+                egui_wgpu::winit::Painter::new(
+                    self.native_options.wgpu_options.clone(),
+                    msaa_samples,
+                    depth_format,
+                    transparent,
+                    dithering,
+                ),
+            ),
+            crate::WgpuSetup::Existing {
+                instance,
+                adapter,
+                device,
+                queue,
+            } => NativeWgpuPainter::Existing(ExistingWgpuPainter::new(
+                self.native_options.wgpu_options.clone(),
+                instance.clone(),
+                adapter.clone(),
+                device.clone(),
+                queue.clone(),
+                msaa_samples,
+                depth_format,
+                transparent,
+                dithering,
+            )),
+        };
 
         let window = Arc::new(window);
 
@@ -906,7 +930,7 @@ impl Viewport {
         event_loop: &ActiveEventLoop,
         egui_ctx: &egui::Context,
         windows_id: &mut HashMap<WindowId, ViewportId>,
-        painter: &mut egui_wgpu::winit::Painter,
+        painter: &mut NativeWgpuPainter,
         surface_viewports: &mut ViewportIdSet,
         #[cfg(feature = "accesskit")] accesskit_proxy: &EventLoopProxy<UserEvent>,
     ) {
@@ -1160,7 +1184,7 @@ fn render_immediate_viewport(
 pub(crate) fn remove_viewports_not_in(
     _egui_ctx: &egui::Context,
     viewports: &mut ViewportIdMap<Viewport>,
-    painter: &mut egui_wgpu::winit::Painter,
+    painter: &mut NativeWgpuPainter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     surface_viewports: &mut ViewportIdSet,
     viewport_output: &ViewportIdMap<ViewportOutput>,
@@ -1196,7 +1220,7 @@ fn handle_viewport_output(
     egui_ctx: &egui::Context,
     viewport_output: &ViewportIdMap<ViewportOutput>,
     viewports: &mut ViewportIdMap<Viewport>,
-    painter: &mut egui_wgpu::winit::Painter,
+    painter: &mut NativeWgpuPainter,
     viewport_from_window: &mut HashMap<WindowId, ViewportId>,
     surface_viewports: &mut ViewportIdSet,
 ) -> Vec<Viewport> {
@@ -1274,7 +1298,7 @@ fn initialize_or_update_viewport<'a>(
     class: ViewportClass,
     mut builder: ViewportBuilder,
     viewport_ui_cb: Option<Arc<dyn Fn(&egui::Context) + Send + Sync>>,
-    painter: &mut egui_wgpu::winit::Painter,
+    painter: &mut NativeWgpuPainter,
     surface_viewports: &mut ViewportIdSet,
 ) -> &'a mut Viewport {
     crate::profile_function!();
@@ -1335,5 +1359,636 @@ fn initialize_or_update_viewport<'a>(
 
             entry.into_mut()
         }
+    }
+}
+
+pub enum NativeWgpuPainter {
+    CreateNew(egui_wgpu::winit::Painter),
+    Existing(ExistingWgpuPainter),
+}
+
+impl NativeWgpuPainter {
+    pub fn render_state(&self) -> Option<egui_wgpu::RenderState> {
+        match self {
+            Self::CreateNew(painter) => painter.render_state(),
+            Self::Existing(painter) => painter.render_state(),
+        }
+    }
+
+    pub async fn set_window(
+        &mut self,
+        viewport_id: ViewportId,
+        window: Option<Arc<Window>>,
+    ) -> std::result::Result<(), egui_wgpu::WgpuError> {
+        match self {
+            Self::CreateNew(painter) => painter.set_window(viewport_id, window).await,
+            Self::Existing(painter) => painter.set_window(viewport_id, window),
+        }
+    }
+
+    pub fn max_texture_side(&self) -> Option<usize> {
+        match self {
+            Self::CreateNew(painter) => painter.max_texture_side(),
+            Self::Existing(painter) => painter.max_texture_side(),
+        }
+    }
+
+    pub fn on_window_resized(
+        &mut self,
+        viewport_id: ViewportId,
+        width_in_pixels: NonZeroU32,
+        height_in_pixels: NonZeroU32,
+    ) {
+        match self {
+            Self::CreateNew(painter) => {
+                painter.on_window_resized(viewport_id, width_in_pixels, height_in_pixels);
+            }
+            Self::Existing(painter) => {
+                painter.on_window_resized(viewport_id, width_in_pixels, height_in_pixels);
+            }
+        }
+    }
+
+    pub fn paint_and_update_textures(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[egui::ClippedPrimitive],
+        textures_delta: &egui::TexturesDelta,
+        capture: bool,
+    ) -> (f32, Option<egui::ColorImage>) {
+        match self {
+            Self::CreateNew(painter) => painter.paint_and_update_textures(
+                viewport_id,
+                pixels_per_point,
+                clear_color,
+                clipped_primitives,
+                textures_delta,
+                capture,
+            ),
+            Self::Existing(painter) => painter.paint_and_update_textures(
+                viewport_id,
+                pixels_per_point,
+                clear_color,
+                clipped_primitives,
+                textures_delta,
+                capture,
+            ),
+        }
+    }
+
+    pub fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        match self {
+            Self::CreateNew(painter) => painter.gc_viewports(active_viewports),
+            Self::Existing(painter) => painter.gc_viewports(active_viewports),
+        }
+    }
+
+    pub fn destroy(&mut self) {
+        match self {
+            Self::CreateNew(painter) => painter.destroy(),
+            Self::Existing(painter) => painter.destroy(),
+        }
+    }
+}
+
+struct ExistingSurfaceState {
+    surface: wgpu::Surface<'static>,
+    alpha_mode: wgpu::CompositeAlphaMode,
+    width: u32,
+    height: u32,
+    supports_screenshot: bool,
+}
+
+struct ExistingCaptureState {
+    texture: wgpu::Texture,
+    buffer: wgpu::Buffer,
+    unpadded_bytes_per_row: u32,
+    padded_bytes_per_row: u32,
+}
+
+impl ExistingCaptureState {
+    fn new(device: &Arc<wgpu::Device>, surface_texture: &wgpu::Texture) -> Self {
+        let texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("egui_screen_capture_texture"),
+            size: surface_texture.size(),
+            mip_level_count: surface_texture.mip_level_count(),
+            sample_count: surface_texture.sample_count(),
+            dimension: surface_texture.dimension(),
+            format: surface_texture.format(),
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+
+        let unpadded_bytes_per_row = surface_texture.width() * 4;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_bytes_per_row = unpadded_bytes_per_row.div_ceil(align) * align;
+
+        let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("egui_screen_capture_buffer"),
+            size: u64::from(padded_bytes_per_row) * u64::from(texture.height()),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        Self {
+            texture,
+            buffer,
+            unpadded_bytes_per_row,
+            padded_bytes_per_row,
+        }
+    }
+}
+
+pub struct ExistingWgpuPainter {
+    configuration: egui_wgpu::WgpuConfiguration,
+    instance: Arc<wgpu::Instance>,
+    adapter: Arc<wgpu::Adapter>,
+    device: Arc<wgpu::Device>,
+    queue: Arc<wgpu::Queue>,
+    msaa_samples: u32,
+    support_transparent_backbuffer: bool,
+    dithering: bool,
+    depth_format: Option<wgpu::TextureFormat>,
+    screen_capture_state: Option<ExistingCaptureState>,
+    render_state: Option<egui_wgpu::RenderState>,
+    depth_texture_view: ViewportIdMap<wgpu::TextureView>,
+    msaa_texture_view: ViewportIdMap<wgpu::TextureView>,
+    surfaces: ViewportIdMap<ExistingSurfaceState>,
+}
+
+impl ExistingWgpuPainter {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        configuration: egui_wgpu::WgpuConfiguration,
+        instance: Arc<wgpu::Instance>,
+        adapter: Arc<wgpu::Adapter>,
+        device: Arc<wgpu::Device>,
+        queue: Arc<wgpu::Queue>,
+        msaa_samples: u32,
+        depth_format: Option<wgpu::TextureFormat>,
+        support_transparent_backbuffer: bool,
+        dithering: bool,
+    ) -> Self {
+        Self {
+            configuration,
+            instance,
+            adapter,
+            device,
+            queue,
+            msaa_samples,
+            support_transparent_backbuffer,
+            dithering,
+            depth_format,
+            screen_capture_state: None,
+            render_state: None,
+            depth_texture_view: Default::default(),
+            msaa_texture_view: Default::default(),
+            surfaces: Default::default(),
+        }
+    }
+
+    fn render_state(&self) -> Option<egui_wgpu::RenderState> {
+        self.render_state.clone()
+    }
+
+    fn max_texture_side(&self) -> Option<usize> {
+        Some(self.device.limits().max_texture_dimension_2d as usize)
+    }
+
+    fn configure_surface(
+        surface_state: &ExistingSurfaceState,
+        render_state: &egui_wgpu::RenderState,
+        config: &egui_wgpu::WgpuConfiguration,
+    ) {
+        let usage = if surface_state.supports_screenshot {
+            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_DST
+        } else {
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+        };
+        let mut surf_config = wgpu::SurfaceConfiguration {
+            usage,
+            format: render_state.target_format,
+            present_mode: config.present_mode,
+            alpha_mode: surface_state.alpha_mode,
+            view_formats: vec![render_state.target_format],
+            ..surface_state
+                .surface
+                .get_default_config(
+                    &render_state.adapter,
+                    surface_state.width,
+                    surface_state.height,
+                )
+                .expect("The surface isn't supported by this adapter")
+        };
+        if let Some(latency) = config.desired_maximum_frame_latency {
+            surf_config.desired_maximum_frame_latency = latency;
+        }
+        surface_state
+            .surface
+            .configure(&render_state.device, &surf_config);
+    }
+
+    fn set_window(
+        &mut self,
+        viewport_id: ViewportId,
+        window: Option<Arc<Window>>,
+    ) -> std::result::Result<(), egui_wgpu::WgpuError> {
+        if let Some(window) = window {
+            let size = window.inner_size();
+            if !self.surfaces.contains_key(&viewport_id) {
+                let surface = self.instance.create_surface(window)?;
+                self.add_surface(surface, viewport_id, size)?;
+            }
+        } else {
+            self.surfaces.remove(&viewport_id);
+            self.depth_texture_view.remove(&viewport_id);
+            self.msaa_texture_view.remove(&viewport_id);
+        }
+        Ok(())
+    }
+
+    fn add_surface(
+        &mut self,
+        surface: wgpu::Surface<'static>,
+        viewport_id: ViewportId,
+        size: winit::dpi::PhysicalSize<u32>,
+    ) -> std::result::Result<(), egui_wgpu::WgpuError> {
+        let capabilities = surface.get_capabilities(&self.adapter);
+        if capabilities.formats.is_empty() {
+            return Err(egui_wgpu::WgpuError::NoSurfaceFormatsAvailable);
+        }
+        let render_state = if let Some(render_state) = &self.render_state {
+            render_state
+        } else {
+            let target_format = egui_wgpu::preferred_framebuffer_format(&capabilities.formats)?;
+            let renderer = egui_wgpu::Renderer::new(
+                &self.device,
+                target_format,
+                self.depth_format,
+                self.msaa_samples,
+                self.dithering,
+            );
+            let available_adapters = self
+                .instance
+                .enumerate_adapters(wgpu::Backends::all())
+                .into();
+            let state = egui_wgpu::RenderState {
+                adapter: self.adapter.clone(),
+                available_adapters,
+                device: self.device.clone(),
+                queue: self.queue.clone(),
+                target_format,
+                renderer: Arc::new(egui::mutex::RwLock::new(renderer)),
+            };
+            self.render_state.get_or_insert(state)
+        };
+        let alpha_mode = if self.support_transparent_backbuffer {
+            if capabilities
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PreMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PreMultiplied
+            } else if capabilities
+                .alpha_modes
+                .contains(&wgpu::CompositeAlphaMode::PostMultiplied)
+            {
+                wgpu::CompositeAlphaMode::PostMultiplied
+            } else {
+                wgpu::CompositeAlphaMode::Auto
+            }
+        } else {
+            wgpu::CompositeAlphaMode::Auto
+        };
+        let supports_screenshot =
+            !matches!(render_state.adapter.get_info().backend, wgpu::Backend::Gl);
+        self.surfaces.insert(
+            viewport_id,
+            ExistingSurfaceState {
+                surface,
+                alpha_mode,
+                width: size.width,
+                height: size.height,
+                supports_screenshot,
+            },
+        );
+        let (Some(width), Some(height)) =
+            (NonZeroU32::new(size.width), NonZeroU32::new(size.height))
+        else {
+            return Ok(());
+        };
+        self.resize_and_generate_depth_texture_view_and_msaa_view(viewport_id, width, height);
+        Ok(())
+    }
+
+    fn resize_and_generate_depth_texture_view_and_msaa_view(
+        &mut self,
+        viewport_id: ViewportId,
+        width_in_pixels: NonZeroU32,
+        height_in_pixels: NonZeroU32,
+    ) {
+        let width = width_in_pixels.get();
+        let height = height_in_pixels.get();
+        let Some(render_state) = self.render_state.as_ref() else {
+            return;
+        };
+        let Some(surface_state) = self.surfaces.get_mut(&viewport_id) else {
+            return;
+        };
+        surface_state.width = width;
+        surface_state.height = height;
+        Self::configure_surface(surface_state, render_state, &self.configuration);
+
+        if let Some(depth_format) = self.depth_format {
+            self.depth_texture_view.insert(
+                viewport_id,
+                render_state
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("egui_depth_texture"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: self.msaa_samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: depth_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                            | wgpu::TextureUsages::TEXTURE_BINDING,
+                        view_formats: &[depth_format],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+        }
+
+        if self.msaa_samples > 1 {
+            let texture_format = render_state.target_format;
+            self.msaa_texture_view.insert(
+                viewport_id,
+                render_state
+                    .device
+                    .create_texture(&wgpu::TextureDescriptor {
+                        label: Some("egui_msaa_texture"),
+                        size: wgpu::Extent3d {
+                            width,
+                            height,
+                            depth_or_array_layers: 1,
+                        },
+                        mip_level_count: 1,
+                        sample_count: self.msaa_samples,
+                        dimension: wgpu::TextureDimension::D2,
+                        format: texture_format,
+                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+                        view_formats: &[texture_format],
+                    })
+                    .create_view(&wgpu::TextureViewDescriptor::default()),
+            );
+        }
+    }
+
+    fn on_window_resized(
+        &mut self,
+        viewport_id: ViewportId,
+        width_in_pixels: NonZeroU32,
+        height_in_pixels: NonZeroU32,
+    ) {
+        if self.surfaces.contains_key(&viewport_id) {
+            self.resize_and_generate_depth_texture_view_and_msaa_view(
+                viewport_id,
+                width_in_pixels,
+                height_in_pixels,
+            );
+        }
+    }
+
+    fn read_screen_rgba(
+        capture_state: &ExistingCaptureState,
+        render_state: &egui_wgpu::RenderState,
+        output_frame: &wgpu::SurfaceTexture,
+    ) -> Option<egui::ColorImage> {
+        let tex = &capture_state.texture;
+        let buffer = &capture_state.buffer;
+        let mut encoder = render_state
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor::default());
+        encoder.copy_texture_to_buffer(
+            tex.as_image_copy(),
+            wgpu::ImageCopyBuffer {
+                buffer,
+                layout: wgpu::ImageDataLayout {
+                    offset: 0,
+                    bytes_per_row: Some(capture_state.padded_bytes_per_row),
+                    rows_per_image: None,
+                },
+            },
+            tex.size(),
+        );
+        encoder.copy_texture_to_texture(
+            tex.as_image_copy(),
+            output_frame.texture.as_image_copy(),
+            tex.size(),
+        );
+        let id = render_state.queue.submit(Some(encoder.finish()));
+        let buffer_slice = buffer.slice(..);
+        let (sender, receiver) = std::sync::mpsc::channel();
+        buffer_slice.map_async(wgpu::MapMode::Read, move |v| {
+            drop(sender.send(v));
+        });
+        render_state
+            .device
+            .poll(wgpu::Maintain::WaitForSubmissionIndex(id));
+        receiver.recv().ok()?.ok()?;
+
+        let to_rgba = match tex.format() {
+            wgpu::TextureFormat::Rgba8Unorm => [0, 1, 2, 3],
+            wgpu::TextureFormat::Bgra8Unorm => [2, 1, 0, 3],
+            _ => return None,
+        };
+        let mut pixels = Vec::with_capacity((tex.width() * tex.height()) as usize);
+        for padded_row in buffer_slice
+            .get_mapped_range()
+            .chunks(capture_state.padded_bytes_per_row as usize)
+        {
+            let row = &padded_row[..capture_state.unpadded_bytes_per_row as usize];
+            for color in row.chunks(4) {
+                pixels.push(egui::Color32::from_rgba_premultiplied(
+                    color[to_rgba[0]],
+                    color[to_rgba[1]],
+                    color[to_rgba[2]],
+                    color[to_rgba[3]],
+                ));
+            }
+        }
+        buffer.unmap();
+        Some(egui::ColorImage {
+            size: [tex.width() as usize, tex.height() as usize],
+            pixels,
+        })
+    }
+
+    fn paint_and_update_textures(
+        &mut self,
+        viewport_id: ViewportId,
+        pixels_per_point: f32,
+        clear_color: [f32; 4],
+        clipped_primitives: &[egui::ClippedPrimitive],
+        textures_delta: &egui::TexturesDelta,
+        capture: bool,
+    ) -> (f32, Option<egui::ColorImage>) {
+        let mut vsync_sec = 0.0_f32;
+        let Some(render_state) = self.render_state.as_mut() else {
+            return (vsync_sec, None);
+        };
+        let Some(surface_state) = self.surfaces.get(&viewport_id) else {
+            return (vsync_sec, None);
+        };
+        let mut encoder = render_state
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("encoder"),
+            });
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [surface_state.width, surface_state.height],
+            pixels_per_point,
+        };
+        let user_cmd_bufs = {
+            let mut renderer = render_state.renderer.write();
+            for (id, image_delta) in &textures_delta.set {
+                renderer.update_texture(
+                    &render_state.device,
+                    &render_state.queue,
+                    *id,
+                    image_delta,
+                );
+            }
+            renderer.update_buffers(
+                &render_state.device,
+                &render_state.queue,
+                &mut encoder,
+                clipped_primitives,
+                &screen_descriptor,
+            )
+        };
+        let capture = capture && surface_state.supports_screenshot;
+        let start = Instant::now();
+        let output_frame = surface_state.surface.get_current_texture();
+        vsync_sec += start.elapsed().as_secs_f32();
+
+        let output_frame = match output_frame {
+            Ok(frame) => frame,
+            Err(err) => match (*self.configuration.on_surface_error)(err) {
+                egui_wgpu::SurfaceErrorAction::RecreateSurface => {
+                    Self::configure_surface(surface_state, render_state, &self.configuration);
+                    return (vsync_sec, None);
+                }
+                egui_wgpu::SurfaceErrorAction::SkipFrame => return (vsync_sec, None),
+            },
+        };
+
+        {
+            let renderer = render_state.renderer.read();
+            let frame_view = if capture {
+                match &mut self.screen_capture_state {
+                    Some(state) if state.texture.size() == output_frame.texture.size() => {}
+                    slot => {
+                        *slot = Some(ExistingCaptureState::new(
+                            &render_state.device,
+                            &output_frame.texture,
+                        ));
+                    }
+                }
+                self.screen_capture_state
+                    .as_ref()
+                    .map_or(&output_frame.texture, |state| &state.texture)
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            } else {
+                output_frame
+                    .texture
+                    .create_view(&wgpu::TextureViewDescriptor::default())
+            };
+            let (view, resolve_target) = (self.msaa_samples > 1)
+                .then_some(self.msaa_texture_view.get(&viewport_id))
+                .flatten()
+                .map_or((&frame_view, None), |tv| (tv, Some(&frame_view)));
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_render"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color {
+                            r: f64::from(clear_color[0]),
+                            g: f64::from(clear_color[1]),
+                            b: f64::from(clear_color[2]),
+                            a: f64::from(clear_color[3]),
+                        }),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: self.depth_texture_view.get(&viewport_id).map(|view| {
+                    wgpu::RenderPassDepthStencilAttachment {
+                        view,
+                        depth_ops: Some(wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(1.0),
+                            store: wgpu::StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            renderer.render(
+                &mut render_pass.forget_lifetime(),
+                clipped_primitives,
+                &screen_descriptor,
+            );
+        }
+
+        {
+            let mut renderer = render_state.renderer.write();
+            for id in &textures_delta.free {
+                renderer.free_texture(id);
+            }
+        }
+
+        let encoded = encoder.finish();
+        let start = Instant::now();
+        render_state
+            .queue
+            .submit(user_cmd_bufs.into_iter().chain([encoded]));
+        vsync_sec += start.elapsed().as_secs_f32();
+
+        let screenshot = if capture {
+            self.screen_capture_state
+                .as_ref()
+                .and_then(|state| Self::read_screen_rgba(state, render_state, &output_frame))
+        } else {
+            None
+        };
+
+        let start = Instant::now();
+        output_frame.present();
+        vsync_sec += start.elapsed().as_secs_f32();
+
+        (vsync_sec, screenshot)
+    }
+
+    fn gc_viewports(&mut self, active_viewports: &ViewportIdSet) {
+        self.surfaces.retain(|id, _| active_viewports.contains(id));
+        self.depth_texture_view
+            .retain(|id, _| active_viewports.contains(id));
+        self.msaa_texture_view
+            .retain(|id, _| active_viewports.contains(id));
+    }
+
+    fn destroy(&mut self) {
+        self.surfaces.clear();
+        self.depth_texture_view.clear();
+        self.msaa_texture_view.clear();
+        self.screen_capture_state = None;
     }
 }

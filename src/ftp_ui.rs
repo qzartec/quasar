@@ -19,6 +19,10 @@ pub(crate) struct Profile {
     pub(crate) name: String,
     #[serde(default)]
     pub(crate) group: String,
+    #[serde(default)]
+    pub(crate) environment: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_id: Option<String>,
     pub(crate) host: String,
     pub(crate) port: u16,
     pub(crate) user: String,
@@ -35,12 +39,16 @@ pub(crate) struct Profile {
     pub(crate) keepalive_disabled: bool,
     #[serde(default)]
     pub(crate) compression: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub(crate) initial_path: String,
 }
 impl Default for Profile {
     fn default() -> Self {
         Self {
             name: String::new(),
             group: String::new(),
+            environment: String::new(),
+            credential_id: None,
             host: String::new(),
             port: 21,
             user: String::new(),
@@ -51,6 +59,7 @@ impl Default for Profile {
             keepalive: 60,
             keepalive_disabled: false,
             compression: false,
+            initial_path: String::new(),
         }
     }
 }
@@ -195,6 +204,8 @@ impl Profile {
         crate::session::Session {
             name: self.name.clone(),
             group: self.group.clone(),
+            environment: self.environment.clone(),
+            credential_id: self.credential_id.clone(),
             host: self.host.clone(),
             user: self.user.clone(),
             port: self.port,
@@ -247,6 +258,20 @@ pub struct Manager {
     user: String,
     profile_name: String,
     profile_group: String,
+    draft_environment: String,
+    draft_credential_id: Option<String>,
+    draft_initial_path: String,
+    env_registry: crate::env_labels::Registry,
+    named_credentials: Vec<crate::vault::NamedCredentialMeta>,
+    rejected_named_credentials: std::collections::BTreeSet<String>,
+    named_creds_synced: bool,
+    named_waiting: bool,
+    named_waiting_unlock: bool,
+    named_epoch: u64,
+    named_requested_key: String,
+    used_named_credential_id: Option<String>,
+    active_named_credential_id: Option<String>,
+    pending_rejected_credential_id: Option<String>,
     protocol: Protocol,
     key: String,
     keepalive: u16,
@@ -269,6 +294,7 @@ pub struct Manager {
     error: String,
     error_phrase: Option<(&'static str, String)>,
     error_is_local: bool,
+    cert_trust: crate::saved_connections::CertTrustUi,
 }
 
 impl Default for Manager {
@@ -290,6 +316,20 @@ impl Default for Manager {
             user: "anonymous".into(),
             profile_name: String::new(),
             profile_group: String::new(),
+            draft_environment: String::new(),
+            draft_credential_id: None,
+            draft_initial_path: String::new(),
+            env_registry: crate::env_labels::Registry::load(),
+            named_credentials: Vec::new(),
+            rejected_named_credentials: std::collections::BTreeSet::new(),
+            named_creds_synced: false,
+            named_waiting: false,
+            named_waiting_unlock: false,
+            named_epoch: 0,
+            named_requested_key: String::new(),
+            used_named_credential_id: None,
+            active_named_credential_id: None,
+            pending_rejected_credential_id: None,
             protocol: Protocol::Ftp,
             key: String::new(),
             keepalive: 60,
@@ -306,6 +346,7 @@ impl Default for Manager {
             error: String::new(),
             error_phrase: None,
             error_is_local: false,
+            cert_trust: crate::saved_connections::CertTrustUi::new(),
         }
     }
 }
@@ -329,12 +370,93 @@ impl Manager {
 }
 
 impl Manager {
-    pub(crate) fn open_new_connection_form(&mut self) {
+    pub(crate) fn set_env_registry(&mut self, registry: &crate::env_labels::Registry) {
+        if &self.env_registry != registry {
+            self.env_registry = registry.clone();
+        }
+    }
+
+    fn protocol_allowed_by_policy(
+        protocol: Protocol,
+        policy: &crate::enterprise_policy::Policy,
+    ) -> bool {
+        match protocol {
+            Protocol::Ftp => policy.allow_ftp,
+            Protocol::Sftp => policy.allow_sftp,
+        }
+    }
+
+    pub(crate) fn open_quick_connect(&mut self, ctx: &egui::Context, profile: Profile) {
+        let policy = crate::enterprise_policy::current();
+        if !Self::protocol_allowed_by_policy(profile.protocol, &policy) {
+            self.set_phrase_error("msg.596ebff47c93b467");
+            return;
+        }
         self.select_profile(None);
+        self.profile_name = profile.name;
+        self.profile_group = profile.group;
+        self.draft_environment = profile.environment;
+        self.draft_credential_id = profile.credential_id;
+        self.draft_initial_path = profile.initial_path;
+        self.host = profile.host;
+        self.port = profile.port;
+        self.user = profile.user;
+        self.security = profile.security;
+        self.active = profile.active;
+        self.protocol = profile.protocol;
+        self.key = profile.key;
+        self.keepalive = profile.keepalive;
+        self.compression = profile.compression;
         self.error.clear();
         self.error_phrase = None;
         self.error_is_local = false;
         self.visible = true;
+        crate::ui_dialogs::Window::new("msg.a4303f9e40ad0869")
+            .id(egui::Id::new("file-connection-editor"))
+            .focus_existing(ctx);
+    }
+
+    pub(crate) fn mark_named_credential_rejected(&mut self, credential_id: &str) {
+        let trimmed = credential_id.trim();
+        if !trimmed.is_empty() {
+            self.rejected_named_credentials.insert(trimmed.to_owned());
+            self.pending_rejected_credential_id = Some(trimmed.to_owned());
+        }
+    }
+
+    fn transport_encrypted(&self) -> bool {
+        self.protocol == Protocol::Sftp || self.security != Security::Plain
+    }
+
+    fn named_credential_deny_key(deny: crate::vault::NamedCredentialDeny) -> &'static str {
+        match deny {
+            crate::vault::NamedCredentialDeny::Rejected => "msg.fbb2cdeebb417c04",
+            crate::vault::NamedCredentialDeny::UnencryptedDisallowed => "msg.22aace565980fb3f",
+            crate::vault::NamedCredentialDeny::HostPatternMismatch => "msg.6f87d04515cbada8",
+            crate::vault::NamedCredentialDeny::IntegrityMismatch => "msg.6d08cdc729f4c2d6",
+            crate::vault::NamedCredentialDeny::NotFound => "msg.be329b6b77ef08fe",
+            crate::vault::NamedCredentialDeny::VaultLocked => "msg.20b0b20553541456",
+        }
+    }
+
+    pub(crate) fn open_new_connection_form(&mut self) {
+        let policy = crate::enterprise_policy::current();
+        if !policy.allow_ftp && !policy.allow_sftp {
+            self.set_phrase_error("msg.596ebff47c93b467");
+            return;
+        }
+        self.select_profile(None);
+        if !policy.allow_ftp && policy.allow_sftp {
+            self.change_protocol(Protocol::Sftp);
+        }
+        self.error.clear();
+        self.error_phrase = None;
+        self.error_is_local = false;
+        self.visible = true;
+    }
+
+    pub(crate) fn set_draft_group(&mut self, group: &str) {
+        self.profile_group = group.to_owned();
     }
 
     pub(crate) fn collect_errors(&self, journal: &mut crate::connection_error_log::Journal) {
@@ -368,6 +490,11 @@ impl Manager {
     }
 
     pub(crate) fn connect_saved(&mut self) {
+        if !Self::protocol_allowed_by_policy(self.protocol, &crate::enterprise_policy::current()) {
+            self.credentials.connect = false;
+            self.set_phrase_error("msg.596ebff47c93b467");
+            return;
+        }
         self.credentials.arm_connect();
     }
     fn credential_key(&self) -> String {
@@ -443,7 +570,127 @@ impl Manager {
         }
     }
     pub(crate) fn process_vault(&mut self, vault: &mut crate::vault::Manager) {
+        if let Some(rejected_id) = self.pending_rejected_credential_id.take() {
+            vault.mark_rejected(&rejected_id);
+        }
+        if !self.named_creds_synced && vault.named_credentials().is_empty() {
+            vault.reload_named_credentials();
+            self.named_creds_synced = true;
+        }
+        let current_named = vault.named_credentials();
+        if self.named_credentials != current_named {
+            self.named_credentials = current_named.to_vec();
+        }
+        let current_rejected: std::collections::BTreeSet<String> = current_named
+            .iter()
+            .filter(|c| vault.is_rejected(&c.id))
+            .map(|c| c.id.clone())
+            .collect();
+        if self.rejected_named_credentials != current_rejected {
+            self.rejected_named_credentials = current_rejected;
+        }
         self.flush_key_migrations(vault);
+        let named_id = self
+            .draft_credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        if let Some(cred_id) = named_id {
+            if !self.visible {
+                self.named_waiting = false;
+                self.named_waiting_unlock = false;
+                self.named_requested_key.clear();
+                self.credentials.load = false;
+                self.credentials.connect = false;
+                self.credentials.save = false;
+                return;
+            }
+            if self.credentials.connect && !self.save_profile() {
+                self.credentials.connect = false;
+                return;
+            }
+            self.flush_key_migrations(vault);
+            self.credentials.save = false;
+            if self.named_waiting && self.named_epoch != vault.cancellation_epoch() {
+                self.named_waiting = false;
+                self.named_waiting_unlock = false;
+                self.named_requested_key.clear();
+                self.credentials.connect = false;
+            }
+            let encrypted = self.transport_encrypted();
+            let named_key = crate::vault::named_credential_key(&cred_id);
+            if self.credentials.load
+                || (self.credentials.connect && self.password.is_empty() && !self.named_waiting)
+            {
+                if self.credentials.load {
+                    self.password.zeroize();
+                    self.used_named_credential_id = None;
+                }
+                self.credentials.load = false;
+                match vault.request_named_credential(&cred_id, &self.host, encrypted) {
+                    Ok(queued) => {
+                        self.named_waiting = queued;
+                        self.named_waiting_unlock = false;
+                        self.named_epoch = vault.cancellation_epoch();
+                        self.named_requested_key = named_key;
+                        if !queued {
+                            self.credentials.connect = false;
+                        }
+                    }
+                    Err(crate::vault::NamedCredentialDeny::VaultLocked)
+                        if vault.may_have_vault() =>
+                    {
+                        self.named_waiting = true;
+                        self.named_waiting_unlock = true;
+                        self.named_epoch = vault.cancellation_epoch();
+                        self.named_requested_key = named_key;
+                    }
+                    Err(deny) => {
+                        self.credentials.connect = false;
+                        self.named_waiting = false;
+                        self.named_waiting_unlock = false;
+                        self.named_requested_key.clear();
+                        self.set_phrase_error(Self::named_credential_deny_key(deny));
+                    }
+                }
+            } else if self.named_waiting && self.named_waiting_unlock && vault.is_unlocked() {
+                self.named_waiting_unlock = false;
+                match vault.request_named_credential(&cred_id, &self.host, encrypted) {
+                    Ok(queued) => {
+                        self.named_waiting = queued;
+                        self.named_requested_key = named_key;
+                        if !queued {
+                            self.credentials.connect = false;
+                        }
+                    }
+                    Err(deny) => {
+                        self.credentials.connect = false;
+                        self.named_waiting = false;
+                        self.named_requested_key.clear();
+                        self.set_phrase_error(Self::named_credential_deny_key(deny));
+                    }
+                }
+            } else if self.named_waiting
+                && !self.named_waiting_unlock
+                && vault.available()
+                && !self.named_requested_key.is_empty()
+                && !vault.has_key(&self.named_requested_key)
+            {
+                self.named_waiting = false;
+                self.credentials.connect = false;
+                self.named_requested_key.clear();
+                self.set_phrase_error(Self::named_credential_deny_key(
+                    crate::vault::NamedCredentialDeny::NotFound,
+                ));
+            }
+            if self.credentials.connect && !self.named_waiting && !self.password.is_empty() {
+                self.credentials.connect = false;
+                self.active_named_credential_id = Some(cred_id);
+                self.request_open();
+            }
+            return;
+        }
         if self.credentials.connect && !self.save_profile() {
             self.credentials.connect = false;
             return;
@@ -483,10 +730,35 @@ impl Manager {
             vault.store(new_key, label, credentials);
         }
         if ready_to_open {
+            self.active_named_credential_id = None;
             self.request_open();
         }
     }
     pub(crate) fn fill_saved(&mut self, key: &str, credentials: &crate::vault::Credentials) {
+        if self.visible {
+            if let Some(cred_id) = self
+                .draft_credential_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                if crate::vault::named_credential_key(cred_id) == key {
+                    self.named_waiting = false;
+                    self.named_waiting_unlock = false;
+                    self.named_requested_key.clear();
+                    self.password.zeroize();
+                    let secret = if self.uses_key_passphrase() && !credentials.passphrase.is_empty()
+                    {
+                        credentials.passphrase.clone()
+                    } else {
+                        credentials.password.clone()
+                    };
+                    self.password = Zeroizing::new(secret);
+                    self.used_named_credential_id = Some(cred_id.to_owned());
+                    return;
+                }
+            }
+        }
         if self.visible && (self.credential_key() == key || self.legacy_credential_key() == key) {
             if self.uses_key_passphrase() && !credentials.passphrase.is_empty() {
                 let adapted = crate::vault::Credentials::password_only(credentials.passphrase.clone());
@@ -506,9 +778,16 @@ impl Manager {
         self.error_is_local = false;
 
         self.password.zeroize();
+        self.named_waiting = false;
+        self.named_waiting_unlock = false;
+        self.named_requested_key.clear();
+        self.used_named_credential_id = None;
         if let Some(profile) = index.and_then(|index| self.profiles.get(index)) {
             self.profile_name.clone_from(&profile.name);
             self.profile_group.clone_from(&profile.group);
+            self.draft_environment.clone_from(&profile.environment);
+            self.draft_credential_id.clone_from(&profile.credential_id);
+            self.draft_initial_path.clone_from(&profile.initial_path);
             self.host.clone_from(&profile.host);
             self.user.clone_from(&profile.user);
             self.port = profile.port;
@@ -525,6 +804,9 @@ impl Manager {
         } else {
             self.profile_name.clear();
             self.profile_group.clear();
+            self.draft_environment.clear();
+            self.draft_credential_id = None;
+            self.draft_initial_path.clear();
             self.host.clear();
             self.user = "anonymous".into();
             self.security = Security::default();
@@ -571,6 +853,8 @@ impl Manager {
         let profile = Profile {
             name: name.clone(),
             group: self.profile_group.trim().to_owned(),
+            environment: self.draft_environment.trim().to_owned(),
+            credential_id: self.draft_credential_id.clone(),
             host: host.clone(),
             port,
             user: user.clone(),
@@ -581,6 +865,7 @@ impl Manager {
             keepalive: self.keepalive,
             keepalive_disabled: self.protocol == Protocol::Ftp && self.keepalive == 0,
             compression: self.compression,
+            initial_path: self.draft_initial_path.trim().to_owned(),
         };
         if self.protocol == Protocol::Sftp {
             if let Err(error) = profile.ssh_profile().validate_endpoint() {
@@ -715,6 +1000,10 @@ impl Manager {
         self.protocol = protocol;
     }
     fn request_open(&mut self) {
+        if !Self::protocol_allowed_by_policy(self.protocol, &crate::enterprise_policy::current()) {
+            self.set_phrase_error("msg.596ebff47c93b467");
+            return;
+        }
         if !self.save_profile() {
             return;
         }
@@ -732,6 +1021,26 @@ impl Manager {
         self.open_request.take()
     }
     pub(crate) fn restore_open_password(&mut self, password: Zeroizing<String>, error: String) {
+        let lower = error.to_ascii_lowercase();
+        let is_auth_error = lower.contains("530")
+            || lower.contains("430")
+            || lower.contains("auth")
+            || lower.contains("permission denied");
+        if is_auth_error {
+            if let Some(cred_id) = self
+                .active_named_credential_id
+                .take()
+                .or_else(|| self.draft_credential_id.clone())
+            {
+                self.mark_named_credential_rejected(&cred_id);
+                self.password.zeroize();
+                self.error = error;
+                self.error_phrase = None;
+                self.error_is_local = false;
+                self.visible = true;
+                return;
+            }
+        }
         self.password = password;
         self.error = error;
         self.error_phrase = None;
@@ -743,23 +1052,25 @@ impl Manager {
             ui,
             |ui| {
                 form_field(ui, crate::i18n::text("msg.907efbd4ce48253b"), false, |ui| {
-                    ui.add(
+                    let first = crate::ui_widgets::pasteable_singleline(
+                        ui,
                         egui::TextEdit::singleline(&mut self.profile_group)
-                            .hint_text(crate::i18n::text("msg.9ed5aecdd190af4c"))
-                            .desired_width(f32::INFINITY),
+                            .hint_text(crate::i18n::text("msg.9ed5aecdd190af4c")),
                     );
+                    crate::ui_dialogs::focus_first_field_if_new(ui, &first);
                 });
             },
             |ui| {
                 form_field(ui, crate::i18n::text("msg.1da7e9372e2f45a2"), true, |ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.profile_name)
-                            .desired_width(f32::INFINITY),
+                    crate::ui_widgets::pasteable_singleline(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.profile_name),
                     );
                 });
             },
         );
         form_field(ui, crate::i18n::text("msg.d4a6795c199fb461"), false, |ui| {
+            let policy = crate::enterprise_policy::current();
             let mut protocol = self.protocol;
             egui::ComboBox::from_id_salt("file-connection-protocol")
                 .width(ui.available_width())
@@ -770,10 +1081,18 @@ impl Manager {
                     "FTP"
                 })
                 .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut protocol, Protocol::Ftp, "FTP");
-                    ui.selectable_value(&mut protocol, Protocol::Sftp, "SFTP");
+                    if policy.allow_ftp || !policy.hide_disabled_ui {
+                        ui.add_enabled_ui(policy.allow_ftp, |ui| {
+                            ui.selectable_value(&mut protocol, Protocol::Ftp, "FTP");
+                        });
+                    }
+                    if policy.allow_sftp || !policy.hide_disabled_ui {
+                        ui.add_enabled_ui(policy.allow_sftp, |ui| {
+                            ui.selectable_value(&mut protocol, Protocol::Sftp, "SFTP");
+                        });
+                    }
                 });
-            if protocol != self.protocol {
+            if protocol != self.protocol && Self::protocol_allowed_by_policy(protocol, &policy) {
                 self.change_protocol(protocol);
             }
         });
@@ -781,7 +1100,10 @@ impl Manager {
             ui,
             |ui| {
                 form_field(ui, crate::i18n::text("msg.5a03382f1926059f"), false, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY));
+                    crate::ui_widgets::pasteable_singleline(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.host),
+                    );
                 });
             },
             |ui| {
@@ -797,7 +1119,10 @@ impl Manager {
             ui,
             |ui| {
                 form_field(ui, crate::i18n::text("msg.2a5c42af7c00743b"), false, |ui| {
-                    ui.add(egui::TextEdit::singleline(&mut self.user).desired_width(f32::INFINITY));
+                    crate::ui_widgets::pasteable_singleline(
+                        ui,
+                        egui::TextEdit::singleline(&mut self.user),
+                    );
                 });
             },
             |ui| {
@@ -806,6 +1131,109 @@ impl Manager {
                 });
             },
         );
+        crate::env_labels::selector_field(
+            ui,
+            "ftp-draft-environment",
+            &mut self.draft_environment,
+            &self.env_registry,
+        );
+        if !self.named_credentials.is_empty() || self.draft_credential_id.is_some() {
+            let previous_cred = self.draft_credential_id.clone();
+            let named_creds = self.named_credentials.clone();
+            let rejected_creds = self.rejected_named_credentials.clone();
+            let stale_cred_id = self
+                .draft_credential_id
+                .as_deref()
+                .filter(|cid| !cid.trim().is_empty() && !named_creds.iter().any(|c| c.id == *cid))
+                .map(str::to_owned);
+            let selected_cred = self
+                .draft_credential_id
+                .as_deref()
+                .and_then(|cid| named_creds.iter().find(|c| c.id == cid));
+            let selected_rejected =
+                selected_cred.is_some_and(|c| rejected_creds.contains(&c.id));
+            form_field(ui, crate::i18n::text("msg.e41e73414f047ba2"), false, |ui| {
+                let selected_label = if stale_cred_id.is_some() {
+                    crate::i18n::text("msg.5a86e5d090b0143a").to_owned()
+                } else if let Some(cred) = selected_cred {
+                    if rejected_creds.contains(&cred.id) {
+                        format!(
+                            "{} [{}]",
+                            cred.label,
+                            crate::i18n::text("msg.fbb2cdeebb417c04")
+                        )
+                    } else {
+                        cred.label.clone()
+                    }
+                } else {
+                    crate::i18n::text("msg.43e5ab70f691a6a6").to_owned()
+                };
+                egui::ComboBox::from_id_salt("ftp-draft-named-cred")
+                    .selected_text(selected_label)
+                    .width(ui.available_width().max(110.0))
+                    .show_ui(ui, |ui| {
+                        let _ = ui.selectable_value(
+                            &mut self.draft_credential_id,
+                            None,
+                            crate::i18n::text("msg.43e5ab70f691a6a6"),
+                        );
+                        for cred in &named_creds {
+                            let base = if cred.username.trim().is_empty() {
+                                cred.label.clone()
+                            } else {
+                                format!("{} ({})", cred.label, cred.username)
+                            };
+                            let label = if rejected_creds.contains(&cred.id) {
+                                format!(
+                                    "{base} [{}]",
+                                    crate::i18n::text("msg.fbb2cdeebb417c04")
+                                )
+                            } else {
+                                base
+                            };
+                            if ui
+                                .selectable_value(
+                                    &mut self.draft_credential_id,
+                                    Some(cred.id.clone()),
+                                    label,
+                                )
+                                .clicked()
+                                && (self.user.trim().is_empty() || self.user == "anonymous")
+                                && !cred.username.trim().is_empty()
+                            {
+                                self.user = cred.username.clone();
+                            }
+                        }
+                    });
+            });
+            if stale_cred_id.is_some() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(245, 190, 90),
+                        crate::i18n::text("msg.5a86e5d090b0143a"),
+                    );
+                    if ui
+                        .small_button(crate::i18n::text("msg.404b41bf6230cad8"))
+                        .clicked()
+                    {
+                        self.draft_credential_id = None;
+                    }
+                });
+            } else if selected_rejected {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    crate::i18n::text("msg.fd24f6992147f986"),
+                );
+            }
+            if self.draft_credential_id != previous_cred {
+                self.named_waiting = false;
+                self.named_waiting_unlock = false;
+                self.named_requested_key.clear();
+                if self.used_named_credential_id.take().is_some() {
+                    self.password.zeroize();
+                }
+            }
+        }
         ui.separator();
         if self.protocol == Protocol::Ftp {
             form_field(ui, crate::i18n::text("msg.2dc15cfdf25f3ad1"), false, |ui| {
@@ -845,6 +1273,23 @@ impl Manager {
             });
             if self.security == Security::Plain {
                 ui.weak(crate::i18n::text("msg.4b535d923326e807"));
+            } else {
+                let targets = if !self.host.trim().is_empty() && self.port > 0 {
+                    vec![crate::ftp::ftps_pin_key(&self.host, self.port)]
+                } else {
+                    Vec::new()
+                };
+                egui::CollapsingHeader::new(crate::i18n::text("msg.ee2abb32ad93511d"))
+                    .id_salt("ftps-editor-certs-header")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        self.cert_trust.show_embedded(
+                            ui,
+                            Some(crate::saved_connections::CertProtocol::Ftps),
+                            Some(&targets),
+                            "ftps-editor-certs",
+                        );
+                    });
             }
         } else {
             form_field(ui, crate::i18n::text("msg.8e06279228e70ec2"), false, |ui| {
@@ -860,10 +1305,10 @@ impl Manager {
                     {
                         self.key_picker_request = Some(ui.ctx().viewport_id());
                     }
-                    ui.add(
+                    crate::ui_widgets::pasteable_singleline(
+                        ui,
                         egui::TextEdit::singleline(&mut self.key)
-                            .hint_text(crate::i18n::text("msg.f6d959d4c72b589e"))
-                            .desired_width(f32::INFINITY),
+                            .hint_text(crate::i18n::text("msg.f6d959d4c72b589e")),
                     );
                 });
             });
@@ -947,6 +1392,14 @@ impl Manager {
                     )
                 };
                 crate::ui_widgets::error_notification(ui, &displayed_error);
+                let proto_allowed = Self::protocol_allowed_by_policy(
+                    self.protocol,
+                    &crate::enterprise_policy::current(),
+                );
+                let can_connect = self.profile_error.is_empty() && proto_allowed;
+                if can_connect && crate::ui_widgets::modal_enter_pressed(ui) {
+                    self.credentials.arm_connect();
+                }
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     if ui
                         .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -957,7 +1410,7 @@ impl Manager {
                     if crate::ui_widgets::primary_enabled(
                         ui,
                         crate::i18n::text("msg.36b4c0b07f08c596"),
-                        self.profile_error.is_empty(),
+                        can_connect,
                     )
                     .on_hover_text(crate::i18n::text("msg.03aca69eeb54b98b"))
                     .clicked()
@@ -977,10 +1430,14 @@ impl Manager {
                 });
             });
         self.visible &= open;
+        if self.visible {
+            self.cert_trust.show_confirm_dialog(ctx, "ftps-editor-certs");
+        }
         if !self.visible {
             self.password.zeroize();
             self.key_picker = None;
             self.open_request = None;
+            self.cert_trust.invalidate();
         }
         if let Some(viewport) = self.key_picker_request.take().filter(|_| self.visible) {
             if let (Some(owner), Some(broker)) =
@@ -1039,6 +1496,30 @@ impl Manager {
                 )
             })
             .collect()
+    }
+    pub(crate) fn saved_entry_cert_targets(
+        &self,
+        entry: &crate::saved_connections::Entry,
+    ) -> Option<(crate::saved_connections::CertProtocol, String, Vec<String>)> {
+        let profile = crate::saved_connections::checked(&self.profiles, entry).ok()?;
+        if profile.protocol != Protocol::Ftp || profile.security == Security::Plain {
+            return None;
+        }
+        let host = profile.host.trim();
+        if host.is_empty() || profile.port == 0 {
+            return None;
+        }
+        let target = crate::ftp::ftps_pin_key(host, profile.port);
+        let title = if profile.name.trim().is_empty() {
+            entry.name.clone()
+        } else {
+            profile.name.clone()
+        };
+        Some((
+            crate::saved_connections::CertProtocol::Ftps,
+            title,
+            vec![target],
+        ))
     }
     pub fn edit_saved(&mut self, entry: &crate::saved_connections::Entry) -> anyhow::Result<()> {
         crate::saved_connections::checked(&self.profiles, entry)?;

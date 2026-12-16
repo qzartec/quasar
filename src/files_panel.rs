@@ -63,13 +63,70 @@ enum SortColumn {
 }
 
 #[derive(Default, Clone)]
+pub(super) struct PathHistory {
+    back: Vec<String>,
+    forward: Vec<String>,
+    current: Option<String>,
+    navigating: bool,
+}
+
+impl PathHistory {
+    pub(super) fn record(&mut self, path: &str) {
+        if path.is_empty() {
+            return;
+        }
+        if self.navigating {
+            self.navigating = false;
+            self.current = Some(path.to_owned());
+            return;
+        }
+        if self.current.as_deref() == Some(path) {
+            return;
+        }
+        if let Some(prev) = self.current.replace(path.to_owned()) {
+            if self.back.last().map(String::as_str) != Some(prev.as_str()) {
+                self.back.push(prev);
+                if self.back.len() > 64 {
+                    self.back.remove(0);
+                }
+            }
+            self.forward.clear();
+        }
+    }
+
+    pub(super) fn go_back(&mut self) -> Option<String> {
+        let prev = self.back.pop()?;
+        if let Some(cur) = self.current.replace(prev.clone()) {
+            self.forward.push(cur);
+        }
+        self.navigating = true;
+        Some(prev)
+    }
+
+    pub(super) fn go_forward(&mut self) -> Option<String> {
+        let next = self.forward.pop()?;
+        if let Some(cur) = self.current.replace(next.clone()) {
+            self.back.push(cur);
+        }
+        self.navigating = true;
+        Some(next)
+    }
+}
+
+#[derive(Default, Clone)]
 pub(super) struct View {
     pub selection: Selection,
     expanded: HashSet<String>,
     inline: Option<Create>,
     pub pending: HashSet<String>,
     pub address: String,
+    last_root: String,
     type_ahead: TypeAhead,
+    cursor: crate::ui_widgets::ListCursorState,
+    pub(super) history: PathHistory,
+    focus_address: bool,
+    pub(super) local_mount_root: Option<PathBuf>,
+    pub(super) mount_label: Option<String>,
     keyboard_ids: HashMap<egui::ViewportId, egui::Id>,
     context: String,
     pending_selection: Option<String>,
@@ -77,6 +134,9 @@ pub(super) struct View {
     scroll_seen: HashSet<egui::Id>,
     focus_list: bool,
     can_paste: bool,
+    hardlink_supported: bool,
+    pub(super) compare_diffs: Option<Arc<HashMap<String, CompareDiffKind>>>,
+    pub(super) compare_hide_identical: bool,
     sort_column: SortColumn,
     sort_descending: bool,
     size_col_width: f32,
@@ -89,6 +149,19 @@ struct TypeAhead {
     scope: Option<egui::Id>,
 }
 impl TypeAhead {
+    fn clear(&mut self) {
+        self.prefix.clear();
+        self.scope = None;
+    }
+    fn expire(&mut self, now: f64, scope: Option<egui::Id>) {
+        if self.prefix.is_empty() {
+            return;
+        }
+        let scope_mismatch = scope.is_some_and(|expected| self.scope != Some(expected));
+        if scope_mismatch || now - self.time > 1.0 || now < self.time {
+            self.clear();
+        }
+    }
     fn text(
         &mut self,
         text: &str,
@@ -106,9 +179,7 @@ impl TypeAhead {
         if text.is_empty() {
             return None;
         }
-        if self.scope != Some(scope) || now - self.time > 1.0 || now < self.time {
-            self.prefix.clear();
-        }
+        self.expire(now, Some(scope));
         self.scope = Some(scope);
         self.time = now;
         let cycle = self.prefix.chars().count() == 1 && self.prefix == text;
@@ -132,6 +203,162 @@ impl TypeAhead {
             .find(|entry| entry.name.to_lowercase().starts_with(&self.prefix))
             .map(|entry| entry.path.clone())
     }
+}
+
+fn text_edit_focused(ctx: &egui::Context) -> bool {
+    ctx.memory(|memory| memory.focused())
+        .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+}
+
+fn modifiers_match_exact(actual: egui::Modifiers, expected: egui::Modifiers) -> bool {
+    let actual_cmd = actual.command || actual.ctrl || actual.mac_cmd;
+    let expected_cmd = expected.command || expected.ctrl || expected.mac_cmd;
+    actual.alt == expected.alt
+        && actual.shift == expected.shift
+        && actual_cmd == expected_cmd
+}
+
+fn consume_exact_key(ui: &egui::Ui, expected: egui::Modifiers, key: egui::Key) -> bool {
+    ui.input_mut(|input| {
+        if let Some(pos) = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: ev_key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if *ev_key == key && modifiers_match_exact(*modifiers, expected)
+            )
+        }) {
+            input.events.remove(pos);
+            true
+        } else {
+            false
+        }
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ClipboardShortcut {
+    CopyPath,
+    CopyFiles,
+    CutFiles,
+    PasteFiles,
+}
+
+fn consume_clipboard_shortcut(
+    ui: &egui::Ui,
+    has_selection: bool,
+    can_paste: bool,
+) -> Option<ClipboardShortcut> {
+    if text_edit_focused(ui.ctx()) || ui.memory(|memory| memory.any_popup_open()) {
+        return None;
+    }
+    ui.input_mut(|input| {
+        let frame_shift = input.modifiers.shift;
+        let frame_alt = input.modifiers.alt;
+        if !frame_alt {
+            if let Some(pos) = input
+                .events
+                .iter()
+                .position(|event| matches!(event, egui::Event::Copy))
+            {
+                if frame_shift {
+                    input.events.remove(pos);
+                    return Some(ClipboardShortcut::CopyPath);
+                }
+                if has_selection {
+                    input.events.remove(pos);
+                    return Some(ClipboardShortcut::CopyFiles);
+                }
+            }
+            if has_selection {
+                if let Some(pos) = input
+                    .events
+                    .iter()
+                    .position(|event| matches!(event, egui::Event::Cut))
+                {
+                    input.events.remove(pos);
+                    return Some(ClipboardShortcut::CutFiles);
+                }
+            }
+            if can_paste {
+                if let Some(pos) = input
+                    .events
+                    .iter()
+                    .position(|event| matches!(event, egui::Event::Paste(_)))
+                {
+                    input.events.remove(pos);
+                    return Some(ClipboardShortcut::PasteFiles);
+                }
+            }
+        }
+        if let Some(pos) = input.events.iter().position(|event| {
+            matches!(
+                event,
+                egui::Event::Key {
+                    key: egui::Key::C,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } if modifiers_match_exact(
+                    *modifiers,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT
+                )
+            )
+        }) {
+            input.events.remove(pos);
+            return Some(ClipboardShortcut::CopyPath);
+        }
+        if has_selection {
+            if let Some(pos) = input.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::C,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers_match_exact(*modifiers, egui::Modifiers::COMMAND)
+                )
+            }) {
+                input.events.remove(pos);
+                return Some(ClipboardShortcut::CopyFiles);
+            }
+            if let Some(pos) = input.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::X,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers_match_exact(*modifiers, egui::Modifiers::COMMAND)
+                )
+            }) {
+                input.events.remove(pos);
+                return Some(ClipboardShortcut::CutFiles);
+            }
+        }
+        if can_paste {
+            if let Some(pos) = input.events.iter().position(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: egui::Key::V,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if modifiers_match_exact(*modifiers, egui::Modifiers::COMMAND)
+                )
+            }) {
+                input.events.remove(pos);
+                return Some(ClipboardShortcut::PasteFiles);
+            }
+        }
+        None
+    })
 }
 impl View {
     fn has_keyboard_focus(&self, ctx: &egui::Context) -> bool {
@@ -171,12 +398,27 @@ impl View {
     }
 }
 fn type_ahead_input(ui: &egui::Ui, view: &mut View, rows: &[(Entry, usize)], focus: egui::Id) {
+    let now = ui.input(|input| input.time);
+    view.type_ahead.expire(now, Some(focus));
     if view.inline.is_some()
         || !ui.is_enabled()
-        || !ui.memory(|memory| memory.has_focus(focus))
+        || text_edit_focused(ui.ctx())
         || ui.memory(|memory| memory.any_popup_open())
         || ui.input(|input| input.viewport().focused == Some(false))
     {
+        view.type_ahead.clear();
+        return;
+    }
+    if !view.type_ahead.prefix.is_empty()
+        && view.type_ahead.scope == Some(focus)
+        && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Escape)
+    {
+        view.type_ahead.clear();
+        ui.memory_mut(|memory| memory.request_focus(focus));
+        return;
+    }
+    if !ui.memory(|memory| memory.has_focus(focus)) {
+        view.type_ahead.clear();
         return;
     }
     ui.input_mut(|input| {
@@ -200,12 +442,20 @@ fn type_ahead_input(ui: &egui::Ui, view: &mut View, rows: &[(Entry, usize)], foc
                 egui::Event::Key {
                     key: egui::Key::Backspace,
                     pressed: true,
+                    modifiers,
                     ..
-                } if !view.type_ahead.prefix.is_empty() => {
+                } if modifiers_match_exact(*modifiers, egui::Modifiers::NONE)
+                    && !view.type_ahead.prefix.is_empty() =>
+                {
                     view.type_ahead.prefix.pop();
-                    view.type_ahead.time = now;
-                    view.type_ahead
-                        .find(rows, view.selection.anchor.as_deref(), false)
+                    if view.type_ahead.prefix.is_empty() {
+                        view.type_ahead.clear();
+                        None
+                    } else {
+                        view.type_ahead.time = now;
+                        view.type_ahead
+                            .find(rows, view.selection.anchor.as_deref(), false)
+                    }
                 }
                 _ => return true,
             };
@@ -225,7 +475,7 @@ struct Create {
     focus: bool,
     file: bool,
 }
-struct RemoteCreate {
+pub(super) struct RemoteCreate {
     id: u64,
     path: String,
     root: String,
@@ -268,6 +518,8 @@ struct NativeExport {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Action {
     Edit,
+    OpenExternal,
+    CreateHardlink,
     Rename,
     Delete,
     Compress,
@@ -282,9 +534,15 @@ enum Action {
     ClipboardPaste,
 }
 
+const PHRASE_OPEN_TERMINAL_HERE: &str = "msg.85673ba73d2ecd4d";
+const PHRASE_OPEN_EXTERNAL_EDITOR: &str = "msg.6b0c922b5f64cbce";
+const PHRASE_CREATE_HARDLINK: &str = "msg.8f30d43c30efc392";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowMenuAction {
     Open,
+    OpenTerminalHere,
+    CopyPath,
     Copy,
     Backup,
     Operation(Action),
@@ -302,43 +560,60 @@ fn row_menu_entries(
     extended_operations: bool,
     sidebar: bool,
     can_paste: bool,
-) -> [(bool, RowMenuAction, &'static str, &'static str, bool); 15] {
-    use RowMenuAction::{CreateFile, CreateFolder, Open, Operation, Refresh};
+    remote_side: bool,
+    hardlink_supported: bool,
+) -> Vec<(bool, RowMenuAction, &'static str, &'static str, bool)> {
+    use RowMenuAction::{
+        CopyPath, CreateFile, CreateFolder, Open, OpenTerminalHere, Operation, Refresh,
+    };
     let any = !selected.is_empty();
     let copy = if sidebar {
         ("msg.5fada1cf782d881c", "", any)
     } else {
         ("msg.78f3d551f326c32c", "F5", other_panel && any)
     };
-    let move_shortcut = if sidebar { "" } else { "F6" };
     let refresh_shortcut = if sidebar { "F5" } else { "Ctrl+R" };
-    [
+    let mut items = vec![
         (false, Open, "msg.ea1f40824607e0d1", "Enter", single && (entry.directory || entry.regular)),
-        (false, Operation(Action::ClipboardCut), "msg.1ea87aea0a4f1c25", "Ctrl+X", any),
+        (false, Operation(Action::OpenExternal), PHRASE_OPEN_EXTERNAL_EDITOR, "", single && entry.regular && remote_side && extended_operations),
+        (false, OpenTerminalHere, PHRASE_OPEN_TERMINAL_HERE, "", single && entry.directory && extended_operations),
+        (true, Operation(Action::ClipboardCut), "msg.1ea87aea0a4f1c25", "Ctrl+X", any),
         (false, Operation(Action::ClipboardCopy), "msg.1ecddf40bfeb28ab", "Ctrl+C", any),
         (false, Operation(Action::ClipboardPaste), "msg.ec79f4d0c884351f", "Ctrl+V", can_paste),
-        (false, Operation(Action::Delete), "msg.94a38117f5e59648", "Del", any),
+        (false, CopyPath, "msg.6e87c17915379359", "Ctrl+Shift+C", any),
         (true, RowMenuAction::Copy, copy.0, copy.1, copy.2),
-        (false, Operation(Action::Move), "msg.0a31c2682937b8f9", move_shortcut, !sidebar && other_panel && any),
-        (false, RowMenuAction::Backup, "msg.707833f6cebca33c", "", entry.regular || entry.directory),
+    ];
+    if !sidebar {
+        items.push((false, Operation(Action::Move), "msg.0a31c2682937b8f9", "F6", other_panel && any));
+    }
+    items.extend([
+        (true, RowMenuAction::Backup, "msg.707833f6cebca33c", "", entry.regular || entry.directory),
         (false, Operation(Action::Compress), "msg.b892ef43f156a696", "", extended_operations && any),
         (false, Operation(Action::Extract), "msg.fafc7570cb373067", "",
             extended_operations && any && selected.iter().all(|item| item.regular && archive_file(&item.name))),
         (true, CreateFolder, "msg.fcead30f269d035a", "Ctrl+Shift+N", true),
         (false, CreateFile, "msg.590f13962f91d170", "", extended_operations),
-        (false, Refresh, "msg.9813c6370359aa62", refresh_shortcut, true),
+        (false, Operation(Action::CreateHardlink), PHRASE_CREATE_HARDLINK, "", single && entry.regular && remote_side && extended_operations && hardlink_supported),
+        (true, Refresh, "msg.9813c6370359aa62", refresh_shortcut, true),
         (true, Operation(Action::Rename), "msg.194306e20807e8a7", "F2", single),
+        (false, Operation(Action::Delete), "msg.94a38117f5e59648", "Del", any),
         (true, Operation(Action::Permissions), "msg.94cb2e28c3d22d94", "Alt+Enter", extended_operations && any),
-    ].map(|(separator, action, key, shortcut, enabled)| (separator, action, key, shortcut, connected && enabled))
+    ]);
+    items
+        .into_iter()
+        .map(|(separator, action, key, shortcut, enabled)| {
+            (separator, action, key, shortcut, connected && enabled)
+        })
+        .collect()
 }
 
 fn show_row_menu(
     ui: &mut egui::Ui,
-    entries: [(bool, RowMenuAction, &'static str, &'static str, bool); 15],
+    entries: &[(bool, RowMenuAction, &'static str, &'static str, bool)],
 ) -> Option<RowMenuAction> {
     let available = ui.ctx().screen_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
-    for (separator, action, key, shortcut, enabled) in entries {
+    for &(separator, action, key, shortcut, enabled) in entries {
         if separator {
             ui.separator();
         }
@@ -371,6 +646,16 @@ fn show_directory_background_menu(
     let available = ui.ctx().screen_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
     let refresh_shortcut = if sidebar { "F5" } else { "Ctrl+R" };
+    if ui
+        .add_enabled(
+            connected && extended_operations,
+            egui::Button::new(crate::i18n::text(PHRASE_OPEN_TERMINAL_HERE)).wrap(),
+        )
+        .clicked()
+    {
+        ui.close_menu();
+        events.push(Event::OpenTerminalHere(root.to_owned()));
+    }
     if ui
         .add_enabled(
             connected && view.can_paste,
@@ -406,6 +691,47 @@ fn show_directory_background_menu(
         ui.close_menu();
         start_create_kind(view, side, root, cache, true);
     }
+    ui.separator();
+    if ui
+        .add_enabled(
+            connected,
+            egui::Button::new(crate::i18n::text("msg.694df0097fdefe5a"))
+                .shortcut_text("Ctrl+A")
+                .wrap(),
+        )
+        .clicked()
+    {
+        ui.close_menu();
+        if let Some(entries) = cache.get(root) {
+            view.selection.paths = entries.iter().map(|entry| entry.path.clone()).collect();
+            view.selection.anchor = entries.first().map(|entry| entry.path.clone());
+        }
+    }
+    if ui
+        .add_enabled(
+            connected,
+            egui::Button::new(crate::i18n::text("msg.d665c8fabc160c7f"))
+                .shortcut_text("Ctrl+F")
+                .wrap(),
+        )
+        .clicked()
+    {
+        ui.close_menu();
+        events.push(Event::Search);
+    }
+    if ui
+        .add_enabled(
+            connected && !root.is_empty(),
+            egui::Button::new(crate::i18n::text("msg.f8134c706130b309"))
+                .shortcut_text("Ctrl+Shift+C")
+                .wrap(),
+        )
+        .clicked()
+    {
+        ui.close_menu();
+        crate::ui_widgets::copy_text_with_toast(ui.ctx(), root.to_owned());
+    }
+    ui.separator();
     if ui
         .add_enabled(
             connected,
@@ -437,7 +763,7 @@ fn copy_progress(
         rect,
         rounding,
         egui::Color32::from_rgb(18, 22, 26),
-        egui::Stroke::new(1.0, egui::Color32::from_rgb(54, 68, 76)),
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(54, 68, 76)),
     );
     let file_fraction = if file_bytes > 0 {
         (file_done as f64 / file_bytes as f64).clamp(0.0, 1.0) as f32
@@ -533,10 +859,11 @@ enum Event {
     Create(String, String, bool),
     Action(Action),
     Backup(Entry),
+    OpenTerminalHere(String),
     OpenPanels,
     DropError(String),
 }
-enum Dialog {
+pub(super) enum Dialog {
     Create {
         side: Side,
         parent: String,
@@ -564,6 +891,14 @@ enum Dialog {
         name: String,
         endpoint: String,
     },
+    Hardlink {
+        side: Side,
+        source: String,
+        parent: String,
+        name: String,
+        focus: bool,
+        endpoint: String,
+    },
     Permissions {
         side: Side,
         items: Vec<Entry>,
@@ -582,7 +917,7 @@ enum Dialog {
     },
 }
 type SearchResult = std::result::Result<(Vec<Entry>, Vec<String>), String>;
-struct Search {
+pub(super) struct Search {
     side: Side,
     root: String,
     endpoint: String,
@@ -596,6 +931,22 @@ struct Search {
     request: Option<u64>,
     receive: Option<mpsc::Receiver<SearchResult>>,
     cancel: Arc<AtomicBool>,
+}
+impl Search {
+    pub(super) fn accept_remote_results(
+        &mut self,
+        id: u64,
+        entries: Vec<Entry>,
+        warnings: Vec<String>,
+    ) {
+        if self.request == Some(id) && !self.cancel.load(Ordering::Relaxed) {
+            self.entries = entries;
+            self.selected = (!self.entries.is_empty()).then_some(0);
+            self.warnings = warnings;
+            self.running = false;
+            self.request = None;
+        }
+    }
 }
 impl Drop for Search {
     fn drop(&mut self) {
@@ -613,6 +964,337 @@ pub(super) struct FileClipboard {
     pub(super) items: Vec<Entry>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CompareDiffKind {
+    Identical,
+    OnlyLeft,
+    OnlyRight,
+    TypeMismatch,
+    SizeMismatch,
+    LeftNewer,
+    RightNewer,
+}
+
+fn compare_diff_color(
+    colors: &crate::theme::ColorTheme,
+    diff: CompareDiffKind,
+) -> Option<egui::Color32> {
+    match diff {
+        CompareDiffKind::Identical => None,
+        CompareDiffKind::OnlyLeft | CompareDiffKind::OnlyRight => {
+            Some(crate::theme::rgb(colors.ansi[2]))
+        }
+        CompareDiffKind::LeftNewer | CompareDiffKind::RightNewer => {
+            Some(crate::theme::rgb(colors.ansi[3]))
+        }
+        CompareDiffKind::SizeMismatch => Some(crate::theme::rgb(colors.ansi[4])),
+        CompareDiffKind::TypeMismatch => Some(crate::theme::rgb(colors.ansi[1])),
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct FolderCompareRow {
+    pub name: String,
+    #[allow(dead_code)]
+    pub left: Option<Entry>,
+    #[allow(dead_code)]
+    pub right: Option<Entry>,
+    pub diff: CompareDiffKind,
+}
+
+#[derive(Clone)]
+pub(super) struct FolderCompareState {
+    pub active: bool,
+    pub hide_identical: bool,
+    pub tolerance_secs: u64,
+    pub rows: Vec<FolderCompareRow>,
+}
+
+impl Default for FolderCompareState {
+    fn default() -> Self {
+        Self {
+            active: false,
+            hide_identical: false,
+            tolerance_secs: 2,
+            rows: Vec::new(),
+        }
+    }
+}
+
+impl FolderCompareState {
+    pub fn recompute(&mut self, left: &[Entry], right: &[Entry]) {
+        self.rows = compare_folder_metadata(left, right, self.tolerance_secs);
+    }
+
+    #[allow(dead_code)]
+    pub fn visible_rows(&self) -> Vec<&FolderCompareRow> {
+        self.rows
+            .iter()
+            .filter(|row| !self.hide_identical || row.diff != CompareDiffKind::Identical)
+            .collect()
+    }
+
+    pub fn diff_map(&self) -> HashMap<String, CompareDiffKind> {
+        self.rows
+            .iter()
+            .map(|row| (row.name.clone(), row.diff))
+            .collect()
+    }
+}
+
+pub(super) fn compare_folder_metadata(
+    left: &[Entry],
+    right: &[Entry],
+    tolerance_secs: u64,
+) -> Vec<FolderCompareRow> {
+    let mut left_map: HashMap<&str, &Entry> = HashMap::with_capacity(left.len());
+    for entry in left {
+        left_map.insert(entry.name.as_str(), entry);
+    }
+    let mut right_map: HashMap<&str, &Entry> = HashMap::with_capacity(right.len());
+    for entry in right {
+        right_map.insert(entry.name.as_str(), entry);
+    }
+    let mut all_names: Vec<&str> = Vec::with_capacity(left_map.len() + right_map.len());
+    for name in left_map.keys() {
+        all_names.push(*name);
+    }
+    for name in right_map.keys() {
+        if !left_map.contains_key(name) {
+            all_names.push(*name);
+        }
+    }
+    all_names.sort_by(|a, b| {
+        a.to_lowercase()
+            .cmp(&b.to_lowercase())
+            .then_with(|| a.cmp(b))
+    });
+    all_names
+        .into_iter()
+        .map(|name| {
+            let l = left_map.get(name).copied();
+            let r = right_map.get(name).copied();
+            let diff = match (l, r) {
+                (Some(_), None) => CompareDiffKind::OnlyLeft,
+                (None, Some(_)) => CompareDiffKind::OnlyRight,
+                (Some(le), Some(re)) => {
+                    if le.directory != re.directory {
+                        CompareDiffKind::TypeMismatch
+                    } else if le.directory {
+                        CompareDiffKind::Identical
+                    } else {
+                        match (le.modified, re.modified) {
+                            (Some(lm), Some(rm)) if lm.abs_diff(rm) > tolerance_secs => {
+                                if lm > rm {
+                                    CompareDiffKind::LeftNewer
+                                } else {
+                                    CompareDiffKind::RightNewer
+                                }
+                            }
+                            _ => {
+                                if le.size != re.size {
+                                    CompareDiffKind::SizeMismatch
+                                } else {
+                                    CompareDiffKind::Identical
+                                }
+                            }
+                        }
+                    }
+                }
+                (None, None) => CompareDiffKind::Identical,
+            };
+            FolderCompareRow {
+                name: name.to_owned(),
+                left: l.cloned(),
+                right: r.cloned(),
+                diff,
+            }
+        })
+        .collect()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub(super) struct SavedSftpPair {
+    pub id: String,
+    pub label: String,
+    pub left_endpoint: String,
+    pub left_path: String,
+    pub right_endpoint: String,
+    pub right_path: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[allow(dead_code)]
+pub(super) struct PathBookmark {
+    pub scope: String,
+    pub label: String,
+    pub path: String,
+}
+
+#[allow(dead_code)]
+pub(super) fn bookmark_scope(side: Side, remote_id: Option<&str>) -> String {
+    match side {
+        Side::Local => "local".to_owned(),
+        Side::Remote => format!("remote:{}", remote_id.unwrap_or("default")),
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct SyncBrowsingState {
+    pub enabled: bool,
+    pub left_root: String,
+    pub right_root: String,
+}
+
+fn split_sync_segments(path: &str) -> Vec<&str> {
+    path.split(|c| c == '/' || c == '\\')
+        .filter(|seg| !seg.is_empty() && *seg != ".")
+        .collect()
+}
+
+#[allow(dead_code)]
+pub(super) fn compute_synced_target_path(
+    source_root: &str,
+    source_new_path: &str,
+    target_root: &str,
+    target_side: Side,
+) -> Option<String> {
+    if source_root.is_empty() || source_new_path.is_empty() || target_root.is_empty() {
+        return None;
+    }
+    let root_segs = split_sync_segments(source_root);
+    let new_segs = split_sync_segments(source_new_path);
+    if new_segs.len() < root_segs.len() {
+        return None;
+    }
+    for (i, (r, n)) in root_segs.iter().zip(new_segs.iter()).enumerate() {
+        let same = if i == 0 && r.ends_with(':') && n.ends_with(':') {
+            r.eq_ignore_ascii_case(n)
+        } else {
+            r == n
+        };
+        if !same {
+            return None;
+        }
+    }
+    let rel = &new_segs[root_segs.len()..];
+    if rel.iter().any(|seg| *seg == "..") {
+        return None;
+    }
+    match target_side {
+        Side::Remote => {
+            let base = target_root.trim_end_matches('/');
+            if rel.is_empty() {
+                if base.is_empty() {
+                    Some("/".to_owned())
+                } else {
+                    Some(base.to_owned())
+                }
+            } else if base.is_empty() {
+                Some(format!("/{}", rel.join("/")))
+            } else {
+                Some(format!("{base}/{}", rel.join("/")))
+            }
+        }
+        Side::Local => {
+            let sep = if target_root.contains('\\') { '\\' } else { '/' };
+            let trimmed = target_root.trim_end_matches(|c| c == '/' || c == '\\');
+            if rel.is_empty() {
+                Some(target_root.to_owned())
+            } else if trimmed.is_empty() {
+                Some(format!("{sep}{}", rel.join(&sep.to_string())))
+            } else {
+                Some(format!("{trimmed}{sep}{}", rel.join(&sep.to_string())))
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
+pub(super) struct SftpRelayRequest {
+    pub source_endpoint: String,
+    pub source_paths: Vec<String>,
+    pub target_endpoint: String,
+    pub target_dir: String,
+    pub move_items: bool,
+}
+
+#[derive(Default)]
+#[allow(dead_code)]
+pub(super) struct DualPaneWorkflows {
+    pub compare: FolderCompareState,
+    pub saved_pairs: Vec<SavedSftpPair>,
+    pub bookmarks: Vec<PathBookmark>,
+    pub sync_browsing: SyncBrowsingState,
+    pub pending_relay: VecDeque<SftpRelayRequest>,
+}
+
+#[allow(dead_code)]
+impl DualPaneWorkflows {
+    pub fn save_pair(&mut self, pair: SavedSftpPair) {
+        self.saved_pairs.retain(|p| p.id != pair.id);
+        self.saved_pairs.push(pair);
+    }
+
+    pub fn remove_pair(&mut self, id: &str) -> bool {
+        let before = self.saved_pairs.len();
+        self.saved_pairs.retain(|p| p.id != id);
+        self.saved_pairs.len() != before
+    }
+
+    pub fn find_pair(&self, id: &str) -> Option<&SavedSftpPair> {
+        self.saved_pairs.iter().find(|p| p.id == id)
+    }
+
+    pub fn add_bookmark(&mut self, scope: impl Into<String>, label: impl Into<String>, path: impl Into<String>) {
+        let scope = scope.into();
+        let path = path.into();
+        self.bookmarks.retain(|b| !(b.scope == scope && b.path == path));
+        self.bookmarks.push(PathBookmark {
+            scope,
+            label: label.into(),
+            path,
+        });
+    }
+
+    pub fn remove_bookmark(&mut self, scope: &str, path: &str) -> bool {
+        let before = self.bookmarks.len();
+        self.bookmarks.retain(|b| !(b.scope == scope && b.path == path));
+        self.bookmarks.len() != before
+    }
+
+    pub fn bookmarks_for_scope(&self, scope: &str) -> Vec<&PathBookmark> {
+        self.bookmarks.iter().filter(|b| b.scope == scope).collect()
+    }
+
+    pub fn queue_sftp_relay(&mut self, req: SftpRelayRequest) -> std::result::Result<(), &'static str> {
+        if req.source_endpoint.trim().is_empty()
+            || req.target_endpoint.trim().is_empty()
+            || req.target_dir.trim().is_empty()
+            || req.source_paths.is_empty()
+        {
+            return Err("invalid_sftp_relay_request");
+        }
+        self.pending_relay.push_back(req);
+        Ok(())
+    }
+
+    pub fn take_sftp_relay(&mut self) -> Option<SftpRelayRequest> {
+        self.pending_relay.pop_front()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct PersistedWorkflows {
+    #[serde(default)]
+    pub saved_pairs: Vec<SavedSftpPair>,
+    #[serde(default)]
+    pub bookmarks: Vec<PathBookmark>,
+}
+
 #[derive(Default)]
 pub(super) struct State {
     pub remote: View,
@@ -621,7 +1303,7 @@ pub(super) struct State {
     
     active: Side,
     created_local: Vec<LocalCreate>,
-    created_remote: Vec<RemoteCreate>,
+    pub(super) created_remote: Vec<RemoteCreate>,
     pub local_tree: HashMap<String, Vec<Entry>>,
     pub root_request: u64,
     drag: Option<Drag>,
@@ -632,13 +1314,14 @@ pub(super) struct State {
     windows: HashMap<egui::ViewportId, egui::Rect>,
     native_export: Option<NativeExport>,
     context: Option<egui::Context>,
-    dialog: Option<Dialog>,
-    dialog_owner: Option<egui::ViewportId>,
+    pub(super) dialog: Option<Dialog>,
+    pub(super) dialog_owner: Option<egui::ViewportId>,
     pub(super) clipboard: Option<FileClipboard>,
+    pub(super) pending_cross_paste: Option<(FileClipboard, String)>,
     pending_cut_clear: Option<(u64, Arc<AtomicBool>)>,
     pub(super) pending_remote_cut_clear: Option<(u64, Vec<u64>)>,
     pub(super) cleared_clipboard_epoch: Option<u64>,
-    search: Option<Search>,
+    pub(super) search: Option<Search>,
     work: Option<mpsc::Receiver<Result<()>>>,
     queue: VecDeque<Box<dyn FnOnce() -> Result<()> + Send>>,
     local_copies: VecDeque<Arc<LocalCopy>>,
@@ -739,13 +1422,54 @@ impl State {
     }
 }
 fn parent(side: Side, path: &str) -> String {
+    parent_clamped(side, path, None)
+}
+fn parent_clamped(side: Side, path: &str, mount_root: Option<&Path>) -> String {
     if side == Side::Remote {
         remote_parent(path)
     } else {
+        if let Some(root) = mount_root {
+            let current = Path::new(path);
+            let same = current == root
+                || current.to_string_lossy().trim_end_matches(['/', '\\'])
+                    == root.to_string_lossy().trim_end_matches(['/', '\\']);
+            if same {
+                return path.into();
+            }
+            if current.starts_with(root) {
+                if let Some(up) = current.parent() {
+                    if !up.starts_with(root) {
+                        return root.to_string_lossy().into_owned();
+                    }
+                    return up.to_string_lossy().into_owned();
+                }
+                return path.into();
+            }
+        }
         Path::new(path)
             .parent()
             .map(|path| path.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.into())
+    }
+}
+pub(super) fn clipboard_can_paste(
+    clip: &FileClipboard,
+    side: Side,
+    endpoint: &str,
+    connected: bool,
+    external_mode: bool,
+    external_target: bool,
+) -> bool {
+    if clip.items.is_empty() {
+        return false;
+    }
+    if clip.side == side && (side == Side::Local || clip.endpoint == endpoint) {
+        return true;
+    }
+    if external_mode {
+        external_target
+    } else {
+        (clip.side == Side::Local || connected) && (side == Side::Local || connected)
     }
 }
 fn child(side: Side, directory: &str, name: &str) -> Result<String> {
@@ -926,6 +1650,7 @@ fn flatten(
     depth: usize,
     sort_column: SortColumn,
     sort_descending: bool,
+    hide_identical: Option<&HashMap<String, CompareDiffKind>>,
     output: &mut Vec<(Entry, usize)>,
     requests: &mut Vec<String>,
 ) {
@@ -939,6 +1664,12 @@ fn flatten(
     let mut entries: Vec<_> = entries.iter().collect();
     entries.sort_by(|a, b| compare_entries(a, b, sort_column, sort_descending));
     for entry in entries {
+        if depth == 1
+            && hide_identical
+                .is_some_and(|diffs| diffs.get(&entry.name) == Some(&CompareDiffKind::Identical))
+        {
+            continue;
+        }
         output.push((entry.clone(), depth));
         if entry.directory && expanded.contains(&entry.path) {
             flatten(
@@ -948,6 +1679,7 @@ fn flatten(
                 depth + 1,
                 sort_column,
                 sort_descending,
+                None,
                 output,
                 requests,
             );
@@ -1033,9 +1765,10 @@ fn inline_create(ui: &mut egui::Ui, view: &mut View, events: &mut Vec<Event>, de
         ui.add_space(
             (depth as f32 * ui.spacing().indent + 18.0).min((ui.available_width() - 40.0).max(0.0)),
         );
-        let response = ui.add(
+        let response = crate::ui_widgets::pasteable_singleline_with_id(
+            ui,
+            ui.make_persistent_id(("new-entry-name", &create.parent)),
             egui::TextEdit::singleline(&mut create.text)
-                .id_salt(("new-entry-name", &create.parent))
                 .margin(egui::vec2(2.0, 1.0))
                 .desired_width(ui.available_width())
                 .hint_text(if create.file {
@@ -1094,52 +1827,53 @@ fn render(
     let mut revealed = false;
     let selected = items(view, cache, side);
     let single = selected.len() == 1;
+    let mount_root = if side == Side::Local {
+        view.local_mount_root.clone()
+    } else {
+        None
+    };
+    if connected && !root.is_empty() {
+        view.history.record(root);
+    }
     ui.push_id(id, |ui| {
         view.bind(format!("{endpoint}\0{root}"));
         if sidebar {
             ui.horizontal_wrapped(|ui| {
+                let up_target = parent_clamped(side, root, mount_root.as_deref());
+                let up_tip = crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.1a1f22d264470370"),
+                    "Backspace / Alt+Up",
+                );
                 if icon_button(
                     ui,
                     Icon::Up,
-                    crate::i18n::text("msg.1a1f22d264470370"),
+                    &up_tip,
                     false,
-                    connected && parent(side, root) != root,
+                    connected && up_target != root,
                 )
                 .clicked()
                 {
-                    events.push(Event::Navigate(parent(side, root)));
+                    events.push(Event::Navigate(up_target));
                 }
-                if icon_button(
-                    ui,
-                    Icon::Refresh,
+                let refresh_tip = crate::ui_widgets::tooltip_with_shortcut(
                     crate::i18n::text("msg.603e460bf59cac0f"),
-                    false,
-                    connected,
-                )
-                .clicked()
-                {
+                    "F5",
+                );
+                if icon_button(ui, Icon::Refresh, &refresh_tip, false, connected).clicked() {
                     events.push(Event::Refresh);
                 }
-                if icon_button(
-                    ui,
-                    Icon::Search,
+                let search_tip = crate::ui_widgets::tooltip_with_shortcut(
                     crate::i18n::text("msg.d665c8fabc160c7f"),
-                    false,
-                    connected,
-                )
-                .clicked()
-                {
+                    "Ctrl+F",
+                );
+                if icon_button(ui, Icon::Search, &search_tip, false, connected).clicked() {
                     events.push(Event::Search);
                 }
-                if icon_button(
-                    ui,
-                    Icon::NewFolder,
+                let mkdir_tip = crate::ui_widgets::tooltip_with_shortcut(
                     crate::i18n::text("msg.fcead30f269d035a"),
-                    false,
-                    connected,
-                )
-                .clicked()
-                {
+                    "Ctrl+Shift+N",
+                );
+                if icon_button(ui, Icon::NewFolder, &mkdir_tip, false, connected).clicked() {
                     start_create(view, side, root, cache);
                 }
                 if icon_button(
@@ -1232,7 +1966,16 @@ fn render(
                                 action,
                                 Action::Compress | Action::Extract | Action::Permissions
                             ));
-                    if icon_button(ui, icon, tip, false, enabled).clicked() {
+                    let tip_with_shortcut = match action {
+                        Action::Edit => crate::ui_widgets::tooltip_with_shortcut(tip, "Enter / F4"),
+                        Action::Rename => crate::ui_widgets::tooltip_with_shortcut(tip, "F2"),
+                        Action::Delete => crate::ui_widgets::tooltip_with_shortcut(tip, "Del"),
+                        Action::Permissions => {
+                            crate::ui_widgets::tooltip_with_shortcut(tip, "Alt+Enter")
+                        }
+                        _ => tip.to_owned(),
+                    };
+                    if icon_button(ui, icon, &tip_with_shortcut, false, enabled).clicked() {
                         events.push(Event::Action(action));
                     }
                 }
@@ -1261,12 +2004,17 @@ fn render(
                         if toggle.clicked() {
                             ui.memory_mut(|m| m.toggle_popup(popup_id));
                         }
-                        let address = ui.add_enabled(
-                            connected,
-                            egui::TextEdit::singleline(&mut view.address)
-                                .desired_width(f32::INFINITY),
-                        );
-                        crate::ui_widgets::text_edit_context_menu(&address, connected);
+                        let address = ui
+                            .add_enabled_ui(connected, |ui| {
+                                crate::ui_widgets::pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(&mut view.address),
+                                )
+                            })
+                            .inner;
+                        if std::mem::take(&mut view.focus_address) {
+                            address.request_focus();
+                        }
                         if address.lost_focus()
                             && ui.input(|input| input.key_pressed(egui::Key::Enter))
                         {
@@ -1311,11 +2059,17 @@ fn render(
                 },
             );
         } else {
-            let address = ui.add_enabled(
-                connected,
-                egui::TextEdit::singleline(&mut view.address).desired_width(f32::INFINITY),
-            );
-            crate::ui_widgets::text_edit_context_menu(&address, connected);
+            let address = ui
+                .add_enabled_ui(connected, |ui| {
+                    crate::ui_widgets::pasteable_singleline(
+                        ui,
+                        egui::TextEdit::singleline(&mut view.address),
+                    )
+                })
+                .inner;
+            if std::mem::take(&mut view.focus_address) {
+                address.request_focus();
+            }
             if address.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 events.push(Event::Navigate(view.address.clone()));
             }
@@ -1410,7 +2164,7 @@ fn render(
                         egui::pos2(d_rect.center().x, d_rect.top() + 2.0),
                         egui::pos2(d_rect.center().x, d_rect.bottom() - 2.0),
                     ],
-                    egui::Stroke::new(1.0, line_color),
+                    egui::Stroke::new(1.0_f32, line_color),
                 );
                 if d_resp.dragged() {
                     let dx = d_resp.drag_delta().x;
@@ -1436,7 +2190,7 @@ fn render(
                         egui::pos2(d_rect.center().x, d_rect.top() + 2.0),
                         egui::pos2(d_rect.center().x, d_rect.bottom() - 2.0),
                     ],
-                    egui::Stroke::new(1.0, line_color),
+                    egui::Stroke::new(1.0_f32, line_color),
                 );
                 if d_resp.dragged() {
                     let dx = d_resp.drag_delta().x;
@@ -1542,6 +2296,9 @@ fn render(
             0,
         )];
         if connected {
+            let hide_identical = (!sidebar && view.compare_hide_identical)
+                .then_some(view.compare_diffs.as_deref())
+                .flatten();
             flatten(
                 root,
                 cache,
@@ -1549,6 +2306,7 @@ fn render(
                 1,
                 view.sort_column,
                 view.sort_descending,
+                hide_identical,
                 &mut rows,
                 &mut requests,
             );
@@ -1564,10 +2322,80 @@ fn render(
             view.selection.select_one(&path);
             view.reveal_selection(path);
         }
+        if view.last_root != root {
+            view.last_root = root.to_owned();
+            view.type_ahead.clear();
+        }
         if connected {
             type_ahead_input(ui, view, &rows, focus_id);
+        } else {
+            view.type_ahead.clear();
         }
         let row_height = ui.text_style_height(&egui::TextStyle::Body).max(16.0) + 2.0;
+        let page_size = (height / row_height).floor().max(1.0) as usize;
+        if connected
+            && view.inline.is_none()
+            && !text_edit_focused(ui.ctx())
+            && !ui.memory(|m| m.any_popup_open())
+            && !crate::ui_dialogs::modal_is_open(ui.ctx())
+            && ui.memory(|m| m.has_focus(focus_id))
+        {
+            if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::Enter) {
+                if !selected.is_empty() && extended_operations {
+                    events.push(Event::Action(Action::Permissions));
+                }
+            } else {
+                let _ = consume_exact_key(ui, egui::Modifiers::SHIFT, egui::Key::Enter);
+            }
+            if rows.len() > 1 {
+                let entry_rows = &rows[1..];
+                view.cursor.index = view
+                    .selection
+                    .anchor
+                    .as_deref()
+                    .and_then(|anchor| entry_rows.iter().position(|row| row.0.path == anchor));
+                match view.cursor.handle_keys(ui, entry_rows.len(), page_size, |i| {
+                    entry_rows[i].0.name.clone()
+                }) {
+                    crate::ui_widgets::ListKeyAction::Moved(idx) => {
+                        let path = entry_rows[idx].0.path.clone();
+                        view.selection.select_one(&path);
+                        view.reveal_selection(path);
+                    }
+                    crate::ui_widgets::ListKeyAction::Activate(idx) => {
+                        let item = &entry_rows[idx].0;
+                        view.selection.select_one(&item.path);
+                        if item.directory {
+                            events.push(Event::Navigate(item.path.clone()));
+                        } else if item.regular {
+                            events.push(Event::Action(Action::Edit));
+                        }
+                    }
+                    crate::ui_widgets::ListKeyAction::None => {
+                        if let Some(idx) = view.cursor.index {
+                            let item = &entry_rows[idx].0;
+                            if consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::ArrowRight) {
+                                if item.directory {
+                                    view.expanded.insert(item.path.clone());
+                                }
+                            } else if consume_exact_key(
+                                ui,
+                                egui::Modifiers::NONE,
+                                egui::Key::ArrowLeft,
+                            ) {
+                                if item.directory && view.expanded.remove(&item.path) {
+                                } else {
+                                    let up = parent_clamped(side, root, mount_root.as_deref());
+                                    if up != root {
+                                        events.push(Event::Navigate(up));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let insert = view
             .inline
             .as_ref()
@@ -1597,6 +2425,8 @@ fn render(
             scroll =
                 scroll.vertical_scroll_offset((index as f32 * row_height - height * 0.5).max(0.0));
         }
+        let compare_colors = (!sidebar && view.compare_diffs.is_some())
+            .then(|| crate::theme::active_colors(ui.ctx()));
         let tooltip_x = ui.max_rect().right() + 12.0;
         scroll.show_rows(ui, row_height, count, |ui, range| {
             ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
@@ -1623,7 +2453,7 @@ fn render(
                             egui::Sense::click(),
                         );
                         if index == 0 {
-                            let up = parent(side, root);
+                            let up = parent_clamped(side, root, mount_root.as_deref());
                             let can_go_up = connected && up != root && !up.is_empty();
                             let up_resp =
                                 toggle.on_hover_text(crate::i18n::text("msg.1a1f22d264470370"));
@@ -1635,7 +2465,7 @@ fn render(
                                 }
                             } else {
                                 egui::Stroke::new(
-                                    1.2,
+                                    1.2_f32,
                                     ui.visuals().weak_text_color().gamma_multiply(0.4),
                                 )
                             };
@@ -1755,6 +2585,16 @@ fn render(
                         }
                     });
                     let response = if !sidebar && index > 0 {
+                        let diff_accent = (*depth == 1)
+                            .then(|| {
+                                compare_colors.as_ref().zip(
+                                    view.compare_diffs
+                                        .as_deref()
+                                        .and_then(|diffs| diffs.get(&entry.name).copied()),
+                                )
+                            })
+                            .flatten()
+                            .and_then(|(colors, diff)| compare_diff_color(colors, diff));
                         if view.selection.paths.contains(&entry.path) {
                             ui.painter().set(
                                 background,
@@ -1764,6 +2604,22 @@ fn render(
                                     ui.visuals().selection.bg_fill,
                                 ),
                             );
+                        } else if let Some(accent) = diff_accent {
+                            ui.painter().set(
+                                background,
+                                egui::Shape::rect_filled(
+                                    row.response.rect,
+                                    2.0,
+                                    accent.gamma_multiply(0.18),
+                                ),
+                            );
+                        }
+                        if let Some(accent) = diff_accent {
+                            let bar = egui::Rect::from_min_max(
+                                row.response.rect.min,
+                                egui::pos2(row.response.rect.left() + 3.0, row.response.rect.bottom()),
+                            );
+                            ui.painter().rect_filled(bar, 1.0, accent);
                         }
                         let hit_rect =
                             egui::Rect::from_min_max(row.inner.rect.min, row.response.rect.max);
@@ -1863,20 +2719,44 @@ fn render(
                     }
                     if index > 0 {
                         response.context_menu(|ui| {
+                            crate::ui_widgets::configure_singleline_menu(ui);
                             if !view.selection.paths.contains(&entry.path) {
                                 view.selection
                                     .click(&entry.path, &ordered, egui::Modifiers::NONE);
                             }
                             let items = items(view, cache, side);
                             let entries = row_menu_entries(
-                                entry, &items, view.selection.paths.len() == 1, connected,
-                                remote_available, extended_operations, sidebar, view.can_paste,
+                                entry,
+                                &items,
+                                view.selection.paths.len() == 1,
+                                connected,
+                                remote_available,
+                                extended_operations,
+                                sidebar,
+                                view.can_paste,
+                                side == Side::Remote,
+                                view.hardlink_supported,
                             );
-                            match show_row_menu(ui, entries) {
+                            match show_row_menu(ui, &entries) {
                                 Some(RowMenuAction::Open) if entry.directory => {
                                     events.push(Event::Navigate(entry.path.clone()));
                                 }
                                 Some(RowMenuAction::Open) => events.push(Event::Action(Action::Edit)),
+                                Some(RowMenuAction::OpenTerminalHere) => {
+                                    events.push(Event::OpenTerminalHere(entry.path.clone()));
+                                }
+                                Some(RowMenuAction::CopyPath) => {
+                                    let copied = if items.len() > 1 {
+                                        items
+                                            .iter()
+                                            .map(|item| item.path.as_str())
+                                            .collect::<Vec<_>>()
+                                            .join("\n")
+                                    } else {
+                                        entry.path.clone()
+                                    };
+                                    crate::ui_widgets::copy_text_with_toast(ui.ctx(), copied);
+                                }
                                 Some(RowMenuAction::Copy) => events.push(Event::Action(
                                     if sidebar { Action::Export } else { Action::Transfer }
                                 )),
@@ -1890,6 +2770,7 @@ fn render(
                         });
                     } else {
                         response.context_menu(|ui| {
+                            crate::ui_widgets::configure_singleline_menu(ui);
                             show_directory_background_menu(
                                 ui,
                                 connected,
@@ -1907,6 +2788,7 @@ fn render(
             }
         });
         list_focus.context_menu(|ui| {
+            crate::ui_widgets::configure_singleline_menu(ui);
             show_directory_background_menu(
                 ui,
                 connected,
@@ -1926,78 +2808,139 @@ fn render(
                 view.type_ahead = Default::default();
             }
         }
+        let panel_hovered = ui.input(|i| {
+            i.pointer
+                .hover_pos()
+                .is_some_and(|p| list_focus.rect.contains(p))
+        });
+        if connected
+            && view.inline.is_none()
+            && !crate::ui_dialogs::modal_is_open(ui.ctx())
+            && (list_focus.has_focus() || panel_hovered)
+        {
+            let back_mouse = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra1));
+            let forward_mouse = ui.input(|i| i.pointer.button_clicked(egui::PointerButton::Extra2));
+            if back_mouse {
+                if let Some(prev) = view.history.go_back() {
+                    events.push(Event::Navigate(prev));
+                }
+            } else if forward_mouse {
+                if let Some(next) = view.history.go_forward() {
+                    events.push(Event::Navigate(next));
+                }
+            }
+        }
+        if connected
+            && view.inline.is_none()
+            && list_focus.has_focus()
+            && !text_edit_focused(ui.ctx())
+            && !ui.memory(|m| m.any_popup_open())
+            && !crate::ui_dialogs::modal_is_open(ui.ctx())
+        {
+            if view.can_paste {
+                egui_winit::set_remote_clipboard_capture(ui.ctx(), true);
+            }
+            if let Some(shortcut) =
+                consume_clipboard_shortcut(ui, !selected.is_empty(), view.can_paste)
+            {
+                match shortcut {
+                    ClipboardShortcut::CopyPath => {
+                        let copied = if selected.is_empty() {
+                            root.to_owned()
+                        } else {
+                            selected
+                                .iter()
+                                .map(|entry| entry.path.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n")
+                        };
+                        crate::ui_widgets::copy_text_with_toast(ui.ctx(), copied);
+                    }
+                    ClipboardShortcut::CopyFiles => {
+                        events.push(Event::Action(Action::ClipboardCopy));
+                    }
+                    ClipboardShortcut::CutFiles => {
+                        events.push(Event::Action(Action::ClipboardCut));
+                    }
+                    ClipboardShortcut::PasteFiles => {
+                        events.push(Event::Action(Action::ClipboardPaste));
+                    }
+                }
+            } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                if let Some(prev) = view.history.go_back() {
+                    events.push(Event::Navigate(prev));
+                }
+            } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                if let Some(next) = view.history.go_forward() {
+                    events.push(Event::Navigate(next));
+                }
+            } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+                let up = parent_clamped(side, root, mount_root.as_deref());
+                if up != root {
+                    events.push(Event::Navigate(up));
+                }
+            } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::L)
+                || consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::D)
+            {
+                view.focus_address = true;
+            }
+        }
         if sidebar
             && connected
             && view.inline.is_none()
             && list_focus.has_focus()
+            && !text_edit_focused(ui.ctx())
+            && !ui.memory(|m| m.any_popup_open())
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
         {
             let any = !selected.is_empty();
             let single_file = selected.len() == 1 && selected[0].regular;
             if any
-                && (ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F8)))
+                && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Delete)
+                    || consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F8))
             {
                 events.push(Event::Action(Action::Delete));
             } else if selected.len() == 1
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+                && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F2)
             {
                 events.push(Event::Action(Action::Rename));
             } else if single_file
-                && (ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F3))
-                    || ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F4)))
+                && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F3)
+                    || consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F4))
             {
                 events.push(Event::Action(Action::Edit));
             } else if selected.len() == 1
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Enter)
             {
                 if selected[0].directory {
                     events.push(Event::Navigate(selected[0].path.clone()));
                 } else if selected[0].regular {
                     events.push(Event::Action(Action::Edit));
                 }
-            } else if any
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::C))
-            {
-                events.push(Event::Action(Action::ClipboardCopy));
-            } else if any
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::X))
-            {
-                events.push(Event::Action(Action::ClipboardCut));
-            } else if view.can_paste
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::V))
-            {
-                events.push(Event::Action(Action::ClipboardPaste));
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::A)) {
+            } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::A) {
                 if let Some(entries) = cache.get(root) {
                     view.selection.paths =
                         entries.iter().map(|entry| entry.path.clone()).collect();
                     view.selection.anchor = entries.first().map(|entry| entry.path.clone());
                 }
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F)) {
+            } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F) {
                 events.push(Event::Search);
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F5))
-                || ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::R))
+            } else if consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F5)
+                || consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R)
             {
                 events.push(Event::Refresh);
-            } else if any
-                && extended_operations
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::ALT, egui::Key::Enter))
-            {
-                events.push(Event::Action(Action::Permissions));
-            } else if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F7))
-                || ui.input_mut(|i| {
-                    i.consume_key(
-                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                        egui::Key::N,
-                    )
-                })
+            } else if consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
+                || consume_exact_key(
+                    ui,
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    egui::Key::N,
+                )
             {
                 start_create(view, side, root, cache);
             } else if view.type_ahead.prefix.is_empty()
-                && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Backspace))
+                && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Backspace)
             {
-                let up = parent(side, root);
+                let up = parent_clamped(side, root, mount_root.as_deref());
                 if up != root {
                     events.push(Event::Navigate(up));
                 }
@@ -2027,6 +2970,36 @@ fn render(
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !view.selection.paths.is_empty() {
                     ui.small(view.selection.paths.len().to_string());
+                }
+                if !view.type_ahead.prefix.is_empty() {
+                    let badge_text = crate::tr_format!(
+                        "msg.7a9fb6903ef0a689",
+                        prefix = &view.type_ahead.prefix
+                    );
+                    egui::Frame::none()
+                        .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
+                        .stroke(egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color))
+                        .rounding(3.0)
+                        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 3.0;
+                                if crate::ui_widgets::sized_icon_button(
+                                    ui,
+                                    Icon::Close,
+                                    crate::i18n::text("msg.8fbe9b75cbdfbfa6"),
+                                    false,
+                                    true,
+                                    16.0,
+                                    0.0,
+                                )
+                                .clicked()
+                                {
+                                    view.type_ahead.clear();
+                                }
+                                ui.small(badge_text);
+                            });
+                        });
                 }
                 let response = ui
                     .allocate_ui_with_layout(
@@ -2201,6 +3174,7 @@ impl Manager {
             ctx.memory_mut(|memory| memory.request_focus(*id));
         }
     }
+    #[allow(dead_code)]
     pub(super) fn commander_header(&mut self, ui: &mut egui::Ui, side: Side) {
         let active = self.panels.active == side;
         let title = if side == Side::Local {
@@ -2251,13 +3225,20 @@ impl Manager {
         let mut refresh = false;
         let mut up = false;
         let mut select_all = false;
+        let mut navigate_to: Option<String> = None;
+        let mount_root = if side == Side::Local {
+            self.panels.local.local_mount_root.clone()
+        } else {
+            None
+        };
+        let up_target = parent_clamped(side, &root, mount_root.as_deref());
         ui.horizontal_wrapped(|ui| {
             let up_button = icon_button(
                 ui,
                 Icon::Up,
                 crate::i18n::text("msg.10a33903dcebeafa"),
                 false,
-                connected && parent(side, &root) != root,
+                connected && up_target != root,
             );
             
             if up_button.clicked() {
@@ -2356,7 +3337,18 @@ impl Manager {
                             command,
                             Action::Compress | Action::Extract | Action::Permissions
                         ));
-                let response = icon_button(ui, icon, label, false, enabled);
+                let perm_tip = crate::ui_widgets::tooltip_with_shortcut(label, "Alt+Enter");
+                let response = icon_button(
+                    ui,
+                    icon,
+                    if command == Action::Permissions {
+                        &perm_tip
+                    } else {
+                        label
+                    },
+                    false,
+                    enabled,
+                );
                 
                 if response.clicked() {
                     action = Some(command);
@@ -2410,9 +3402,29 @@ impl Manager {
                 }
             }
         });
-        if (!ui.ctx().wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
-            && !crate::ui_dialogs::modal_is_open(ui.ctx())
-        {
+        let active_inline = if side == Side::Local {
+            self.panels.local.inline.is_some()
+        } else {
+            self.panels.remote.inline.is_some()
+        };
+        let endpoint = self.endpoint();
+        let can_paste = self.panels.clipboard.as_ref().is_some_and(|clip| {
+            clipboard_can_paste(
+                clip,
+                side,
+                &endpoint,
+                self.connected,
+                self.external_mode,
+                self.external_target,
+            )
+        });
+        let can_handle_keys = !active_inline
+            && !text_edit_focused(ui.ctx())
+            && !ui.memory(|m| m.any_popup_open())
+            && (!ui.ctx().wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
+            && !crate::ui_dialogs::modal_is_open(ui.ctx());
+        egui_winit::set_remote_clipboard_capture(ui.ctx(), connected && can_handle_keys && can_paste);
+        if can_handle_keys {
             for (key, command, enabled) in [
                 (
                     egui::Key::F2,
@@ -2450,51 +3462,121 @@ impl Manager {
                     connected && !selected.is_empty(),
                 ),
             ] {
-                if enabled && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, key)) {
+                if enabled && consume_exact_key(ui, egui::Modifiers::NONE, key) {
                     action = Some(command);
                 }
             }
             if connected {
-                if !selected.is_empty()
-                    && ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::C)
-                    })
+                let now = ui.input(|input| input.time);
+                let viewport_id = ui.ctx().viewport_id();
+                let active_type_ahead = {
+                    let view = if side == Side::Local {
+                        &mut self.panels.local
+                    } else {
+                        &mut self.panels.remote
+                    };
+                    if view.last_root != root {
+                        view.type_ahead.clear();
+                    }
+                    let scope = view.keyboard_ids.get(&viewport_id).copied();
+                    view.type_ahead.expire(now, scope);
+                    if !view.has_keyboard_focus(ui.ctx()) {
+                        view.type_ahead.clear();
+                    }
+                    !view.type_ahead.prefix.is_empty()
+                };
+                if active_type_ahead
+                    && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Escape)
                 {
-                    action = Some(Action::ClipboardCopy);
-                } else if !selected.is_empty()
-                    && ui.input_mut(|input| {
-                        input.consume_key(egui::Modifiers::COMMAND, egui::Key::X)
-                    })
+                    let view = if side == Side::Local {
+                        &mut self.panels.local
+                    } else {
+                        &mut self.panels.remote
+                    };
+                    view.type_ahead.clear();
+                    self.focus_panel(ui.ctx(), side);
+                } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::Enter) {
+                    if !selected.is_empty() && (!self.ftp_mode || side == Side::Local) {
+                        action = Some(Action::Permissions);
+                    }
+                } else if consume_exact_key(ui, egui::Modifiers::SHIFT, egui::Key::Enter) {
+                } else if let Some(shortcut) =
+                    consume_clipboard_shortcut(ui, !selected.is_empty(), can_paste)
                 {
-                    action = Some(Action::ClipboardCut);
-                } else if ui.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::COMMAND, egui::Key::V)
-                }) {
-                    action = Some(Action::ClipboardPaste);
+                    match shortcut {
+                        ClipboardShortcut::CopyPath => {
+                            let copied = if selected.is_empty() {
+                                root.clone()
+                            } else {
+                                selected
+                                    .iter()
+                                    .map(|entry| entry.path.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join("\n")
+                            };
+                            crate::ui_widgets::copy_text_with_toast(ui.ctx(), copied);
+                        }
+                        ClipboardShortcut::CopyFiles => {
+                            action = Some(Action::ClipboardCopy);
+                        }
+                        ClipboardShortcut::CutFiles => {
+                            action = Some(Action::ClipboardCut);
+                        }
+                        ClipboardShortcut::PasteFiles => {
+                            action = Some(Action::ClipboardPaste);
+                        }
+                    }
+                } else if selected.len() == 1
+                    && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Enter)
+                {
+                    if selected[0].directory {
+                        navigate_to = Some(selected[0].path.clone());
+                    } else if selected[0].regular {
+                        action = Some(Action::Edit);
+                    }
                 }
-                search |=
-                    ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::F));
-                create |=
-                    ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::F7))
-                        || ui.input_mut(|input| {
-                            input.consume_key(
-                                egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                                egui::Key::N,
-                            )
-                        });
-                if !selected.is_empty()
-                    && (!self.ftp_mode || side == Side::Local)
-                    && ui.input_mut(|input| input.consume_key(egui::Modifiers::ALT, egui::Key::Enter))
+                if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowLeft) {
+                    let view = if side == Side::Local {
+                        &mut self.panels.local
+                    } else {
+                        &mut self.panels.remote
+                    };
+                    if let Some(prev) = view.history.go_back() {
+                        navigate_to = Some(prev);
+                    }
+                } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowRight) {
+                    let view = if side == Side::Local {
+                        &mut self.panels.local
+                    } else {
+                        &mut self.panels.remote
+                    };
+                    if let Some(next) = view.history.go_forward() {
+                        navigate_to = Some(next);
+                    }
+                } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+                    up = true;
+                } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::L)
+                    || consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::D)
                 {
-                    action = Some(Action::Permissions);
+                    let view = if side == Side::Local {
+                        &mut self.panels.local
+                    } else {
+                        &mut self.panels.remote
+                    };
+                    view.focus_address = true;
                 }
-                up |= ui.input_mut(|input| {
-                    input.consume_key(egui::Modifiers::NONE, egui::Key::Backspace)
-                });
-                refresh |=
-                    ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::R));
-                select_all |=
-                    ui.input_mut(|input| input.consume_key(egui::Modifiers::CTRL, egui::Key::A));
+                search |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F);
+                create |= consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
+                    || consume_exact_key(
+                        ui,
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::N,
+                    );
+                if !active_type_ahead {
+                    up |= consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Backspace);
+                }
+                refresh |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R);
+                select_all |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::A);
             }
         }
         if search {
@@ -2548,14 +3630,25 @@ impl Manager {
                 self.remote_list(root.clone());
             }
         }
-        if up {
-            let path = parent(side, &root);
+        if let Some(path) = navigate_to {
             if side == Side::Local {
+                self.panels.local.address = path.clone();
+                self.panels.local.selection = Default::default();
                 self.local_list(PathBuf::from(path));
             } else {
                 self.explorer_root = path.clone();
                 self.panels.remote.address = path.clone();
                 self.remote_list(path);
+            }
+        }
+        if up && up_target != root {
+            if side == Side::Local {
+                self.panels.local.address = up_target.clone();
+                self.local_list(PathBuf::from(up_target));
+            } else {
+                self.explorer_root = up_target.clone();
+                self.panels.remote.address = up_target.clone();
+                self.remote_list(up_target);
             }
         }
         if let Some(action) = action {
@@ -2605,6 +3698,10 @@ impl Manager {
             }
         }
         self.panels.created_local = waiting_creates;
+        self.poll_remote_creates();
+    }
+
+    pub(super) fn poll_remote_creates(&mut self) {
         let endpoint = self.endpoint();
         let mut waiting_remote = Vec::new();
         for create in std::mem::take(&mut self.panels.created_remote) {
@@ -2709,6 +3806,12 @@ impl Manager {
             })
             .unwrap_or_default()
     }
+    pub(super) fn has_active_local_work(&self) -> bool {
+        self.panels.work.is_some()
+            || !self.panels.queue.is_empty()
+            || !self.panels.local_copies.is_empty()
+    }
+    
     pub(super) fn local_job(&mut self, work: impl FnOnce() -> Result<()> + Send + 'static) {
         self.panels.queue.push_back(Box::new(work));
     }
@@ -2836,11 +3939,27 @@ impl Manager {
         self.panels.remote.has_keyboard_focus(ctx)
     }
 
-    pub(crate) fn panel_has_focus(&self, ctx: &egui::Context, side: Side) -> bool {
+    pub(super) fn panel_has_focus(&self, ctx: &egui::Context, side: Side) -> bool {
         match side {
             Side::Remote => self.panels.remote.has_keyboard_focus(ctx),
             Side::Local => self.panels.local.has_keyboard_focus(ctx),
         }
+    }
+
+    pub fn wants_clipboard_paste_capture(&self, ctx: &egui::Context) -> bool {
+        if crate::ui_dialogs::modal_is_open(ctx)
+            || text_edit_focused(ctx)
+            || ctx.memory(|m| m.any_popup_open())
+        {
+            return false;
+        }
+        let side_ready = |view: &View, connected: bool| {
+            connected
+                && view.inline.is_none()
+                && view.can_paste
+                && view.has_keyboard_focus(ctx)
+        };
+        side_ready(&self.panels.remote, self.connected) || side_ready(&self.panels.local, true)
     }
 
     pub(super) fn panel_body(&mut self, ui: &mut egui::Ui, side: Side, sidebar: bool) {
@@ -2882,6 +4001,15 @@ impl Manager {
                 Some(((total_done, total_bytes), file_amounts, &current.cancel))
             })
             .flatten();
+        let active_remote_batch = (!self.external_transfer_active && side == Side::Remote)
+            .then(|| {
+                let active = self.jobs.iter().find(|job| job.copying && !job.finished)?;
+                let batch_id = active.batch_id?;
+                let action = self.conflict_policies.get(&batch_id)?.remembered_action()?;
+                Some((batch_id, action))
+            })
+            .flatten();
+        let mut reset_batch_id: Option<u64> = None;
         if let Some((total_amounts, file_amounts, cancel)) = remote_progress.or(local_progress)
         {
             egui::TopBottomPanel::bottom(ui.id().with("file-copy-progress"))
@@ -2900,7 +4028,33 @@ impl Manager {
                             file_amounts.1,
                         );
                     });
+                    if let Some((batch_id, action)) = active_remote_batch {
+                        let status_key = match action {
+                            crate::transfer_stage::ConflictAction::Skip => "msg.aaad0ccf0ddfc1b5",
+                            crate::transfer_stage::ConflictAction::Overwrite => {
+                                "msg.82760624a963dca2"
+                            }
+                            crate::transfer_stage::ConflictAction::RenameNew => {
+                                "msg.b667d7f74dfe1aa2"
+                            }
+                            crate::transfer_stage::ConflictAction::OnlyIfNewer => {
+                                "msg.f514c82a849a0e99"
+                            }
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            ui.small(crate::i18n::text(status_key));
+                            if ui
+                                .small_button(crate::i18n::text("msg.4db9a7e53c67efba"))
+                                .clicked()
+                            {
+                                reset_batch_id = Some(batch_id);
+                            }
+                        });
+                    }
                 });
+        }
+        if let Some(batch_id) = reset_batch_id {
+            self.reset_conflict_batch_policy(batch_id);
         }
         let endpoint = self.endpoint();
         let remote = side == Side::Remote;
@@ -2936,16 +4090,23 @@ impl Manager {
             &self.panels.local_tree
         };
         let can_paste = self.panels.clipboard.as_ref().is_some_and(|clip| {
-            clip.side == side
-                && !clip.items.is_empty()
-                && (side == Side::Local || clip.endpoint == endpoint)
+            clipboard_can_paste(
+                clip,
+                side,
+                &endpoint,
+                self.connected,
+                self.external_mode,
+                self.external_target,
+            )
         });
+        let hardlink_supported = remote && !self.ftp_mode && self.supports_remote_hardlink();
         let view = if remote {
             &mut self.panels.remote
         } else {
             &mut self.panels.local
         };
         view.can_paste = can_paste;
+        view.hardlink_supported = hardlink_supported;
         let panel_start = ui.next_widget_position();
         let (events, requests, revealed) = render(
             ui,
@@ -3064,6 +4225,7 @@ impl Manager {
                     self.panel_action(side, action, &root, ui.ctx().viewport_id())
                 }
                 Event::Backup(entry) => self.backup_entry(side, entry),
+                Event::OpenTerminalHere(path) => self.request_open_terminal_here(side, path),
                 Event::OpenPanels => self.visible = true,
                 Event::DropError(error) => {
                     self.clear_file_error();
@@ -3157,8 +4319,32 @@ impl Manager {
                 if let Some(entry) = selected.first().filter(|entry| entry.regular) {
                     if side == Side::Remote {
                         self.file_action(entry.path.clone(), 0);
+                    } else if super::is_image_file(&entry.path) {
+                        self.pending_image_open = Some(PathBuf::from(&entry.path));
                     } else {
                         self.local_editor.open_path(PathBuf::from(&entry.path));
+                    }
+                }
+            }
+            Action::OpenExternal => {
+                if side == Side::Remote {
+                    if let Some(entry) = selected.first().filter(|entry| entry.regular) {
+                        self.request_remote_external_edit(entry.clone());
+                    }
+                }
+            }
+            Action::CreateHardlink => {
+                if side == Side::Remote && self.supports_remote_hardlink() {
+                    if let Some(entry) = selected.first().filter(|entry| entry.regular) {
+                        self.panels.dialog_owner = Some(viewport);
+                        self.panels.dialog = Some(Dialog::Hardlink {
+                            side,
+                            source: entry.path.clone(),
+                            parent: parent(Side::Remote, &entry.path),
+                            name: format!("{}.link", entry.name),
+                            focus: true,
+                            endpoint,
+                        });
                     }
                 }
             }
@@ -3308,10 +4494,21 @@ impl Manager {
                 let Some(clip) = self.panels.clipboard.clone() else {
                     return;
                 };
-                if clip.side != side
-                    || clip.items.is_empty()
-                    || (side == Side::Remote && clip.endpoint != endpoint)
-                {
+                if clip.items.is_empty() {
+                    return;
+                }
+                let same_endpoint =
+                    clip.side == side && (side == Side::Local || clip.endpoint == endpoint);
+                if !same_endpoint {
+                    if self.external_mode {
+                        self.panels.pending_cross_paste = Some((clip, root.to_owned()));
+                    } else if !clip.cut {
+                        self.copy_items(clip.side, clip.items, side, root, &clip.endpoint);
+                    } else {
+                        let mut moves = self.explorer_moves.take().unwrap_or_else(Commander::new);
+                        moves.enqueue_explorer_move(self, clip.side, clip.items, root.to_owned());
+                        self.explorer_moves = Some(moves);
+                    }
                     return;
                 }
                 if !clip.cut {
@@ -3389,6 +4586,272 @@ impl Manager {
             }
         }
     }
+    pub(super) fn request_open_terminal_here(&mut self, side: Side, path: String) {
+        match side {
+            Side::Local => {
+                self.pending_terminal_open = Some(OpenTerminalRequest::Local {
+                    cwd: PathBuf::from(path),
+                });
+            }
+            Side::Remote => {
+                if self.ftp_mode {
+                    return;
+                }
+                let Some(profile) = self.active_profile.clone() else {
+                    return;
+                };
+                match encode_remote_cd_command(&path) {
+                    Ok(cd_command) => {
+                        self.pending_terminal_open = Some(OpenTerminalRequest::RemoteSsh {
+                            tab_id: self.active_terminal,
+                            profile,
+                            remote_dir: path,
+                            cd_command,
+                        });
+                    }
+                    Err(error) => {
+                        self.error = format!("{error:#}");
+                    }
+                }
+            }
+        }
+    }
+
+    pub(crate) fn show_conflict_card(&mut self, ui: &mut egui::Ui) {
+        let Some(pending) = self.conflict_queue.front_mut() else {
+            return;
+        };
+        let mut chosen_action: Option<crate::transfer_stage::ConflictAction> = None;
+        let mut cancelled = false;
+        let is_prod = pending.prompt.is_prod;
+        let border = if is_prod {
+            egui::Color32::from_rgb(220, 74, 74)
+        } else {
+            egui::Color32::from_rgb(66, 134, 96)
+        };
+        let fill = if is_prod {
+            egui::Color32::from_rgba_unmultiplied(92, 22, 22, 110)
+        } else {
+            egui::Color32::from_rgb(20, 26, 30)
+        };
+        egui::Frame::none()
+            .fill(fill)
+            .stroke(egui::Stroke::new(1.0_f32, border))
+            .rounding(5.0)
+            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong(crate::i18n::text("msg.e0dc01b8bd93570f"));
+                    if is_prod {
+                        ui.label(
+                            egui::RichText::new("[PROD]")
+                                .strong()
+                                .color(egui::Color32::from_rgb(255, 116, 116)),
+                        );
+                    }
+                });
+                let format_meta = |label: &str, meta: &crate::transfer_stage::ConflictSideMeta| {
+                    let size_str = meta
+                        .size
+                        .map(bytes)
+                        .unwrap_or_else(|| "—".to_owned());
+                    let mtime_str = meta
+                        .mtime
+                        .and_then(|ts| chrono::DateTime::from_timestamp(ts as i64, 0))
+                        .map(|dt| dt.format("%Y-%m-%d %H:%M:%S UTC").to_string())
+                        .unwrap_or_else(|| "—".to_owned());
+                    format!("{label}: {} · {} ({size_str}, {mtime_str})", meta.host, meta.path)
+                };
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format_meta(
+                            crate::i18n::text("msg.56e46960c10438ad"),
+                            &pending.prompt.source,
+                        ))
+                        .small(),
+                    )
+                    .wrap(),
+                );
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(format_meta(
+                            crate::i18n::text("msg.2c0beec938f3f7f5"),
+                            &pending.prompt.target,
+                        ))
+                        .small(),
+                    )
+                    .wrap(),
+                );
+                ui.checkbox(
+                    &mut pending.apply_to_all_checked,
+                    crate::i18n::text("msg.682ae0102e99a909"),
+                );
+                let overwrite_blocked = is_prod && pending.apply_to_all_checked;
+                if overwrite_blocked {
+                    ui.label(
+                        egui::RichText::new(crate::i18n::text(
+                            "msg.f3d2c63b2b9f9a2f",
+                        ))
+                        .small()
+                        .color(egui::Color32::from_rgb(255, 168, 168)),
+                    );
+                }
+                if !pending.error.is_empty() {
+                    crate::ui_widgets::error_notification(ui, &pending.error);
+                }
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    if ui
+                        .add(egui::Button::new(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).wrap())
+                        .clicked()
+                    {
+                        cancelled = true;
+                    }
+                    if crate::ui_widgets::primary_action(
+                        ui,
+                        crate::i18n::text("msg.35716d53aa28fdc2"),
+                    )
+                    .clicked()
+                    {
+                        chosen_action = Some(crate::transfer_stage::ConflictAction::Skip);
+                    }
+                    if ui
+                        .add(egui::Button::new(crate::i18n::text("msg.2f23dc4131b6e286")).wrap())
+                        .clicked()
+                    {
+                        chosen_action = Some(crate::transfer_stage::ConflictAction::OnlyIfNewer);
+                    }
+                    if ui
+                        .add(egui::Button::new(crate::i18n::text("msg.ecaff955a07895e5")).wrap())
+                        .clicked()
+                    {
+                        chosen_action = Some(crate::transfer_stage::ConflictAction::RenameNew);
+                    }
+                    let overwrite_btn = ui.add_enabled(
+                        !overwrite_blocked,
+                        egui::Button::new(crate::i18n::text("msg.3a988f18a490dccb")).wrap(),
+                    );
+                    if overwrite_btn.clicked() {
+                        chosen_action = Some(crate::transfer_stage::ConflictAction::Overwrite);
+                    }
+                });
+            });
+        if cancelled {
+            self.cancel_active_conflict();
+        } else if let Some(action) = chosen_action {
+            let apply_to_all = self
+                .conflict_queue
+                .front()
+                .is_some_and(|pending| pending.apply_to_all_checked);
+            let _ = self.resolve_active_conflict(crate::transfer_stage::ConflictDecision {
+                action,
+                apply_to_all,
+            });
+        }
+    }
+
+    pub(crate) fn show_unsynced_external_edits_bar(&mut self, ui: &mut egui::Ui) {
+        let unsynced = self.unsynced_external_edits();
+        if unsynced.is_empty() {
+            return;
+        }
+        let mut recheck_id = None;
+        let mut reopen_id = None;
+        let mut save_copy_id = None;
+        let mut discard_id = None;
+        egui::Frame::none()
+            .fill(egui::Color32::from_rgb(24, 30, 34))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(184, 138, 60)))
+            .rounding(5.0)
+            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.strong(crate::tr_format!(
+                    "msg.b92f11fc7f467ff5",
+                    count = unsynced.len()
+                ));
+                for item in &unsynced {
+                    ui.horizontal_wrapped(|ui| {
+                        let state_text = match item.status {
+                            ExternalEditUnsyncedStatus::Deferred => {
+                                crate::i18n::text("msg.5c47a3132778c79e")
+                            }
+                            ExternalEditUnsyncedStatus::Failed => {
+                                if item.error_detail.is_empty() {
+                                    crate::i18n::text("msg.d304d015392ff505")
+                                } else {
+                                    item.error_detail.as_str()
+                                }
+                            }
+                            ExternalEditUnsyncedStatus::Conflict
+                            | ExternalEditUnsyncedStatus::MissingOnServer
+                            | ExternalEditUnsyncedStatus::AwaitingConfirmation => {
+                                crate::i18n::text("msg.e0dc01b8bd93570f")
+                            }
+                            ExternalEditUnsyncedStatus::Checking
+                            | ExternalEditUnsyncedStatus::Uploading
+                            | ExternalEditUnsyncedStatus::Reloading => {
+                                crate::i18n::text("msg.662a6c19acdfe36c")
+                            }
+                        };
+                        ui.small(format!("{} · {} ({state_text})", item.remote_path, item.host_label));
+                        let busy = matches!(
+                            item.status,
+                            ExternalEditUnsyncedStatus::Checking
+                                | ExternalEditUnsyncedStatus::Uploading
+                                | ExternalEditUnsyncedStatus::Reloading
+                        );
+                        if ui
+                            .add_enabled(
+                                !busy && item.endpoint_active,
+                                egui::Button::new(crate::i18n::text("msg.a6d3aac8eb14f480")).small(),
+                            )
+                            .clicked()
+                        {
+                            recheck_id = Some(item.edit_id);
+                        }
+                        if matches!(item.status, ExternalEditUnsyncedStatus::Deferred)
+                            && ui
+                                .add_enabled(
+                                    item.endpoint_active,
+                                    egui::Button::new(crate::i18n::text("msg.83f95066c36e2157"))
+                                        .small(),
+                                )
+                                .clicked()
+                        {
+                            reopen_id = Some(item.edit_id);
+                        }
+                        if ui
+                            .small_button(crate::i18n::text("msg.6bce19179e86db4f"))
+                            .clicked()
+                        {
+                            save_copy_id = Some(item.edit_id);
+                        }
+                        if ui
+                            .small_button(crate::i18n::text("msg.0c0d6a9c50521f19"))
+                            .clicked()
+                        {
+                            discard_id = Some(item.edit_id);
+                        }
+                    });
+                }
+            });
+        if let Some(id) = recheck_id {
+            let _ = self.recheck_external_edit(id);
+        }
+        if let Some(id) = reopen_id {
+            let _ = self.reopen_external_edit_dialog(id);
+        }
+        if let Some(id) = save_copy_id {
+            if let Err(err) = self.save_external_edit_local_copy(id, None) {
+                self.error = crate::tr_format!("msg.1b398bdc49dad8c4", error = format!("{err:#}"));
+            }
+        }
+        if let Some(id) = discard_id {
+            self.discard_external_edit(id);
+        }
+    }
+
     fn backup_entry(&mut self, side: Side, entry: Entry) {
         let destination = (|| -> Result<PathBuf> {
             
@@ -3500,14 +4963,14 @@ impl Manager {
             return;
         }
         self.panels.next_copy_batch = self.panels.next_copy_batch.wrapping_add(1).max(1);
-        let batch_id = self.panels.next_copy_batch;
+        let batch_id = self.alloc_conflict_batch_id();
         for entry in entries {
             if !entry.regular && !entry.directory {
                 self.set_file_error_phrase("msg.af6f902e0515b407");
                 continue;
             }
             let expected_bytes = entry.size.filter(|_| !entry.directory).unwrap_or(0);
-            let mut destination = match child(target, directory, &entry.name) {
+            let destination = match child(target, directory, &entry.name) {
                 Ok(path) => path,
                 Err(error) => {
                     self.error = error.to_string();
@@ -3515,54 +4978,165 @@ impl Manager {
                 }
             };
             if source == Side::Local && target == Side::Local {
-                let same_path = destination == entry.path
-                    || (Path::new(&destination).exists()
-                        && Path::new(&entry.path).exists()
-                        && Path::new(&destination)
-                            .canonicalize()
-                            .ok()
-                            .zip(Path::new(&entry.path).canonicalize().ok())
-                            .is_some_and(|(a, b)| a == b));
-                if same_path {
-                    let (stem, ext) = if entry.directory {
-                        (entry.name.as_str(), None)
-                    } else {
-                        match entry.name.rsplit_once('.') {
-                            Some((s, e)) if !s.is_empty() => (s, Some(e)),
-                            _ => (entry.name.as_str(), None),
-                        }
-                    };
-                    let mut picked = None;
-                    for index in 1..=999usize {
-                        let candidate_name = match (index, ext) {
-                            (1, Some(e)) => format!("{stem} - Copy.{e}"),
-                            (1, None) => format!("{stem} - Copy"),
-                            (n, Some(e)) => format!("{stem} - Copy ({n}).{e}"),
-                            (n, None) => format!("{stem} - Copy ({n})"),
+                let directory_owned = directory.to_owned();
+                let overwrite = self.transfer_options.overwrite;
+                let conflict_tx = self.worker_conflict_tx.clone();
+                let next_conflict_id = Arc::clone(&self.next_conflict_id);
+                self.local_copy(expected_bytes, move |copy| {
+                    let mut destination = destination;
+                    let same_path = destination == entry.path
+                        || (Path::new(&destination).exists()
+                            && Path::new(&entry.path).exists()
+                            && Path::new(&destination)
+                                .canonicalize()
+                                .ok()
+                                .zip(Path::new(&entry.path).canonicalize().ok())
+                                .is_some_and(|(a, b)| a == b));
+                    if same_path {
+                        let (stem, ext) = if entry.directory {
+                            (entry.name.as_str(), None)
+                        } else {
+                            match entry.name.rsplit_once('.') {
+                                Some((s, e)) if !s.is_empty() => (s, Some(e)),
+                                _ => (entry.name.as_str(), None),
+                            }
                         };
-                        if let Ok(candidate) = child(target, directory, &candidate_name) {
-                            if !Path::new(&candidate).exists() {
-                                picked = Some(candidate);
-                                break;
+                        for index in 1..=999usize {
+                            let candidate_name = match (index, ext) {
+                                (1, Some(e)) => format!("{stem} - Copy.{e}"),
+                                (1, None) => format!("{stem} - Copy"),
+                                (n, Some(e)) => format!("{stem} - Copy ({n}).{e}"),
+                                (n, None) => format!("{stem} - Copy ({n})"),
+                            };
+                            if let Ok(candidate) = child(target, &directory_owned, &candidate_name)
+                            {
+                                if !Path::new(&candidate).exists() {
+                                    destination = candidate;
+                                    break;
+                                }
                             }
                         }
                     }
-                    if let Some(unique) = picked {
-                        destination = unique;
-                    }
-                }
-                let overwrite = self.transfer_options.overwrite;
-                self.local_copy(expected_bytes, move |copy| {
-                    crate::file_ops::copy_local_with_progress(
+                    copy_local_with_conflicts(
                         Path::new(&entry.path),
                         Path::new(&destination),
                         overwrite,
                         true,
+                        batch_id,
+                        "local",
+                        &conflict_tx,
+                        &next_conflict_id,
+                        &copy.cancel,
                         &copy.cancel,
                         Some(&copy.progress),
+                        None,
                     )
                 });
             } else {
+                if !self.is_openssh_sftp && !self.ftp_mode && !overwrite && !entry.directory {
+                    let remote_host = self
+                        .active_profile
+                        .as_ref()
+                        .map(|p| p.host.clone())
+                        .unwrap_or_else(|| "sftp".to_owned());
+                    if target == Side::Remote {
+                        if let Some(existing) = self.remote_entry_in_tree(&destination) {
+                            let local_meta = std::fs::symlink_metadata(&entry.path).ok();
+                            let prompt = crate::transfer_stage::ConflictPrompt {
+                                id: self.next_conflict_prompt_id(),
+                                batch_id,
+                                source: crate::transfer_stage::ConflictSideMeta {
+                                    host: "local".to_owned(),
+                                    path: entry.path.clone(),
+                                    size: local_meta.as_ref().map(|m| m.len()).or(entry.size),
+                                    mtime: local_meta
+                                        .as_ref()
+                                        .and_then(|m| system_time_secs(m.modified().ok()))
+                                        .or(entry.modified),
+                                },
+                                target: crate::transfer_stage::ConflictSideMeta {
+                                    host: remote_host,
+                                    path: destination.clone(),
+                                    size: existing.size,
+                                    mtime: existing.modified,
+                                },
+                                is_prod: self.is_remote_prod(),
+                            };
+                            let owner_tab = self.active_terminal;
+                            let dispatch_endpoint = self.active_endpoint();
+                            let rx = self.push_conflict_prompt_scoped(
+                                prompt.clone(),
+                                owner_tab,
+                                dispatch_endpoint.clone(),
+                            );
+                            self.pending_conflict_dispatches.push(
+                                PendingConflictDispatch::Upload {
+                                    prompt,
+                                    rx,
+                                    owner_tab,
+                                    endpoint: dispatch_endpoint,
+                                    local: PathBuf::from(entry.path),
+                                    directory: false,
+                                    options: Options {
+                                        overwrite: false,
+                                        ..self.transfer_options
+                                    },
+                                    protocol: self.file_protocol,
+                                    batch_id,
+                                    expected_bytes,
+                                    label: crate::tr_format!("msg.49d15c5fbda0a372", entry.name),
+                                },
+                            );
+                            continue;
+                        }
+                    } else if let Ok(existing_meta) = std::fs::symlink_metadata(&destination) {
+                        if existing_meta.is_file() && !sftp::local_link(&existing_meta) {
+                            let prompt = crate::transfer_stage::ConflictPrompt {
+                                id: self.next_conflict_prompt_id(),
+                                batch_id,
+                                source: crate::transfer_stage::ConflictSideMeta {
+                                    host: remote_host,
+                                    path: entry.path.clone(),
+                                    size: entry.size,
+                                    mtime: entry.modified,
+                                },
+                                target: crate::transfer_stage::ConflictSideMeta {
+                                    host: "local".to_owned(),
+                                    path: destination.clone(),
+                                    size: Some(existing_meta.len()),
+                                    mtime: system_time_secs(existing_meta.modified().ok()),
+                                },
+                                is_prod: false,
+                            };
+                            let owner_tab = self.active_terminal;
+                            let dispatch_endpoint = self.active_endpoint();
+                            let rx = self.push_conflict_prompt_scoped(
+                                prompt.clone(),
+                                owner_tab,
+                                dispatch_endpoint.clone(),
+                            );
+                            self.pending_conflict_dispatches.push(
+                                PendingConflictDispatch::Download {
+                                    prompt,
+                                    rx,
+                                    owner_tab,
+                                    endpoint: dispatch_endpoint,
+                                    remote: entry.path,
+                                    directory: false,
+                                    options: Options {
+                                        overwrite: false,
+                                        ..self.transfer_options
+                                    },
+                                    protocol: self.file_protocol,
+                                    batch_id,
+                                    expected_bytes,
+                                    label: crate::tr_format!("msg.49d15c5fbda0a372", entry.name),
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                }
                 let operation = if target == Side::Remote {
                     Operation::Upload {
                         local: PathBuf::from(entry.path),
@@ -3586,13 +5160,13 @@ impl Manager {
                         protocol: self.file_protocol,
                     }
                 };
-                if let Some(job_id) = self.queue(
+                if let Some(job_id) = self.queue_with_batch(
                     operation,
                     crate::tr_format!("msg.49d15c5fbda0a372", entry.name),
                     true,
+                    Some(batch_id),
                 ) {
                     if let Some(job) = self.jobs.iter_mut().find(|j| j.id == job_id) {
-                        job.batch_id = Some(batch_id);
                         job.expected_bytes = expected_bytes;
                     }
                 }
@@ -3649,9 +5223,30 @@ impl Manager {
                         self.set_file_error_phrase("msg.eb004ffc691a631f");
                         return;
                     }
-                    if drag.side == Side::Remote && drag.endpoint != endpoint {
+                    if drag.side == Side::Remote && target == Side::Remote && drag.endpoint != endpoint {
                         self.set_file_error_phrase("msg.bca925b7dbe3fe92");
                         return;
+                    }
+                    let remote_ep = if target == Side::Remote {
+                        Some(endpoint.as_str())
+                    } else if drag.side == Side::Remote {
+                        Some(drag.endpoint.as_str())
+                    } else {
+                        None
+                    };
+                    if let Some(rep) = remote_ep.filter(|ep| *ep != self.endpoint()) {
+                        if let Some(parked_tab) = self.parked_tab_for_panel_endpoint(rep) {
+                            self.with_parked_explorer_slot(parked_tab, |mgr| {
+                                mgr.copy_items(
+                                    drag.side,
+                                    drag.items,
+                                    target,
+                                    &directory,
+                                    &drag.endpoint,
+                                );
+                            });
+                            return;
+                        }
                     }
                     self.copy_items(drag.side, drag.items, target, &directory, &drag.endpoint);
                 } else if drag.external && !self.connected {
@@ -4025,17 +5620,23 @@ impl Manager {
                     let margin = egui::Margin::symmetric(4.0, 2.0);
                     let full_width = ui.available_width() - margin.sum().x;
                     let inline_width = full_width - button_width - ui.spacing().item_spacing.x;
-                    let response = ui.add_enabled(
-                        !search.running,
-                        egui::TextEdit::singleline(&mut search.query)
-                            .hint_text(crate::i18n::text("msg.9bb4e67c1d853cbc"))
-                            .margin(margin)
-                            .desired_width(if inline_width >= 80.0 {
-                                inline_width
-                            } else {
-                                full_width
-                            }),
-                    );
+                    let query_width = if inline_width >= 80.0 {
+                        inline_width
+                    } else {
+                        full_width
+                    };
+                    let response = ui
+                        .add_enabled_ui(!search.running, |ui| {
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.make_persistent_id("file-name-search-query"),
+                                egui::TextEdit::singleline(&mut search.query)
+                                    .hint_text(crate::i18n::text("msg.9bb4e67c1d853cbc"))
+                                    .margin(margin)
+                                    .desired_width(query_width),
+                            )
+                        })
+                        .inner;
                     
                     if search.focus {
                         response.request_focus();
@@ -4240,6 +5841,7 @@ impl Manager {
             | Dialog::Delete { side, endpoint, .. }
             | Dialog::Archive { side, endpoint, .. }
             | Dialog::Rename { side, endpoint, .. }
+            | Dialog::Hardlink { side, endpoint, .. }
             | Dialog::Permissions { side, endpoint, .. }
             | Dialog::ConfirmFtpOverwrite { side, endpoint, .. } => (*side, endpoint.clone()),
         };
@@ -4248,6 +5850,9 @@ impl Manager {
                 Dialog::Create { parent, name, .. } => child(side, parent, name).is_ok(),
                 Dialog::Archive { name, .. } => crate::file_ops::archive_name(name).is_ok(),
                 Dialog::Rename { path, name, .. } => child(side, &parent(side, path), name).is_ok(),
+                Dialog::Hardlink { parent, name, .. } => {
+                    self.supports_remote_hardlink() && child(Side::Remote, parent, name).is_ok()
+                }
                 Dialog::Permissions { mode, .. } if side == Side::Remote => {
                     u32::from_str_radix(mode.trim(), 8).is_ok_and(|mode| mode <= 0o7777)
                 }
@@ -4259,8 +5864,15 @@ impl Manager {
             Dialog::Delete { .. } => crate::i18n::text("msg.3dcf283647dce679"),
             Dialog::Archive { .. } => crate::i18n::text("msg.496db7ede2f81e13"),
             Dialog::Rename { .. } => crate::i18n::text("msg.194306e20807e8a7"),
+            Dialog::Hardlink { .. } => crate::i18n::text(PHRASE_CREATE_HARDLINK),
             Dialog::Permissions { .. } => crate::i18n::text("msg.94cb2e28c3d22d94"),
             Dialog::ConfirmFtpOverwrite { .. } => crate::i18n::text("msg.190e2d85be75a4a4"),
+        };
+        let delete_prod_header = if side == Side::Remote && matches!(dialog, Dialog::Delete { .. })
+        {
+            self.remote_prod_header()
+        } else {
+            None
         };
         let mut dialog_open = true;
         let owner = self.panels.dialog_owner.unwrap_or(egui::ViewportId::ROOT);
@@ -4272,6 +5884,10 @@ impl Manager {
             .modal(true)
             .resizable(true)
             .show(ctx, |ui| {
+                if let Some(header) = &delete_prod_header {
+                    strip_enter_keys(ui);
+                    render_prod_warning_banner(ui, header);
+                }
                 match &mut dialog {
                     Dialog::Create { name, focus, .. } => {
                         crate::ui_widgets::field_label(
@@ -4298,7 +5914,10 @@ impl Manager {
                     }
                     Dialog::Archive { name, focus, .. } => {
                         ui.label(crate::i18n::text("msg.fe729f261ce49311"));
-                        let response = ui.text_edit_singleline(name);
+                        let response = crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(name),
+                        );
                         if *focus {
                             response.request_focus();
                             *focus = false;
@@ -4309,7 +5928,24 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.121601ce3f85ea70"),
                         );
-                        ui.text_edit_singleline(name);
+                        crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(name),
+                        );
+                    }
+                    Dialog::Hardlink { name, focus, .. } => {
+                        crate::ui_widgets::field_label(
+                            ui,
+                            crate::i18n::text("msg.121601ce3f85ea70"),
+                        );
+                        let response = crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(name),
+                        );
+                        if *focus {
+                            response.request_focus();
+                            *focus = false;
+                        }
                     }
                     Dialog::Permissions { mode, readonly, .. } => {
                         if side == Side::Remote {
@@ -4317,7 +5953,10 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.ee8810da1a894589"),
                             );
-                            ui.text_edit_singleline(mode);
+                            crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(mode),
+                            );
                         } else {
                             ui.checkbox(readonly, crate::i18n::text("msg.50cee3d628b17475"));
                         }
@@ -4353,14 +5992,17 @@ impl Manager {
                         )
                         .clicked();
                 });
-                if matches!(
-                    dialog,
-                    Dialog::Delete { .. }
-                        | Dialog::Create { .. }
-                        | Dialog::Rename { .. }
-                        | Dialog::Archive { .. }
-                        | Dialog::ConfirmFtpOverwrite { .. }
-                ) && valid
+                let allow_enter = match dialog {
+                    Dialog::Delete { .. } => delete_prod_header.is_none(),
+                    Dialog::Create { .. }
+                    | Dialog::Rename { .. }
+                    | Dialog::Hardlink { .. }
+                    | Dialog::Archive { .. }
+                    | Dialog::ConfirmFtpOverwrite { .. } => true,
+                    Dialog::Permissions { .. } => false,
+                };
+                if allow_enter
+                    && valid
                     && !cancel
                     && ui.input_mut(|input| {
                         input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
@@ -4456,6 +6098,15 @@ impl Manager {
                             });
                         }
                     }
+                    Dialog::Hardlink {
+                        source,
+                        parent,
+                        name,
+                        ..
+                    } => {
+                        let destination = child(Side::Remote, parent, name)?;
+                        self.request_remote_hardlink(source.clone(), destination);
+                    }
                     Dialog::ConfirmFtpOverwrite {
                         source,
                         entries,
@@ -4541,6 +6192,7 @@ fn rename_local_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
         use std::os::windows::ffi::OsStrExt;
         use windows_sys::Win32::Storage::FileSystem::MoveFileW;
         let wide = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        // SAFETY: Both `wide(from)` and `wide(to)` are NUL-terminated UTF-16 buffers alive across the call.
         if unsafe { MoveFileW(wide(from).as_ptr(), wide(to).as_ptr()) } == 0 {
             return Err(std::io::Error::last_os_error());
         }
@@ -4553,6 +6205,7 @@ fn rename_local_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
         let to_c = CString::new(to.as_os_str().as_bytes())
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid path"))?;
+        // SAFETY: `from_c` and `to_c` are valid NUL-terminated C strings and `AT_FDCWD` is valid.
         if unsafe {
             libc::renameat2(
                 libc::AT_FDCWD,
@@ -4563,7 +6216,58 @@ fn rename_local_noclobber(from: &Path, to: &Path) -> std::io::Result<()> {
             )
         } != 0
         {
-            return Err(std::io::Error::last_os_error());
+            let err = std::io::Error::last_os_error();
+            let unsupported = matches!(
+                err.raw_os_error(),
+                Some(libc::EINVAL | libc::ENOSYS | libc::EOPNOTSUPP | libc::ENOTSUP)
+            );
+            if !unsupported {
+                return Err(err);
+            }
+            match std::fs::symlink_metadata(to) {
+                Ok(_) => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::AlreadyExists,
+                        "destination exists",
+                    ));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            if from.is_dir() {
+                return std::fs::rename(from, to);
+            }
+            match std::fs::hard_link(from, to) {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(from);
+                    return Ok(());
+                }
+                Err(link_err)
+                    if matches!(
+                        link_err.raw_os_error(),
+                        Some(
+                            libc::EOPNOTSUPP
+                                | libc::ENOTSUP
+                                | libc::ENOSYS
+                                | libc::EXDEV
+                                | libc::EPERM
+                                | libc::EINVAL
+                        )
+                    ) => {}
+                Err(link_err) => return Err(link_err),
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let marker = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW)
+                .open(to)?;
+            drop(marker);
+            if let Err(rename_err) = std::fs::rename(from, to) {
+                let _ = std::fs::remove_file(to);
+                return Err(rename_err);
+            }
         }
         Ok(())
     }

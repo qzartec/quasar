@@ -111,59 +111,82 @@ impl Dialog {
         if !self.open {
             return None;
         }
+        let policy_allowed = crate::enterprise_policy::current().allow_winrm;
         let mut open = true;
+        let mut cancel = false;
         let mut launch = None;
         crate::ui_dialogs::Window::new_display("WinRM")
             .id(egui::Id::new("winrm-connect"))
             .open(&mut open)
             .default_width(430.)
             .show(ctx, |ui| {
-                ui.horizontal(|ui| {
-                    crate::ui_widgets::field_label(ui, crate::i18n::text("msg.33edf4aa196a838e"));
-                    if ui
-                        .add(egui::TextEdit::singleline(&mut self.host).desired_width(f32::INFINITY))
-                        .changed()
-                    {
-                        self.error.clear();
-                    }
-                });
-                ui.horizontal(|ui| {
-                    crate::ui_widgets::field_label(ui, crate::i18n::text("msg.68aa11f9a8330f1b"));
-                    if ui
-                        .add(
+                if !policy_allowed {
+                    crate::ui_widgets::error_notification(
+                        ui,
+                        crate::i18n::text("msg.be603e8802af4e2c"),
+                    );
+                }
+                ui.add_enabled_ui(policy_allowed, |ui| {
+                    ui.horizontal(|ui| {
+                        crate::ui_widgets::field_label(ui, crate::i18n::text("msg.33edf4aa196a838e"));
+                        let host_resp = crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.host),
+                        );
+                        crate::ui_dialogs::focus_first_field_if_new(ui, &host_resp);
+                        if host_resp.changed() {
+                            self.error.clear();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        crate::ui_widgets::field_label(ui, crate::i18n::text("msg.68aa11f9a8330f1b"));
+                        if crate::ui_widgets::pasteable_singleline(
+                            ui,
                             egui::TextEdit::singleline(&mut self.user)
-                                .hint_text(crate::i18n::text("msg.68aa11f9a8330f1b"))
-                                .desired_width(f32::INFINITY),
+                                .hint_text(crate::i18n::text("msg.68aa11f9a8330f1b")),
                         )
                         .changed()
-                    {
+                        {
+                            self.error.clear();
+                        }
+                    });
+                    if ui.checkbox(&mut self.https, "HTTPS").changed() {
                         self.error.clear();
                     }
                 });
-                if ui.checkbox(&mut self.https, "HTTPS").changed() {
-                    self.error.clear();
-                }
                 let endpoint = endpoint(&self.host, self.https);
                 let user = self.user.trim();
                 let valid = valid_user(user);
-                if !self.host.trim().is_empty() && endpoint.is_none() {
-                    ui.small(crate::i18n::text("msg.d3965a29ac061db4"));
-                } else if !valid {
-                    ui.small(crate::i18n::text("msg.c6ac35c4c88a2fd6"));
+                if policy_allowed {
+                    if !self.host.trim().is_empty() && endpoint.is_none() {
+                        ui.small(crate::i18n::text("msg.d3965a29ac061db4"));
+                    } else if !valid {
+                        ui.small(crate::i18n::text("msg.c6ac35c4c88a2fd6"));
+                    }
+                    crate::ui_widgets::error_notification(ui, &self.error);
                 }
-                crate::ui_widgets::error_notification(ui, &self.error);
+                let can_connect = policy_allowed && endpoint.is_some() && valid;
+                let mut connect_clicked = false;
                 crate::ui_widgets::dialog_actions(ui, |ui| {
-                    if crate::ui_widgets::primary_enabled(
+                    cancel = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    connect_clicked = crate::ui_widgets::primary_enabled(
                         ui,
                         crate::i18n::text("msg.36b4c0b07f08c596"),
-                        endpoint.is_some() && valid,
+                        can_connect,
                     )
-                    .clicked()
-                    {
-                        launch = endpoint.map(|endpoint| spawn(endpoint, self.host.trim(), user));
-                    }
+                    .clicked();
                 });
+                if connect_clicked
+                    || (!cancel && can_connect && crate::ui_widgets::modal_enter_pressed(ui))
+                {
+                    launch = endpoint.map(|endpoint| spawn(endpoint, self.host.trim(), user));
+                }
             });
+        if cancel {
+            open = false;
+        }
         let succeeded = matches!(&launch, Some(Ok(_)));
         if let Some(Err(error)) = &launch {
             self.error = format!("{error:#}");
@@ -176,6 +199,10 @@ impl Dialog {
 }
 
 fn spawn(endpoint: String, host: &str, user: &str) -> anyhow::Result<crate::terminal::Terminal> {
+    anyhow::ensure!(
+        crate::enterprise_policy::current().allow_winrm,
+        crate::i18n::text("msg.be603e8802af4e2c")
+    );
     anyhow::ensure!(
         valid_user(user),
         crate::i18n::text("msg.c6ac35c4c88a2fd6")

@@ -27,6 +27,7 @@ use x11rb::{COPY_DEPTH_FROM_PARENT, CURRENT_TIME, NONE};
 
 use super::os::{OsClipboard, PNG, TEXT, Transfer};
 use super::worker::{Command, MAX_TRANSFER_BYTES, PASTE_TIMEOUT};
+use super::{GNOME_COPIED_FILES_MIME, URI_LIST_MIME};
 
 // Fits the X11 core request size even without BIG-REQUESTS.
 const CHUNK_BYTES: usize = 64 * 1024;
@@ -40,6 +41,8 @@ x11rb::atom_manager! {
         TEXT_UTF8: b"text/plain;charset=utf-8",
         TEXT_PLAIN: b"text/plain",
         PNG: b"image/png",
+        URI_LIST: b"text/uri-list",
+        GNOME_COPIED_FILES: b"x-special/gnome-copied-files",
         TRANSFER: b"IRONRDP_CLIPBOARD_TRANSFER",
     }
 }
@@ -308,6 +311,14 @@ impl State {
             Request::Read(mime, sender) => {
                 let target = if mime == PNG {
                     self.targets.contains(&self.atoms.PNG).then_some(self.atoms.PNG)
+                } else if mime == URI_LIST_MIME {
+                    self.targets
+                        .contains(&self.atoms.URI_LIST)
+                        .then_some(self.atoms.URI_LIST)
+                } else if mime == GNOME_COPIED_FILES_MIME {
+                    self.targets
+                        .contains(&self.atoms.GNOME_COPIED_FILES)
+                        .then_some(self.atoms.GNOME_COPIED_FILES)
                 } else {
                     [
                         self.atoms.UTF8_STRING,
@@ -335,6 +346,12 @@ impl State {
                         if mime == TEXT {
                             self.targets
                                 .extend([self.atoms.UTF8_STRING, self.atoms.TEXT_UTF8, self.atoms.TEXT_PLAIN]);
+                        }
+                        if mime == URI_LIST_MIME {
+                            self.targets.push(self.atoms.URI_LIST);
+                        }
+                        if mime == GNOME_COPIED_FILES_MIME {
+                            self.targets.push(self.atoms.GNOME_COPIED_FILES);
                         }
                     }
                     self.timestamp = self.server_timestamp()?;
@@ -673,6 +690,12 @@ impl State {
                 if self.targets.contains(&self.atoms.PNG) {
                     mimes.push(PNG.to_owned());
                 }
+                if self.targets.contains(&self.atoms.URI_LIST) {
+                    mimes.push(URI_LIST_MIME.to_owned());
+                }
+                if self.targets.contains(&self.atoms.GNOME_COPIED_FILES) {
+                    mimes.push(GNOME_COPIED_FILES_MIME.to_owned());
+                }
                 *self
                     .mime_types
                     .lock()
@@ -734,7 +757,15 @@ impl State {
                 expired: false,
             },
         );
-        let mime = if request.target == self.atoms.PNG { PNG } else { TEXT };
+        let mime = if request.target == self.atoms.PNG {
+            PNG
+        } else if request.target == self.atoms.URI_LIST {
+            URI_LIST_MIME
+        } else if request.target == self.atoms.GNOME_COPIED_FILES {
+            GNOME_COPIED_FILES_MIME
+        } else {
+            TEXT
+        };
         let commands = self.commands.clone();
         let generation = self.generation;
         let transfer = Transfer::new(mime.to_owned(), generation, move |data| {

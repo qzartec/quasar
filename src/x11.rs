@@ -189,18 +189,21 @@ impl Settings {
                     crate::i18n::text("msg.2da5dca1798f5863"),
                 );
                 if self.draft.manual {
-                    ui.add(
+                    crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        ui.next_auto_id(),
                         egui::TextEdit::singleline(&mut self.draft.display)
                             .hint_text(crate::i18n::text("msg.c3853de3c4c25406")),
                     );
                     let mut path = self.draft.authority.to_string_lossy().into_owned();
-                    if ui
-                        .add(
-                            egui::TextEdit::singleline(&mut path)
-                                .hint_text(crate::i18n::text("msg.c6469888ed63734d"))
-                                .desired_width(f32::INFINITY),
-                        )
-                        .changed()
+                    if crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        ui.next_auto_id(),
+                        egui::TextEdit::singleline(&mut path)
+                            .hint_text(crate::i18n::text("msg.c6469888ed63734d"))
+                            .desired_width(f32::INFINITY),
+                    )
+                    .changed()
                     {
                         self.draft.authority = path.into();
                     }
@@ -285,7 +288,9 @@ impl Settings {
                     ui.collapsing(crate::i18n::text("msg.981afff704d6ef16"), |ui| {
                         ui.add_enabled_ui(!self.xdmcp.busy() && !self.nested.starting(), |ui| {
                             ui.horizontal_wrapped(|ui| {
-                                ui.add(
+                                crate::ui_widgets::pasteable_singleline_with_id(
+                                    ui,
+                                    ui.next_auto_id(),
                                     egui::TextEdit::singleline(&mut self.xdmcp_host)
                                         .hint_text(crate::i18n::text("msg.66ac00f843844469"))
                                         .char_limit(253),

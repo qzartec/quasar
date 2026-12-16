@@ -87,7 +87,12 @@ impl Default for Target {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Target {
+    fn has_history(&self) -> bool {
+        self.sent > 0 || !self.log.is_empty() || !self.minutes.is_empty()
+    }
+
     fn new(target: String, address: Option<IpAddr>) -> Self {
         Self {
             target,
@@ -172,6 +177,7 @@ impl Target {
         self.chart_pan_remainder = 0.;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn start(&mut self) {
         self.start_with(false, None);
     }
@@ -626,7 +632,6 @@ fn emit(send: &mpsc::SyncSender<MonitorEvent>, stop: &AtomicBool, event: Monitor
     match send.try_send(event) {
         Ok(()) => true,
         Err(mpsc::TrySendError::Disconnected(_)) => false,
-        // Drop newest event when UI consumer is paused/minimized so the 8-thread pool never starves.
         Err(mpsc::TrySendError::Full(_)) => true,
     }
 }
@@ -795,6 +800,7 @@ fn parse_single(text: &str) -> Option<(String, Option<IpAddr>)> {
     domain(token).map(|host| (host, None))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn expand(input: &str) -> Option<Vec<IpAddr>> {
     let mut out = Vec::new();
     for (_, address) in plan(input)? {
@@ -1014,6 +1020,7 @@ pub(super) struct Monitor {
     picker_request: Option<bool>,
     picker: Option<(crate::file_picker_broker::Ticket, bool)>,
     io_task: Option<mpsc::Receiver<Result<IoOutcome, String>>>,
+    pending_delete: Option<(usize, String)>,
 }
 
 impl Monitor {
@@ -1206,7 +1213,6 @@ impl Monitor {
                         break;
                     }
                     Some(Err(mpsc::TryRecvError::Empty)) => break,
-                    Some(Ok(_)) => break,
                     None => break,
                 }
             }
@@ -1283,6 +1289,61 @@ impl Monitor {
         self.editing = None;
         self.edit_text.clear();
         self.error.clear();
+    }
+
+    fn request_remove_target(&mut self, index: usize) {
+        let Some(target) = self.targets.get(index) else {
+            return;
+        };
+        if target.has_history() {
+            self.pending_delete = Some((index, target.target.clone()));
+        } else {
+            self.remove_target(index);
+        }
+    }
+
+    fn delete_confirmation_modal(&mut self, ctx: &egui::Context) {
+        let Some((index, host)) = self.pending_delete.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        crate::ui_dialogs::Window::new("msg.be99b13612015a48")
+            .id(egui::Id::new("ping-delete-target-confirm"))
+            .modal(true)
+            .collapsible(false)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::Label::new(crate::tr_format!("msg.ca6ab015d6d89f43", host = host)).wrap(),
+                );
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    confirm = crate::ui_widgets::primary_action(
+                        ui,
+                        crate::i18n::text("msg.be99b13612015a48"),
+                    )
+                    .clicked();
+                });
+            });
+        if !open || cancel {
+            self.pending_delete = None;
+        } else if confirm {
+            if let Some(current_idx) = self
+                .targets
+                .get(index)
+                .filter(|t| t.target == host)
+                .map(|_| index)
+                .or_else(|| self.targets.iter().position(|t| t.target == host))
+            {
+                self.remove_target(current_idx);
+            }
+            self.pending_delete = None;
+        }
     }
 
     fn remove_target(&mut self, index: usize) {
@@ -1577,10 +1638,22 @@ impl Monitor {
             let width =
                 (ui.available_width() - crate::ui_widgets::CONTROL * 2. - button_width - gap * 3.)
                     .max(48.);
-            let input = ui.add_sized(
-                [width, crate::ui_widgets::CONTROL],
-                egui::TextEdit::singleline(&mut self.input).hint_text(crate::i18n::text(KEY_HINT)),
-            );
+            let input = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, crate::ui_widgets::CONTROL),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        crate::ui_widgets::pasteable_singleline_with_id(
+                            ui,
+                            ui.make_persistent_id("ping-monitor-address-input"),
+                            egui::TextEdit::singleline(&mut self.input)
+                                .hint_text(crate::i18n::text(KEY_HINT))
+                                .desired_width(width)
+                                .min_size(egui::vec2(width, crate::ui_widgets::CONTROL)),
+                        )
+                    },
+                )
+                .inner;
             
             let add = crate::ui_widgets::icon_button(
                 ui,
@@ -1717,6 +1790,71 @@ impl Monitor {
         let mut begin_edit = None;
         let mut commit = None;
         let mut cancel = false;
+        let text_edit_focused = ui
+            .ctx()
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        if self.editing.is_none()
+            && self.pending_delete.is_none()
+            && !text_edit_focused
+            && !self.targets.is_empty()
+        {
+            if ui.input_mut(|input| {
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::A,
+                ))
+            }) {
+                self.selected = (0..self.targets.len()).collect();
+                self.view_dirty = true;
+            } else {
+                let copy_pressed = ui.input_mut(|input| {
+                    let shortcut = input.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::C,
+                    ));
+                    let before = input.events.len();
+                    input
+                        .events
+                        .retain(|event| !matches!(event, egui::Event::Copy));
+                    shortcut || input.events.len() != before
+                });
+                if copy_pressed {
+                    let indices: Vec<usize> = if !self.selected.is_empty() {
+                        self.selected.iter().copied().collect()
+                    } else if let Some(focused) = self.focused {
+                        vec![focused]
+                    } else {
+                        Vec::new()
+                    };
+                    let text: String = indices
+                        .into_iter()
+                        .filter_map(|idx| self.targets.get(idx))
+                        .map(|t| t.target.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    if !text.is_empty() {
+                        crate::ui_widgets::copy_text_with_toast(ui.ctx(), text);
+                    }
+                } else if ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::F2)
+                }) {
+                    if let Some(idx) = self.focused.or_else(|| self.selected.first().copied()) {
+                        if idx < self.targets.len() {
+                            begin_edit = Some(idx);
+                        }
+                    }
+                } else if ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Delete)
+                }) {
+                    if let Some(idx) = self.focused.or_else(|| self.selected.first().copied()) {
+                        if idx < self.targets.len() {
+                            remove = Some(idx);
+                        }
+                    }
+                }
+            }
+        }
         let spacing = ui.spacing().item_spacing.x;
         let control = crate::ui_widgets::CONTROL;
         egui::ScrollArea::vertical()
@@ -1753,16 +1891,27 @@ impl Monitor {
                                 |ui| {
                                     ui.set_width(width);
                                     if editing == Some(index) {
-                                        let edit = ui.add_sized(
-                                            [width, ui.spacing().interact_size.y],
+                                        crate::ui_dialogs::suppress_escape_close(ui.ctx());
+                                        let edit = crate::ui_widgets::pasteable_singleline_with_id(
+                                            ui,
+                                            egui::Id::new(("ping-edit", index)),
                                             egui::TextEdit::singleline(&mut buffer)
-                                                .id(egui::Id::new(("ping-edit", index)))
+                                                .desired_width(width)
+                                                .min_size(egui::vec2(
+                                                    width,
+                                                    ui.spacing().interact_size.y,
+                                                ))
                                                 .hint_text(crate::i18n::text(KEY_FIELD)),
                                         );
                                         if edit.lost_focus() {
                                             commit = Some(index);
                                         }
-                                        if ui.input(|input| input.key_pressed(egui::Key::Escape)) {
+                                        if ui.input_mut(|input| {
+                                            input.consume_key(
+                                                egui::Modifiers::NONE,
+                                                egui::Key::Escape,
+                                            )
+                                        }) {
                                             cancel = true;
                                         }
                                     } else {
@@ -1883,11 +2032,48 @@ impl Monitor {
                                 }
                             }
                         }
+                        let row_target_value = self.targets[index].target.clone();
+                        response.context_menu(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(crate::i18n::text("msg.ac848ea8ff2381e6"))
+                                        .shortcut_text("Ctrl+C"),
+                                )
+                                .clicked()
+                            {
+                                crate::ui_widgets::copy_text_with_toast(
+                                    ui.ctx(),
+                                    row_target_value.clone(),
+                                );
+                                ui.close_menu();
+                            }
+                            ui.separator();
+                            if ui
+                                .add(
+                                    egui::Button::new(crate::i18n::text(KEY_EDIT))
+                                        .shortcut_text("F2"),
+                                )
+                                .clicked()
+                            {
+                                begin_edit = Some(index);
+                                ui.close_menu();
+                            }
+                            if ui
+                                .add(
+                                    egui::Button::new(crate::i18n::text(KEY_DELETE))
+                                        .shortcut_text("Del"),
+                                )
+                                .clicked()
+                            {
+                                remove = Some(index);
+                                ui.close_menu();
+                            }
+                        });
                         if focused_row {
                             ui.painter().rect_stroke(
-                                row.response.rect.shrink(1.),
-                                0.,
-                                egui::Stroke::new(1., ui.visuals().selection.stroke.color),
+                                row.response.rect.shrink(1.0_f32),
+                                0.0_f32,
+                                egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color),
                             );
                         }
                     }
@@ -1922,8 +2108,9 @@ impl Monitor {
             }
         }
         if let Some(index) = remove {
-            self.remove_target(index);
+            self.request_remove_target(index);
         }
+        self.delete_confirmation_modal(ui.ctx());
     }
 
     fn right(&mut self, ui: &mut egui::Ui) {
@@ -2109,7 +2296,8 @@ impl Monitor {
                         .show_rows(ui, line, log.len(), |ui, range| {
                             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
                             for row in range {
-                                ui.monospace(journal_line(&log[row], self.selected.len() > 1));
+                                let text = journal_line(&log[row], self.selected.len() > 1);
+                                crate::ui_widgets::copyable_table_cell(ui, &text, &text);
                             }
                         });
                 }
@@ -2138,7 +2326,7 @@ impl Monitor {
             let (sample, _) = ui.allocate_exact_size(egui::vec2(20., 6.), egui::Sense::hover());
             ui.painter().line_segment(
                 [sample.left_center(), sample.right_center()],
-                egui::Stroke::new(1., tint.gamma_multiply(0.3)),
+                egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.3)),
             );
             if compact {
                 ui.label("0 / 1")
@@ -2206,7 +2394,7 @@ impl Monitor {
                     .minutes
                     .range(start..=end)
                     .filter_map(|(_, minute)| response_ms(minute))
-                    .fold(1., f32::max),
+                    .fold(1.0_f32, f32::max),
             );
             let divisions = if plot.height() < 90. { 2 } else { 4 };
             let step = top / divisions as f32;
@@ -2304,14 +2492,14 @@ impl Monitor {
                             egui::pos2(x, plot.bottom()),
                             egui::pos2(x, plot.bottom() - plot.height() / top),
                         ],
-                        egui::Stroke::new(1.5, dim),
+                        egui::Stroke::new(1.5_f32, dim),
                     );
                 }
                 if minute.sent > minute.received {
                     data_painter.circle_stroke(
                         egui::pos2(x, plot.bottom()),
-                        2.,
-                        egui::Stroke::new(1., dim),
+                        2.0_f32,
+                        egui::Stroke::new(1.0_f32, dim),
                     );
                 }
             }

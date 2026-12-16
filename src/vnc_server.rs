@@ -1,4 +1,6 @@
 
+#![cfg_attr(not(test), allow(dead_code))]
+
 use crate::storage;
 use anyhow::{bail, Context, Result};
 use des::{
@@ -242,6 +244,9 @@ impl Server {
         limit: Option<Duration>,
         permit: Option<crate::server_exposure::Permit>,
     ) -> Result<Self> {
+        if !crate::enterprise_policy::current().allow_local_servers {
+            bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+        }
         crate::server_exposure::require("VNC", address.into(), permit)?;
         anyhow::ensure!(
             password.len() <= 8 && (address.ip().is_loopback() || !password.is_empty()),
@@ -1008,6 +1013,9 @@ impl Manager {
     fn start(&mut self) {
         self.error = None;
         let result = (|| -> Result<Server> {
+            if !crate::enterprise_policy::current().allow_local_servers {
+                bail!(crate::server_text::Text("msg.596ebff47c93b467"));
+            }
             let address = self
                 .settings
                 .address
@@ -1060,7 +1068,9 @@ impl Manager {
                     ui.add(egui::DragValue::new(&mut self.settings.minutes).range(0..=1440))
                         .on_hover_text(crate::i18n::text("msg.90898b939bda32af"));
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9b73536613e9aea0"));
-                    ui.add(
+                    crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        ui.next_auto_id(),
                         egui::TextEdit::singleline(&mut self.settings.address)
                             .desired_width(f32::INFINITY),
                     );
@@ -1073,11 +1083,12 @@ impl Manager {
                         &mut self.settings.view_only,
                         crate::i18n::text("msg.65329f77aad11ffc"),
                     );
-                    ui.add(
-                        egui::TextEdit::singleline(&mut *self.password)
-                            .password(true)
-                            .desired_width(f32::INFINITY)
-                            .hint_text(crate::i18n::text("msg.a88a860073120d7a")),
+                    crate::ui_widgets::secret_text_edit_enabled(
+                        ui,
+                        true,
+                        ui.make_persistent_id("vnc-server-password"),
+                        None,
+                        &mut *self.password,
                     );
                 });
             });
@@ -1086,7 +1097,8 @@ impl Manager {
             crate::ui_widgets::right_actions(ui, |ui| {
                 if ui
                     .add_enabled(
-                        self.settings.address.trim().parse::<SocketAddr>().is_ok(),
+                        crate::enterprise_policy::current().allow_local_servers
+                            && self.settings.address.trim().parse::<SocketAddr>().is_ok(),
                         egui::Button::new(crate::i18n::text("msg.ef4b288a45b2209c")),
                     )
                     .clicked()

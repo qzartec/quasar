@@ -1,6 +1,7 @@
 //! Bounded renderer for experimental FastIndex in classic desktop sessions.
 //! The decoder accepts Cache Glyph Rev1 and Rev2 and limited GlyphIndex input.
 //! The connector advertises only the experimental FastIndex capability.
+#![allow(dead_code)]
 
 const DEFAULT_LAYOUT: [(u16, usize); 10] = [
     (254, 4),

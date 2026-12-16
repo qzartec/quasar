@@ -8,6 +8,7 @@ pub struct ProcessTree {
     #[cfg(windows)]
     _handle: OwnedHandle,
 }
+#[cfg_attr(not(test), allow(dead_code))]
 impl ProcessTree {
     #[cfg(windows)]
     fn create_job() -> Result<Self> {
@@ -54,6 +55,7 @@ impl ProcessTree {
         Ok(())
     }
 
+    #[allow(dead_code)]
     #[cfg(windows)]
     pub fn attach_handle(process: BorrowedHandle<'_>) -> Result<Self> {
         let tree = Self::create_job()?;
@@ -62,6 +64,7 @@ impl ProcessTree {
         Ok(tree)
     }
 
+    #[allow(dead_code)]
     #[cfg(windows)]
     pub fn spawn(command: &mut std::process::Command) -> Result<(std::process::Child, Self)> {
         Self::spawn_with_flags(command, 0)
@@ -253,7 +256,7 @@ fn run_piped_child(
     output: impl std::io::Write + Send + 'static,
 ) -> Result<()> {
     use std::{
-        io::{Read, Write},
+        io::Read,
         process::Stdio,
         sync::{
             atomic::{AtomicBool, Ordering},

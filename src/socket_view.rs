@@ -58,6 +58,26 @@ impl std::fmt::Display for SocketCommandFailure {
 }
 impl std::error::Error for SocketCommandFailure {}
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SortColumn {
+    #[default]
+    Protocol,
+    Local,
+    Remote,
+    State,
+    Pid,
+}
+
+impl SortColumn {
+    const ALL: [Self; 5] = [
+        Self::Protocol,
+        Self::Local,
+        Self::Remote,
+        Self::State,
+        Self::Pid,
+    ];
+}
+
 #[derive(Default)]
 pub struct Manager {
     pub visible: bool,
@@ -65,6 +85,8 @@ pub struct Manager {
     filter: String,
     protocol_filter: crate::ui_widgets::ValueFilter,
     state_filter: crate::ui_widgets::ValueFilter,
+    sort_column: SortColumn,
+    sort_descending: bool,
     pending: Option<Receiver<Result<Vec<Row>>>>,
     error: SocketError,
     updated: Option<Instant>,
@@ -146,14 +168,65 @@ impl Manager {
             self.export = None;
         }
     }
+    fn toggle_sort(&mut self, column: SortColumn) {
+        if self.sort_column == column {
+            self.sort_descending = !self.sort_descending;
+        } else {
+            self.sort_column = column;
+            self.sort_descending = false;
+        }
+    }
+
     fn contents(
         &mut self,
         ui: &mut egui::Ui,
         broker: &mut Option<&mut crate::file_picker_broker::Broker>,
     ) {
+        let filter_id = ui.make_persistent_id("socket-view-filter");
+        if !crate::ui_dialogs::modal_is_open(ui.ctx()) {
+            if ui.input_mut(|input| {
+                input.consume_shortcut(&egui::KeyboardShortcut::new(
+                    egui::Modifiers::COMMAND,
+                    egui::Key::F,
+                ))
+            }) {
+                ui.memory_mut(|memory| memory.request_focus(filter_id));
+            }
+            if self.pending.is_none()
+                && ui.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+                        || input.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::R,
+                        ))
+                })
+            {
+                self.refresh();
+            }
+        }
         ui.horizontal(|ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.da82e80563d75a61"));
-            ui.add(egui::TextEdit::singleline(&mut self.filter).desired_width(f32::INFINITY));
+            let filter_resp = crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                filter_id,
+                egui::TextEdit::singleline(&mut self.filter)
+                    .hint_text(crate::ui_widgets::tooltip_with_shortcut(
+                        crate::i18n::text("msg.be6156b8e4de367a"),
+                        "Ctrl+F",
+                    ))
+                    .desired_width(f32::INFINITY),
+            );
+            if filter_resp.has_focus() {
+                crate::ui_dialogs::suppress_escape_close(ui.ctx());
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    if !self.filter.is_empty() {
+                        self.filter.clear();
+                    } else {
+                        filter_resp.surrender_focus();
+                    }
+                }
+            }
         });
         ui.horizontal_wrapped(|ui| {
             self.protocol_filter.show(
@@ -174,10 +247,14 @@ impl Manager {
             egui::vec2(ui.available_width(), 32.),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
+                let refresh_tip = crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.603e460bf59cac0f"),
+                    "F5 / Ctrl+R",
+                );
                 if crate::ui_widgets::icon_button(
                     ui,
                     crate::ui_widgets::Icon::Refresh,
-                    crate::i18n::text("msg.603e460bf59cac0f"),
+                    &refresh_tip,
                     false,
                     self.pending.is_none(),
                 )
@@ -239,9 +316,8 @@ impl Manager {
                 });
             },
         );
-        let rows = self.filtered_rows();
         ui.separator();
-        cells(
+        if let Some(clicked_col) = header_cells(
             ui,
             [
                 crate::i18n::text("msg.b3680d4b20719aa3"),
@@ -250,8 +326,12 @@ impl Manager {
                 crate::i18n::text("msg.ca285db3dd751eb1"),
                 "PID",
             ],
-            true,
-        );
+            self.sort_column,
+            self.sort_descending,
+        ) {
+            self.toggle_sort(clicked_col);
+        }
+        let rows = self.filtered_rows();
         let height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.0) + 8.;
         egui::ScrollArea::vertical()
             .id_salt("socket-view")
@@ -272,7 +352,6 @@ impl Manager {
                             state_name(&row.state),
                             &pid,
                         ],
-                        false,
                     );
                 }
             });
@@ -309,23 +388,119 @@ impl Manager {
     }
 
     fn filtered_rows(&self) -> Vec<&Row> {
-        self.rows
+        let mut matched: Vec<&Row> = self
+            .rows
             .iter()
             .filter(|row| self.matches_filter(row))
-            .collect()
+            .collect();
+        let col = self.sort_column;
+        let desc = self.sort_descending;
+        matched.sort_by(|a, b| {
+            let ord = match col {
+                SortColumn::Protocol => a
+                    .protocol
+                    .cmp(&b.protocol)
+                    .then_with(|| a.local.cmp(&b.local)),
+                SortColumn::Local => endpoint_sort_key(&a.local)
+                    .cmp(&endpoint_sort_key(&b.local))
+                    .then_with(|| a.protocol.cmp(&b.protocol)),
+                SortColumn::Remote => endpoint_sort_key(&a.remote)
+                    .cmp(&endpoint_sort_key(&b.remote))
+                    .then_with(|| a.local.cmp(&b.local)),
+                SortColumn::State => state_name(&a.state)
+                    .cmp(state_name(&b.state))
+                    .then_with(|| a.local.cmp(&b.local)),
+                SortColumn::Pid => a.pid.cmp(&b.pid).then_with(|| a.local.cmp(&b.local)),
+            };
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        });
+        matched
     }
 }
 
-fn cells(ui: &mut egui::Ui, values: [&str; 5], heading: bool) {
+fn endpoint_sort_key(endpoint: &str) -> (&str, u16) {
+    if let Some((host, port)) = endpoint.rsplit_once(':') {
+        if let Ok(port_num) = port.parse::<u16>() {
+            return (host, port_num);
+        }
+    }
+    (endpoint, 0)
+}
+
+fn header_cells(
+    ui: &mut egui::Ui,
+    values: [&str; 5],
+    sort_column: SortColumn,
+    sort_descending: bool,
+) -> Option<SortColumn> {
     let height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 8.;
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(0.), height),
         egui::Sense::hover(),
     );
-    if heading {
-        ui.painter()
-            .rect_filled(rect, 0., ui.visuals().faint_bg_color);
+    ui.painter()
+        .rect_filled(rect, 0., ui.visuals().faint_bg_color);
+    let mut clicked = None;
+    let mut x = rect.left();
+    for ((value, part), col) in values
+        .into_iter()
+        .zip([0.12, 0.27, 0.27, 0.23, 0.11])
+        .zip(SortColumn::ALL)
+    {
+        let cell = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(x + rect.width() * part, rect.bottom()),
+        );
+        x = cell.right();
+        let resp = ui.interact(cell, ui.id().with(("socket-col-hdr", col as usize)), egui::Sense::click());
+        if resp.hovered() {
+            ui.painter()
+                .rect_filled(cell, 0., ui.visuals().widgets.hovered.weak_bg_fill);
+        }
+        let inner = cell.shrink2(egui::vec2(4., 2.));
+        let mut child = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(inner)
+                .layout(egui::Layout::left_to_right(egui::Align::Center)),
+        );
+        child.set_clip_rect(inner.intersect(ui.clip_rect()));
+        child.spacing_mut().item_spacing.x = 3.0;
+        let active = col == sort_column;
+        child
+            .add(egui::Label::new(egui::RichText::new(value).strong()).truncate())
+            .on_hover_text(value);
+        if active {
+            child.label(
+                egui::RichText::new(if sort_descending { "▼" } else { "▲" })
+                    .small()
+                    .weak(),
+            );
+        }
+        if resp.clicked() {
+            clicked = Some(col);
+        }
+        ui.painter().line_segment(
+            [cell.right_top(), cell.right_bottom()],
+            ui.visuals().widgets.noninteractive.bg_stroke,
+        );
     }
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+    clicked
+}
+
+fn cells(ui: &mut egui::Ui, values: [&str; 5]) {
+    let height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 8.;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(0.), height),
+        egui::Sense::hover(),
+    );
     let mut x = rect.left();
     for (value, part) in values.into_iter().zip([0.12, 0.27, 0.27, 0.23, 0.11]) {
         let cell = egui::Rect::from_min_max(
@@ -340,14 +515,7 @@ fn cells(ui: &mut egui::Ui, values: [&str; 5], heading: bool) {
                 .layout(egui::Layout::left_to_right(egui::Align::Center)),
         );
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
-        let text = if heading {
-            egui::RichText::new(value).strong()
-        } else {
-            egui::RichText::new(value).monospace()
-        };
-        child
-            .add(egui::Label::new(text).truncate())
-            .on_hover_text(value);
+        crate::ui_widgets::copyable_table_cell(&mut child, value, value);
         ui.painter().line_segment(
             [cell.right_top(), cell.right_bottom()],
             ui.visuals().widgets.noninteractive.bg_stroke,

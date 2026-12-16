@@ -45,6 +45,7 @@ pub fn archive_name(name: &str) -> Result<String> {
         format!("{name}.tar.gz")
     })
 }
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn copy_local(source: &Path, destination: &Path, overwrite: bool) -> Result<()> {
     copy_local_cancellable(
         source,
@@ -80,12 +81,181 @@ pub(crate) fn write_backup(
     publish_backup(&staged, &destination)
 }
 
+pub(crate) fn is_metadata_unsupported_error(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidInput
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        if code == libc::EOPNOTSUPP
+            || code == libc::ENOTSUP
+            || code == libc::ENOSYS
+            || code == libc::EINVAL
+            || code == libc::EPERM
+            || code == libc::EACCES
+        {
+            return true;
+        }
+    }
+    #[cfg(windows)]
+    if matches!(error.raw_os_error(), Some(1 | 5 | 50 | 87)) {
+        return true;
+    }
+    false
+}
+
+pub(crate) fn apply_handle_times_best_effort(
+    file: &fs::File,
+    atime: Option<filetime::FileTime>,
+    mtime: Option<filetime::FileTime>,
+) -> io::Result<bool> {
+    match filetime::set_file_handle_times(file, atime, mtime) {
+        Ok(()) => Ok(true),
+        Err(error) if is_metadata_unsupported_error(&error) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn apply_path_times_best_effort(
+    path: &Path,
+    atime: Option<filetime::FileTime>,
+    mtime: Option<filetime::FileTime>,
+) -> io::Result<()> {
+    let result = match (atime, mtime) {
+        (Some(atime), Some(mtime)) => filetime::set_file_times(path, atime, mtime),
+        (None, Some(mtime)) => filetime::set_file_mtime(path, mtime),
+        (Some(atime), None) => filetime::set_file_atime(path, atime),
+        (None, None) => return Ok(()),
+    };
+    match result {
+        Ok(()) => Ok(()),
+        Err(error) if is_metadata_unsupported_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn apply_handle_permissions_best_effort(file: &fs::File, mode: u32) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    match file.set_permissions(fs::Permissions::from_mode(mode)) {
+        Ok(()) => Ok(()),
+        Err(error) if is_metadata_unsupported_error(&error) => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_rename_noreplace_unsupported(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        if code == libc::EINVAL
+            || code == libc::ENOSYS
+            || code == libc::EOPNOTSUPP
+            || code == libc::ENOTSUP
+        {
+            return true;
+        }
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+    )
+}
+
+#[cfg(any(unix, test))]
+fn is_hard_link_unsupported(error: &io::Error) -> bool {
+    #[cfg(unix)]
+    if let Some(code) = error.raw_os_error() {
+        if code == libc::EOPNOTSUPP
+            || code == libc::ENOTSUP
+            || code == libc::ENOSYS
+            || code == libc::EXDEV
+            || code == libc::EPERM
+            || code == libc::EINVAL
+        {
+            return true;
+        }
+    }
+    matches!(
+        error.kind(),
+        io::ErrorKind::Unsupported | io::ErrorKind::InvalidInput
+    )
+}
+
+#[cfg(any(unix, test))]
+fn publish_noclobber_fallback(staged: &Path, destination: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(destination) {
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "destination exists",
+            ));
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    if staged.is_dir() {
+        return fs::rename(staged, destination);
+    }
+    match fs::hard_link(staged, destination) {
+        Ok(()) => {
+            let _ = fs::remove_file(staged);
+            return Ok(());
+        }
+        Err(error) if !is_hard_link_unsupported(&error) => return Err(error),
+        Err(_) => {}
+    }
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        options.custom_flags(0x0020_0000);
+    }
+    let marker = options.open(destination)?;
+    drop(marker);
+    if let Err(error) = fs::rename(staged, destination) {
+        let _ = fs::remove_file(destination);
+        return Err(error);
+    }
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn publish_noclobber_with_renameat2<F>(
+    staged: &Path,
+    destination: &Path,
+    rename_noreplace: F,
+) -> io::Result<()>
+where
+    F: FnOnce(&Path, &Path) -> io::Result<()>,
+{
+    match rename_noreplace(staged, destination) {
+        Ok(()) => Ok(()),
+        Err(error) if is_rename_noreplace_unsupported(&error) => {
+            publish_noclobber_fallback(staged, destination)
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[cfg(windows)]
 fn publish_backup(staged: &Path, destination: &Path) -> Result<()> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::MoveFileW;
     let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
-    if unsafe { MoveFileW(wide(staged).as_ptr(), wide(destination).as_ptr()) } == 0 {
+    let src = wide(staged);
+    let dst = wide(destination);
+    // SAFETY: `src` and `dst` are valid NUL-terminated UTF-16 paths alive for `MoveFileW`.
+    if unsafe { MoveFileW(src.as_ptr(), dst.as_ptr()) } == 0 {
         return Err(io::Error::last_os_error().into());
     }
     Ok(())
@@ -94,21 +264,70 @@ fn publish_backup(staged: &Path, destination: &Path) -> Result<()> {
 #[cfg(target_os = "linux")]
 fn publish_backup(staged: &Path, destination: &Path) -> Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let staged = CString::new(staged.as_os_str().as_bytes())?;
-    let destination = CString::new(destination.as_os_str().as_bytes())?;
-    if unsafe { libc::renameat2(libc::AT_FDCWD, staged.as_ptr(), libc::AT_FDCWD, destination.as_ptr(), libc::RENAME_NOREPLACE) } != 0 {
-        return Err(io::Error::last_os_error().into());
-    }
+    publish_noclobber_with_renameat2(staged, destination, |src, dst| {
+        let src = CString::new(src.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior nul"))?;
+        let dst = CString::new(dst.as_os_str().as_bytes())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "interior nul"))?;
+        // SAFETY: `src` and `dst` are valid NUL-terminated paths alive for `renameat2`.
+        if unsafe {
+            libc::renameat2(
+                libc::AT_FDCWD,
+                src.as_ptr(),
+                libc::AT_FDCWD,
+                dst.as_ptr(),
+                libc::RENAME_NOREPLACE,
+            )
+        } != 0
+        {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    })?;
     Ok(())
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(all(unix, not(target_os = "linux")))]
+fn publish_backup(staged: &Path, destination: &Path) -> Result<()> {
+    publish_noclobber_fallback(staged, destination)?;
+    Ok(())
+}
+
+#[cfg(not(any(windows, unix)))]
 fn publish_backup(staged: &Path, destination: &Path) -> Result<()> {
     if staged.is_dir() {
         fs::create_dir(destination)?;
         copy_local(staged, destination, false)
     } else {
         fs::hard_link(staged, destination)?;
+        Ok(())
+    }
+}
+
+fn publish_temp_file(
+    temporary: tempfile::NamedTempFile,
+    destination: &Path,
+    overwrite: bool,
+) -> Result<()> {
+    let temp_path = temporary.into_temp_path();
+    if overwrite {
+        temp_path
+            .persist(destination)
+            .map_err(|error| error.error)?;
+        return Ok(());
+    }
+    #[cfg(unix)]
+    {
+        let mut temp_path = temp_path;
+        publish_backup(temp_path.as_ref(), destination)?;
+        temp_path.disable_cleanup(true);
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        temp_path
+            .persist_noclobber(destination)
+            .map_err(|error| error.error)?;
         Ok(())
     }
 }
@@ -151,7 +370,7 @@ pub(crate) fn local_copy_size(path: &Path, cancelled: &impl Fn() -> bool, depth:
         bail!(LocalizedFileError("msg.20a70e3706fd52aa"));
     }
     let metadata = fs::symlink_metadata(path)?;
-    if crate::sftp::local_link(&metadata) {
+    if crate::sftp::local_link_path(path, &metadata) {
         bail!(crate::tr_format!("msg.a464d23b49e3d1ab", path.display()));
     }
     if metadata.is_file() {
@@ -178,7 +397,7 @@ pub(crate) fn copy_local_with_progress(
     if source == destination {
         bail!(LocalizedFileError("msg.50675c6dc6af8d45"));
     }
-    if crate::sftp::local_link(&fs::symlink_metadata(source)?) {
+    if crate::sftp::local_link_path(source, &fs::symlink_metadata(source)?) {
         bail!(LocalizedFileError("msg.af6f902e0515b407"));
     }
     let source = source.canonicalize()?;
@@ -218,7 +437,7 @@ fn copy_inner(
         bail!(LocalizedFileError("msg.20a70e3706fd52aa"));
     }
     let metadata = fs::symlink_metadata(source)?;
-    if crate::sftp::local_link(&metadata) {
+    if crate::sftp::local_link_path(source, &metadata) {
         bail!(crate::tr_format!("msg.a464d23b49e3d1ab", source.display()));
     }
     if metadata.is_dir() {
@@ -271,56 +490,69 @@ fn copy_inner(
                 progress.file_done.fetch_add(n as u64, Ordering::Relaxed);
             }
         }
+        let mut deferred_times = None;
         if preserve_time {
-            filetime::set_file_handle_times(
-                temporary.as_file(),
-                Some(filetime::FileTime::from_last_access_time(&metadata)),
-                Some(filetime::FileTime::from_last_modification_time(&metadata)),
-            )?;
+            let atime = filetime::FileTime::from_last_access_time(&metadata);
+            let mtime = filetime::FileTime::from_last_modification_time(&metadata);
+            if !apply_handle_times_best_effort(temporary.as_file(), Some(atime), Some(mtime))? {
+                deferred_times = Some((atime, mtime));
+            }
         }
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             let mode = metadata.permissions().mode() & 0o777;
-            temporary
-                .as_file()
-                .set_permissions(fs::Permissions::from_mode(mode))?;
+            apply_handle_permissions_best_effort(temporary.as_file(), mode)?;
         }
         temporary.as_file().sync_all()?;
         if cancel.load(Ordering::Relaxed) {
             bail!(LocalizedFileError("msg.3ec9783cba7c1d4b"));
         }
         reject_link(destination)?;
-        if overwrite {
-            temporary
-                .persist(destination)
-                .map_err(|error| error.error)?;
-        } else {
-            temporary
-                .persist_noclobber(destination)
-                .map_err(|error| error.error)?;
+        publish_temp_file(temporary, destination, overwrite)?;
+        if let Some((atime, mtime)) = deferred_times {
+            apply_path_times_best_effort(destination, Some(atime), Some(mtime))?;
         }
     } else {
         bail!(LocalizedFileError("msg.d9a68856153e815b"));
     }
     if metadata.is_dir() && preserve_time {
-        filetime::set_file_times(
+        apply_path_times_best_effort(
             destination,
-            filetime::FileTime::from_last_access_time(&metadata),
-            filetime::FileTime::from_last_modification_time(&metadata),
+            Some(filetime::FileTime::from_last_access_time(&metadata)),
+            Some(filetime::FileTime::from_last_modification_time(&metadata)),
         )?;
     }
     Ok(())
 }
 fn reject_link(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(meta) if crate::sftp::local_link(&meta) => {
+        Ok(meta) if crate::sftp::local_link_path(path, &meta) => {
             bail!(crate::tr_format!("msg.02c99a8b76f9b39b", path.display()))
         }
         Ok(_) => Ok(()),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e.into()),
     }
+}
+fn is_unc_path(path: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        matches!(
+            path.components().next(),
+            Some(Component::Prefix(prefix))
+                if matches!(prefix.kind(), Prefix::UNC(_, _) | Prefix::VerbatimUNC(_, _))
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let text = path.to_string_lossy();
+        (text.starts_with(r"\\") && !text.starts_with(r"\\?\")) || text.starts_with(r"\\?\UNC\")
+    }
+}
+fn should_skip_abe_ancestor(target: &Path, is_intermediate: bool, error: &io::Error) -> bool {
+    is_intermediate && is_unc_path(target) && error.kind() == io::ErrorKind::PermissionDenied
 }
 pub(crate) fn guard_destination(path: &Path) -> Result<Vec<fs::File>> {
     let target = if path.is_absolute() {
@@ -329,12 +561,22 @@ pub(crate) fn guard_destination(path: &Path) -> Result<Vec<fs::File>> {
         std::env::current_dir()?.join(path)
     };
     let mut guards = Vec::new();
-    let ancestors: Vec<_> = target.ancestors().collect();
-    for ancestor in ancestors.into_iter().rev() {
-        if ancestor.as_os_str().is_empty() {
-            continue;
+    let ancestors: Vec<_> = target
+        .ancestors()
+        .filter(|ancestor| !ancestor.as_os_str().is_empty())
+        .collect();
+    let count = ancestors.len();
+    for (index, ancestor) in ancestors.into_iter().rev().enumerate() {
+        let is_intermediate = index + 1 < count;
+        if let Err(err) = reject_link(ancestor) {
+            if err
+                .downcast_ref::<io::Error>()
+                .is_some_and(|io_err| should_skip_abe_ancestor(&target, is_intermediate, io_err))
+            {
+                continue;
+            }
+            return Err(err);
         }
-        reject_link(ancestor)?;
         #[cfg(windows)]
         {
             use std::os::windows::fs::OpenOptionsExt;
@@ -349,14 +591,23 @@ pub(crate) fn guard_destination(path: &Path) -> Result<Vec<fs::File>> {
                 .open(ancestor)
             {
                 Ok(handle) => handle,
-                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => fs::OpenOptions::new()
-                    .access_mode(FILE_READ_ATTRIBUTES)
-                    .share_mode(3)
-                    .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-                    .open(ancestor)?,
+                Err(err) if err.kind() == io::ErrorKind::PermissionDenied => {
+                    match fs::OpenOptions::new()
+                        .access_mode(FILE_READ_ATTRIBUTES)
+                        .share_mode(3)
+                        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+                        .open(ancestor)
+                    {
+                        Ok(handle) => handle,
+                        Err(err) if should_skip_abe_ancestor(&target, is_intermediate, &err) => {
+                            continue;
+                        }
+                        Err(err) => return Err(err.into()),
+                    }
+                }
                 Err(err) => return Err(err.into()),
             };
-            if crate::sftp::local_link(&handle.metadata()?) {
+            if crate::sftp::local_link_handle(&handle, &handle.metadata()?) {
                 bail!(LocalizedFileError("msg.8d4377bd56c697fd"));
             }
             guards.push(handle);
@@ -369,12 +620,10 @@ pub fn remove_local(path: &Path) -> Result<()> {
         bail!(LocalizedFileError("msg.64f23bb721a1b2b4"));
     }
     let metadata = fs::symlink_metadata(path)?;
-    if crate::sftp::local_link(&metadata) {
+    if crate::sftp::local_link_path(path, &metadata) {
         #[cfg(windows)]
         {
             use std::os::windows::fs::MetadataExt;
-            // Directory symlinks and NTFS junctions have FILE_ATTRIBUTE_DIRECTORY (0x10)
-            // and require RemoveDirectoryW (`fs::remove_dir`), which removes only the reparse point.
             if metadata.is_dir() || (metadata.file_attributes() & 0x10) != 0 {
                 fs::remove_dir(path)?;
             } else {
@@ -429,9 +678,7 @@ pub fn compress_local(paths: &[String], destination: &Path) -> Result<()> {
             String::from_utf8_lossy(&output.stderr)
         ));
     }
-    temporary
-        .persist_noclobber(destination)
-        .map_err(|error| error.error)?;
+    publish_temp_file(temporary, destination, false)?;
     Ok(())
 }
 fn tar_program() -> PathBuf {
@@ -711,10 +958,9 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
         }
         #[cfg(unix)]
         if let Some(mode) = unix_mode {
-            use std::os::unix::fs::PermissionsExt;
             let perm = mode & 0o777;
             if perm != 0 {
-                output.set_permissions(fs::Permissions::from_mode(perm))?;
+                apply_handle_permissions_best_effort(&output, perm)?;
             }
         }
         output.sync_all()?;
@@ -845,13 +1091,15 @@ pub(crate) fn search_local(
             std::fs::read_dir(directory)?
                 .map(|item| {
                     let item = item?;
-                    let stat = std::fs::symlink_metadata(item.path())?;
-                    let link = crate::sftp::local_link(&stat);
+                    let path = item.path();
+                    let file_type = item.file_type()?;
+                    let stat = item.metadata()?;
+                    let link = file_type.is_symlink() || crate::sftp::local_link(&stat);
                     Ok(crate::sftp::Entry {
-                        path: item.path().to_string_lossy().into_owned(),
+                        path: path.to_string_lossy().into_owned(),
                         name: item.file_name().to_string_lossy().into_owned(),
-                        directory: !link && stat.is_dir(),
-                        regular: !link && stat.is_file(),
+                        directory: !link && file_type.is_dir(),
+                        regular: !link && file_type.is_file(),
                         size: Some(stat.len()),
                         mode: None,
                         modified: None,
@@ -872,7 +1120,7 @@ pub(crate) fn verify_same_tree(source: &Path, staged: &Path, cancel: &AtomicBool
     }
     let metadata = std::fs::symlink_metadata(source)?;
     
-    if crate::sftp::local_link(&metadata) {
+    if crate::sftp::local_link_path(source, &metadata) {
         bail!(LocalizedFileError("msg.68827dfe8d538a9c"));
     }
     if metadata.is_dir() {
@@ -945,7 +1193,7 @@ pub(crate) fn remove_verified_local(
             bail!(LocalizedFileError("msg.37f35410635b4fad"));
         }
         let metadata = fs::symlink_metadata(source)?;
-        if crate::sftp::local_link(&metadata) {
+        if crate::sftp::local_link_path(source, &metadata) {
             bail!(LocalizedFileError("msg.68827dfe8d538a9c"));
         }
         let mut options = fs::OpenOptions::new();
@@ -956,7 +1204,7 @@ pub(crate) fn remove_verified_local(
             .custom_flags(0x02000000 | 0x00200000);
         let mut handle = options.open(source)?;
         let pinned = handle.metadata()?;
-        if crate::sftp::local_link(&pinned) || pinned.is_dir() != metadata.is_dir() {
+        if crate::sftp::local_link_handle(&handle, &pinned) || pinned.is_dir() != metadata.is_dir() {
             bail!(LocalizedFileError("msg.325f8411acbf5079"));
         }
         if pinned.is_dir() {
@@ -1072,6 +1320,48 @@ pub(crate) fn remove_verified_local(
                 is_dir: (st.st_mode & libc::S_IFMT) == libc::S_IFDIR,
             }
         }
+
+        fn matches(&self, other: &Self, allow_synthetic_ino: bool) -> bool {
+            if self.dev != other.dev || self.is_dir != other.is_dir {
+                return false;
+            }
+            if self.is_dir {
+                return allow_synthetic_ino || self.ino == other.ino;
+            }
+            let base = self.size == other.size
+                && self.mtime == other.mtime
+                && self.mtime_nsec == other.mtime_nsec;
+            if allow_synthetic_ino {
+                base
+            } else {
+                base && self.ino == other.ino
+                    && self.ctime == other.ctime
+                    && self.ctime_nsec == other.ctime_nsec
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn fd_has_synthetic_inodes(fd: RawFd) -> bool {
+        // SAFETY: `libc::statfs` is a plain C struct valid when zero-initialized.
+        let mut info: libc::statfs = unsafe { std::mem::zeroed() };
+        // SAFETY: `fd` is an open directory descriptor and `info` is a writable `libc::statfs`.
+        if unsafe { libc::fstatfs(fd, &mut info) } != 0 {
+            return false;
+        }
+        const FUSE_SUPER_MAGIC: u64 = 0x6573_5546;
+        const CIFS_SUPER_MAGIC: u64 = 0xFF53_4D42;
+        const SMB2_SUPER_MAGIC: u64 = 0xFE53_4D42;
+        const SMB_SUPER_MAGIC: u64 = 0x517B;
+        matches!(
+            info.f_type as u64,
+            FUSE_SUPER_MAGIC | CIFS_SUPER_MAGIC | SMB2_SUPER_MAGIC | SMB_SUPER_MAGIC
+        )
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn fd_has_synthetic_inodes(_fd: RawFd) -> bool {
+        false
     }
 
     enum VerifiedNode {
@@ -1136,8 +1426,6 @@ pub(crate) fn remove_verified_local(
     }
 
     fn read_dir_names_fd(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
-        // Open an independent open file description via openat(dir_fd, ".") so we
-        // never share f_pos with dir_fd across repeated scans.
         let dot = b".\0";
         let fresh_fd = unsafe {
             libc::openat(
@@ -1191,6 +1479,7 @@ pub(crate) fn remove_verified_local(
         staged: &Path,
         cancel: &AtomicBool,
         depth: usize,
+        allow_synthetic_ino: bool,
     ) -> Result<VerifiedNode> {
         if cancel.load(Ordering::Relaxed) {
             bail!(LocalizedFileError("msg.37f35410635b4fad"));
@@ -1210,13 +1499,13 @@ pub(crate) fn remove_verified_local(
         }
         let fd = openat_nofollow(parent_fd, &c_name, is_dir)?;
         let st = fstat_fd(fd.as_raw_fd())?;
-        if st.st_dev != lstat.st_dev
-            || st.st_ino != lstat.st_ino
-            || (st.st_mode & libc::S_IFMT) != kind
+        let lstat_identity = StatIdentity::from_stat(&lstat);
+        let identity = StatIdentity::from_stat(&st);
+        if (st.st_mode & libc::S_IFMT) != kind
+            || !lstat_identity.matches(&identity, allow_synthetic_ino)
         {
             bail!(LocalizedFileError("msg.325f8411acbf5079"));
         }
-        let identity = StatIdentity::from_stat(&st);
         if is_dir {
             let mut staged_names = fs::read_dir(staged)?
                 .map(|entry| entry.map(|e| e.file_name()))
@@ -1234,6 +1523,7 @@ pub(crate) fn remove_verified_local(
                     &staged.join(child_name),
                     cancel,
                     depth + 1,
+                    allow_synthetic_ino,
                 )?);
             }
             if read_dir_names_fd(fd.as_raw_fd())? != staged_names {
@@ -1272,7 +1562,7 @@ pub(crate) fn remove_verified_local(
             }
             let after_read = fstat_fd(left.as_raw_fd())?;
             if compared != length
-                || StatIdentity::from_stat(&after_read) != identity
+                || !identity.matches(&StatIdentity::from_stat(&after_read), allow_synthetic_ino)
                 || expected.read(&mut b[..1])? != 0
             {
                 bail!(LocalizedFileError("msg.325f8411acbf5079"));
@@ -1284,7 +1574,12 @@ pub(crate) fn remove_verified_local(
         }
     }
 
-    fn recheck_node(parent_fd: RawFd, node: &VerifiedNode, cancel: &AtomicBool) -> Result<()> {
+    fn recheck_node(
+        parent_fd: RawFd,
+        node: &VerifiedNode,
+        cancel: &AtomicBool,
+        allow_synthetic_ino: bool,
+    ) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
             bail!(LocalizedFileError("msg.37f35410635b4fad"));
         }
@@ -1292,7 +1587,7 @@ pub(crate) fn remove_verified_local(
             VerifiedNode::File { name, identity } => {
                 let st = fstatat_nofollow(parent_fd, name)?;
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-                    || StatIdentity::from_stat(&st) != *identity
+                    || !identity.matches(&StatIdentity::from_stat(&st), allow_synthetic_ino)
                 {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
@@ -1306,21 +1601,28 @@ pub(crate) fn remove_verified_local(
             } => {
                 let dir_fd = openat_nofollow(parent_fd, name, true)?;
                 let st = fstat_fd(dir_fd.as_raw_fd())?;
-                if st.st_dev != identity.dev || st.st_ino != identity.ino {
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    || !identity.matches(&StatIdentity::from_stat(&st), allow_synthetic_ino)
+                {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
                 if read_dir_names_fd(dir_fd.as_raw_fd())? != *expected_names {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
                 for child in children {
-                    recheck_node(dir_fd.as_raw_fd(), child, cancel)?;
+                    recheck_node(dir_fd.as_raw_fd(), child, cancel, allow_synthetic_ino)?;
                 }
                 Ok(())
             }
         }
     }
 
-    fn unlink_node(parent_fd: RawFd, node: &VerifiedNode, cancel: &AtomicBool) -> Result<()> {
+    fn unlink_node(
+        parent_fd: RawFd,
+        node: &VerifiedNode,
+        cancel: &AtomicBool,
+        allow_synthetic_ino: bool,
+    ) -> Result<()> {
         if cancel.load(Ordering::Relaxed) {
             bail!(LocalizedFileError("msg.37f35410635b4fad"));
         }
@@ -1328,7 +1630,7 @@ pub(crate) fn remove_verified_local(
             VerifiedNode::File { name, identity } => {
                 let st = fstatat_nofollow(parent_fd, name)?;
                 if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
-                    || StatIdentity::from_stat(&st) != *identity
+                    || !identity.matches(&StatIdentity::from_stat(&st), allow_synthetic_ino)
                 {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
@@ -1345,14 +1647,16 @@ pub(crate) fn remove_verified_local(
             } => {
                 let dir_fd = openat_nofollow(parent_fd, name, true)?;
                 let st = fstat_fd(dir_fd.as_raw_fd())?;
-                if st.st_dev != identity.dev || st.st_ino != identity.ino {
+                if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR
+                    || !identity.matches(&StatIdentity::from_stat(&st), allow_synthetic_ino)
+                {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
                 if read_dir_names_fd(dir_fd.as_raw_fd())? != *expected_names {
                     bail!(LocalizedFileError("msg.325f8411acbf5079"));
                 }
                 for child in children {
-                    unlink_node(dir_fd.as_raw_fd(), child, cancel)?;
+                    unlink_node(dir_fd.as_raw_fd(), child, cancel, allow_synthetic_ino)?;
                 }
                 drop(dir_fd);
                 if unsafe { libc::unlinkat(parent_fd, name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
@@ -1381,11 +1685,19 @@ pub(crate) fn remove_verified_local(
         return Err(io::Error::last_os_error().into());
     }
     let parent_fd = unsafe { OwnedFd::from_raw_fd(raw_parent) };
+    let allow_synthetic_ino = fd_has_synthetic_inodes(parent_fd.as_raw_fd());
 
-    let tree = verify_node(parent_fd.as_raw_fd(), file_name, staged, cancel, 0)?;
+    let tree = verify_node(
+        parent_fd.as_raw_fd(),
+        file_name,
+        staged,
+        cancel,
+        0,
+        allow_synthetic_ino,
+    )?;
     
-    recheck_node(parent_fd.as_raw_fd(), &tree, cancel)?;
-    unlink_node(parent_fd.as_raw_fd(), &tree, cancel)?;
+    recheck_node(parent_fd.as_raw_fd(), &tree, cancel, allow_synthetic_ino)?;
+    unlink_node(parent_fd.as_raw_fd(), &tree, cancel, allow_synthetic_ino)?;
     Ok(())
 }
 

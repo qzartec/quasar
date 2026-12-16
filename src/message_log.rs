@@ -80,6 +80,7 @@ impl MessageLog {
         }
         if !self.lines.is_empty() {
             response.context_menu(|ui| {
+                crate::ui_widgets::configure_singleline_menu(ui);
                 for (_, line) in self.lines.iter().rev().take(3) {
                     if ui
                         .add(egui::Button::new(line.as_str()).truncate())
@@ -107,20 +108,34 @@ impl MessageLog {
             .default_size([860., 560.])
             .show(ctx, |ui| {
                 ui.label(crate::i18n::text("msg.4511b6f643e71193"));
+                let select_all_label = crate::i18n::text("msg.694df0097fdefe5a");
+                let copy_label = crate::i18n::text("msg.9cc2d80a1588c61b");
+                if ui.input_mut(|input| {
+                    input.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::A,
+                    ))
+                }) {
+                    self.selected = self.lines.iter().map(|(id, _)| *id).collect();
+                }
                 crate::ui_widgets::right_actions(ui, |ui| {
                     if crate::ui_widgets::icon_button(
                         ui,
                         crate::ui_widgets::Icon::Copy,
-                        crate::i18n::text("msg.9cc2d80a1588c61b"),
+                        &crate::ui_widgets::tooltip_with_shortcut(copy_label, "Ctrl+C"),
                         false,
                         !self.selected.is_empty(),
                     )
                     .clicked()
                     {
-                        ui.ctx().copy_text(self.copied());
+                        crate::ui_widgets::copy_text_with_toast(ui.ctx(), self.copied());
                     }
                     if ui
-                        .button(crate::i18n::text("msg.694df0097fdefe5a"))
+                        .button(select_all_label)
+                        .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(
+                            select_all_label,
+                            "Ctrl+A",
+                        ))
                         .clicked()
                     {
                         self.selected = self.lines.iter().map(|(id, _)| *id).collect();
@@ -131,10 +146,21 @@ impl MessageLog {
                     .show(ui, |ui| {
                         let mut clicked = None;
                         for (id, line) in &self.lines {
-                            if ui
-                                .selectable_label(self.selected.contains(id), line)
-                                .clicked()
-                            {
+                            let row = ui.selectable_label(self.selected.contains(id), line);
+                            row.context_menu(|ui| {
+                                crate::ui_widgets::configure_singleline_menu(ui);
+                                if ui
+                                    .button(crate::i18n::text("msg.ac848ea8ff2381e6"))
+                                    .clicked()
+                                {
+                                    crate::ui_widgets::copy_text_with_toast(
+                                        ui.ctx(),
+                                        line.clone(),
+                                    );
+                                    ui.close_menu();
+                                }
+                            });
+                            if row.clicked() {
                                 clicked = Some(*id);
                             }
                         }
@@ -142,10 +168,20 @@ impl MessageLog {
                             self.select(id, ui.input(|i| i.modifiers));
                         }
                     });
-                if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::C))
-                    && !self.selected.is_empty()
-                {
-                    ui.ctx().copy_text(self.copied());
+                let copy_pressed = !self.selected.is_empty()
+                    && ui.input_mut(|input| {
+                        let shortcut = input.consume_shortcut(&egui::KeyboardShortcut::new(
+                            egui::Modifiers::COMMAND,
+                            egui::Key::C,
+                        ));
+                        let before = input.events.len();
+                        input
+                            .events
+                            .retain(|event| !matches!(event, egui::Event::Copy));
+                        shortcut || input.events.len() != before
+                    });
+                if copy_pressed {
+                    crate::ui_widgets::copy_text_with_toast(ui.ctx(), self.copied());
                 }
             });
         self.visible = open;

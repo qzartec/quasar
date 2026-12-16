@@ -212,3 +212,74 @@ fn alternate_screen_stays_fixed_while_inactive_primary_reflows() {
     assert!(!p.screen().alternate_screen());
     assert_eq!(p.screen().contents(), "abc界defZ");
 }
+
+#[test]
+fn reflow_preserves_osc133_prompt_mark_and_osc8_links() {
+    assert_eq!(core::mem::size_of::<vt100::Cell>(), 32);
+
+    let mut p = parser(8, 12, 20);
+    p.process(
+        b"\x1b]133;A\x07$ \x1b]8;;https://example.com/doc\x07abcdefgh\x1b]8;;\x07\x1b]133;D;42\x07",
+    );
+    assert!(p.screen().prompt_mark(0).is_prompt_start());
+    assert_eq!(p.screen().prompt_mark(0).exit_code, Some(42));
+    assert_eq!(p.screen().link_at(0, 2), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(0, 9), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(0, 10), None);
+
+    p.set_size(n(8), n(5));
+    assert!(!p.screen().resize_reflow_fallback());
+    assert!(p.screen().prompt_mark(0).is_prompt_start());
+    assert_eq!(p.screen().prompt_mark(0).exit_code, Some(42));
+    assert!(p.screen().prompt_mark(1).is_empty());
+    assert_eq!(p.screen().link_at(0, 1), None);
+    assert_eq!(p.screen().link_at(0, 2), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(0, 4), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(1, 0), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(1, 4), Some("https://example.com/doc"));
+    assert_eq!(
+        p.screen()
+            .row_link_spans(0)
+            .iter()
+            .map(|s| (s.start_col, s.end_col))
+            .collect::<Vec<_>>(),
+        vec![(2, 5)]
+    );
+    assert_eq!(
+        p.screen()
+            .row_link_spans(1)
+            .iter()
+            .map(|s| (s.start_col, s.end_col))
+            .collect::<Vec<_>>(),
+        vec![(0, 5)]
+    );
+
+    p.set_size(n(8), n(12));
+    assert!(!p.screen().resize_reflow_fallback());
+    assert!(p.screen().prompt_mark(0).is_prompt_start());
+    assert_eq!(p.screen().prompt_mark(0).exit_code, Some(42));
+    assert_eq!(
+        p.screen()
+            .row_link_spans(0)
+            .iter()
+            .map(|s| (s.start_col, s.end_col))
+            .collect::<Vec<_>>(),
+        vec![(2, 10)]
+    );
+    assert_eq!(p.screen().link_at(0, 2), Some("https://example.com/doc"));
+    assert_eq!(p.screen().link_at(0, 9), Some("https://example.com/doc"));
+}
+
+#[test]
+fn dec_2026_synchronized_output_toggles_flag() {
+    let mut p = parser(8, 20, 10);
+    assert!(!p.screen().synchronized_output());
+    p.process(b"\x1b[?2026h");
+    assert!(p.screen().synchronized_output());
+    p.process(b"frame");
+    assert!(p.screen().synchronized_output());
+    p.process(b"\x1b[?2026l");
+    assert!(!p.screen().synchronized_output());
+    p.process(b"\x1b[?2026h\x1bc");
+    assert!(!p.screen().synchronized_output());
+}

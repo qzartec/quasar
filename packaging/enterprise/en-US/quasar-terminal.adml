@@ -1,0 +1,84 @@
+<?xml version="1.0" encoding="utf-8"?>
+<policyDefinitionResources xmlns:xsd="http://www.w3.org/2001/XMLSchema"
+                           xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                           revision="1.0"
+                           schemaVersion="1.0"
+                           xmlns="http://schemas.microsoft.com/GroupPolicy/2006/07/PolicyDefinitions">
+  <displayName>QUASAR Terminal Enterprise Policy</displayName>
+  <description>Administrative template for managing QUASAR Terminal protocols, tools, network access, and credential policies.</description>
+  <resources>
+    <stringTable>
+      <string id="QuasarRoot">QUASAR Terminal</string>
+      <string id="QuasarProtocols">Protocols</string>
+      <string id="QuasarTools">Network and Local Tools</string>
+      <string id="QuasarNetwork">External Network Features</string>
+      <string id="QuasarCredentials">Credentials and Export</string>
+
+      <string id="PolicyPreset">Enterprise Policy Preset</string>
+      <string id="PolicyPreset_Help">Selects a baseline restriction preset (none, ssh-only, or airgapped). Individual policy settings override the selected preset.</string>
+      <string id="Preset_None">None (unrestricted baseline)</string>
+      <string id="Preset_SshOnly">SSH Only (SSH, SFTP, SCP, password saving, export, updates)</string>
+      <string id="Preset_Airgapped">Airgapped (SSH, SFTP, SCP, password saving only; zero external requests)</string>
+
+      <string id="HideDisabledUi">Hide policy-disabled UI elements</string>
+      <string id="HideDisabledUi_Help">When enabled, UI controls for features disabled by policy are hidden instead of shown as disabled.</string>
+
+      <string id="AllowSsh">Allow SSH connections (including SSH tunnels)</string>
+      <string id="AllowSsh_Help">Controls whether SSH sessions and SSH port-forwarding tunnels are permitted.</string>
+      <string id="AllowSftp">Allow SFTP file access</string>
+      <string id="AllowSftp_Help">Controls whether SFTP browsing and file transfers are permitted.</string>
+      <string id="AllowScp">Allow SCP file transfers</string>
+      <string id="AllowScp_Help">Controls whether SCP file transfers are permitted.</string>
+      <string id="AllowRdp">Allow RDP connections</string>
+      <string id="AllowRdp_Help">Controls whether Remote Desktop Protocol (RDP) sessions and .rdp files are permitted.</string>
+      <string id="AllowVnc">Allow VNC connections</string>
+      <string id="AllowVnc_Help">Controls whether VNC (RFB) remote desktop sessions are permitted.</string>
+      <string id="AllowFtp">Allow FTP/FTPS connections</string>
+      <string id="AllowFtp_Help">Controls whether FTP and FTPS file manager sessions are permitted.</string>
+      <string id="AllowSmb">Allow SMB/CIFS shares</string>
+      <string id="AllowSmb_Help">Controls whether SMB/CIFS network shares are permitted.</string>
+      <string id="AllowNfs">Allow NFS shares</string>
+      <string id="AllowNfs_Help">Controls whether NFS network mounts are permitted.</string>
+      <string id="AllowS3">Allow S3 object storage</string>
+      <string id="AllowS3_Help">Controls whether S3-compatible bucket browsing is permitted.</string>
+      <string id="AllowTelnet">Allow Telnet connections</string>
+      <string id="AllowTelnet_Help">Controls whether plaintext Telnet sessions are permitted.</string>
+      <string id="AllowSerial">Allow Serial port connections</string>
+      <string id="AllowSerial_Help">Controls whether COM/TTY serial port sessions are permitted.</string>
+      <string id="AllowWinRm">Allow WinRM connections</string>
+      <string id="AllowWinRm_Help">Controls whether Windows Remote Management (WinRM) sessions are permitted.</string>
+
+      <string id="AllowNetworkScanner">Allow network and port scanner</string>
+      <string id="AllowNetworkScanner_Help">Controls whether host discovery and port scanning tools are permitted.</string>
+      <string id="AllowPing">Allow Ping monitor</string>
+      <string id="AllowPing_Help">Controls whether the multi-host Ping monitor is permitted.</string>
+      <string id="AllowTraceroute">Allow Traceroute</string>
+      <string id="AllowTraceroute_Help">Controls whether the Traceroute diagnostic tool is permitted.</string>
+      <string id="AllowWol">Allow Wake-on-LAN</string>
+      <string id="AllowWol_Help">Controls whether Wake-on-LAN magic packets may be sent.</string>
+      <string id="AllowLocalServers">Allow built-in local servers</string>
+      <string id="AllowLocalServers_Help">Controls whether embedded HTTP, FTP, TFTP, VNC, NFS, SSH/SFTP, and Telnet servers may be started.</string>
+      <string id="AllowEmbeddedBrowser">Allow embedded web browser</string>
+      <string id="AllowEmbeddedBrowser_Help">Controls whether the embedded WebView browser and --webview helper are permitted.</string>
+      <string id="AllowLocalCliCtl">Allow local CLI control (quasar-terminal ctl)</string>
+      <string id="AllowLocalCliCtl_Help">Controls whether local CLI automation commands (quasar-terminal ctl) may control a running instance.</string>
+
+      <string id="AllowAiAssistant">Allow AI terminal assistant</string>
+      <string id="AllowAiAssistant_Help">Controls whether the opt-in AI terminal assistant can be enabled.</string>
+      <string id="AllowAutoUpdate">Allow automatic update checks</string>
+      <string id="AllowAutoUpdate_Help">Controls whether QUASAR Terminal checks GitHub for application updates.</string>
+      <string id="AllowOnlineMaps">Allow online maps and geolocation tiles</string>
+      <string id="AllowOnlineMaps_Help">Controls whether OpenStreetMap tiles and online map helpers are permitted.</string>
+
+      <string id="AllowPasswordSaving">Allow saving passwords in local vault</string>
+      <string id="AllowPasswordSaving_Help">Controls whether users may store credentials in the local encrypted vault.</string>
+      <string id="AllowConnectionExport">Allow exporting connection lists</string>
+      <string id="AllowConnectionExport_Help">Controls whether saved connections may be exported to transfer archives.</string>
+    </stringTable>
+    <presentationTable>
+      <presentation id="PolicyPreset">
+        <dropdownList refId="PresetEnum" defaultItem="0" noSort="true">Baseline preset:</dropdownList>
+      </presentation>
+    </presentationTable>
+  </resources>
+</policyDefinitionResources>

@@ -304,7 +304,9 @@ impl Manager {
                                 {
                                     picker_request = Some((ui.ctx().viewport_id(), Some(index)));
                                 }
-                                let label_resp = ui.add(
+                                let label_resp = crate::ui_widgets::pasteable_singleline_with_id(
+                                    ui,
+                                    ui.next_auto_id(),
                                     egui::TextEdit::singleline(&mut location.label)
                                         .hint_text(crate::i18n::text("msg.d45e66ab5535c3a6"))
                                         .desired_width(f32::INFINITY)

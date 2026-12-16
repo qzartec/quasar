@@ -14,8 +14,10 @@ use zeroize::{Zeroize, Zeroizing};
 pub(crate) struct Profile {
     pub(crate) name: String,
     pub(crate) group: String,
+    #[serde(default)]
+    pub(crate) environment: String,
     pub(crate) host: String,
-    port: u16,
+    pub(crate) port: u16,
     pub(crate) username: String,
     shared: bool,
     jpeg_quality: Option<u8>,
@@ -28,6 +30,7 @@ impl Default for Profile {
         Self {
             name: crate::i18n::text("msg.e477998c874905d1").into(),
             group: String::new(),
+            environment: String::new(),
             host: "127.0.0.1".into(),
             port: 5900,
             username: String::new(),
@@ -207,6 +210,51 @@ impl VncStatus {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum VncPasteMode {
+    ClipboardAndCtrlV,
+    TypeAsKeystrokes,
+}
+
+impl VncPasteMode {
+    pub(crate) const ALL: [Self; 2] = [Self::ClipboardAndCtrlV, Self::TypeAsKeystrokes];
+
+    pub(crate) fn from_clipboard_sync(sync: bool) -> Self {
+        if sync {
+            Self::ClipboardAndCtrlV
+        } else {
+            Self::TypeAsKeystrokes
+        }
+    }
+
+    pub(crate) fn is_clipboard_sync(self) -> bool {
+        matches!(self, Self::ClipboardAndCtrlV)
+    }
+
+    pub(crate) fn label(self) -> &'static str {
+        match self {
+            Self::ClipboardAndCtrlV => crate::i18n::text("msg.06e6c0dc71149a4f"),
+            Self::TypeAsKeystrokes => crate::i18n::text("msg.6d8ab40f1c5c4e2f"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ClipboardReadOutcome {
+    Text(String),
+    EmptyOrNonText,
+    Error,
+}
+
+struct PendingClipboardType {
+    request_id: u64,
+    client_id: u64,
+    viewport_id: egui::ViewportId,
+    fullscreen: bool,
+    started_at: std::time::Instant,
+    rx: std::sync::mpsc::Receiver<ClipboardReadOutcome>,
+}
+
 struct Client {
     id: u64,
     profile: Profile,
@@ -228,6 +276,8 @@ struct Client {
     error_detail: Option<(String, std::sync::Arc<anyhow::Error>)>,
     pending_error_detail: Option<(String, std::sync::Arc<anyhow::Error>)>,
     clipboard: String,
+    clipboard_revision: u64,
+    clipboard_copied_revision: u64,
     held: BTreeSet<u32>,
     pending_key_releases: BTreeSet<u32>,
     pending_pointer_release: Option<(u16, u16, u8)>,
@@ -240,6 +290,8 @@ struct Client {
     recording: bool,
     recorded: Vec<RemoteEvent>,
     recording_full: bool,
+    paused: bool,
+    live_jpeg_quality: Option<u8>,
 }
 
 impl Client {
@@ -286,6 +338,8 @@ impl Client {
             error_detail: None,
             pending_error_detail: None,
             clipboard: String::new(),
+            clipboard_revision: 0,
+            clipboard_copied_revision: 0,
             held: BTreeSet::new(),
             pending_key_releases: BTreeSet::new(),
             pending_pointer_release: None,
@@ -297,6 +351,8 @@ impl Client {
             recording: false,
             recorded: Vec::new(),
             recording_full: false,
+            paused: false,
+            live_jpeg_quality: profile.jpeg_quality,
             ssh_gateway: profile
                 .ssh
                 .as_ref()
@@ -305,6 +361,12 @@ impl Client {
     }
 
     fn start(&mut self, agent_socket: Option<&std::path::Path>) {
+        if !crate::enterprise_policy::current().allow_vnc {
+            let msg = crate::i18n::text("msg.596ebff47c93b467").to_owned();
+            self.error = msg.clone();
+            self.error_detail = Some((msg.clone(), std::sync::Arc::new(anyhow::anyhow!(msg))));
+            return;
+        }
         if let Err(error) = self.profile.validate() {
             self.error = error.to_string();
             self.error_detail = Some((self.error.clone(), std::sync::Arc::new(error)));
@@ -319,6 +381,8 @@ impl Client {
         self.pending_pointer_release = None;
         self.pointer = None;
         self.connected = false;
+        self.paused = false;
+        self.live_jpeg_quality = self.profile.jpeg_quality;
         self.error.clear();
         self.error_fatal = false;
         self.error_phrase = None;
@@ -353,6 +417,7 @@ impl Client {
         self.certificate = None;
         self.connection = None;
         self.connected = false;
+        self.paused = false;
         self.tiles.clear();
         self.cursor = None;
         self.held.clear();
@@ -366,9 +431,11 @@ impl Client {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        let mut had_activity = false;
         if let Some(connection) = &self.connection {
             while let Ok(request) = connection.certificates.try_recv() {
                 self.certificate = Some(request);
+                had_activity = true;
             }
         }
         let events: Vec<_> = self
@@ -376,6 +443,9 @@ impl Client {
             .as_ref()
             .map(|c| c.events.try_iter().take(16).collect())
             .unwrap_or_default();
+        if !events.is_empty() {
+            had_activity = true;
+        }
         let mut newest: Option<(u16, u16, Vec<u8>)> = None;
         let mut saw_channel_frame = false;
         for event in events {
@@ -470,6 +540,9 @@ impl Client {
                 Event::Clipboard(text) => {
                     self.clipboard.zeroize();
                     self.clipboard = text;
+                    if !self.clipboard.is_empty() {
+                        self.clipboard_revision = self.clipboard_revision.wrapping_add(1);
+                    }
                 }
                 Event::Bell => self.bell_count = self.bell_count.saturating_add(1),
                 Event::ErrorDetail { original, error } => {
@@ -503,6 +576,7 @@ impl Client {
                     self.certificate = None;
                     self.connection = None;
                     self.connected = false;
+                    self.paused = false;
                     self.held.clear();
                     self.pending_key_releases.clear();
                     self.pending_pointer_release = None;
@@ -513,6 +587,7 @@ impl Client {
         }
         if let Some(connection) = &self.connection {
             if let Some((width, height, rgba)) = connection.take_latest_frame(saw_channel_frame) {
+                had_activity = true;
                 self.width = width;
                 self.height = height;
                 if let Some((_, _, old)) = newest.replace((width, height, rgba)) {
@@ -529,6 +604,7 @@ impl Client {
             }
         }
         if let Some((width, height, pixels)) = newest {
+            had_activity = true;
             if let Err(error) = self.update_frame(ctx, width as usize, height as usize, &pixels) {
                 self.error = error.to_string();
                 self.error_fatal = true;
@@ -540,6 +616,9 @@ impl Client {
             } else if let Some(connection) = &self.connection {
                 connection.recycle_frame(pixels);
             }
+        }
+        if had_activity {
+            ctx.request_repaint();
         }
     }
 
@@ -591,6 +670,31 @@ impl Client {
         }
         self.tiles.truncate(index);
         Ok(())
+    }
+
+    fn sync_paused(&mut self, paused: bool) {
+        if !self.connected || self.paused == paused {
+            return;
+        }
+        if let Some(connection) = &self.connection {
+            if connection.set_paused(paused).is_ok() {
+                self.paused = paused;
+            }
+        }
+    }
+
+    fn set_live_jpeg_quality(&mut self, quality: Option<u8>) -> bool {
+        let normalized = quality.map(|q| q.min(9));
+        if self.live_jpeg_quality == normalized {
+            return true;
+        }
+        self.live_jpeg_quality = normalized;
+        self.profile.jpeg_quality = normalized;
+        if self.connected {
+            self.send(|connection| connection.set_jpeg_quality(normalized))
+        } else {
+            true
+        }
     }
 
     fn send(&mut self, action: impl FnOnce(&Connection) -> Result<()>) -> bool {
@@ -743,7 +847,40 @@ impl Client {
         self.send(|connection| connection.type_text(text))
     }
 
-    fn input(&mut self, ui: &mut egui::Ui, response: &egui::Response, scale: f32, view_only: bool) {
+    fn has_unread_remote_clipboard(&self) -> bool {
+        !self.clipboard.is_empty() && self.clipboard_revision != self.clipboard_copied_revision
+    }
+
+    fn mark_remote_clipboard_copied(&mut self) {
+        self.clipboard_copied_revision = self.clipboard_revision;
+    }
+
+    fn paste_text(&mut self, text: &str, clipboard_sync: bool) {
+        if text.is_empty() {
+            return;
+        }
+        if clipboard_sync {
+            if self.send(|connection| connection.clipboard(text)) {
+                self.shortcut(&[0xffe3, u32::from('v')]);
+            }
+        } else {
+            self.type_text(text);
+        }
+    }
+
+    fn input(
+        &mut self,
+        ui: &mut egui::Ui,
+        response: &egui::Response,
+        scale: f32,
+        view_only: bool,
+        clipboard_sync: bool,
+        captures_pointer: bool,
+    ) {
+        if captures_pointer {
+            self.release();
+            return;
+        }
         let ctx = ui.ctx();
         if response.clicked() {
             response.request_focus();
@@ -825,13 +962,17 @@ impl Client {
                     };
                     self.shortcut(&[0xffe3, symbol]);
                 }
-                egui::Event::Text(text) | egui::Event::Paste(text) => self.type_text(&text),
+                egui::Event::Text(text) => self.type_text(&text),
+                egui::Event::Paste(text) => self.paste_text(&text, clipboard_sync),
                 egui::Event::Key {
                     key,
                     pressed,
                     modifiers,
                     ..
                 } => {
+                    if modifiers.ctrl && modifiers.alt && key == egui::Key::Escape {
+                        continue;
+                    }
                     if modifiers.ctrl
                         && (key == egui::Key::Space || (modifiers.shift && key == egui::Key::L))
                     {
@@ -880,10 +1021,10 @@ impl Client {
                     crate::i18n::text("msg.50dbc8fd8904d149"),
                 );
                 ui.label(crate::i18n::text("msg.1bb5cf1d3ce4d1a4"));
-                ui.monospace(previous);
+                crate::ui_widgets::copyable_monospace(ui, previous);
             }
             ui.label(crate::i18n::text("msg.0ed41b980db89ecd"));
-            ui.monospace(&request.fingerprint);
+            crate::ui_widgets::copyable_monospace(ui, &request.fingerprint);
             ui.small(&request.reason);
             ui.label(crate::i18n::text("msg.70a7c33d3cc3b448"));
             crate::ui_widgets::dialog_actions(ui, |ui| {
@@ -923,14 +1064,17 @@ impl Client {
         vault: &mut vault::Manager,
         fit: bool,
         view_only: bool,
+        clipboard_sync: bool,
+        is_prod: bool,
         outgoing: &mut String,
         agent_socket: Option<&std::path::Path>,
-    ) {
+    ) -> bool {
+        let mut request_clipboard_type = false;
         ui.label(self.status.display());
-        ui.small(format!(
-            "{} · {}×{}",
-            self.endpoint, self.width, self.height
-        ));
+        ui.horizontal_wrapped(|ui| {
+            crate::ui_widgets::copyable_monospace(ui, &self.endpoint);
+            ui.small(format!("· {}×{}", self.width, self.height));
+        });
         if self.bell_count > 0 {
             ui.small(crate::tr_format!("msg.228db1916caa3423", self.bell_count));
         }
@@ -971,14 +1115,14 @@ impl Client {
                     self.auto_requested_key = Some((key.clone(), vault.unlock_epoch()));
                     vault.request_key(key);
                 }
-                if ui
-                    .add(
-                        egui::TextEdit::singleline(&mut *self.password)
-                            .password(true)
-                            .hint_text(crate::i18n::text("msg.36515cb5525b5ff5"))
-                            .desired_width(f32::INFINITY),
-                    )
-                    .changed()
+                if crate::ui_widgets::secret_text_edit_enabled(
+                    ui,
+                    true,
+                    egui::Id::new(("vnc-client-password", self.id)),
+                    None,
+                    &mut *self.password,
+                )
+                .changed()
                 {
                     self.vault_password = false;
                     if self.password.is_empty() {
@@ -1032,13 +1176,65 @@ impl Client {
             {
                 self.shortcut(&[0xffe3, 0xffe9, 0xffff]);
             }
+            let copy_remote_btn = ui.add_enabled(
+                !self.clipboard.is_empty(),
+                egui::Button::new(crate::i18n::text("msg.f54278b820c015b4"))
+                    .selected(self.has_unread_remote_clipboard()),
+            );
+            if copy_remote_btn.clicked() {
+                crate::ui_widgets::copy_text_with_toast(ui.ctx(), self.clipboard.clone());
+                self.mark_remote_clipboard_copied();
+            }
             if ui
-                .button(crate::i18n::text("msg.746e47df4dda07a5"))
+                .add_enabled(
+                    self.connected && !view_only,
+                    egui::Button::new(crate::i18n::text("msg.4c83b98a2edac0f9")),
+                )
                 .clicked()
             {
-                ui.ctx().copy_text(self.clipboard.clone());
+                if !outgoing.is_empty() {
+                    self.type_text(outgoing);
+                    outgoing.zeroize();
+                } else {
+                    request_clipboard_type = true;
+                }
+            }
+            if self.connected {
+                let mut jpeg = self.live_jpeg_quality.is_some();
+                if ui
+                    .checkbox(&mut jpeg, crate::i18n::text("msg.d564ab8a8eadb74c"))
+                    .changed()
+                {
+                    let next = jpeg.then_some(self.live_jpeg_quality.unwrap_or(8));
+                    self.set_live_jpeg_quality(next);
+                }
+                if let Some(mut quality) = self.live_jpeg_quality {
+                    crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9a5afc70ca6b6ddd"));
+                    let slider = ui.add(egui::Slider::new(&mut quality, 0..=9));
+                    if slider.changed() {
+                        self.set_live_jpeg_quality(Some(quality));
+                    }
+                }
+                if let Some(connection) = &self.connection {
+                    let metrics = connection.link_metrics();
+                    if metrics.rtt_ms.is_some() || metrics.bytes_per_sec > 0 {
+                        let kbps = metrics.bytes_per_sec / 1024;
+                        let label = match metrics.rtt_ms {
+                            Some(rtt) => crate::tr_format!(
+                                "msg.5da3eab5492972aa",
+                                rtt = rtt,
+                                kbps = kbps
+                            ),
+                            None => crate::tr_format!("msg.f31f55106f0c75c9", kbps = kbps),
+                        };
+                        ui.small(label);
+                    }
+                }
             }
         });
+        if self.has_unread_remote_clipboard() {
+            ui.small(crate::i18n::text("msg.ff3b72c23f620f4e"));
+        }
         ui.collapsing(crate::i18n::text("msg.955caa3e234728da"), |ui| {
             ui.small(
                 if self
@@ -1051,7 +1247,8 @@ impl Client {
                     crate::i18n::text("msg.45ac6a37f970cf09")
                 },
             );
-            ui.add(
+            crate::ui_widgets::pasteable_multiline(
+                ui,
                 egui::TextEdit::multiline(outgoing)
                     .desired_rows(2)
                     .hint_text(crate::i18n::text("msg.fb2698f15580601b")),
@@ -1111,40 +1308,14 @@ impl Client {
             &crate::connection_errors::describe("VNC", shown_error),
         );
         if !self.tiles.is_empty() {
-            let natural = egui::vec2(self.width as f32, self.height as f32);
-            let available = egui::vec2(ui.available_width(), ui.available_height().max(160.0));
-            let scale = if fit {
-                (available.x / natural.x)
-                    .min(available.y / natural.y)
-                    .max(0.01)
-            } else {
-                1.0
-            };
-            egui::ScrollArea::both()
-                .id_salt(("vnc-screen", self.id))
-                .drag_to_scroll(false)
-                .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    let (rect, response) =
-                        ui.allocate_exact_size(natural * scale, egui::Sense::click_and_drag());
-                    for tile in &self.tiles {
-                        let target = egui::Rect::from_min_size(
-                            rect.min + egui::vec2(tile.x as f32, tile.y as f32) * scale,
-                            egui::vec2(tile.width as f32, tile.height as f32) * scale,
-                        );
-                        ui.painter().image(
-                            tile.texture.id(),
-                            target,
-                            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                            Color32::WHITE,
-                        );
-                    }
-                    self.input(ui, &response, scale, view_only);
-                });
+            self.show_canvas(ui, fit, view_only, clipboard_sync, is_prod, false);
         } else if self.connection.is_some() {
             let size = ui.available_size().max(egui::vec2(320.0, 220.0));
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             crate::connecting_swarm::paint(ui, rect, false);
+            if is_prod {
+                crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
+            }
         } else if let Some(ssh) = &self.profile.ssh {
             ui.add_space(20.0);
             ui.label(crate::tr_format!(
@@ -1163,6 +1334,51 @@ impl Client {
                 self.profile.port
             ));
         }
+        request_clipboard_type
+    }
+
+    fn show_canvas(
+        &mut self,
+        ui: &mut egui::Ui,
+        fit: bool,
+        view_only: bool,
+        clipboard_sync: bool,
+        is_prod: bool,
+        captures_pointer: bool,
+    ) {
+        let natural = egui::vec2(self.width as f32, self.height as f32);
+        let available = egui::vec2(ui.available_width(), ui.available_height().max(160.0));
+        let scale = if fit {
+            (available.x / natural.x)
+                .min(available.y / natural.y)
+                .max(0.01)
+        } else {
+            1.0
+        };
+        egui::ScrollArea::both()
+            .id_salt(("vnc-screen", self.id))
+            .drag_to_scroll(false)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(natural * scale, egui::Sense::click_and_drag());
+                for tile in &self.tiles {
+                    let target = egui::Rect::from_min_size(
+                        rect.min + egui::vec2(tile.x as f32, tile.y as f32) * scale,
+                        egui::vec2(tile.width as f32, tile.height as f32) * scale,
+                    );
+                    ui.painter().image(
+                        tile.texture.id(),
+                        target,
+                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+                        Color32::WHITE,
+                    );
+                }
+                if is_prod && (self.connected || self.connection.is_some()) {
+                    crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
+                }
+                self.input(ui, &response, scale, view_only, clipboard_sync, captures_pointer);
+            });
     }
 }
 
@@ -1175,6 +1391,10 @@ impl Drop for Client {
 
 const TAB_LIMIT: usize = 32;
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 struct Workspace {
@@ -1182,6 +1402,8 @@ struct Workspace {
     selected: usize,
     fit: bool,
     view_only: bool,
+    #[serde(default = "default_true")]
+    clipboard_sync: bool,
 }
 
 impl Default for Workspace {
@@ -1191,6 +1413,7 @@ impl Default for Workspace {
             selected: 0,
             fit: true,
             view_only: false,
+            clipboard_sync: true,
         }
     }
 }
@@ -1223,6 +1446,7 @@ pub struct Manager {
     pub(crate) profiles: Vec<Profile>,
     draft: Profile,
     profile: usize,
+    env_registry: crate::env_labels::Registry,
     password: String,
     vault_password: bool,
     auto_requested_key: Option<(String, u64)>,
@@ -1233,10 +1457,19 @@ pub struct Manager {
     saved_epoch: u64,
     clients: Vec<Client>,
     selected: usize,
+    pending_prod_close: Option<u64>,
     next_id: u64,
     fit: bool,
     view_only: bool,
+    clipboard_sync: bool,
+    fullscreen: bool,
+    fullscreen_peek_until: f64,
     outgoing: String,
+    pending_clipboard_type: Option<PendingClipboardType>,
+    next_clipboard_request_id: u64,
+    clipboard_notice: Option<&'static str>,
+    
+    cert_trust: crate::saved_connections::CertTrustUi,
     error: String,
     own_error: Option<(String, ManagerError)>,
     workspace_dirty: bool,
@@ -1251,13 +1484,117 @@ impl Manager {
         crate::ui_dialogs::Window::new(Self::WINDOW_TITLE).focus_existing(ctx);
     }
 
+    pub(crate) fn set_env_registry(&mut self, registry: &crate::env_labels::Registry) {
+        if &self.env_registry != registry {
+            self.env_registry = registry.clone();
+        }
+    }
+
+    pub(crate) fn append_transferred_profiles(&mut self, imported: Vec<Profile>) {
+        if imported.is_empty() {
+            return;
+        }
+        let was_new_draft = self.profile >= self.profiles.len();
+        self.profiles.extend(imported);
+        if was_new_draft {
+            self.profile = self.profiles.len();
+        }
+    }
+
+    pub(crate) fn open_quick_connect(&mut self, ctx: &egui::Context, profile: Profile) {
+        if !crate::enterprise_policy::current().allow_vnc {
+            self.set_error_detail(anyhow::anyhow!(
+                "{}",
+                crate::i18n::text("msg.596ebff47c93b467")
+            ));
+            return;
+        }
+        self.profile = self.profiles.len();
+        self.draft = profile;
+        self.password.zeroize();
+        self.vault_password = false;
+        self.auto_requested_key = None;
+        self.connect_saved_requested = false;
+        self.saved_waiting = false;
+        self.credential_save.changed();
+        self.error.clear();
+        self.own_error = None;
+        self.show_connection_form();
+        Self::focus_window(ctx);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn live_entries(&self) -> Vec<(u64, String, bool, String)> {
+        self.clients
+            .iter()
+            .map(|client| {
+                let title = if client.name.is_empty() {
+                    client.endpoint.clone()
+                } else {
+                    client.name.clone()
+                };
+                (
+                    client.id,
+                    title,
+                    client.connected || client.connection.is_some(),
+                    client.profile.environment.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn open_tab_entries(&self) -> Vec<(u64, String, bool, String, String, u16, String)> {
+        self.clients
+            .iter()
+            .map(|client| {
+                let title = if client.name.is_empty() {
+                    client.endpoint.clone()
+                } else {
+                    client.name.clone()
+                };
+                (
+                    client.id,
+                    title,
+                    !client.connected && client.connection.is_none(),
+                    client.profile.environment.clone(),
+                    client.profile.host.clone(),
+                    client.profile.port,
+                    client.profile.username.clone(),
+                )
+            })
+            .collect()
+    }
+
+    pub(crate) fn focus_client_by_id(&mut self, ctx: &egui::Context, id: u64) -> bool {
+        let Some(index) = self.clients.iter().position(|client| client.id == id) else {
+            return false;
+        };
+        if index != self.selected {
+            self.cancel_clipboard_type_request();
+            if let Some(prev) = self.clients.get_mut(self.selected) {
+                prev.release();
+            }
+            self.selected = index;
+            self.persist();
+        }
+        self.visible = true;
+        self.connection_form_open = Some(false);
+        Self::focus_window(ctx);
+        true
+    }
+
     pub(crate) fn reload_external_profiles(&mut self) {
         if self.visible || self.connection_form_open == Some(true) {
             return;
         }
         if let Ok(profiles) = storage::load::<Vec<Profile>>("vnc-profiles.json") {
+            let was_new_draft = self.profile >= self.profiles.len();
             self.profiles = profiles;
-            self.profile = self.profile.min(self.profiles.len().saturating_sub(1));
+            self.profile = if was_new_draft {
+                self.profiles.len()
+            } else {
+                self.profile.min(self.profiles.len())
+            };
         }
     }
 
@@ -1269,8 +1606,143 @@ impl Manager {
     fn apply_view_only(&mut self, value: bool) {
         self.view_only = value;
         if value {
+            self.cancel_clipboard_type_request();
             for client in &mut self.clients {
                 client.release();
+            }
+        }
+    }
+
+    fn cancel_clipboard_type_request(&mut self) {
+        self.pending_clipboard_type = None;
+    }
+
+    fn start_clipboard_type_request(&mut self, ctx: &egui::Context, client_id: u64) {
+        self.cancel_clipboard_type_request();
+        self.clipboard_notice = None;
+        let can_send = !self.view_only
+            && self
+                .clients
+                .get(self.selected)
+                .is_some_and(|client| client.id == client_id && client.connected);
+        if !can_send {
+            return;
+        }
+        self.next_clipboard_request_id = self.next_clipboard_request_id.wrapping_add(1);
+        let request_id = self.next_clipboard_request_id;
+        
+        #[cfg(not(test))]
+        let rx = {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let repaint = ctx.clone();
+            let spawned = std::thread::Builder::new()
+                .name("codebase-vnc-clipboard".into())
+                .spawn(move || {
+                    let outcome = read_system_clipboard_text();
+                    let _ = tx.send(outcome);
+                    repaint.request_repaint();
+                });
+            if spawned.is_err() {
+                self.clipboard_notice = Some("msg.6683018c690be8e1");
+                crate::ui_widgets::notify(
+                    ctx,
+                    egui::Id::new("vnc-clipboard-notice"),
+                    crate::i18n::text("msg.6683018c690be8e1"),
+                );
+                return;
+            }
+            rx
+        };
+        self.pending_clipboard_type = Some(PendingClipboardType {
+            request_id,
+            client_id,
+            viewport_id: ctx.viewport_id(),
+            fullscreen: self.fullscreen,
+            started_at: std::time::Instant::now(),
+            rx,
+        });
+        ctx.request_repaint();
+    }
+
+    fn poll_clipboard_type_request(&mut self, ctx: &egui::Context) {
+        let Some(req) = &self.pending_clipboard_type else {
+            return;
+        };
+        let active_client_ok = self
+            .clients
+            .get(self.selected)
+            .is_some_and(|client| client.id == req.client_id && client.connected);
+        let window_focused = ctx.input(|input| input.focused);
+        let text_edit_focused = ctx
+            .memory(|memory| memory.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
+        if !active_client_ok
+            || self.view_only
+            || req.viewport_id != ctx.viewport_id()
+            || req.fullscreen != self.fullscreen
+            || !window_focused
+            || text_edit_focused
+        {
+            self.pending_clipboard_type = None;
+            return;
+        }
+        if req.started_at.elapsed() > std::time::Duration::from_secs(3) {
+            self.pending_clipboard_type = None;
+            self.clipboard_notice = Some("msg.6683018c690be8e1");
+            crate::ui_widgets::notify(
+                ctx,
+                egui::Id::new("vnc-clipboard-notice"),
+                crate::i18n::text("msg.6683018c690be8e1"),
+            );
+            return;
+        }
+        let expected_id = req.request_id;
+        let target_client_id = req.client_id;
+        match req.rx.try_recv() {
+            Ok(ClipboardReadOutcome::Text(text)) => {
+                if self
+                    .pending_clipboard_type
+                    .as_ref()
+                    .is_some_and(|r| r.request_id == expected_id)
+                {
+                    self.pending_clipboard_type = None;
+                    if text.is_empty() {
+                        self.clipboard_notice = Some("msg.68fd9d14f117d352");
+                        crate::ui_widgets::notify(
+                            ctx,
+                            egui::Id::new("vnc-clipboard-notice"),
+                            crate::i18n::text("msg.68fd9d14f117d352"),
+                        );
+                    } else if let Some(client) = self
+                        .clients
+                        .get_mut(self.selected)
+                        .filter(|client| client.id == target_client_id && client.connected)
+                    {
+                        self.clipboard_notice = None;
+                        client.type_text(&text);
+                    }
+                }
+            }
+            Ok(ClipboardReadOutcome::EmptyOrNonText) => {
+                self.pending_clipboard_type = None;
+                self.clipboard_notice = Some("msg.68fd9d14f117d352");
+                crate::ui_widgets::notify(
+                    ctx,
+                    egui::Id::new("vnc-clipboard-notice"),
+                    crate::i18n::text("msg.68fd9d14f117d352"),
+                );
+            }
+            Ok(ClipboardReadOutcome::Error) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                self.pending_clipboard_type = None;
+                self.clipboard_notice = Some("msg.6683018c690be8e1");
+                crate::ui_widgets::notify(
+                    ctx,
+                    egui::Id::new("vnc-clipboard-notice"),
+                    crate::i18n::text("msg.6683018c690be8e1"),
+                );
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(25));
             }
         }
     }
@@ -1312,9 +1784,11 @@ impl Manager {
             own_error = Some((error.clone(), kind));
         }
         let mut clients = Vec::new();
-        for (index, profile) in workspace.tabs.iter().take(TAB_LIMIT).enumerate() {
-            if profile.validate().is_ok() {
-                clients.push(Client::detached(index as u64 + 1, profile));
+        if crate::enterprise_policy::current().allow_vnc {
+            for (index, profile) in workspace.tabs.iter().take(TAB_LIMIT).enumerate() {
+                if profile.validate().is_ok() {
+                    clients.push(Client::detached(index as u64 + 1, profile));
+                }
             }
         }
         let selected = workspace.selected.min(clients.len().saturating_sub(1));
@@ -1326,6 +1800,7 @@ impl Manager {
             profiles,
             draft: Profile::default(),
             profile: 0,
+            env_registry: crate::env_labels::Registry::load(),
             password: String::new(),
             vault_password: false,
             auto_requested_key: None,
@@ -1336,15 +1811,50 @@ impl Manager {
             connect_saved_key: String::new(),
             clients,
             selected,
+            pending_prod_close: None,
             next_id,
             fit: workspace.fit,
             view_only: workspace.view_only,
+            clipboard_sync: workspace.clipboard_sync,
+            fullscreen: false,
+            fullscreen_peek_until: 0.0,
             outgoing: String::new(),
+            pending_clipboard_type: None,
+            next_clipboard_request_id: 0,
+            clipboard_notice: None,
+            
+            cert_trust: crate::saved_connections::CertTrustUi::new(),
             error,
             own_error,
             workspace_dirty: false,
             workspace_snapshot,
         }
+    }
+
+    pub(crate) fn saved_entry_cert_targets(
+        &self,
+        entry: &crate::saved_connections::Entry,
+    ) -> Option<(crate::saved_connections::CertProtocol, String, Vec<String>)> {
+        let profile = crate::saved_connections::checked(&self.profiles, entry).ok()?;
+        let host = profile.host.trim();
+        if host.is_empty() || profile.port == 0 {
+            return None;
+        }
+        let mut endpoints = vec![crate::vnc_tls::pin_key(
+            host,
+            profile.port,
+            profile.ssh.as_ref(),
+        )];
+        let direct = crate::vnc_tls::pin_key(host, profile.port, None);
+        if !endpoints.contains(&direct) {
+            endpoints.push(direct);
+        }
+        let title = if profile.name.trim().is_empty() {
+            entry.name.clone()
+        } else {
+            profile.name.clone()
+        };
+        Some((crate::saved_connections::CertProtocol::Vnc, title, endpoints))
     }
 
     fn persist(&mut self) {
@@ -1362,6 +1872,7 @@ impl Manager {
             selected: self.selected,
             fit: self.fit,
             view_only: self.view_only,
+            clipboard_sync: self.clipboard_sync,
         };
         let result = if reset {
             self.workspace_snapshot
@@ -1437,12 +1948,194 @@ impl Manager {
             .count()
     }
     pub fn disconnect_all(&mut self) {
+        self.cancel_clipboard_type_request();
+        self.clipboard_notice = None;
         for client in &mut self.clients {
             client.release();
         }
         self.clients.clear();
         self.selected = 0;
+        self.fullscreen = false;
         self.persist();
+    }
+
+    fn set_fullscreen(&mut self, ctx: &egui::Context, fullscreen: bool) {
+        let target = fullscreen && !self.clients.is_empty();
+        if self.fullscreen != target {
+            self.cancel_clipboard_type_request();
+            self.fullscreen = target;
+            if target {
+                self.fullscreen_peek_until = ctx.input(|input| input.time) + 1.5;
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(target));
+            ctx.request_repaint();
+        }
+    }
+
+    fn handle_fullscreen_keys(&mut self, ctx: &egui::Context, canvas_focused: bool) {
+        let (toggle_f11, exit_escape) = ctx.input(|input| {
+            let f11 = input.key_pressed(egui::Key::F11)
+                && (!canvas_focused || (input.modifiers.ctrl && input.modifiers.alt));
+            let escape = input.key_pressed(egui::Key::Escape)
+                && (!canvas_focused || (input.modifiers.ctrl && input.modifiers.alt));
+            (f11, escape)
+        });
+        if toggle_f11 {
+            self.set_fullscreen(ctx, !self.fullscreen);
+        } else if self.fullscreen && exit_escape {
+            self.set_fullscreen(ctx, false);
+        }
+    }
+
+    fn fullscreen_toolbar(
+        &mut self,
+        ui: &mut egui::Ui,
+        client_id: u64,
+        connected: bool,
+        has_remote_clipboard: bool,
+        has_unread_remote_clipboard: bool,
+    ) -> (bool, bool, bool, bool, bool, bool) {
+        let ctx = ui.ctx();
+        let screen = ui.clip_rect();
+        let top = screen.top();
+        let center = screen.center().x;
+        let (time, pointer) = ctx.input(|input| (input.time, input.pointer.hover_pos()));
+        let id = egui::Id::new(("vnc-fullscreen-toolbar", client_id));
+        let grip = egui::Area::new(id.with("grip"))
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .fixed_pos(egui::pos2(center - 32.0, top))
+            .show(ctx, |ui| {
+                let (rect, response) =
+                    ui.allocate_exact_size(egui::vec2(64.0, 10.0), egui::Sense::hover());
+                ui.painter()
+                    .rect_filled(rect, 3.0, ui.visuals().selection.bg_fill);
+                response
+            })
+            .inner;
+        let over_grip = pointer.is_some_and(|pos| grip.rect.contains(pos));
+        let popup_open = ctx.memory(|memory| memory.any_popup_open());
+        let previous = ctx.memory(|memory| memory.area_rect(id));
+        if over_grip
+            || popup_open
+            || (time < self.fullscreen_peek_until
+                && pointer.is_some_and(|pos| previous.is_some_and(|rect| rect.contains(pos))))
+        {
+            self.fullscreen_peek_until = time + 0.75;
+        }
+        if time >= self.fullscreen_peek_until {
+            return (over_grip, false, false, false, false, false);
+        }
+        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+            (self.fullscreen_peek_until - time).max(0.01),
+        ));
+        let mut exit_fullscreen = false;
+        let mut send_cad = false;
+        let mut copy_remote = false;
+        let mut type_text = false;
+        let mut disconnect = false;
+        let area = egui::Area::new(id)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .pivot(egui::Align2::CENTER_TOP)
+            .fixed_pos(egui::pos2(center, grip.rect.bottom()))
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let exit_tip = crate::ui_widgets::tooltip_with_shortcut(
+                            crate::i18n::text("msg.cc2057c744b27c51"),
+                            "F11 / Esc",
+                        );
+                        if crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::Restore,
+                            &exit_tip,
+                            false,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            exit_fullscreen = true;
+                        }
+                        if crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::FitScreen,
+                            crate::i18n::text("msg.078683788cb3eafb"),
+                            self.fit,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.fit = !self.fit;
+                            self.persist();
+                        }
+                        let mut paste_mode = VncPasteMode::from_clipboard_sync(self.clipboard_sync);
+                        egui::ComboBox::from_id_salt("vnc-fullscreen-paste-mode")
+                            .selected_text(paste_mode.label())
+                            .show_ui(ui, |ui| {
+                                for mode in VncPasteMode::ALL {
+                                    if ui
+                                        .selectable_value(&mut paste_mode, mode, mode.label())
+                                        .changed()
+                                    {
+                                        self.clipboard_sync = mode.is_clipboard_sync();
+                                        self.persist();
+                                    }
+                                }
+                            });
+                        if crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::Copy,
+                            crate::i18n::text("msg.f54278b820c015b4"),
+                            has_unread_remote_clipboard,
+                            has_remote_clipboard,
+                        )
+                        .clicked()
+                        {
+                            copy_remote = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                connected && !self.view_only,
+                                egui::Button::new(crate::i18n::text("msg.4c83b98a2edac0f9")),
+                            )
+                            .clicked()
+                        {
+                            type_text = true;
+                        }
+                        if ui
+                            .add_enabled(
+                                connected && !self.view_only,
+                                egui::Button::new("Ctrl + Alt + Del"),
+                            )
+                            .clicked()
+                        {
+                            send_cad = true;
+                        }
+                        if crate::ui_widgets::icon_button(
+                            ui,
+                            crate::ui_widgets::Icon::Close,
+                            crate::i18n::text("msg.396b1abe59ed4bc8"),
+                            false,
+                            connected,
+                        )
+                        .clicked()
+                        {
+                            disconnect = true;
+                        }
+                    });
+                });
+            });
+        let captures_pointer =
+            over_grip || popup_open || pointer.is_some_and(|pos| area.response.rect.contains(pos));
+        (
+            captures_pointer,
+            exit_fullscreen,
+            send_cad,
+            copy_remote,
+            type_text,
+            disconnect,
+        )
     }
 
     pub(crate) fn collect_errors(&self, journal: &mut crate::connection_error_log::Journal) {
@@ -1468,8 +2161,19 @@ impl Manager {
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
-        for client in &mut self.clients {
+        let viewport_id = crate::ui_dialogs::Window::new(Self::WINDOW_TITLE).viewport_id();
+        let minimized = ctx.input(|i| {
+            i.raw
+                .viewports
+                .get(&viewport_id)
+                .and_then(|vp| vp.minimized)
+                == Some(true)
+        });
+        let visible_window = self.visible && !minimized;
+        let selected = self.selected;
+        for (index, client) in self.clients.iter_mut().enumerate() {
             client.poll(ctx);
+            client.sync_paused(!(visible_window && index == selected));
         }
         if self.clients.iter().any(|client| client.ssh_dialog.active()) {
             self.visible = true;
@@ -1604,6 +2308,15 @@ impl Manager {
     }
 
     pub(crate) fn connect_saved(&mut self, vault: &mut vault::Manager) {
+        if !crate::enterprise_policy::current().allow_vnc {
+            self.connect_saved_requested = false;
+            self.saved_waiting = false;
+            self.set_error_detail(anyhow::anyhow!(
+                "{}",
+                crate::i18n::text("msg.596ebff47c93b467")
+            ));
+            return;
+        }
         self.saved_epoch = vault.cancellation_epoch();
         self.connect_saved_requested = true;
         self.connect_saved_key = self.credential_key();
@@ -1666,10 +2379,100 @@ impl Manager {
         }
     }
 
+    fn request_close_client(&mut self, index: usize) {
+        let Some(client) = self.clients.get(index) else {
+            return;
+        };
+        let is_live = client.connected || client.connection.is_some();
+        if is_live && self.env_registry.is_prod(&client.profile.environment) {
+            self.pending_prod_close = Some(client.id);
+        } else {
+            self.close_client(index);
+        }
+    }
+
+    fn show_prod_close_confirmation(&mut self, ctx: &egui::Context) {
+        let Some(target_id) = self.pending_prod_close else {
+            return;
+        };
+        let Some(client) = self.clients.iter().find(|client| client.id == target_id) else {
+            self.pending_prod_close = None;
+            return;
+        };
+        let title = if client.name.is_empty() {
+            client.endpoint.clone()
+        } else {
+            client.name.clone()
+        };
+        let header = format!("[PROD] {title}");
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut escape = false;
+        crate::ui_dialogs::Window::new("msg.2082eff66ecf9f69")
+            .id(egui::Id::new("vnc-prod-close-confirmation"))
+            .open(&mut open)
+            .modal(true)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(420.0)
+            .show(ctx, |ui| {
+                ui.ctx().input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                ..
+                            }
+                        )
+                    });
+                });
+                escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::Frame::none()
+                    .fill(Color32::from_rgb(86, 18, 18))
+                    .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
+                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .rounding(4.0)
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&header)
+                                    .strong()
+                                    .color(Color32::from_rgb(255, 220, 220)),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add_space(6.0);
+                ui.add(egui::Label::new(crate::i18n::text("msg.fdf1c3ccbd97bf63")).wrap());
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    confirm = crate::ui_widgets::primary_action(
+                        ui,
+                        crate::i18n::text("msg.42e5d3ea2e63f365"),
+                    )
+                    .clicked();
+                });
+            });
+        if escape || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !open || cancel {
+            self.pending_prod_close = None;
+        } else if confirm {
+            self.pending_prod_close = None;
+            if let Some(index) = self.clients.iter().position(|client| client.id == target_id) {
+                self.close_client(index);
+            }
+        }
+    }
+
     fn close_client(&mut self, index: usize) {
         if index >= self.clients.len() {
             return;
         }
+        self.cancel_clipboard_type_request();
+        self.clipboard_notice = None;
         self.clients[index].release();
         self.clients.remove(index);
         if index < self.selected {
@@ -1681,8 +2484,19 @@ impl Manager {
     }
 
     pub fn show_connection_form(&mut self) {
+        if !crate::enterprise_policy::current().allow_vnc {
+            self.set_error_detail(anyhow::anyhow!(
+                "{}",
+                crate::i18n::text("msg.596ebff47c93b467")
+            ));
+            return;
+        }
         self.visible = true;
         self.show_connection_requested = true;
+    }
+
+    pub(crate) fn set_draft_group(&mut self, group: &str) {
+        self.draft.group = group.to_owned();
     }
 
     pub fn show(
@@ -1747,20 +2561,30 @@ impl Manager {
             self.connection_form_open = Some(true);
         }
         let form_open = self.connection_form_open.unwrap_or(self.clients.is_empty());
+        let modal_active = self.pending_prod_close.is_some()
+            || self
+                .clients
+                .iter()
+                .any(|client| client.certificate.is_some() || client.ssh_dialog.active());
+        if self.fullscreen && (self.clients.is_empty() || modal_active) {
+            self.set_fullscreen(ctx, false);
+        }
         let window = crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
             .close_on_escape(false)
-            .owner_modal(form_open && !self.workspace_snapshot.is_blocked())
+            .owner_modal(!self.fullscreen && form_open && !self.workspace_snapshot.is_blocked())
+            .body_scroll(!self.fullscreen)
             .open(&mut open)
             .resizable(true);
         let window = if self.workspace_snapshot.is_blocked() {
             window.default_size([640., 360.])
         } else if self.clients.is_empty() {
-            window.default_width(760.)
+            window.default_size([760.0_f32, 620.0_f32])
         } else {
             window.default_size([1050., 760.])
         };
         window.show(ctx, |ui| {
             if self.workspace_snapshot.is_blocked() {
+                self.set_fullscreen(ui.ctx(), false);
                 for client in &mut self.clients {
                     client.release();
                 }
@@ -1779,6 +2603,87 @@ impl Manager {
                     self.reload_merge_workspace();
                 }
                 return;
+            }
+
+            if self.fullscreen {
+                self.poll_clipboard_type_request(ui.ctx());
+                if let Some((client_id, connected, has_remote_clipboard, has_unread_remote, is_prod)) =
+                    self.clients.get(self.selected).map(|client| {
+                        (
+                            client.id,
+                            client.connected,
+                            !client.clipboard.is_empty(),
+                            client.has_unread_remote_clipboard(),
+                            self.env_registry.is_prod(&client.profile.environment),
+                        )
+                    })
+                {
+                    let (captures_pointer, exit_fs, send_cad, copy_remote, type_text, disconnect) =
+                        self.fullscreen_toolbar(
+                            ui,
+                            client_id,
+                            connected,
+                            has_remote_clipboard,
+                            has_unread_remote,
+                        );
+                    let mut canvas_focused = false;
+                    let mut request_clipboard_type = false;
+                    if let Some(client) = self.clients.get_mut(self.selected) {
+                        if copy_remote {
+                            crate::ui_widgets::copy_text_with_toast(
+                                ui.ctx(),
+                                client.clipboard.clone(),
+                            );
+                            client.mark_remote_clipboard_copied();
+                        }
+                        if type_text {
+                            if !self.outgoing.is_empty() {
+                                client.type_text(&self.outgoing);
+                                self.outgoing.zeroize();
+                                self.clipboard_notice = None;
+                            } else {
+                                request_clipboard_type = true;
+                            }
+                        }
+                        if send_cad {
+                            client.shortcut(&[0xffe3, 0xffe9, 0xffff]);
+                        }
+                        if disconnect {
+                            client.disconnect("msg.569aae7b3b6e4117");
+                            self.outgoing.zeroize();
+                        }
+                        if !client.tiles.is_empty() {
+                            client.show_canvas(
+                                ui,
+                                self.fit,
+                                self.view_only,
+                                self.clipboard_sync,
+                                is_prod,
+                                captures_pointer,
+                            );
+                        } else if client.connection.is_some() {
+                            let size = ui.available_size().max(egui::vec2(320.0, 220.0));
+                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                            crate::connecting_swarm::paint(ui, rect, false);
+                            if is_prod {
+                                crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
+                            }
+                        }
+                        canvas_focused = client.focused;
+                    }
+                    if disconnect {
+                        self.cancel_clipboard_type_request();
+                    } else if request_clipboard_type {
+                        self.start_clipboard_type_request(ui.ctx(), client_id);
+                    }
+                    if exit_fs || disconnect {
+                        self.set_fullscreen(ui.ctx(), false);
+                    } else {
+                        self.handle_fullscreen_keys(ui.ctx(), canvas_focused);
+                    }
+                    return;
+                }
+                self.set_fullscreen(ui.ctx(), false);
             }
 
             ui.small(crate::i18n::text("msg.74f44fc30e99f53a"));
@@ -1813,19 +2718,30 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.907efbd4ce48253b"),
                         );
-                        ui.text_edit_singleline(&mut self.draft.group);
+                        crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.draft.group),
+                        );
                         ui.end_row();
                         crate::ui_widgets::field_label(
                             ui,
                             crate::i18n::text("msg.1da7e9372e2f45a2"),
                         );
-                        ui.text_edit_singleline(&mut self.draft.name);
+                        crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.draft.name),
+                        );
                         ui.end_row();
                         crate::ui_widgets::field_label(
                             ui,
                             crate::i18n::text("msg.5a03382f1926059f"),
                         );
-                        if ui.text_edit_singleline(&mut self.draft.host).changed() {
+                        if crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.draft.host),
+                        )
+                        .changed()
+                        {
                             self.password.zeroize();
                             self.vault_password = false;
                             self.auto_requested_key = None;
@@ -1851,9 +2767,15 @@ impl Manager {
                             crate::i18n::text("msg.2fe04a29706f6d9b"),
                         );
                         ui.horizontal(|ui| {
-                            if ui.add(egui::TextEdit::singleline(&mut self.password)
-                                .id(egui::Id::new(Self::PASSWORD_INPUT_ID))
-                                .password(true)).changed() {
+                            if crate::ui_widgets::secret_text_edit_enabled(
+                                ui,
+                                true,
+                                egui::Id::new(Self::PASSWORD_INPUT_ID),
+                                None,
+                                &mut self.password,
+                            )
+                            .changed()
+                            {
                                 self.vault_password = false;
                                 if self.password.is_empty() {
                                     let key = lookup_vault_key(&self.draft, vault)
@@ -1885,12 +2807,12 @@ impl Manager {
                             ui,
                             crate::i18n::text("msg.2a5c42af7c00743b"),
                         );
-                        if ui
-                            .add(
-                                egui::TextEdit::singleline(&mut self.draft.username)
-                                    .hint_text(crate::i18n::text("msg.734e3785d3c27965")),
-                            )
-                            .changed()
+                        if crate::ui_widgets::pasteable_singleline(
+                            ui,
+                            egui::TextEdit::singleline(&mut self.draft.username)
+                                .hint_text(crate::i18n::text("msg.734e3785d3c27965")),
+                        )
+                        .changed()
                         {
                             self.password.zeroize();
                             self.vault_password = false;
@@ -1919,6 +2841,12 @@ impl Manager {
                             });
                         ui.end_row();
                     });
+                    crate::env_labels::selector_field(
+                        ui,
+                        "vnc-draft-environment",
+                        &mut self.draft.environment,
+                        &self.env_registry,
+                    );
                     match self.draft.tls {
                         crate::rfb::TlsPolicy::Auto => {
                             ui.small(crate::i18n::text("msg.3f4ab798b09de7ad"))
@@ -1930,6 +2858,34 @@ impl Manager {
                             ui.small(crate::i18n::text("msg.761d99a7d1502635"))
                         }
                     };
+                    if self.draft.tls != crate::rfb::TlsPolicy::Disabled {
+                        let host = self.draft.host.trim();
+                        let targets = if !host.is_empty() && self.draft.port > 0 {
+                            let mut targets = vec![crate::vnc_tls::pin_key(
+                                host,
+                                self.draft.port,
+                                self.draft.ssh.as_ref(),
+                            )];
+                            let direct = crate::vnc_tls::pin_key(host, self.draft.port, None);
+                            if !targets.contains(&direct) {
+                                targets.push(direct);
+                            }
+                            targets
+                        } else {
+                            Vec::new()
+                        };
+                        egui::CollapsingHeader::new(crate::i18n::text("msg.ee2abb32ad93511d"))
+                            .id_salt("vnc-editor-certs-header")
+                            .default_open(true)
+                            .show(ui, |ui| {
+                                self.cert_trust.show_embedded(
+                                    ui,
+                                    Some(crate::saved_connections::CertProtocol::Vnc),
+                                    Some(&targets),
+                                    "vnc-editor-certs",
+                                );
+                            });
+                    }
                     ui.checkbox(
                         &mut self.draft.shared,
                         crate::i18n::text("msg.c1de21a66ba3f3bc"),
@@ -1943,10 +2899,13 @@ impl Manager {
                     }
                     if let Some(quality) = &mut self.draft.jpeg_quality {
                         *quality = (*quality).min(9);
-                        ui.add(
-                            egui::Slider::new(quality, 0..=9)
-                                .text(crate::i18n::text("msg.9a5afc70ca6b6ddd")),
-                        );
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.9a5afc70ca6b6ddd"),
+                            );
+                            ui.add(egui::Slider::new(quality, 0..=9));
+                        });
                         ui.small(crate::i18n::text("msg.6a7ece732adc9a95"));
                     }
                     let previous_route = self.credential_key();
@@ -2068,16 +3027,24 @@ impl Manager {
                             self.connect_saved_requested = false;
                             self.saved_waiting = false;
                         }
+                        let vnc_allowed = crate::enterprise_policy::current().allow_vnc;
                         if crate::ui_widgets::primary_enabled(
                             ui,
                             crate::i18n::text("msg.36b4c0b07f08c596"),
-                            self.draft.validate().is_ok() && self.clients.len() < TAB_LIMIT,
+                            vnc_allowed
+                                && self.draft.validate().is_ok()
+                                && self.clients.len() < TAB_LIMIT,
                         )
                         .clicked()
                             || (self.connect_saved_requested && !self.saved_waiting)
                         {
                             self.connect_saved_requested = false;
-                            if let Err(error) = self.save_profile_with_credentials(vault) {
+                            if !vnc_allowed {
+                                self.set_error_detail(anyhow::anyhow!(
+                                    "{}",
+                                    crate::i18n::text("msg.596ebff47c93b467")
+                                ));
+                            } else if let Err(error) = self.save_profile_with_credentials(vault) {
                                 self.set_error_detail(error);
                             } else if self.clients.len() >= TAB_LIMIT {
                                 let kind = ManagerError::TabLimit;
@@ -2110,6 +3077,12 @@ impl Manager {
                 ui.ctx().request_repaint();
             }
             let mut view_changed = false;
+            let mut copy_selected_remote = false;
+            let (selected_has_remote, selected_unread_remote) = self
+                .clients
+                .get(self.selected)
+                .map(|c| (!c.clipboard.is_empty(), c.has_unread_remote_clipboard()))
+                .unwrap_or((false, false));
             ui.horizontal_wrapped(|ui| {
                 view_changed |= ui
                     .checkbox(&mut self.fit, crate::i18n::text("msg.078683788cb3eafb"))
@@ -2124,7 +3097,55 @@ impl Manager {
                     view_changed = true;
                     self.apply_view_only(self.view_only);
                 }
+                crate::ui_widgets::field_label(ui, crate::i18n::text("msg.d276ef6cd5fff699"));
+                let mut paste_mode = VncPasteMode::from_clipboard_sync(self.clipboard_sync);
+                egui::ComboBox::from_id_salt("vnc-paste-mode")
+                    .selected_text(paste_mode.label())
+                    .show_ui(ui, |ui| {
+                        for mode in VncPasteMode::ALL {
+                            if ui
+                                .selectable_value(&mut paste_mode, mode, mode.label())
+                                .changed()
+                            {
+                                self.clipboard_sync = mode.is_clipboard_sync();
+                                view_changed = true;
+                            }
+                        }
+                    });
+                if ui
+                    .add_enabled(
+                        selected_has_remote,
+                        egui::Button::new(crate::i18n::text("msg.f54278b820c015b4"))
+                            .selected(selected_unread_remote),
+                    )
+                    .clicked()
+                {
+                    copy_selected_remote = true;
+                }
+                let fs_tip = crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.b07f21e4fe3ab3ba"),
+                    "F11",
+                );
+                if crate::ui_widgets::icon_button(
+                    ui,
+                    crate::ui_widgets::Icon::Maximize,
+                    &fs_tip,
+                    self.fullscreen,
+                    !self.clients.is_empty(),
+                )
+                .clicked()
+                {
+                    self.set_fullscreen(ui.ctx(), !self.fullscreen);
+                }
             });
+            if copy_selected_remote {
+                if let Some(client) = self.clients.get_mut(self.selected) {
+                    if !client.clipboard.is_empty() {
+                        crate::ui_widgets::copy_text_with_toast(ui.ctx(), client.clipboard.clone());
+                        client.mark_remote_clipboard_copied();
+                    }
+                }
+            }
             if view_changed {
                 self.persist();
             }
@@ -2132,6 +3153,8 @@ impl Manager {
             let mut close = None;
             ui.horizontal_wrapped(|ui| {
                 for (index, client) in self.clients.iter().enumerate() {
+                    let env = self.env_registry.resolve(&client.profile.environment);
+                    let _ = crate::env_labels::draw_badge(ui, &env);
                     if ui
                         .selectable_label(index == self.selected, &client.name)
                         .clicked()
@@ -2153,6 +3176,8 @@ impl Manager {
             });
             if let Some(index) = select {
                 if index != self.selected {
+                    self.cancel_clipboard_type_request();
+                    self.clipboard_notice = None;
                     if let Some(client) = self.clients.get_mut(self.selected) {
                         client.release();
                     }
@@ -2162,17 +3187,30 @@ impl Manager {
                 }
             }
             if let Some(index) = close {
-                self.close_client(index);
+                self.request_close_client(index);
+            }
+            self.poll_clipboard_type_request(ui.ctx());
+            if let Some(notice_key) = self.clipboard_notice {
+                ui.colored_label(Color32::from_rgb(245, 200, 96), crate::i18n::text(notice_key));
             }
             if let Some(client) = self.clients.get_mut(self.selected) {
-                client.show(
+                let client_id = client.id;
+                let is_prod = self.env_registry.is_prod(&client.profile.environment);
+                let req_clip = client.show(
                     ui,
                     vault,
                     self.fit,
                     self.view_only,
+                    self.clipboard_sync,
+                    is_prod,
                     &mut self.outgoing,
                     agent_socket,
                 );
+                let canvas_focused = client.focused;
+                if req_clip {
+                    self.start_clipboard_type_request(ui.ctx(), client_id);
+                }
+                self.handle_fullscreen_keys(ui.ctx(), canvas_focused);
             } else {
                 ui.add_space(40.0);
                 ui.heading(crate::i18n::text("msg.4a5e78fd31df66b5"));
@@ -2190,6 +3228,11 @@ impl Manager {
             );
         });
         if !open {
+            self.cancel_clipboard_type_request();
+            self.clipboard_notice = None;
+            self.cert_trust.invalidate();
+            self.set_fullscreen(ctx, false);
+            self.pending_prod_close = None;
             self.password.zeroize();
             self.vault_password = false;
             self.auto_requested_key = None;
@@ -2226,6 +3269,8 @@ impl Manager {
             for client in &mut self.clients {
                 client.certificate_window(ctx);
             }
+            self.cert_trust.show_confirm_dialog(ctx, "vnc-editor-certs");
+            self.show_prod_close_confirmation(ctx);
         }
         self.visible = open;
     }
@@ -2235,6 +3280,147 @@ impl Drop for Manager {
     fn drop(&mut self) {
         self.password.zeroize();
         self.outgoing.zeroize();
+    }
+}
+
+#[cfg(all(windows, not(test)))]
+fn read_system_clipboard_text() -> ClipboardReadOutcome {
+    use windows_sys::Win32::System::{
+        DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        },
+        Memory::{GlobalLock, GlobalSize, GlobalUnlock},
+    };
+    const CF_UNICODETEXT: u32 = 13;
+
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            // SAFETY: Guard is constructed only after OpenClipboard succeeds.
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    let mut opened = false;
+    for attempt in 0..6 {
+        // SAFETY: Null HWND opens the clipboard for reading by the current task.
+        if unsafe { OpenClipboard(std::ptr::null_mut()) } != 0 {
+            opened = true;
+            break;
+        }
+        if attempt + 1 < 6 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    if !opened {
+        return ClipboardReadOutcome::Error;
+    }
+    let _guard = Guard;
+    // SAFETY: Clipboard is open and owned by _guard.
+    if unsafe { IsClipboardFormatAvailable(CF_UNICODETEXT) } == 0 {
+        return ClipboardReadOutcome::EmptyOrNonText;
+    }
+    // SAFETY: Clipboard is open and CF_UNICODETEXT is available.
+    let handle = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if handle.is_null() {
+        return ClipboardReadOutcome::EmptyOrNonText;
+    }
+    // SAFETY: handle is a valid global memory object returned by GetClipboardData.
+    let count = (unsafe { GlobalSize(handle) } / 2).min(64 * 1024 + 1);
+    // SAFETY: handle is a valid global memory object returned by GetClipboardData.
+    let data = unsafe { GlobalLock(handle) }.cast::<u16>();
+    if data.is_null() {
+        return ClipboardReadOutcome::Error;
+    }
+    // SAFETY: GlobalLock succeeded and GlobalSize reported count u16 units.
+    let units = unsafe { std::slice::from_raw_parts(data, count) };
+    let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
+    let text = String::from_utf16(&units[..end]).ok();
+    // SAFETY: Balances GlobalLock above.
+    unsafe { GlobalUnlock(handle) };
+    match text {
+        Some(value) if !value.is_empty() => ClipboardReadOutcome::Text(value),
+        Some(_) => ClipboardReadOutcome::EmptyOrNonText,
+        None => ClipboardReadOutcome::Error,
+    }
+}
+
+#[cfg(all(not(windows), not(test)))]
+fn read_system_clipboard_text() -> ClipboardReadOutcome {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+
+    let candidates: &[(&str, &[&str])] = if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        &[
+            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+            ("xclip", &["-o", "-selection", "clipboard"]),
+        ]
+    } else {
+        &[
+            ("xclip", &["-o", "-selection", "clipboard"]),
+            ("wl-paste", &["--no-newline", "--type", "text/plain"]),
+        ]
+    };
+    let mut ran_any = false;
+    for &(program, args) in candidates {
+        let Ok(mut child) = Command::new(program)
+            .args(args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            continue;
+        };
+        ran_any = true;
+        let Some(stdout) = child.stdout.take() else {
+            let _ = child.kill();
+            let _ = child.wait();
+            continue;
+        };
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let res = stdout
+                .take((64 * 1024 + 1) as u64)
+                .read_to_end(&mut buf)
+                .map(|_| buf);
+            let _ = tx.send(res);
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
+        let status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        let Some(status) = status else {
+            continue;
+        };
+        if !status.success() {
+            return ClipboardReadOutcome::EmptyOrNonText;
+        }
+        if let Ok(Ok(bytes)) = rx.recv_timeout(std::time::Duration::from_millis(200)) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                return if text.is_empty() {
+                    ClipboardReadOutcome::EmptyOrNonText
+                } else {
+                    ClipboardReadOutcome::Text(text)
+                };
+            }
+        }
+    }
+    if ran_any {
+        ClipboardReadOutcome::EmptyOrNonText
+    } else {
+        ClipboardReadOutcome::Error
     }
 }
 

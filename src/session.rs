@@ -48,11 +48,17 @@ impl Algorithms {
     }
 }
 
-#[derive(Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Session {
     pub name: String,
     #[serde(default)]
     pub group: String,
+    #[serde(default)]
+    pub environment: String,
+    #[serde(default)]
+    pub logging: crate::terminal_log::SessionLogConfig,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_id: Option<String>,
     #[serde(default)]
     pub icon: crate::profile_icon::ProfileIcon,
     #[serde(default)]
@@ -97,6 +103,139 @@ pub struct Session {
     pub options: crate::ssh_options::Options,
     #[serde(default)]
     pub encoding: crate::text_codec::TextEncoding,
+    #[serde(default)]
+    pub tmux_auto_attach: bool,
+    #[serde(default)]
+    pub tmux_session_name: String,
+    #[serde(default)]
+    pub bind_interface: String,
+    #[serde(default)]
+    pub port_forwards: Vec<crate::ssh_port_forward::PortForwardRule>,
+    #[serde(default)]
+    pub totp_enabled: bool,
+    #[serde(default)]
+    pub totp_algorithm: crate::ssh_totp::TotpAlgorithm,
+    #[serde(default = "totp_digits_default")]
+    pub totp_digits: u32,
+    #[serde(default = "totp_period_default")]
+    pub totp_period: u64,
+    #[serde(default)]
+    pub forward_agent: bool,
+}
+
+impl std::hash::Hash for Session {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let Self {
+            name,
+            group,
+            environment,
+            logging,
+            credential_id,
+            icon,
+            fixed_title,
+            offer_reconnect,
+            startup_macro,
+            shortcut_id,
+            host,
+            user,
+            port,
+            key,
+            certificate,
+            vault_certificate,
+            gssapi,
+            compression,
+            keepalive_seconds,
+            algorithms,
+            file_proxy,
+            terminal_proxy,
+            remote_command,
+            remote_command_pty,
+            keep_remote_shell,
+            open_file_manager,
+            jump,
+            x11,
+            options,
+            encoding,
+            tmux_auto_attach,
+            tmux_session_name,
+            bind_interface,
+            port_forwards,
+            totp_enabled,
+            totp_algorithm,
+            totp_digits,
+            totp_period,
+            forward_agent,
+        } = self;
+        name.hash(state);
+        group.hash(state);
+        environment.hash(state);
+        logging.hash(state);
+        credential_id.hash(state);
+        icon.hash(state);
+        fixed_title.hash(state);
+        offer_reconnect.hash(state);
+        startup_macro.hash(state);
+        shortcut_id.hash(state);
+        host.hash(state);
+        user.hash(state);
+        port.hash(state);
+        key.hash(state);
+        certificate.hash(state);
+        vault_certificate.hash(state);
+        gssapi.hash(state);
+        compression.hash(state);
+        keepalive_seconds.hash(state);
+        algorithms.hash(state);
+        file_proxy.hash(state);
+        terminal_proxy.hash(state);
+        remote_command.hash(state);
+        remote_command_pty.hash(state);
+        keep_remote_shell.hash(state);
+        open_file_manager.hash(state);
+        jump.hash(state);
+        x11.hash(state);
+        options.hash(state);
+        encoding.hash(state);
+        tmux_auto_attach.hash(state);
+        tmux_session_name.hash(state);
+        bind_interface.hash(state);
+        port_forwards.len().hash(state);
+        for rule in port_forwards {
+            rule.id.hash(state);
+            let kind_tag: u8 = match rule.kind {
+                crate::ssh_port_forward::ForwardKind::Local => 0,
+                crate::ssh_port_forward::ForwardKind::Remote => 1,
+                crate::ssh_port_forward::ForwardKind::DynamicMulti => 2,
+            };
+            kind_tag.hash(state);
+            rule.bind_addr.hash(state);
+            rule.local_port.hash(state);
+            rule.remote_host.hash(state);
+            rule.remote_port.hash(state);
+            rule.dual_stack_loopback.hash(state);
+            rule.auto_start.hash(state);
+            rule.allow_lan_bind.hash(state);
+        }
+        totp_enabled.hash(state);
+        totp_algorithm.hash(state);
+        totp_digits.hash(state);
+        totp_period.hash(state);
+        forward_agent.hash(state);
+    }
+}
+
+impl std::fmt::Debug for Session {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Session")
+            .field("name", &self.name)
+            .field("group", &self.group)
+            .field("environment", &self.environment)
+            .field("host", &self.host)
+            .field("user", &self.user)
+            .field("port", &self.port)
+            .field("jump", &self.jump)
+            .finish()
+    }
 }
 
 impl Default for Session {
@@ -104,6 +243,9 @@ impl Default for Session {
         Self {
             name: String::new(),
             group: String::new(),
+            environment: String::new(),
+            logging: crate::terminal_log::SessionLogConfig::default(),
+            credential_id: None,
             icon: crate::profile_icon::ProfileIcon::default(),
             fixed_title: String::new(),
             offer_reconnect: true,
@@ -129,12 +271,69 @@ impl Default for Session {
             x11: false,
             options: crate::ssh_options::Options::default(),
             encoding: crate::text_codec::TextEncoding::Utf8,
+            tmux_auto_attach: false,
+            tmux_session_name: String::new(),
+            bind_interface: String::new(),
+            port_forwards: Vec::new(),
+            totp_enabled: false,
+            totp_algorithm: crate::ssh_totp::TotpAlgorithm::Sha1,
+            totp_digits: totp_digits_default(),
+            totp_period: totp_period_default(),
+            forward_agent: false,
         }
     }
 }
 
 fn reconnect_default() -> bool {
     true
+}
+
+fn totp_digits_default() -> u32 {
+    6
+}
+
+fn totp_period_default() -> u64 {
+    30
+}
+
+fn format_openssh_host_spec(host: &str) -> String {
+    let trimmed = host.trim();
+    if trimmed.contains(':') && !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        format!("[{trimmed}]")
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn openssh_port_forward_args(
+    rule: &crate::ssh_port_forward::PortForwardRule,
+) -> Result<(&'static str, String)> {
+    crate::ssh_port_forward::validate_rule(rule)?;
+    let bind = rule.bind_addr.trim();
+    let bind_prefix = if bind.is_empty() {
+        String::new()
+    } else {
+        format!("{}:", format_openssh_host_spec(bind))
+    };
+    match rule.kind {
+        crate::ssh_port_forward::ForwardKind::Local => {
+            let remote = format_openssh_host_spec(&rule.remote_host);
+            Ok((
+                "-L",
+                format!("{bind_prefix}{}:{remote}:{}", rule.local_port, rule.remote_port),
+            ))
+        }
+        crate::ssh_port_forward::ForwardKind::Remote => {
+            let remote = format_openssh_host_spec(&rule.remote_host);
+            Ok((
+                "-R",
+                format!("{bind_prefix}{}:{remote}:{}", rule.local_port, rule.remote_port),
+            ))
+        }
+        crate::ssh_port_forward::ForwardKind::DynamicMulti => {
+            Ok(("-D", format!("{bind_prefix}{}", rule.local_port)))
+        }
+    }
 }
 
 pub const DEFAULT_KEEPALIVE_SECONDS: u16 = 20;
@@ -185,12 +384,58 @@ impl Session {
             && self.algorithms == Algorithms::default()
             && self.options.client == crate::ssh_options::Client::Automatic
             && !crate::network_proxy::connection_enabled()
+            && !crate::sftp::is_ppk_key_path(&self.key)
+            && (self.bind_interface.trim().is_empty() || self.openssh_bind_argument().is_ok())
             && (!cfg!(windows) || self.options.windows_path)
     }
 
     pub fn separate_explorer(&self) -> bool {
-        self.options.browser != crate::ssh_options::Browser::Disabled
-            && self.explorer_port() != self.port
+        self.options.sftp_browser_enabled() && self.explorer_port() != self.port
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn totp_config(&self) -> crate::ssh_totp::TotpConfig {
+        crate::ssh_totp::TotpConfig {
+            algorithm: self.totp_algorithm,
+            digits: self.totp_digits,
+            period: self.totp_period,
+            step_offset: 0,
+        }
+        .normalized()
+    }
+
+    pub fn is_tmux_active_for_prod(&self, is_prod: bool) -> bool {
+        self.tmux_auto_attach && !is_prod && self.remote_command.trim().is_empty()
+    }
+
+    fn openssh_bind_argument(&self) -> Result<Option<(&'static str, String)>> {
+        let bind_nic = self.bind_interface.trim();
+        if bind_nic.is_empty() {
+            return Ok(None);
+        }
+        if bind_nic.starts_with('-')
+            || bind_nic
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            bail!(crate::i18n::text("msg.f6b56494a399565a"));
+        }
+        let bare = bind_nic
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(bind_nic);
+        if bare.parse::<std::net::IpAddr>().is_ok() {
+            return Ok(Some(("-b", bare.to_owned())));
+        }
+        #[cfg(target_os = "linux")]
+        {
+            Ok(Some(("-B", bind_nic.to_owned())))
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let resolved = crate::ssh_connect::resolve_bind_ip_for_openssh(bind_nic)?;
+            Ok(Some(("-b", resolved.to_string())))
+        }
     }
 
     fn explorer_port(&self) -> u16 {
@@ -215,7 +460,26 @@ impl Session {
     }
 
     pub fn remote_exec_command(&self) -> Result<Option<String>> {
+        self.remote_exec_command_with_registry(None)
+    }
+
+    pub fn remote_exec_command_with_registry(
+        &self,
+        registry: Option<&crate::env_labels::Registry>,
+    ) -> Result<Option<String>> {
         if self.remote_command.trim().is_empty() {
+            if self.tmux_auto_attach {
+                let target_name = if self.tmux_session_name.trim().is_empty() {
+                    "main"
+                } else {
+                    self.tmux_session_name.trim()
+                };
+                return crate::tmux_session::build_tmux_attach_command_for_environment(
+                    target_name,
+                    &self.environment,
+                    registry,
+                );
+            }
             return Ok(None);
         }
         if self.remote_command.contains('\0') {
@@ -231,9 +495,7 @@ impl Session {
         }
     }
 
-    pub fn command(&self) -> Result<CommandBuilder> {
-        self.command_with_terminal_options(&[])
-    }
+    
     pub fn validate_command(&self) -> Result<()> {
         let mut profile = self.clone();
         profile.vault_certificate = None;
@@ -249,7 +511,7 @@ impl Session {
                 .file_proxy
                 .as_ref()
                 .context(crate::i18n::text("msg.569b6f3de8884745"))?;
-            proxy.validate_command_option(bare_host, profile.port, &profile.jump)?;
+            proxy.validate_command_option_for_session(&profile, &profile.jump)?;
             options.extend([
                 "-o".into(),
                 format!("HostName={bare_host}"),
@@ -257,17 +519,46 @@ impl Session {
                 "ProxyUseFdpass=no".into(),
             ]);
         } else {
-            crate::network_proxy::validate_ssh_option(bare_host, profile.port, &profile.jump)?;
+            crate::network_proxy::validate_ssh_option_for_session(&profile)?;
         }
         profile
             .command_base(&options, !profile.terminal_proxy)
             .map(|_| ())
     }
-    pub fn command_with_terminal_options(&self, extra: &[String]) -> Result<CommandBuilder> {
-        let remote = self.remote_exec_command()?;
+    
+    pub fn command_with_terminal_options_and_registry(
+        &self,
+        extra: &[String],
+        registry: Option<&crate::env_labels::Registry>,
+        forward_agent_prod_confirmed: bool,
+    ) -> Result<CommandBuilder> {
+        let is_prod = crate::env_labels::is_prod_environment(&self.environment, registry);
+        let tmux_active = self.is_tmux_active_for_prod(is_prod);
+        let remote = self.remote_exec_command_with_registry(registry)?;
         let mut options = extra.to_vec();
-        if remote.is_none() || self.remote_command_pty || self.keep_remote_shell {
+        if remote.is_none() || self.remote_command_pty || self.keep_remote_shell || tmux_active {
             options.push("-tt".into());
+        }
+        let has_forward_agent = options.iter().any(|arg| {
+            arg == "-A"
+                || arg
+                    .as_bytes()
+                    .get(..13)
+                    .is_some_and(|head| head.eq_ignore_ascii_case(b"ForwardAgent="))
+        });
+        if !has_forward_agent {
+            let decision = crate::ssh_agent::evaluate_forward_agent_with_registry(
+                self.forward_agent,
+                crate::ssh_agent::ForwardAgentTarget::EndHostShell,
+                &self.environment,
+                registry,
+            );
+            for arg in crate::ssh_agent::forward_agent_openssh_args(
+                decision,
+                forward_agent_prod_confirmed,
+            ) {
+                options.push((*arg).to_owned());
+            }
         }
         let mut command = self.command_with(&options)?;
         if let Some(remote) = remote {
@@ -299,7 +590,7 @@ impl Session {
                 .strip_prefix('[')
                 .and_then(|host| host.strip_suffix(']'))
                 .unwrap_or(&self.host);
-            let proxy_opt = proxy.command_option(host, self.port, &self.jump)?;
+            let proxy_opt = proxy.command_option_for_session(self, &self.jump)?;
             proxy_option_created = Some(proxy_opt.clone());
             options.extend([
                 "-o".into(),
@@ -313,16 +604,9 @@ impl Session {
         let mut used_global_proxy = false;
         let mut proxy_env = CommandBuilder::new("ssh");
         if !self.terminal_proxy {
-            let bare_host = self
-                .host
-                .strip_prefix('[')
-                .and_then(|host| host.strip_suffix(']'))
-                .unwrap_or(&self.host);
-            if let Some(option) = crate::network_proxy::ssh_option(
+            if let Some(option) = crate::network_proxy::ssh_option_for_session(
                 &mut proxy_env,
-                bare_host,
-                self.port,
-                &self.jump,
+                self,
             )? {
                 used_global_proxy = true;
                 proxy_option_created = Some(option.clone());
@@ -413,6 +697,15 @@ impl Session {
             command.arg("-x");
         }
         let has_flag = |flag: &str| options.iter().any(|arg| arg == flag);
+        if let Some((flag, value)) = self.openssh_bind_argument()? {
+            if !has_flag(flag) {
+                command.args([flag, &value]);
+            }
+        }
+        for rule in self.port_forwards.iter().filter(|rule| rule.auto_start) {
+            let (flag, spec) = openssh_port_forward_args(rule)?;
+            command.args([flag, &spec]);
+        }
         match self.options.connect_method {
             crate::ssh_options::ConnectMethod::OpenSshBypassVpn => {
                 if !has_flag("-4") {
@@ -482,11 +775,59 @@ impl Session {
         if !has_option("ConnectTimeout=") {
             command.args(["-o", "ConnectTimeout=10"]);
         }
+        if !has_flag("-A") && !has_option("ForwardAgent=") {
+            command.args(["-o", "ForwardAgent=no"]);
+        }
         self.algorithms.append_to(&mut command)?;
         command.arg("--");
         command.arg(self.host.trim().trim_matches(['[', ']']));
         command.env("TERM", &self.options.term);
         Ok(command)
+    }
+
+    pub fn to_openssh_command_line(&self) -> String {
+        fn escape_shell_arg(value: &str) -> String {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return "''".to_owned();
+            }
+            if !trimmed.starts_with('-')
+                && trimmed.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || b"-_./:@+,~=".contains(&byte)
+                })
+            {
+                trimmed.to_owned()
+            } else {
+                format!("'{}'", trimmed.replace('\'', "'\\''"))
+            }
+        }
+        let mut parts = vec!["ssh".to_owned()];
+        if self.port != 0 && self.port != 22 {
+            parts.push("-p".to_owned());
+            parts.push(self.port.to_string());
+        }
+        let jump = self.jump.trim();
+        if !jump.is_empty() {
+            parts.push("-J".to_owned());
+            parts.push(escape_shell_arg(jump));
+        }
+        let key = self.key.trim();
+        if !key.is_empty() {
+            parts.push("-i".to_owned());
+            parts.push(escape_shell_arg(key));
+        }
+        let host = self.host.trim().trim_matches(['[', ']']);
+        let user = self.user.trim();
+        let target = if user.is_empty() {
+            host.to_owned()
+        } else {
+            format!("{user}@{host}")
+        };
+        if !target.is_empty() {
+            parts.push("--".to_owned());
+            parts.push(escape_shell_arg(&target));
+        }
+        parts.join(" ")
     }
 }
 

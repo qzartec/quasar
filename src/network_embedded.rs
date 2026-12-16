@@ -9,7 +9,7 @@ const HWND_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5)
 const HWND_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
 #[cfg(target_os = "linux")]
-pub(crate) const LINUX_HELPER_ARG: &str = "--network-webview";
+pub(crate) use quasar_base::LINUX_HELPER_ARG;
 
 #[derive(Default)]
 pub(crate) struct View {

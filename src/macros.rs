@@ -72,7 +72,7 @@ impl RemoteProtocol {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub enum Target {
     Terminal(u64),
     Vnc(u64),
@@ -216,7 +216,19 @@ fn remote_action(action: &Action) -> bool {
     )
 }
 
+fn target_allowed_by_policy(target: Target) -> bool {
+    let policy = crate::enterprise_policy::current();
+    match target {
+        Target::Rdp(_) => policy.allow_rdp,
+        Target::Vnc(_) => policy.allow_vnc,
+        Target::Terminal(_) | Target::Window(_) | Target::Desktop => !policy.is_airgapped(),
+    }
+}
+
 fn check_target(target: Target, actions: &VecDeque<Action>) -> Result<()> {
+    if !target_allowed_by_policy(target) {
+        bail!(MacroPhrase("msg.596ebff47c93b467"));
+    }
     let terminal = actions
         .iter()
         .any(|action| matches!(action, Action::Input(_)));
@@ -246,6 +258,15 @@ pub struct Startup {
 const MAX_FLATTEN_STEPS: usize = 100_000;
 const MAX_FLATTEN_BYTES: usize = 16 * 1024 * 1024;
 
+#[derive(Clone)]
+struct PendingProdMacro {
+    id: u64,
+    binding: Option<Startup>,
+    target: Target,
+    macro_name: String,
+    target_label: String,
+}
+
 pub struct Manager {
     pub visible: bool,
     sidebar: sidebar::State,
@@ -258,7 +279,10 @@ pub struct Manager {
     recording_bytes: usize,
     recording_terminal_focus: Option<u64>,
     playback: Option<Playback>,
+    prod_targets: std::collections::HashMap<Target, String>,
+    pending_prod_run: Option<PendingProdMacro>,
     error: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     file: String,
     dirty: bool,
     full_backup: Option<Vec<Macro>>,
@@ -300,6 +324,8 @@ impl Manager {
             recording_bytes: 0,
             recording_terminal_focus: None,
             playback: None,
+            prod_targets: Default::default(),
+            pending_prod_run: None,
             error,
             file: String::new(),
             dirty: false,
@@ -417,6 +443,10 @@ impl Manager {
     }
 
     fn begin_global(&mut self, name: &str, kind: Kind) {
+        if crate::enterprise_policy::current().is_airgapped() {
+            self.error = crate::i18n::text("msg.596ebff47c93b467").into();
+            return;
+        }
         if self.load_failed {
             self.error = crate::i18n::text("msg.78896e28e4115795").into();
             return;
@@ -441,6 +471,10 @@ impl Manager {
     }
 
     pub fn start_terminal_recording(&mut self) {
+        if crate::enterprise_policy::current().is_airgapped() {
+            self.error = crate::i18n::text("msg.596ebff47c93b467").into();
+            return;
+        }
         if self.load_failed {
             self.error = crate::i18n::text("msg.78896e28e4115795").into();
             return;
@@ -572,12 +606,13 @@ impl Manager {
         use crate::ui_widgets::{icon_button, Icon};
         let idle =
             !self.load_failed && self.available_for_startup() && self.pending_recording.is_none();
+        let airgapped = crate::enterprise_policy::current().is_airgapped();
         let response = icon_button(
             ui,
             Icon::Record,
             crate::i18n::text("msg.a746c856d916a65d"),
             false,
-            idle && terminal.is_some(),
+            idle && !airgapped && terminal.is_some(),
         );
         
         if response.clicked() {
@@ -591,7 +626,7 @@ impl Manager {
             Icon::Tabs,
             crate::i18n::text("msg.1d5d95067775ca80"),
             false,
-            idle && crate::input_record::SUPPORTED,
+            idle && !airgapped && crate::input_record::SUPPORTED,
         )
         .clicked()
         {
@@ -602,7 +637,7 @@ impl Manager {
             Icon::Connections,
             crate::i18n::text("msg.f183ba0bd9708f35"),
             false,
-            idle && crate::input_record::SUPPORTED,
+            idle && !airgapped && crate::input_record::SUPPORTED,
         )
         .clicked()
         {
@@ -613,7 +648,7 @@ impl Manager {
             Icon::Record,
             crate::i18n::text("msg.10d0b102e87f9ccb"),
             false,
-            idle && remote.is_some(),
+            idle && remote.is_some_and(target_allowed_by_policy),
         )
         .clicked()
         {
@@ -769,8 +804,77 @@ impl Manager {
         Ok(())
     }
 
+    #[allow(dead_code)]
+    pub(crate) fn set_prod_targets(
+        &mut self,
+        targets: impl IntoIterator<Item = (Target, String)>,
+    ) {
+        self.prod_targets.clear();
+        self.prod_targets.extend(targets);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn has_pending_prod_confirmation(&self) -> bool {
+        self.pending_prod_run.is_some()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn macro_name(&self, id: u64) -> Option<&str> {
+        self.library
+            .iter()
+            .find(|item| item.id == id)
+            .map(|item| item.name.as_str())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn startup_macro_name(&self, binding: Startup) -> Option<&str> {
+        self.macro_name(binding.id)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn cancel_pending_prod_macro(&mut self) {
+        self.pending_prod_run = None;
+    }
+
+    pub(crate) fn confirm_pending_prod_macro(&mut self) -> Result<()> {
+        let Some(pending) = self.pending_prod_run.take() else {
+            return Ok(());
+        };
+        match (pending.binding, pending.target) {
+            (Some(binding), Target::Terminal(target)) => self.start_bound_unchecked(binding, target),
+            _ => self.start_unchecked(pending.id, Some(pending.target)),
+        }
+    }
+
     fn start(&mut self, id: u64, target: Option<Target>) -> Result<()> {
         if !self.available_for_startup() {
+            bail!(MacroPhrase("msg.7251e8f13b24452e"));
+        }
+        let target = target.context(MacroPhrase("msg.6d6d0e4f56d591eb"))?;
+        let actions = self.flatten_macro(id, Some(target))?;
+        check_target(target, &actions)?;
+        if let Some(target_label) = self.prod_targets.get(&target) {
+            let macro_name = self.macro_name(id).unwrap_or_default().to_owned();
+            self.pending_prod_run = Some(PendingProdMacro {
+                id,
+                binding: None,
+                target,
+                macro_name,
+                target_label: target_label.clone(),
+            });
+            return Ok(());
+        }
+        self.playback = Some(Playback {
+            target,
+            actions,
+            due: Instant::now(),
+            wait_hotkey_release_until: None,
+        });
+        Ok(())
+    }
+
+    fn start_unchecked(&mut self, id: u64, target: Option<Target>) -> Result<()> {
+        if self.playback.is_some() || self.recording.is_some() {
             bail!(MacroPhrase("msg.7251e8f13b24452e"));
         }
         let target = target.context(MacroPhrase("msg.6d6d0e4f56d591eb"))?;
@@ -792,6 +896,35 @@ impl Manager {
     }
 
     pub fn start_bound(&mut self, binding: Startup, target: u64) -> Result<()> {
+        if self.playback.is_some() || self.recording.is_some() || self.pending_prod_run.is_some() {
+            bail!(MacroPhrase("msg.7251e8f13b24452e"));
+        }
+        let (current, actions) = self.startup_actions(binding.id)?;
+        if current != binding {
+            bail!(MacroPhrase("msg.ccb4843062aa2e3e"));
+        }
+        check_target(Target::Terminal(target), &actions)?;
+        if let Some(target_label) = self.prod_targets.get(&Target::Terminal(target)) {
+            let macro_name = self.macro_name(binding.id).unwrap_or_default().to_owned();
+            self.pending_prod_run = Some(PendingProdMacro {
+                id: binding.id,
+                binding: Some(binding),
+                target: Target::Terminal(target),
+                macro_name,
+                target_label: target_label.clone(),
+            });
+            return Ok(());
+        }
+        self.playback = Some(Playback {
+            target: Target::Terminal(target),
+            actions,
+            due: Instant::now(),
+            wait_hotkey_release_until: None,
+        });
+        Ok(())
+    }
+
+    fn start_bound_unchecked(&mut self, binding: Startup, target: u64) -> Result<()> {
         if self.playback.is_some() || self.recording.is_some() {
             bail!(MacroPhrase("msg.7251e8f13b24452e"));
         }
@@ -816,7 +949,7 @@ impl Manager {
     }
 
     pub fn available_for_startup(&self) -> bool {
-        self.playback.is_none() && self.recording.is_none()
+        self.playback.is_none() && self.recording.is_none() && self.pending_prod_run.is_none()
     }
 
     pub fn handle_hotkeys(
@@ -1147,6 +1280,7 @@ impl Manager {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn import(&mut self) -> Result<()> {
         if self.file.trim().is_empty() {
             bail!(MacroPhrase("msg.073f0445b63adb13"));
@@ -1172,6 +1306,7 @@ impl Manager {
         Ok(())
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn export(&self, id: u64) -> Result<()> {
         let mut item = self
             .library
@@ -1382,13 +1517,96 @@ fn read_clipboard_text() -> Option<String> {
     None
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Manager {
 
     pub fn show(&mut self, ctx: &egui::Context, terminal: Option<u64>, remote: Option<Target>) {
+        self.show_prod_confirm_modal(ctx);
         self.sidebar_dialogs(ctx, terminal);
         self.full_editor(ctx, terminal, remote);
     }
 
+    fn show_prod_confirm_modal(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.pending_prod_run.clone() else {
+            return;
+        };
+        let mut open = true;
+        let mut confirm = false;
+        let mut cancel = false;
+        let mut escape = false;
+        crate::ui_dialogs::Window::new("msg.60797fce4fdf5824")
+            .id(egui::Id::new("macro-prod-run-confirm"))
+            .collapsible(false)
+            .modal(true)
+            .resizable(false)
+            .open(&mut open)
+            .show(ctx, |ui| {
+                ui.ctx().input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                ..
+                            }
+                        )
+                    });
+                });
+                escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
+                egui::Frame::none()
+                    .fill(egui::Color32::from_rgb(86, 18, 18))
+                    .stroke(egui::Stroke::new(
+                        1.5_f32,
+                        egui::Color32::from_rgb(220, 68, 68),
+                    ))
+                    .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+                    .rounding(egui::Rounding::same(4.0_f32))
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("[PROD] {}", pending.target_label))
+                                    .strong()
+                                    .color(egui::Color32::from_rgb(255, 220, 220)),
+                            )
+                            .wrap(),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(crate::i18n::text("msg.2d26db6f8b57eca4"))
+                                    .color(egui::Color32::from_rgb(255, 220, 220)),
+                            )
+                            .wrap(),
+                        );
+                    });
+                ui.add(
+                    egui::Label::new(crate::tr_format!(
+                        "msg.727fa47192da4ed2",
+                        name = pending.macro_name,
+                        title = pending.target_label
+                    ))
+                    .wrap(),
+                );
+                crate::ui_widgets::dialog_actions(ui, |ui| {
+                    cancel = ui
+                        .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                        .clicked();
+                    confirm = crate::ui_widgets::primary_action(
+                        ui,
+                        crate::i18n::text("msg.f363b98de730d47d"),
+                    )
+                    .clicked();
+                });
+            });
+        if escape || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !open || cancel {
+            self.pending_prod_run = None;
+        } else if confirm {
+            if let Err(error) = self.confirm_pending_prod_macro() {
+                self.sidebar.record_error(&mut self.error, error);
+            }
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn cancel_full_edits(&mut self) {
         if let Some(backup) = self.full_backup.take() {
             self.library = backup;
@@ -1415,6 +1633,28 @@ impl Manager {
             global: false,
             remote_protocol: None,
         }
+    }
+}
+
+impl quasar_base::RemoteMacroRecorder for Manager {
+    fn recording_remote(&self) -> bool {
+        self.recording_remote()
+    }
+
+    fn stop_recording(&mut self, reason: &str) {
+        self.stop_recording(reason);
+    }
+
+    fn record_key(&mut self, symbol: u32, down: bool) {
+        self.record_key(symbol, down);
+    }
+
+    fn record_pointer(&mut self, x: u16, y: u16, buttons: u8) {
+        self.record_pointer(x, y, buttons);
+    }
+
+    fn record_text(&mut self, text: &str) {
+        self.record_text(text);
     }
 }
 

@@ -17,7 +17,7 @@ topdir=$(mktemp -d "$project/target/fedora-rpm.XXXXXXXX")
 mkdir -p "$topdir"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
 name="quasar-terminal-$version"
 mkdir "$topdir/$name"
-cp -a Cargo.toml Cargo.lock LICENSE LICENSE.txt NOTICE build.rs assets locales packaging src vendor "$topdir/$name/"
+cp -a Cargo.toml Cargo.lock LICENSE LICENSE.txt NOTICE build.rs assets locales packaging src crates vendor "$topdir/$name/"
 tar -C "$topdir" -czf "$topdir/SOURCES/$name.tar.gz" "$name"
 
 license_args=()

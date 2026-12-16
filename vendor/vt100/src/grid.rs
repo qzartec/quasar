@@ -16,7 +16,7 @@ pub struct Grid {
     resize_requested: Size,
     resize_refused: bool,
 }
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq)]
 struct ScrollbackState {
     rows: alloc::collections::VecDeque<crate::row::Row>,
     capacity: usize,
@@ -24,6 +24,16 @@ struct ScrollbackState {
     /// The number of rows of scrollback there *would* be if the scrollback
     /// capacity were unlimited.
     unbounded_len: usize,
+    compaction_cursor: usize,
+}
+
+impl PartialEq for ScrollbackState {
+    fn eq(&self, other: &Self) -> bool {
+        self.rows == other.rows
+            && self.capacity == other.capacity
+            && self.offset == other.offset
+            && self.unbounded_len == other.unbounded_len
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -41,6 +51,7 @@ impl Grid {
                 capacity,
                 offset: 0,
                 unbounded_len: 0,
+                compaction_cursor: 0,
             }),
         };
         Self {
@@ -127,7 +138,12 @@ impl Grid {
             .rfind(|(index, row)| {
                 *index == cursor_row
                     || *index == saved_row
-                    || row.cells().any(|cell| *cell != crate::Cell::DEFAULT)
+                    || !row.prompt_mark().is_empty()
+                    || !row.link_spans().is_empty()
+                    || row
+                        .materialize_cells()
+                        .iter()
+                        .any(|cell| *cell != crate::Cell::DEFAULT)
             })
             .map(|(index, _)| index)?;
         let bound = history.capacity.checked_add(usize::from(size.rows()))?;
@@ -139,13 +155,29 @@ impl Grid {
         let mut source_ends = Vec::with_capacity(last + 1);
         let mut at = 0usize;
         while at <= last {
+            let line_emit_start = emitted;
             let mut cells = Vec::new();
             let mut markers = Vec::new();
             let mut old_ends = Vec::new();
+            let mut row_marks = Vec::new();
+            let mut row_links = Vec::new();
             loop {
                 let row = source[at];
-                let mut length = row
-                    .cells()
+                let row_cell_start = cells.len();
+                let mark = row.prompt_mark();
+                if !mark.is_empty() {
+                    row_marks.push(mark);
+                }
+                for span in row.link_spans() {
+                    row_links.push((
+                        row_cell_start.saturating_add(usize::from(span.start_col)),
+                        row_cell_start.saturating_add(usize::from(span.end_col)),
+                        span.link_id,
+                    ));
+                }
+                let row_cells = row.materialize_cells();
+                let mut length = row_cells
+                    .iter()
                     .enumerate()
                     .filter(|(_, cell)| **cell != crate::Cell::DEFAULT)
                     .map(|(column, _)| column + 1)
@@ -166,7 +198,7 @@ impl Grid {
                 if at == anchor {
                     markers.push((2, cells.len(), false));
                 }
-                cells.extend(row.cells().take(length).cloned());
+                cells.extend(row_cells.iter().take(length).cloned());
                 cells.resize(
                     cells.len().max(old_ends.last().copied().unwrap_or(0)),
                     crate::Cell::DEFAULT,
@@ -236,6 +268,37 @@ impl Grid {
             if packed.len() > bound {
                 packed.pop_front();
             }
+            let dropped_so_far = emitted.saturating_sub(packed.len());
+            if !row_marks.is_empty() && line_emit_start >= dropped_so_far {
+                if let Some(target_row) = packed.get_mut(line_emit_start - dropped_so_far) {
+                    for mark in row_marks {
+                        target_row.merge_prompt_mark(mark);
+                    }
+                }
+            }
+            for (span_start, span_end, link_id) in row_links {
+                let limit = span_end.min(cells.len());
+                let mut idx = span_start;
+                while idx < limit {
+                    let (target_emitted, start_col) = positions[idx];
+                    let mut end_col = start_col.saturating_add(1);
+                    idx += 1;
+                    while idx < limit {
+                        let (next_emitted, next_col) = positions[idx];
+                        if next_emitted == target_emitted && next_col == end_col {
+                            end_col = end_col.saturating_add(1);
+                            idx += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    if target_emitted >= dropped_so_far {
+                        if let Some(target_row) = packed.get_mut(target_emitted - dropped_so_far) {
+                            target_row.set_link_range(start_col, end_col, Some(link_id));
+                        }
+                    }
+                }
+            }
         }
         let cursor = mapped_cursor?;
         let saved = mapped_saved?;
@@ -258,6 +321,7 @@ impl Grid {
         });
         let new_history = result.scrollback.as_mut()?;
         new_history.rows = packed;
+        new_history.compaction_cursor = 0;
         new_history.unbounded_len = history
             .unbounded_len
             .saturating_sub(history.rows.len())
@@ -338,6 +402,8 @@ impl Grid {
             self.rows.splice(0..0, pulled);
             self.rows.resize_with(size.rows().into(), new_row);
             scrollback.unbounded_len -= usize::from(num_pulled);
+            scrollback.compaction_cursor =
+                scrollback.compaction_cursor.min(scrollback.rows.len());
             num_pulled
         } else {
             self.rows.resize_with(size.rows().into(), new_row);
@@ -468,6 +534,10 @@ impl Grid {
         history.capacity = capacity;
         let overflow = history.rows.len().saturating_sub(capacity);
         history.rows.drain(..overflow);
+        history.compaction_cursor = history
+            .compaction_cursor
+            .saturating_sub(overflow)
+            .min(history.rows.len());
         history.offset = history.offset.min(history.rows.len());
         true
     }
@@ -484,20 +554,110 @@ impl Grid {
         self.scrollback.as_ref().map_or(0, |s| s.offset)
     }
 
+    pub fn all_rows_len(&self) -> usize {
+        self.scrollback_len().saturating_add(self.rows.len())
+    }
+
+    pub fn row_by_stored_index(&self, idx: usize) -> Option<&crate::row::Row> {
+        if let Some(scrollback) = &self.scrollback {
+            if idx < scrollback.rows.len() {
+                return scrollback.rows.get(idx);
+            }
+            self.rows.get(idx - scrollback.rows.len())
+        } else {
+            self.rows.get(idx)
+        }
+    }
+
+    pub fn row_by_abs_index_mut(&mut self, abs_row: usize) -> Option<&mut crate::row::Row> {
+        let live_start = self.history_position();
+        if abs_row >= live_start {
+            return self.rows.get_mut(abs_row - live_start);
+        }
+        let scrollback = self.scrollback.as_mut()?;
+        let min_stored = live_start.saturating_sub(scrollback.rows.len());
+        if abs_row < min_stored {
+            return None;
+        }
+        scrollback.rows.get_mut(abs_row - min_stored)
+    }
+
+    pub fn current_abs_row(&self) -> usize {
+        self.history_position()
+            .saturating_add(usize::from(self.pos.row))
+    }
+
     /// Ensures every visible row of scrollback is at least the width of the
     /// screen.
     fn grow_visible_scrollback(scrollback: &mut ScrollbackState, size: Size) {
         let scrollback_len = scrollback.rows.len();
-        scrollback
+        let vis_start = scrollback_len - scrollback.offset;
+        let mut reheated_first: Option<usize> = None;
+        for (idx, row) in scrollback
             .rows
             .iter_mut()
-            .skip(scrollback_len - scrollback.offset)
+            .enumerate()
+            .skip(vis_start)
             .take(size.rows().into())
-            .for_each(|row| {
-                // Viewing trimmed history padding must not turn a soft wrap
-                // into a hard line break.
-                row.pad_reflow(size.cols());
-            });
+        {
+            if !row.is_hot() && reheated_first.is_none() {
+                reheated_first = Some(idx);
+            }
+            // Viewing trimmed history padding must not turn a soft wrap
+            // into a hard line break.
+            row.pad_reflow(size.cols());
+        }
+        if let Some(first) = reheated_first {
+            scrollback.compaction_cursor = scrollback.compaction_cursor.min(first);
+        }
+    }
+
+    pub fn compact_scrollback(&mut self, keep_hot_recent: usize, max_rows_budget: usize) -> usize {
+        if max_rows_budget == 0 {
+            return 0;
+        }
+        let Some(scrollback) = &mut self.scrollback else {
+            return 0;
+        };
+        let len = scrollback.rows.len();
+        let eligible_end = len.saturating_sub(keep_hot_recent);
+        if eligible_end == 0 {
+            return 0;
+        }
+        let vis_start = len.saturating_sub(scrollback.offset);
+        let vis_end = vis_start
+            .saturating_add(usize::from(self.size.rows()))
+            .min(len);
+        let start = scrollback.compaction_cursor.min(eligible_end);
+        let mut next_cursor = start;
+        let mut skipped_visible = false;
+        let mut compacted = 0_usize;
+        let mut budget_used = 0_usize;
+        for idx in start..eligible_end {
+            if scrollback.offset > 0 && idx >= vis_start && idx < vis_end {
+                skipped_visible = true;
+                continue;
+            }
+            let row = &mut scrollback.rows[idx];
+            if !row.is_hot() || row.is_empty() {
+                if !skipped_visible {
+                    next_cursor = idx + 1;
+                }
+                continue;
+            }
+            budget_used += 1;
+            if row.compact() {
+                compacted += 1;
+            }
+            if !skipped_visible {
+                next_cursor = idx + 1;
+            }
+            if budget_used >= max_rows_budget {
+                break;
+            }
+        }
+        scrollback.compaction_cursor = next_cursor;
+        compacted
     }
 
     pub fn set_scrollback(&mut self, rows: usize) {
@@ -789,6 +949,7 @@ impl Grid {
             }
             scrollback.unbounded_len = 0;
             scrollback.offset = 0;
+            scrollback.compaction_cursor = 0;
         }
     }
 
@@ -904,6 +1065,9 @@ impl Grid {
             for row in scrollback.rows.drain(0..scrollback_overflow) {
                 on_row(&row);
             }
+            scrollback.compaction_cursor = scrollback
+                .compaction_cursor
+                .saturating_sub(scrollback_overflow);
 
             // Number of rows that will simply be reset rather than pushed to
             // the scrollback.
@@ -917,7 +1081,7 @@ impl Grid {
             scrollback
                 .rows
                 .extend(between[num_reset..num_removed].iter_mut().map(|row| {
-                    row.trim();
+                    row.trim_trailing_defaults();
                     core::mem::replace(row, new_row())
                 }));
 
@@ -1186,4 +1350,44 @@ impl Size {
 pub struct Pos {
     pub row: u16,
     pub col: u16,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::num::NonZeroU16;
+
+    #[test]
+    fn compact_scrollback_cursor_advances_past_uncompactable_short_rows() {
+        let size = Size {
+            rows: NonZeroU16::new(24).unwrap(),
+            cols: NonZeroU16::new(80).unwrap(),
+        };
+        let mut grid = Grid::new(size, Scrollback::Enabled { capacity: 10_000 });
+        grid.allocate_rows();
+        let attrs = crate::attrs::Attrs::default();
+
+        for idx in 0..8_000_usize {
+            let mut row = crate::row::Row::new(80);
+            if idx < 3_000 {
+                row.get_mut(0).unwrap().set('}', attrs);
+            } else {
+                for col in 0..72_u16 {
+                    row.get_mut(col).unwrap().set('A', attrs);
+                }
+            }
+            row.trim_trailing_defaults();
+            grid.scrollback.as_mut().unwrap().rows.push_back(row);
+            grid.scrollback.as_mut().unwrap().unbounded_len += 1;
+        }
+
+        let mut total_compacted = 0_usize;
+        for _ in 0..5 {
+            total_compacted += grid.compact_scrollback(0, 2_500);
+        }
+        assert_eq!(total_compacted, 5_000);
+        assert!(grid.row_by_stored_index(3_000).unwrap().is_banded_ascii());
+        assert!(grid.row_by_stored_index(7_999).unwrap().is_banded_ascii());
+        assert_eq!(grid.compact_scrollback(0, 2_500), 0);
+    }
 }

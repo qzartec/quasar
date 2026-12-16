@@ -109,9 +109,127 @@ fn clear_ambiguous(entry: &Entry) -> Result<()> {
     ss.delete_all_passwords().map_err(|_| access_error())
 }
 
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub(crate) fn parse_dbus_locked_reply(output: &str) -> Option<bool> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        let rest = trimmed
+            .strip_prefix("variant")
+            .map(str::trim_start)
+            .unwrap_or(trimmed);
+        if let Some(value) = rest.strip_prefix("boolean ") {
+            match value.trim() {
+                "true" => return Some(true),
+                "false" => return Some(false),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn run_bounded_stdout(program: &str, args: &[&str], timeout: std::time::Duration) -> Option<String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
+
+    let mut child = Command::new(program)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut stdout = child.stdout.take()?;
+                let mut buf = Vec::new();
+                let _ = stdout.by_ref().take(4096).read_to_end(&mut buf);
+                return String::from_utf8(buf).ok();
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn probe_dbus_locked_with_program(program: &str, timeout: std::time::Duration) -> Option<bool> {
+    let stdout = run_bounded_stdout(
+        program,
+        &[
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.secrets",
+            "/org/freedesktop/secrets/aliases/default",
+            "org.freedesktop.DBus.Properties.Get",
+            "string:org.freedesktop.Secret.Collection",
+            "string:Locked",
+        ],
+        timeout,
+    )?;
+    parse_dbus_locked_reply(&stdout)
+}
+
+#[cfg(target_os = "linux")]
+fn try_unlock_default_collection() -> bool {
+    let timeout = std::time::Duration::from_secs(5);
+    if probe_dbus_locked_with_program("dbus-send", timeout) != Some(true) {
+        return false;
+    }
+    if run_bounded_stdout(
+        "dbus-send",
+        &[
+            "--session",
+            "--print-reply",
+            "--dest=org.freedesktop.secrets",
+            "/org/freedesktop/secrets",
+            "org.freedesktop.Secret.Service.Unlock",
+            "array:objpath:/org/freedesktop/secrets/aliases/default",
+        ],
+        timeout,
+    )
+    .is_some()
+    {
+        return true;
+    }
+    run_bounded_stdout("secret-tool", &["unlock"], timeout).is_some()
+}
+
 pub(super) fn exists(entry: &Entry) -> Result<bool> {
     match entry.get_attributes() {
         Ok(_) => Ok(true),
+        #[cfg(target_os = "linux")]
+        Err(Error::NoEntry) => {
+            if try_unlock_default_collection() {
+                match entry.get_attributes() {
+                    Ok(_) => Ok(true),
+                    Err(Error::NoEntry) => Ok(false),
+                    Err(Error::Ambiguous(_)) => Ok(true),
+                    Err(error) => Err(map_keyring_error(error)),
+                }
+            } else {
+                Ok(false)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         Err(Error::NoEntry) => Ok(false),
         Err(Error::Ambiguous(_)) => Ok(true),
         Err(error) => Err(map_keyring_error(error)),
@@ -121,6 +239,28 @@ pub(super) fn exists(entry: &Entry) -> Result<bool> {
 pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
     match entry.get_password() {
         Ok(password) => Ok(Some(Zeroizing::new(password))),
+        #[cfg(target_os = "linux")]
+        Err(Error::NoEntry) => {
+            if try_unlock_default_collection() {
+                match entry.get_password() {
+                    Ok(password) => Ok(Some(Zeroizing::new(password))),
+                    Err(Error::NoEntry) => Ok(None),
+                    Err(Error::Ambiguous(_)) => {
+                        clear_ambiguous(entry)?;
+                        Ok(None)
+                    }
+                    Err(Error::BadEncoding(mut raw)) => {
+                        raw.zeroize();
+                        delete(entry)?;
+                        Ok(None)
+                    }
+                    Err(error) => Err(map_keyring_error(error)),
+                }
+            } else {
+                Ok(None)
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
         Err(Error::NoEntry) => Ok(None),
         #[cfg(target_os = "linux")]
         Err(Error::Ambiguous(_)) => {
@@ -156,5 +296,7 @@ pub(super) fn delete(entry: &Entry) -> Result<()> {
         Err(error) => Err(map_keyring_error(error)),
     }
 }
+
+
 
 

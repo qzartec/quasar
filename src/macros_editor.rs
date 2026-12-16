@@ -48,7 +48,7 @@ impl Manager {
         self.recording_controls(ui);
         let idle = self.recording.is_none();
         let mut create = false;
-        let mut duplicate = false;
+        let mut duplicate: Option<u64> = None;
         let mut export_clipboard = false;
         let mut import_clipboard = false;
         let mut play = false;
@@ -66,14 +66,17 @@ impl Manager {
                 idle,
             )
             .clicked();
-            duplicate = icon_button(
+            if icon_button(
                 ui,
                 Icon::File,
                 crate::i18n::text("msg.2c18874a7ee349b4"),
                 false,
                 idle && self.selected.is_some(),
             )
-            .clicked();
+            .clicked()
+            {
+                duplicate = self.selected;
+            }
             export_clipboard = icon_button(
                 ui,
                 Icon::Copy,
@@ -111,14 +114,14 @@ impl Manager {
             }
             self.recording_start_controls(ui, terminal, remote);
         });
-        ui.add(
+        crate::ui_widgets::pasteable_singleline(
+            ui,
             egui::TextEdit::singleline(&mut self.editor.library_search)
                 .hint_text(
                     egui::RichText::new(crate::i18n::text("msg.0ce027986c21f3ed"))
                         .color(ui.visuals().weak_text_color()),
                 )
-                .text_color(ui.visuals().strong_text_color())
-                .desired_width(f32::INFINITY),
+                .text_color(ui.visuals().strong_text_color()),
         );
         let needle = self.editor.library_search.trim().to_lowercase();
         let mut rename = None;
@@ -128,6 +131,15 @@ impl Manager {
         let mut remove = None;
         let mut run = None;
         let startup_available = self.available_for_startup();
+        let playable_ids: std::collections::HashSet<u64> = if startup_available {
+            self.library
+                .iter()
+                .filter(|item| self.target_for(item.id, terminal, remote).is_some())
+                .map(|item| item.id)
+                .collect()
+        } else {
+            std::collections::HashSet::new()
+        };
         egui::ScrollArea::vertical()
             .id_salt("macro-library-rows")
             .auto_shrink([false, true])
@@ -177,11 +189,20 @@ impl Manager {
                                     }
                                     if let Some(rename_state) = &mut self.sidebar.rename {
                                         if rename_state.id == item.id {
-                                            let response = ui.add_sized(
-                                                [ui.available_width(), crate::ui_widgets::CONTROL],
-                                                egui::TextEdit::singleline(&mut rename_state.name)
-                                                    .id_salt(("macro-inline-name", item.id)),
-                                            );
+                                            crate::ui_dialogs::suppress_escape_close(ui.ctx());
+                                            let rename_id = ui.make_persistent_id((
+                                                "macro-inline-name",
+                                                item.id,
+                                            ));
+                                            let response =
+                                                crate::ui_widgets::pasteable_singleline_with_id(
+                                                    ui,
+                                                    rename_id,
+                                                    egui::TextEdit::singleline(
+                                                        &mut rename_state.name,
+                                                    )
+                                                    .desired_width(ui.available_width()),
+                                                );
                                             if rename_state.focus_pending {
                                                 rename_state.focus_pending = false;
                                                 response.request_focus();
@@ -226,12 +247,35 @@ impl Manager {
                                     if self.selected == Some(item.id) || response.hovered() {
                                         ui.painter().rect_filled(rect, 3., visuals.weak_bg_fill);
                                     }
+                                    let hotkey_badge = item
+                                        .hotkey
+                                        .filter(|key| (1..=12).contains(key))
+                                        .map(|key| super::hotkey_label(Some(key)));
+                                    let badge_galley = hotkey_badge.as_ref().map(|badge| {
+                                        ui.painter().layout_no_wrap(
+                                            badge.clone(),
+                                            egui::TextStyle::Monospace.resolve(ui.style()),
+                                            ui.visuals().weak_text_color(),
+                                        )
+                                    });
+                                    let name_clip = if let Some(badge) = &badge_galley {
+                                        egui::Rect::from_min_max(
+                                            rect.min,
+                                            egui::pos2(
+                                                (rect.right() - badge.size().x - 10.)
+                                                    .max(rect.left()),
+                                                rect.bottom(),
+                                            ),
+                                        )
+                                    } else {
+                                        rect
+                                    };
                                     let galley = ui.painter().layout_no_wrap(
                                         item.name.clone(),
                                         egui::TextStyle::Button.resolve(ui.style()),
                                         visuals.fg_stroke.color,
                                     );
-                                    ui.painter().with_clip_rect(rect).galley(
+                                    ui.painter().with_clip_rect(name_clip).galley(
                                         egui::pos2(
                                             rect.left() + 4.,
                                             rect.center().y - galley.size().y * 0.5,
@@ -239,6 +283,19 @@ impl Manager {
                                         galley,
                                         visuals.fg_stroke.color,
                                     );
+                                    if let Some(badge) = badge_galley {
+                                        let badge_x = rect.right() - badge.size().x - 6.;
+                                        if badge_x > rect.left() + 24. {
+                                            ui.painter().with_clip_rect(rect).galley(
+                                                egui::pos2(
+                                                    badge_x,
+                                                    rect.center().y - badge.size().y * 0.5,
+                                                ),
+                                                badge,
+                                                ui.visuals().weak_text_color(),
+                                            );
+                                        }
+                                    }
                                     if response.hovered() {
                                         egui::show_tooltip_at(
                                             ui.ctx(),
@@ -251,12 +308,82 @@ impl Manager {
                                         );
                                     }
                                     
-                                    if response.clicked() {
+                                    if response.clicked() || response.secondary_clicked() {
                                         self.selected = Some(item.id);
                                     }
                                     if response.double_clicked() && startup_available {
                                         run = Some(item.id);
                                     }
+                                    let item_playable = playable_ids.contains(&item.id);
+                                    response.context_menu(|ui| {
+                                        crate::ui_widgets::configure_singleline_menu(ui);
+                                        if ui
+                                            .add_enabled(
+                                                item_playable,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.f5fee8a32ad39c26",
+                                                ))
+                                                .shortcut_text("Enter"),
+                                            )
+                                            .clicked()
+                                        {
+                                            run = Some(item.id);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                idle,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.4a3bdb8603adf7d2",
+                                                )),
+                                            )
+                                            .clicked()
+                                        {
+                                            edit = Some(item.id);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idle,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.2c18874a7ee349b4",
+                                                ))
+                                                .shortcut_text("Ctrl+D"),
+                                            )
+                                            .clicked()
+                                        {
+                                            duplicate = Some(item.id);
+                                            ui.close_menu();
+                                        }
+                                        ui.separator();
+                                        if ui
+                                            .add_enabled(
+                                                idle,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.029ff2df35ad82a6",
+                                                ))
+                                                .shortcut_text("F2"),
+                                            )
+                                            .clicked()
+                                        {
+                                            rename = Some(item.id);
+                                            ui.close_menu();
+                                        }
+                                        if ui
+                                            .add_enabled(
+                                                idle,
+                                                egui::Button::new(crate::i18n::text(
+                                                    "msg.d32e1293798a71e8",
+                                                ))
+                                                .shortcut_text("Del"),
+                                            )
+                                            .clicked()
+                                        {
+                                            remove = Some(item.id);
+                                            ui.close_menu();
+                                        }
+                                    });
                                 },
                             );
                         });
@@ -286,12 +413,8 @@ impl Manager {
             if create {
                 self.create_macro_draft(Vec::new())?;
             }
-            if duplicate {
-                if let Some(item) = self
-                    .library
-                    .iter()
-                    .find(|item| Some(item.id) == self.selected)
-                {
+            if let Some(duplicate_id) = duplicate {
+                if let Some(item) = self.library.iter().find(|item| item.id == duplicate_id) {
                     let mut item = item.clone();
                     item.id = self.next_id();
                     item.name = crate::tr_format!("msg.2cd100a751639cf2", name = item.name);

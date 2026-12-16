@@ -1,6 +1,7 @@
 use anyhow::{bail, Context, Result};
 use portable_pty::{native_pty_system, Child, CommandBuilder, PtySize};
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     net::{Shutdown, TcpStream},
     sync::{
@@ -9,7 +10,7 @@ use std::{
         Arc, Condvar, Mutex,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use zeroize::Zeroizing;
 
@@ -21,10 +22,15 @@ pub enum Kind {
     Serial,
     NamedPipe,
 }
+pub const MAX_QUEUED_DATA_BYTES: usize = 1024 * 1024;
+const QUIESCENT_DROP_GAP: Duration = Duration::from_millis(50);
+
 pub enum Control {
     Resize(u16, u16),
     Break,
     Lines { dtr: bool, rts: bool },
+    #[allow(dead_code)]
+    DropFloodUntilQuiescent,
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct HostMetrics {
@@ -48,8 +54,390 @@ pub enum Event {
     StatusExit(u32),
     StatusNamedPipe(String),
     Error(String),
+    ZmodemOffer(crate::zmodem::ZmodemOffer),
     SshShellEnded,
     Closed,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum StreamChunk<'a> {
+    Passthrough(&'a [u8]),
+    PassthroughOwned(Vec<u8>),
+    ZmodemOffer {
+        passthrough_before: Vec<u8>,
+        offer: crate::zmodem::ZmodemOffer,
+        zmodem_bytes: Vec<u8>,
+    },
+    ZmodemData(Vec<u8>),
+    ZmodemCancelled {
+        passthrough_after: Vec<u8>,
+    },
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Default)]
+pub struct BoundedEventQueue {
+    queue: VecDeque<Event>,
+    queued_data_bytes: usize,
+    dropping_flood: bool,
+    last_flood_at: Option<Instant>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+impl BoundedEventQueue {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn queued_data_bytes(&self) -> usize {
+        self.queued_data_bytes
+    }
+
+    pub fn is_dropping_flood(&self) -> bool {
+        self.dropping_flood
+    }
+
+    pub fn drop_flood_until_quiescent(&mut self, now: Instant) {
+        self.dropping_flood = true;
+        self.last_flood_at = Some(now);
+        self.queue.retain(|event| !matches!(event, Event::Data(_)));
+        self.queued_data_bytes = 0;
+    }
+
+    pub fn try_push(&mut self, event: Event, now: Instant) -> Result<(), Event> {
+        if self.dropping_flood {
+            let quiescent = self
+                .last_flood_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= QUIESCENT_DROP_GAP);
+            if quiescent {
+                self.dropping_flood = false;
+                self.last_flood_at = None;
+            } else if matches!(event, Event::Data(_)) {
+                self.last_flood_at = Some(now);
+                return Ok(());
+            }
+        }
+        if let Event::Data(ref bytes) = event {
+            if self.queued_data_bytes > 0
+                && self.queued_data_bytes.saturating_add(bytes.len()) > MAX_QUEUED_DATA_BYTES
+            {
+                return Err(event);
+            }
+            self.queued_data_bytes = self.queued_data_bytes.saturating_add(bytes.len());
+        }
+        self.queue.push_back(event);
+        Ok(())
+    }
+
+    pub fn pop(&mut self) -> Option<Event> {
+        let event = self.queue.pop_front()?;
+        if let Event::Data(ref bytes) = event {
+            self.queued_data_bytes = self.queued_data_bytes.saturating_sub(bytes.len());
+        }
+        Some(event)
+    }
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum EscapeString {
+    #[default]
+    None,
+    EscSeen,
+    InOsc,
+    InOscEsc,
+    InDcsOrApc,
+    InDcsOrApcEsc,
+}
+
+#[derive(Default)]
+pub struct ZmodemStreamFilter {
+    matched: u8,
+    active: bool,
+    cancel_run: u8,
+    skip_cancel_bs: u8,
+    esc: EscapeString,
+}
+
+impl ZmodemStreamFilter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    
+
+    
+
+    pub fn finish(&mut self) {
+        self.active = false;
+        self.matched = 0;
+        self.cancel_run = 0;
+        self.skip_cancel_bs = 0;
+        self.esc = EscapeString::None;
+    }
+
+    pub fn flush_pending(&mut self) -> &'static [u8] {
+        let len = usize::from(self.matched);
+        self.matched = 0;
+        &b"**\x18B0"[..len.min(5)]
+    }
+
+    pub fn feed<'a>(&mut self, chunk: &'a [u8]) -> StreamChunk<'a> {
+        if self.active {
+            for (index, &byte) in chunk.iter().enumerate() {
+                if byte == crate::zmodem::ZDLE {
+                    self.cancel_run = self.cancel_run.saturating_add(1);
+                    if self.cancel_run >= 5 {
+                        self.active = false;
+                        self.matched = 0;
+                        self.cancel_run = 0;
+                        self.skip_cancel_bs = 5;
+                        let mut pos = index + 1;
+                        while pos < chunk.len()
+                            && self.skip_cancel_bs > 0
+                            && chunk[pos] == crate::zmodem::BS
+                        {
+                            pos += 1;
+                            self.skip_cancel_bs -= 1;
+                        }
+                        if pos < chunk.len() {
+                            self.skip_cancel_bs = 0;
+                        }
+                        return StreamChunk::ZmodemCancelled {
+                            passthrough_after: chunk[pos..].to_vec(),
+                        };
+                    }
+                } else {
+                    self.cancel_run = 0;
+                }
+            }
+            return StreamChunk::ZmodemData(chunk.to_vec());
+        }
+
+        let mut slice = chunk;
+        if self.skip_cancel_bs > 0 {
+            let mut skipped = 0usize;
+            while skipped < slice.len()
+                && self.skip_cancel_bs > 0
+                && slice[skipped] == crate::zmodem::BS
+            {
+                skipped += 1;
+                self.skip_cancel_bs -= 1;
+            }
+            if skipped < slice.len() {
+                self.skip_cancel_bs = 0;
+            }
+            slice = &slice[skipped..];
+        }
+
+        if self.matched == 0
+            && self.esc == EscapeString::None
+            && !slice.contains(&crate::zmodem::ZPAD)
+            && !slice.contains(&0x1B)
+        {
+            return StreamChunk::Passthrough(slice);
+        }
+
+        let mut passthrough = Vec::with_capacity(slice.len() + usize::from(self.matched));
+        for (index, &byte) in slice.iter().enumerate() {
+            match self.esc {
+                EscapeString::None => {
+                    if byte == 0x1B {
+                        if self.matched > 0 {
+                            let pending = usize::from(self.matched).min(5);
+                            passthrough.extend_from_slice(&b"**\x18B0"[..pending]);
+                            self.matched = 0;
+                        }
+                        passthrough.push(byte);
+                        self.esc = EscapeString::EscSeen;
+                        continue;
+                    }
+                }
+                EscapeString::EscSeen => {
+                    if byte == b']' {
+                        passthrough.push(byte);
+                        self.esc = EscapeString::InOsc;
+                        continue;
+                    }
+                    if byte == b'P' || byte == b'_' {
+                        passthrough.push(byte);
+                        self.esc = EscapeString::InDcsOrApc;
+                        continue;
+                    }
+                    if byte == 0x1B {
+                        passthrough.push(byte);
+                        continue;
+                    }
+                    self.esc = EscapeString::None;
+                }
+                EscapeString::InOsc => {
+                    passthrough.push(byte);
+                    match byte {
+                        0x07 | 0x18 | 0x1A => self.esc = EscapeString::None,
+                        0x1B => self.esc = EscapeString::InOscEsc,
+                        _ => {}
+                    }
+                    continue;
+                }
+                EscapeString::InOscEsc => {
+                    passthrough.push(byte);
+                    match byte {
+                        b'\\' | 0x07 | 0x18 | 0x1A => self.esc = EscapeString::None,
+                        0x1B => {}
+                        b']' => self.esc = EscapeString::InOsc,
+                        b'P' | b'_' => self.esc = EscapeString::InDcsOrApc,
+                        _ => self.esc = EscapeString::None,
+                    }
+                    continue;
+                }
+                EscapeString::InDcsOrApc => {
+                    passthrough.push(byte);
+                    match byte {
+                        0x18 | 0x1A => self.esc = EscapeString::None,
+                        0x1B => self.esc = EscapeString::InDcsOrApcEsc,
+                        _ => {}
+                    }
+                    continue;
+                }
+                EscapeString::InDcsOrApcEsc => {
+                    passthrough.push(byte);
+                    match byte {
+                        b'\\' | 0x18 | 0x1A => self.esc = EscapeString::None,
+                        0x1B => {}
+                        b']' => self.esc = EscapeString::InOsc,
+                        b'P' | b'_' => self.esc = EscapeString::InDcsOrApc,
+                        _ => self.esc = EscapeString::None,
+                    }
+                    continue;
+                }
+            }
+            match self.matched {
+                0 => {
+                    if byte == b'*' {
+                        self.matched = 1;
+                    } else {
+                        passthrough.push(byte);
+                    }
+                }
+                1 => {
+                    if byte == b'*' {
+                        self.matched = 2;
+                    } else {
+                        passthrough.push(b'*');
+                        passthrough.push(byte);
+                        self.matched = 0;
+                    }
+                }
+                2 => {
+                    if byte == 0x18 {
+                        self.matched = 3;
+                    } else if byte == b'*' {
+                        passthrough.push(b'*');
+                    } else {
+                        passthrough.extend_from_slice(b"**");
+                        passthrough.push(byte);
+                        self.matched = 0;
+                    }
+                }
+                3 => {
+                    if byte == b'B' {
+                        self.matched = 4;
+                    } else if byte == b'*' {
+                        passthrough.extend_from_slice(b"**\x18");
+                        self.matched = 1;
+                    } else {
+                        passthrough.extend_from_slice(b"**\x18");
+                        passthrough.push(byte);
+                        self.matched = 0;
+                    }
+                }
+                4 => {
+                    if byte == b'0' {
+                        self.matched = 5;
+                    } else if byte == b'*' {
+                        passthrough.extend_from_slice(b"**\x18B");
+                        self.matched = 1;
+                    } else {
+                        passthrough.extend_from_slice(b"**\x18B");
+                        passthrough.push(byte);
+                        self.matched = 0;
+                    }
+                }
+                _ => {
+                    if byte == b'0' || byte == b'1' {
+                        let direction = if byte == b'0' {
+                            crate::zmodem::ZmodemDirection::Receive
+                        } else {
+                            crate::zmodem::ZmodemDirection::Send
+                        };
+                        self.matched = 0;
+                        self.active = true;
+                        self.cancel_run = 0;
+                        let tail = &slice[index + 1..];
+                        let mut zmodem_bytes = Vec::with_capacity(6 + tail.len());
+                        zmodem_bytes.extend_from_slice(&[b'*', b'*', 0x18, b'B', b'0', byte]);
+                        zmodem_bytes.extend_from_slice(tail);
+                        let offer = crate::zmodem::ZmodemOffer {
+                            direction,
+                            initial_bytes: zmodem_bytes.clone(),
+                        };
+                        return StreamChunk::ZmodemOffer {
+                            passthrough_before: passthrough,
+                            offer,
+                            zmodem_bytes,
+                        };
+                    } else if byte == b'*' {
+                        passthrough.extend_from_slice(b"**\x18B0");
+                        self.matched = 1;
+                    } else {
+                        passthrough.extend_from_slice(b"**\x18B0");
+                        passthrough.push(byte);
+                        self.matched = 0;
+                    }
+                }
+            }
+        }
+        StreamChunk::PassthroughOwned(passthrough)
+    }
+
+    pub fn emit_chunk(&mut self, chunk: &[u8], mut emit: impl FnMut(Event)) {
+        match self.feed(chunk) {
+            StreamChunk::Passthrough(slice) => {
+                if !slice.is_empty() {
+                    emit(Event::Data(slice.to_vec()));
+                }
+            }
+            StreamChunk::PassthroughOwned(bytes) => {
+                if !bytes.is_empty() {
+                    emit(Event::Data(bytes));
+                }
+            }
+            StreamChunk::ZmodemOffer {
+                passthrough_before,
+                offer,
+                ..
+            } => {
+                if !passthrough_before.is_empty() {
+                    emit(Event::Data(passthrough_before));
+                }
+                emit(Event::ZmodemOffer(offer));
+            }
+            StreamChunk::ZmodemData(bytes) => {
+                if !bytes.is_empty() {
+                    emit(Event::Data(bytes));
+                }
+            }
+            StreamChunk::ZmodemCancelled { passthrough_after } => {
+                let mut combined = Vec::with_capacity(
+                    crate::zmodem::CANCEL_SEQUENCE.len() + passthrough_after.len(),
+                );
+                combined.extend_from_slice(&crate::zmodem::CANCEL_SEQUENCE);
+                combined.extend_from_slice(&passthrough_after);
+                emit(Event::Data(combined));
+            }
+        }
+    }
+
+    
 }
 pub type Input = Receiver<Zeroizing<Vec<u8>>>;
 pub type Controls = Receiver<Control>;
@@ -62,14 +450,27 @@ pub struct Connection {
     input: SyncSender<Zeroizing<Vec<u8>>>,
     controls: SyncSender<Control>,
     stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
+    drop_flood: Arc<AtomicBool>,
+    binary_clean: bool,
+    input_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     socket: Socket,
     child: Option<Arc<Mutex<Box<dyn Child + Send + Sync>>>>,
     #[cfg(windows)]
     process_tree: Option<crate::process_tree::ProcessTree>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Connection {
     pub(crate) fn channels(kind: Kind) -> (Self, Input, Controls, Output) {
+        Self::channels_with_waker(kind, None)
+    }
+
+    pub(crate) fn channels_with_waker(
+        kind: Kind,
+        input_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) -> (Self, Input, Controls, Output) {
         let (input, input_rx) = mpsc::sync_channel(128);
         let (controls, control_rx) = mpsc::sync_channel(32);
         let (output, events) = mpsc::sync_channel(64);
@@ -81,6 +482,11 @@ impl Connection {
                 input,
                 controls,
                 stop: Arc::new(AtomicBool::new(false)),
+                zmodem_reset: Arc::new(AtomicBool::new(false)),
+                zmodem_raw: Arc::new(AtomicBool::new(false)),
+                drop_flood: Arc::new(AtomicBool::new(false)),
+                binary_clean: true,
+                input_waker,
                 socket: Arc::new(Mutex::new(None)),
                 child: None,
                 #[cfg(windows)]
@@ -96,15 +502,51 @@ impl Connection {
         self.stop.clone()
     }
 
-    pub fn worker(
+    pub(crate) fn zmodem_reset_token(&self) -> Arc<AtomicBool> {
+        self.zmodem_reset.clone()
+    }
+
+    pub(crate) fn drop_flood_token(&self) -> Arc<AtomicBool> {
+        self.drop_flood.clone()
+    }
+
+    pub fn is_binary_clean(&self) -> bool {
+        self.binary_clean
+    }
+
+    pub fn set_zmodem_raw(&self, raw: bool) {
+        self.zmodem_raw.store(raw, Ordering::Release);
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn is_zmodem_raw(&self) -> bool {
+        self.zmodem_raw.load(Ordering::Acquire)
+    }
+
+    pub fn reset_zmodem_filter(&self) {
+        self.zmodem_raw.store(false, Ordering::Release);
+        self.zmodem_reset.store(true, Ordering::Release);
+    }
+
+    pub fn worker_with_zmodem(
         kind: Kind,
-        work: impl FnOnce(Input, Controls, Output, Arc<AtomicBool>, Socket) -> Result<()>
+        work: impl FnOnce(
+                Input,
+                Controls,
+                Output,
+                Arc<AtomicBool>,
+                Socket,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+            ) -> Result<()>
             + Send
             + 'static,
     ) -> Self {
         let (connection, input, controls, output) = Self::channels(kind);
         let stop = connection.stop.clone();
         let socket = connection.socket.clone();
+        let zmodem_reset = connection.zmodem_reset.clone();
+        let zmodem_raw = connection.zmodem_raw.clone();
         thread::spawn(move || {
             let result = work(
                 input,
@@ -112,7 +554,10 @@ impl Connection {
                 output.clone(),
                 stop.clone(),
                 socket.clone(),
+                zmodem_reset,
+                zmodem_raw.clone(),
             );
+            zmodem_raw.store(false, Ordering::Release);
             if let Err(error) = result {
                 if !stop.load(Ordering::Relaxed) {
                     let _ = output.send(Event::Error(format!("{error:#}")));
@@ -136,7 +581,9 @@ impl Connection {
         command: CommandBuilder,
         diagnostic: crate::ssh_session_info::OpenSsh,
     ) -> Result<Self> {
-        Self::pty_inner(command, Some(diagnostic))
+        let mut conn = Self::pty_inner(command, Some(diagnostic))?;
+        conn.binary_clean = !cfg!(windows);
+        Ok(conn)
     }
     fn pty_inner(
         command: CommandBuilder,
@@ -225,14 +672,30 @@ impl Connection {
             });
         }
         let read_stop = connection.stop.clone();
+        let read_zmodem_reset = connection.zmodem_reset_token();
+        let read_drop_flood = connection.drop_flood_token();
         let read_output = output.clone();
         let wait_thread = wait_handle.thread().clone();
         thread::spawn(move || {
             let mut buffer = [0; 16384];
+            let mut zmodem_filter = ZmodemStreamFilter::new();
+            let mut last_read_at = Instant::now();
             while !read_stop.load(Ordering::Relaxed) {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
+                        let now = Instant::now();
+                        let dropping_flood = if read_drop_flood.load(Ordering::Acquire) {
+                            if now.saturating_duration_since(last_read_at) >= QUIESCENT_DROP_GAP {
+                                read_drop_flood.store(false, Ordering::Release);
+                                false
+                            } else {
+                                true
+                            }
+                        } else {
+                            false
+                        };
+                        last_read_at = now;
                         if let Some(info) = diagnostic.as_ref().and_then(|value| {
                             value
                                 .lock()
@@ -243,7 +706,19 @@ impl Connection {
                                 break;
                             }
                         }
-                        if read_output.send(Event::Data(buffer[..n].to_vec())).is_err() {
+                        if read_zmodem_reset.swap(false, Ordering::AcqRel) {
+                            zmodem_filter.finish();
+                        }
+                        let mut disconnected = false;
+                        zmodem_filter.emit_chunk(&buffer[..n], |event| {
+                            if dropping_flood && matches!(event, Event::Data(_)) {
+                                return;
+                            }
+                            if !disconnected && read_output.send(event).is_err() {
+                                disconnected = true;
+                            }
+                        });
+                        if disconnected {
                             break;
                         }
                     }
@@ -264,6 +739,10 @@ impl Connection {
                         break;
                     }
                 }
+            }
+            let tail = zmodem_filter.flush_pending();
+            if !tail.is_empty() {
+                let _ = read_output.send(Event::Data(tail.to_vec()));
             }
             if let Some(info) = diagnostic.as_ref().and_then(|value| {
                 value
@@ -313,6 +792,7 @@ impl Connection {
             }
         });
         let control_stop = connection.stop.clone();
+        let control_drop_flood = connection.drop_flood_token();
         thread::spawn(move || {
             let master = pair.master;
             while !control_stop.load(Ordering::Relaxed) {
@@ -329,6 +809,9 @@ impl Connection {
                                 error = error
                             )));
                         }
+                    }
+                    Ok(Control::DropFloodUntilQuiescent) => {
+                        control_drop_flood.store(true, Ordering::Release);
                     }
                     Ok(_) => {
                         let _ = output.send(Event::Error(
@@ -358,26 +841,48 @@ impl Connection {
             bail!(crate::i18n::text("msg.7f96a8ced59eb3f6"));
         }
         match self.input.try_send(Zeroizing::new(bytes.to_vec())) {
-            Ok(()) => Ok(true),
+            Ok(()) => {
+                if let Some(waker) = &self.input_waker {
+                    waker();
+                }
+                Ok(true)
+            }
             Err(mpsc::TrySendError::Full(_)) => Ok(false),
             Err(mpsc::TrySendError::Disconnected(_)) => {
                 bail!(crate::i18n::text("msg.f2fde0e2e526d4a3"));
             }
         }
     }
+    pub fn cancel_zmodem(&self) -> Result<()> {
+        self.write(&crate::zmodem::CANCEL_SEQUENCE)
+    }
+
     pub fn control(&self, command: Control) -> Result<()> {
         if self.stop.load(Ordering::Relaxed) {
             bail!(crate::i18n::text("msg.f2fde0e2e526d4a3"));
         }
-        self.controls
+        if matches!(command, Control::DropFloodUntilQuiescent) {
+            self.drop_flood.store(true, Ordering::Release);
+        }
+        let sent = self
+            .controls
             .try_send(command)
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9b41e71315520ba6")))
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9b41e71315520ba6")));
+        if sent.is_ok() {
+            if let Some(waker) = &self.input_waker {
+                waker();
+            }
+        }
+        sent
     }
 }
 
 impl Drop for Connection {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
+        if let Some(waker) = &self.input_waker {
+            waker();
+        }
         if let Some(child) = &self.child {
             let mut child = child
                 .lock()
@@ -414,5 +919,7 @@ fn is_unix_pty_eio(error: &std::io::Error) -> bool {
 fn is_unix_pty_eio(_error: &std::io::Error) -> bool {
     false
 }
+
+
 
 

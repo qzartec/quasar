@@ -1,7 +1,9 @@
 use anyhow::{bail, Context, Result};
 use eframe::egui;
 use portable_pty::CommandBuilder;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use std::{
+    collections::HashSet,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -36,6 +38,7 @@ pub struct Manager {
     private: Option<PrivateAgent>,
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 impl Manager {
     fn set_phrase_error(&mut self, key: &'static str) {
         self.error = crate::i18n::text(key).to_owned();
@@ -75,8 +78,18 @@ impl Manager {
         None
     }
 
+    pub fn effective_socket(&self) -> Option<PathBuf> {
+        if let Some(private) = self.socket() {
+            return Some(private.to_path_buf());
+        }
+        discover_agent_sockets(None)
+            .into_iter()
+            .next()
+            .map(|discovered| discovered.endpoint)
+    }
+
     pub fn refresh(&mut self) {
-        let socket = self.socket().map(Path::to_owned);
+        let socket = self.effective_socket();
         self.background(move || identities(socket.as_deref()).map(Event::Identities));
     }
 
@@ -110,12 +123,64 @@ impl Manager {
             ui.strong(crate::i18n::text("msg.9a8f7881125389e5"));
             
             
-            
+            let filter_state_id = egui::Id::new("ssh-agent-identities-filter-state");
+            let filter_input_id = egui::Id::new("ssh-agent-identities-filter-input");
+            let mut filter = ui
+                .ctx()
+                .data(|data| data.get_temp::<String>(filter_state_id))
+                .unwrap_or_default();
+            let can_refresh = !self.starting() && self.pending.is_none();
+            if !crate::ui_dialogs::modal_is_open(ui.ctx()) {
+                if ui.input_mut(|input| {
+                    input.consume_shortcut(&egui::KeyboardShortcut::new(
+                        egui::Modifiers::COMMAND,
+                        egui::Key::F,
+                    ))
+                }) {
+                    ui.memory_mut(|memory| memory.request_focus(filter_input_id));
+                }
+                if can_refresh
+                    && ui.input_mut(|input| {
+                        input.consume_key(egui::Modifiers::NONE, egui::Key::F5)
+                            || input.consume_shortcut(&egui::KeyboardShortcut::new(
+                                egui::Modifiers::COMMAND,
+                                egui::Key::R,
+                            ))
+                    })
+                {
+                    self.refresh();
+                }
+            }
+            let filter_hint = crate::ui_widgets::tooltip_with_shortcut(
+                crate::i18n::text("msg.be6156b8e4de367a"),
+                "Ctrl+F",
+            );
+            let filter_resp = crate::ui_widgets::pasteable_singleline_with_id(
+                ui,
+                filter_input_id,
+                egui::TextEdit::singleline(&mut filter)
+                    .hint_text(filter_hint)
+                    .desired_width(f32::INFINITY),
+            );
+            if filter_resp.has_focus() {
+                crate::ui_dialogs::suppress_escape_close(ui.ctx());
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    if !filter.is_empty() {
+                        filter.clear();
+                    } else {
+                        filter_resp.surrender_focus();
+                    }
+                }
+            }
             crate::ui_widgets::right_actions(ui, |ui| {
-                let refresh = ui.add_enabled(
-                    !self.starting() && self.pending.is_none(),
-                    egui::Button::new(crate::i18n::text("msg.163a016f3df71adc")),
-                );
+                let refresh_label = crate::i18n::text("msg.163a016f3df71adc");
+                let refresh = ui
+                    .add_enabled(can_refresh, egui::Button::new(refresh_label))
+                    .on_hover_text(crate::ui_widgets::tooltip_with_shortcut(
+                        refresh_label,
+                        "F5 / Ctrl+R",
+                    ));
                 
                 if refresh.clicked() {
                     self.refresh();
@@ -123,19 +188,35 @@ impl Manager {
                 if self.pending.is_some() {
                     let spinner = ui.spinner();
                     
+                    #[cfg(not(test))]
+                    let _ = &spinner;
                 }
             });
+            let needle = filter.trim().to_lowercase();
             if let Some(keys) = &self.identities {
                 if keys.is_empty() {
                     ui.label(crate::i18n::text("msg.59f6eb709406b22e"));
                 }
                 egui::ScrollArea::both().max_height(180.0).show(ui, |ui| {
                     for key in keys {
-                        let row = ui.monospace(key);
+                        if !needle.is_empty() && !key.to_lowercase().contains(&needle) {
+                            continue;
+                        }
+                        let row = crate::ui_widgets::copyable_monospace(ui, key);
                         
+                        #[cfg(not(test))]
+                        let _ = &row;
                     }
                 });
+                if keys.iter().any(|line| is_fido2_identity_line(line)) {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 196, 86),
+                        fido2_touch_notice(),
+                    );
+                }
             }
+            ui.ctx()
+                .data_mut(|data| data.insert_temp(filter_state_id, filter));
             crate::ui_widgets::error_notification(ui, self.display_error());
             
             
@@ -151,7 +232,9 @@ impl Manager {
             ui.set_width(ui.available_width());
             ui.strong(crate::i18n::text("msg.11b95096788f21cb"));
             ui.horizontal_wrapped(|ui| {
-                ui.add(
+                crate::ui_widgets::pasteable_singleline_with_id(
+                    ui,
+                    ui.make_persistent_id("ssh-agent-key-path"),
                     egui::TextEdit::singleline(&mut self.key)
                         .hint_text(crate::i18n::text("msg.4bd44db4e51ae703"))
                         .desired_width((ui.available_width() - 100.0).max(90.0)),
@@ -172,6 +255,8 @@ impl Manager {
                     .add(egui::DragValue::new(&mut self.lifetime).range(0..=1440))
                     .on_hover_text(crate::i18n::text("msg.c649e48264447632"));
                 
+                #[cfg(not(all(test, windows)))]
+                let _ = &response;
             });
             crate::ui_widgets::right_actions(ui, |ui| {
                 ui.add_enabled_ui(
@@ -214,6 +299,7 @@ impl Manager {
             });
         });
     }
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn show(&mut self, ctx: &egui::Context, operation_active: bool) -> Option<CommandBuilder> {
         self.show_with_broker(ctx, operation_active, None)
     }
@@ -601,6 +687,349 @@ fn parse_identities(output: Output) -> Result<Vec<String>> {
     };
     let detail: String = raw_detail.chars().take(512).collect();
     bail!(crate::tr_format!("msg.83ad6b8b74f3fdb3", detail = detail));
+}
+
+pub fn fido2_touch_notice() -> &'static str {
+    crate::i18n::text("msg.5874029d06c76c01")
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentProvider {
+    Explicit,
+    Environment,
+    OnePassword,
+    BitwardenNative,
+    BitwardenFlatpak,
+    BitwardenSnap,
+    KeePassXc,
+    WindowsNamedPipe,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiscoveredAgent {
+    pub provider: AgentProvider,
+    pub endpoint: PathBuf,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AgentIdentity {
+    pub key_type: String,
+    pub wire_blob: Vec<u8>,
+    pub comment: String,
+    pub source_path: Option<PathBuf>,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardAgentTarget {
+    EndHostShell,
+    JumpHost,
+    Sftp,
+    Metrics,
+}
+
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ForwardAgentDecision {
+    Disabled,
+    Allowed,
+    RequiresProdConfirmation,
+    Forbidden(&'static str),
+}
+
+pub fn is_fido2_key_type(key_type: &str) -> bool {
+    let lower = key_type.trim().to_ascii_lowercase();
+    lower.starts_with("sk-")
+        || lower.contains("sk-ssh-ed25519")
+        || lower.contains("sk-ecdsa-sha2-nistp256")
+}
+
+pub fn is_fido2_identity_line(line: &str) -> bool {
+    let lower = line.to_ascii_lowercase();
+    lower.contains("sk-ssh-ed25519")
+        || lower.contains("sk-ecdsa-sha2-nistp256")
+        || lower.contains("(ed25519-sk)")
+        || lower.contains("(ecdsa-sk)")
+}
+
+#[allow(dead_code)]
+pub fn evaluate_forward_agent(
+    requested: bool,
+    target: ForwardAgentTarget,
+    environment: &str,
+) -> ForwardAgentDecision {
+    evaluate_forward_agent_with_registry(requested, target, environment, None)
+}
+
+#[allow(dead_code)]
+pub fn evaluate_forward_agent_with_registry(
+    requested: bool,
+    target: ForwardAgentTarget,
+    environment: &str,
+    registry: Option<&crate::env_labels::Registry>,
+) -> ForwardAgentDecision {
+    if !requested {
+        return ForwardAgentDecision::Disabled;
+    }
+    match target {
+        ForwardAgentTarget::JumpHost => {
+            return ForwardAgentDecision::Forbidden("ForwardAgent is forbidden on jump hosts");
+        }
+        ForwardAgentTarget::Sftp => {
+            return ForwardAgentDecision::Forbidden("ForwardAgent is forbidden on SFTP channels");
+        }
+        ForwardAgentTarget::Metrics => {
+            return ForwardAgentDecision::Forbidden(
+                "ForwardAgent is forbidden on metrics channels",
+            );
+        }
+        ForwardAgentTarget::EndHostShell => {}
+    }
+    let env_lower = environment.trim().to_ascii_lowercase();
+    if crate::env_labels::is_prod_environment(environment, registry)
+        || env_lower.contains("prod")
+    {
+        ForwardAgentDecision::RequiresProdConfirmation
+    } else {
+        ForwardAgentDecision::Allowed
+    }
+}
+
+#[allow(dead_code)]
+pub fn forward_agent_openssh_args(
+    decision: ForwardAgentDecision,
+    prod_confirmed: bool,
+) -> &'static [&'static str] {
+    match decision {
+        ForwardAgentDecision::Allowed => &["-A"],
+        ForwardAgentDecision::RequiresProdConfirmation if prod_confirmed => &["-A"],
+        _ => &["-o", "ForwardAgent=no"],
+    }
+}
+
+fn expand_agent_path(raw: &str, home: Option<&Path>) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    if let Some(home_dir) = home {
+        if trimmed == "~" {
+            return home_dir.to_path_buf();
+        }
+        if let Some(rest) = trimmed
+            .strip_prefix("~/")
+            .or_else(|| trimmed.strip_prefix("~\\"))
+        {
+            return home_dir.join(rest);
+        }
+    }
+    PathBuf::from(trimmed)
+}
+
+fn is_windows_pipe_path(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.starts_with(r"\\.\pipe\") || s.starts_with("//./pipe/")
+}
+
+pub fn discover_agent_sockets_in(
+    home: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+    env_auth_sock: Option<&str>,
+    identity_agent: Option<&str>,
+    windows_pipe_present: bool,
+) -> Vec<DiscoveredAgent> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut push_unique = |provider: AgentProvider, endpoint: PathBuf| {
+        if seen.insert(endpoint.clone()) {
+            out.push(DiscoveredAgent { provider, endpoint });
+        }
+    };
+
+    if let Some(raw_agent) = identity_agent.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw_agent.eq_ignore_ascii_case("none") {
+            return out;
+        }
+        if raw_agent.eq_ignore_ascii_case("SSH_AUTH_SOCK") {
+            if let Some(sock) = env_auth_sock.map(str::trim).filter(|s| !s.is_empty()) {
+                push_unique(AgentProvider::Environment, PathBuf::from(sock));
+            }
+            return out;
+        }
+        push_unique(AgentProvider::Explicit, expand_agent_path(raw_agent, home));
+        return out;
+    }
+
+    if let Some(sock) = env_auth_sock.map(str::trim).filter(|s| !s.is_empty()) {
+        let path = PathBuf::from(sock);
+        if is_windows_pipe_path(&path) || path.exists() {
+            push_unique(AgentProvider::Environment, path);
+        }
+    }
+
+    if let Some(home_dir) = home {
+        let candidates = [
+            (
+                AgentProvider::OnePassword,
+                home_dir.join(".1password").join("agent.sock"),
+            ),
+            (
+                AgentProvider::OnePassword,
+                home_dir
+                    .join("Library")
+                    .join("Group Containers")
+                    .join("2BUA8C4S2C.com.1password")
+                    .join("t")
+                    .join("agent.sock"),
+            ),
+            (
+                AgentProvider::BitwardenNative,
+                home_dir.join(".bitwarden-ssh-agent.sock"),
+            ),
+            (
+                AgentProvider::BitwardenFlatpak,
+                home_dir
+                    .join(".var")
+                    .join("app")
+                    .join("com.bitwarden.desktop")
+                    .join("data")
+                    .join(".bitwarden-ssh-agent.sock"),
+            ),
+            (
+                AgentProvider::BitwardenSnap,
+                home_dir
+                    .join("snap")
+                    .join("bitwarden")
+                    .join("current")
+                    .join(".bitwarden-ssh-agent.sock"),
+            ),
+            (
+                AgentProvider::BitwardenNative,
+                home_dir
+                    .join("Library")
+                    .join("Containers")
+                    .join("com.bitwarden.desktop")
+                    .join("Data")
+                    .join(".bitwarden-ssh-agent.sock"),
+            ),
+            (
+                AgentProvider::KeePassXc,
+                home_dir
+                    .join(".cache")
+                    .join("keepassxc")
+                    .join("ssh-agent.sock"),
+            ),
+        ];
+        for (provider, path) in candidates {
+            if path.exists() {
+                push_unique(provider, path);
+            }
+        }
+    }
+
+    if let Some(runtime_dir) = xdg_runtime_dir {
+        let kpxc = runtime_dir.join("kpxc-ssh-agent.sock");
+        if kpxc.exists() {
+            push_unique(AgentProvider::KeePassXc, kpxc);
+        }
+    }
+
+    if windows_pipe_present {
+        push_unique(
+            AgentProvider::WindowsNamedPipe,
+            PathBuf::from(r"\\.\pipe\openssh-ssh-agent"),
+        );
+    }
+
+    out
+}
+
+pub fn discover_agent_sockets(identity_agent: Option<&str>) -> Vec<DiscoveredAgent> {
+    let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
+    let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
+    let env_sock = std::env::var("SSH_AUTH_SOCK").ok();
+    let windows_pipe = cfg!(windows);
+    discover_agent_sockets_in(
+        home.as_deref(),
+        xdg.as_deref(),
+        env_sock.as_deref(),
+        identity_agent,
+        windows_pipe,
+    )
+}
+
+pub fn parse_authorized_key_line(line: &str, source_path: Option<PathBuf>) -> Option<AgentIdentity> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') {
+        return None;
+    }
+    let mut parts = trimmed.split_whitespace();
+    let key_type = parts.next()?.to_owned();
+    let blob_b64 = parts.next()?;
+    let wire_blob = STANDARD.decode(blob_b64).ok()?;
+    if wire_blob.is_empty() {
+        return None;
+    }
+    let comment = parts.collect::<Vec<_>>().join(" ");
+    Some(AgentIdentity {
+        key_type,
+        wire_blob,
+        comment,
+        source_path,
+    })
+}
+
+pub fn load_public_identities_without_decryption(configured_keys: &[PathBuf]) -> Vec<AgentIdentity> {
+    let mut out = Vec::new();
+    for path in configured_keys {
+        let pub_path = if path.extension().is_some_and(|ext| ext == "pub") {
+            path.clone()
+        } else {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(".pub");
+            PathBuf::from(candidate)
+        };
+        if let Ok(text) = std::fs::read_to_string(&pub_path) {
+            for line in text.lines() {
+                if let Some(identity) = parse_authorized_key_line(line, Some(pub_path.clone())) {
+                    out.push(identity);
+                }
+            }
+        }
+    }
+    deduplicate_identities_by_blob(out)
+}
+
+pub fn deduplicate_identities_by_blob(identities: Vec<AgentIdentity>) -> Vec<AgentIdentity> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(identities.len());
+    for identity in identities {
+        if seen.insert(identity.wire_blob.clone()) {
+            out.push(identity);
+        }
+    }
+    out
+}
+
+pub fn select_identities(
+    configured_keys: &[PathBuf],
+    agent_identities: Vec<AgentIdentity>,
+    identities_only: bool,
+) -> Vec<AgentIdentity> {
+    let prioritized = load_public_identities_without_decryption(configured_keys);
+    if identities_only {
+        if prioritized.is_empty() {
+            return Vec::new();
+        }
+        let allowed: HashSet<Vec<u8>> = prioritized.iter().map(|i| i.wire_blob.clone()).collect();
+        let mut combined = prioritized;
+        combined.extend(
+            agent_identities
+                .into_iter()
+                .filter(|item| allowed.contains(&item.wire_blob)),
+        );
+        return deduplicate_identities_by_blob(combined);
+    }
+    let mut combined = prioritized;
+    combined.extend(agent_identities);
+    deduplicate_identities_by_blob(combined)
 }
 
 
