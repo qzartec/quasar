@@ -76,21 +76,21 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + OpenSSH fallback) with **adaptive VPN-bypass routing**, per-server route memory, **automatic 20s keepalive heartbeat**, **live SFTP `/proc` CPU telemetry**, **0.5s `Shift`/`Alt` hold quick submenus** (Passwords & Command History with `1`–`9` shortcuts), Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM port, Jump Hosts, SOCKS5 & HTTP proxies, OpenSSH keys & certificates |
-| **Remote Desktop** | RDP (IronRDP on Windows & Linux: multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, `.rdp` import/export), VNC (RFB) |
-| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
+| **Terminal & Shell** | SSH (`libssh2` + full OpenSSH SFTP `ssh -s sftp` & KEX diagnostics) with **low-latency batched rendering & interactive SSH priority**, **adaptive VPN-bypass routing**, **`Shift`/`Alt` quick submenus (1-second hold or fast double-tap)** (Passwords & Command History with `1`–`9` shortcuts), **keyboard-layout indicator on the cursor and password/Vault fields** (green for English, orange for other layouts), **real authenticated SSH/RDP connection tests & SSH Vault save prompt**, **quick per-group `+` connection creation**, **global toggleable SSH monitoring**, **Smart Paste Guard**, **`PROD`/`STG`/`LAB` environment barriers**, **Output Highlighting** with regex rules editor, **`OSC 8` hyperlinks & `OSC 133` shell integration**, **built-in `ZMODEM` (`sz`/`rz`)**, **`ssh-copy-id`**, **staged `Run on N Hosts`**, **auto-logging & HTML/TXT export**, **Tear-off session windows**, **Command Palette (`Ctrl+K`) + Quick Connect**, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM presets & Overlapped I/O, Jump Hosts, SOCKS5 & HTTP proxies |
+| **Remote Desktop** | RDP (IronRDP on Windows & Linux: **live selectable connection log terminal**, **TLS 1.2 compatibility fallback**, **real connection test & reachability ping markers**, multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, failure diagnostics & confirmed NLA retry, `.rdp` import/export), VNC (RFB with clipboard sync & fullscreen) |
+| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, **interactive SFTP conflict cards**, **Open terminal here**, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, **SMB/network shares**, NFS, and **virtualized AWS S3 / S3-compatible browser** with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
 | **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
-| **Platforms & Updates** | Windows x64 (Direct3D / WGPU, AccessKit), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM & AppImage), locale-independent in-app updates with a **borderless pulsing update indicator**, **web-style What's New changelog modal**, **end-to-end `UPDATE` protocol logging** with one-click copy, automated Vault backup/restore & encrypted connection transfer, standard desktop file/folder dialogs, 75%–250% DPI scaling, 6 UI languages |
+| **Platforms & Updates** | Windows x64 (Direct3D 12 / WARP Software / Glow, AccessKit, Snap Layouts), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
 
 ---
 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the interactive terminal and the side **SSH Explorer** panel. Automatic **20-second keepalive heartbeats** keep idle sessions alive, while **adaptive connection routing** automatically probes direct, physical-NIC VPN bypass, OS proxy, IPv4-only, compatibility, and OpenSSH routes — remembering the working method per server. Hold **`Shift`** (0.5s) for the **Passwords** quick submenu (`Shift+1`–`9`) or **`Alt`** (0.5s) for **Command History** (`Alt+1`–`9`) right at the cursor, browse remote directories, drag and drop files directly between your desktop (Windows, GNOME/Wayland, X11) and remote hosts with clear inline error feedback, and keep pinned workspaces tidy with Saved Connections collapse persistence.
+A single SSH connection powers both the high-throughput interactive terminal and the side **SSH Explorer** panel. Hold **`Shift`** (1 second) or fast double-tap **`Shift`** for the **Passwords** quick submenu (`Shift+1`–`9`) — or **`Alt`** for **Command History** (`Alt+1`–`9`) — right at the cursor, see your active keyboard layout at a glance via the **green (English) / orange (other layout) terminal cursor and password/Vault field borders**, create connections directly inside any group via the inline **`+`** header button, toggle server monitoring globally from the compact status bar, protect production sessions with **Smart Paste Guard** and **`PROD`/`STG`/`LAB` barriers**, highlight output with regex rules, jump across `OSC 133` commands, click `OSC 8` links, transfer files with built-in **`ZMODEM`** or full **OpenSSH SFTP**, run staged **`Run on N Hosts`** rollouts, detach tabs into **tear-off windows**, and search everything via **`Ctrl+K` Command Palette**.
 
 ### Dual-Pane Cross-Protocol File Manager
 Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
@@ -143,13 +143,26 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/quasar-terminal-6.37.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
+  ```
+- **Debian / Ubuntu x86_64 (`.deb` package):**
+  ```bash
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.37.0-1.fc45/QUASAR-Terminal-6.37.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.37.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.35.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
+  ```
+- **Linux x86_64 (Homebrew):**
+  ```bash
+  brew tap qzartec/tap && brew install quasar-terminal
+  ```
+- **Nix / NixOS (Flake):**
+  ```bash
+  nix run github:qzartec/quasar
   ```
 - **Linux (Flatpak / Flathub — manifest prepared, pending review):** `io.github.qzartec.QuasarTerminal` ([qzartec/flathub](https://github.com/qzartec/flathub/tree/io.github.qzartec.QuasarTerminal)).
 
