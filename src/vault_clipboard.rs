@@ -40,12 +40,24 @@ struct Shared {
     changed: Condvar,
 }
 
-#[derive(Default)]
 struct State {
     item: Option<(Instant, Arc<platform::Item>)>,
     #[cfg(all(not(windows), not(test)))]
     pending_copy: Option<(Zeroizing<String>, Option<isize>, Duration)>,
+    generation: u64,
     stopping: bool,
+}
+
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            item: None,
+            #[cfg(all(not(windows), not(test)))]
+            pending_copy: None,
+            generation: 0,
+            stopping: false,
+        }
+    }
 }
 
 impl Shared {
@@ -74,11 +86,15 @@ impl Shared {
             }
             #[cfg(all(not(windows), not(test)))]
             if let Some((password, owner, lifetime)) = state.pending_copy.take() {
+                let copy_gen = state.generation;
                 drop(state);
                 if let Ok(item) = platform::Item::copy(password, owner) {
                     let mut state = self.lock();
-                    if !state.stopping {
+                    if !state.stopping && state.generation == copy_gen {
                         state.item = Some((Instant::now() + lifetime, Arc::new(item)));
+                    } else {
+                        drop(state);
+                        item.force_zeroize();
                     }
                 }
                 continue;
@@ -147,6 +163,22 @@ impl Shared {
         }
         false
     }
+    fn clear_and_revoke(&self) {
+        let item = {
+            let mut state = self.lock();
+            state.generation = state.generation.wrapping_add(1);
+            #[cfg(all(not(windows), not(test)))]
+            {
+                state.pending_copy = None;
+            }
+            state.item.take().map(|(_, item)| item)
+        };
+        if let Some(item) = item {
+            let _ = item.clear();
+            item.force_zeroize();
+        }
+        self.changed.notify_one();
+    }
 }
 
 impl ClipboardOverlay for Shared {
@@ -176,6 +208,7 @@ impl ClipboardOverlay for Shared {
     fn revoke(&self) {
         let item = {
             let mut state = self.lock();
+            state.generation = state.generation.wrapping_add(1);
             #[cfg(all(not(windows), not(test)))]
             {
                 state.pending_copy = None;
@@ -183,7 +216,6 @@ impl ClipboardOverlay for Shared {
             state.item.take().map(|(_, item)| item)
         };
         if let Some(item) = item {
-            let _ = item.clear();
             item.force_zeroize();
         }
         self.changed.notify_one();
@@ -223,6 +255,7 @@ impl Clipboard {
         #[cfg(all(not(windows), not(test)))]
         {
             let mut state = self.shared.lock();
+            state.generation = state.generation.wrapping_add(1);
             state.pending_copy = Some((password, owner, lifetime));
             drop(state);
             self.shared.changed.notify_one();
@@ -231,14 +264,17 @@ impl Clipboard {
         #[cfg(any(windows, test))]
         {
             let item = Arc::new(platform::Item::copy(password, owner)?);
-            self.shared.lock().item = Some((Instant::now() + lifetime, item));
+            let mut state = self.shared.lock();
+            state.generation = state.generation.wrapping_add(1);
+            state.item = Some((Instant::now() + lifetime, item));
+            drop(state);
             self.shared.changed.notify_one();
             Ok(())
         }
     }
 
     pub(super) fn clear(&self) {
-        self.shared.revoke();
+        self.shared.clear_and_revoke();
     }
 
     

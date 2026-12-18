@@ -1,6 +1,6 @@
 [package]
 name = "quasar-terminal"
-version = "6.39.0"
+version = "6.40.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
@@ -19,6 +19,7 @@ members = [
     "crates/quasar-ai",
     "crates/quasar-rdp",
     "crates/quasar-tools",
+    "crates/quasar-setup",
 ]
 resolver = "2"
 

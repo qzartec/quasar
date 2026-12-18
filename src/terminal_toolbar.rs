@@ -114,7 +114,7 @@ pub(crate) fn show_extended_actions_with_motion(
     let mut actions = Vec::new();
     if command_button(
         ui,
-        ui_widgets::Icon::Macros,
+        ui_widgets::Icon::Snippets,
         i18n::text("msg.1f438e719794e7a8"),
         false,
         true,

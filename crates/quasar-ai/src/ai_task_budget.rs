@@ -102,6 +102,20 @@ impl Limits {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FitOutcome {
+    pub(crate) sent_snapshot: Option<String>,
+    pub(crate) dropped_history: usize,
+    pub(crate) trimmed_snapshot: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FitFailure {
+    TaskBudget { committed: u64, budget: u64 },
+    ModelWindow { required: u64, window: u64 },
+    WireSize,
+}
+
 #[derive(Default)]
 pub(crate) struct TaskBudget {
     committed: u64,
@@ -111,6 +125,28 @@ pub(crate) struct TaskBudget {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl TaskBudget {
+    pub(crate) fn diagnose_failure(&self, messages: &[Message], limits: Limits) -> FitFailure {
+        let input = estimated_input(messages);
+        let required = Self::required(input, limits);
+        let available_task = limits
+            .task
+            .saturating_sub(self.committed)
+            .saturating_sub(self.reserved);
+        if input > limits.input || required > limits.window {
+            FitFailure::ModelWindow {
+                required,
+                window: limits.window.min(limits.input),
+            }
+        } else if required > available_task {
+            FitFailure::TaskBudget {
+                committed: self.committed.saturating_add(self.reserved),
+                budget: limits.task,
+            }
+        } else {
+            FitFailure::WireSize
+        }
+    }
+
     fn required(self_input: u64, limits: Limits) -> u64 {
         self_input.saturating_add(limits.output)
     }
@@ -173,50 +209,80 @@ impl TaskBudget {
         snapshot: Option<&str>,
         command_completion: &str,
     ) -> Option<Option<String>> {
+        self.fit_detailed(messages, limits, snapshot, command_completion)
+            .ok()
+            .map(|outcome| outcome.sent_snapshot)
+    }
+
+    pub(crate) fn fit_detailed(
+        &self,
+        messages: &mut Vec<Message>,
+        limits: Limits,
+        snapshot: Option<&str>,
+        command_completion: &str,
+    ) -> Result<FitOutcome, FitFailure> {
         let mut sent_snapshot = snapshot.map(str::to_owned);
+        let mut dropped_history = 0usize;
+        let mut trimmed_snapshot = false;
         if let Some(text) = snapshot {
             messages.push(observation_with_completion(text, command_completion));
         }
         while !self.fits_messages(messages, limits) {
+            let pinned_goal = usize::from(
+                messages
+                    .first()
+                    .and_then(event_name)
+                    .as_deref()
+                    == Some("task_goal"),
+            );
             let latest_user_request = messages
                 .iter()
                 .rposition(|message| event_name(message).as_deref() == Some("user_request"));
             if let Some(latest) = latest_user_request {
-                if latest > 0 {
-                    let drop_end = if messages.get(1).is_some_and(|m| m.role == "assistant")
-                        && 2 <= latest
+                if latest > pinned_goal {
+                    let drop_end = if messages
+                        .get(pinned_goal + 1)
+                        .is_some_and(|m| m.role == "assistant")
+                        && pinned_goal + 2 <= latest
                     {
-                        2
+                        pinned_goal + 2
                     } else {
-                        1
+                        pinned_goal + 1
                     };
-                    messages.drain(..drop_end);
+                    dropped_history = dropped_history.saturating_add(drop_end - pinned_goal);
+                    messages.drain(pinned_goal..drop_end);
                     continue;
                 }
+                let search_start = latest + 1;
                 let first_assistant = messages
                     .iter()
                     .enumerate()
-                    .skip(1)
+                    .skip(search_start)
                     .find(|(_, m)| m.role == "assistant")
                     .map(|(i, _)| i);
                 let second_assistant = messages
                     .iter()
                     .enumerate()
-                    .skip(1)
+                    .skip(search_start)
                     .filter(|(_, m)| m.role == "assistant")
                     .nth(1)
                     .map(|(i, _)| i);
                 if let (Some(first), Some(second)) = (first_assistant, second_assistant) {
+                    dropped_history = dropped_history.saturating_add(second - first);
                     messages.drain(first..second);
                     continue;
                 }
-                if snapshot.is_some() && messages.len() > 2 && first_assistant.is_none() {
-                    messages.remove(1);
+                if snapshot.is_some()
+                    && messages.len() > search_start + 1
+                    && first_assistant.is_none()
+                {
+                    dropped_history = dropped_history.saturating_add(1);
+                    messages.remove(search_start);
                     continue;
                 }
             }
             let Some(text) = snapshot else {
-                return None;
+                return Err(self.diagnose_failure(messages, limits));
             };
             let mut from = 0;
             while from < text.len() {
@@ -229,12 +295,21 @@ impl TaskBudget {
                     observation_with_completion(slice, command_completion);
                 if from < text.len() && self.fits_messages(messages, limits) {
                     sent_snapshot = Some(slice.to_owned());
-                    return Some(sent_snapshot);
+                    trimmed_snapshot = true;
+                    return Ok(FitOutcome {
+                        sent_snapshot,
+                        dropped_history,
+                        trimmed_snapshot,
+                    });
                 }
             }
-            return None;
+            return Err(self.diagnose_failure(messages, limits));
         }
-        Some(sent_snapshot)
+        Ok(FitOutcome {
+            sent_snapshot,
+            dropped_history,
+            trimmed_snapshot,
+        })
     }
 }
 

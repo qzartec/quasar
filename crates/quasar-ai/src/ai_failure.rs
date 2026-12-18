@@ -13,6 +13,26 @@ pub enum InferenceFailure {
     PartialStream,
     InvalidFormat,
     InvalidReplyObject,
+    EmptyReply,
+}
+
+impl InferenceFailure {
+    pub fn diagnostic_code(self) -> &'static str {
+        match self {
+            Self::Authorization => "auth_error",
+            Self::QuotaExceeded => "quota_exceeded",
+            Self::RateLimit(_) => "rate_limit",
+            Self::Overloaded(_) => "overloaded",
+            Self::ContextLimit => "context_limit",
+            Self::OutputLimit => "output_limit",
+            Self::Refused => "refused",
+            Self::TimedOut => "timeout",
+            Self::PartialStream => "partial_stream",
+            Self::InvalidFormat => "invalid_format",
+            Self::InvalidReplyObject => "invalid_reply_object",
+            Self::EmptyReply => "empty_reply",
+        }
+    }
 }
 
 impl std::fmt::Display for InferenceFailure {
@@ -33,6 +53,7 @@ impl std::fmt::Display for InferenceFailure {
             Self::TimedOut => "msg.1df2fbc25c29729f",
             Self::PartialStream => "msg.8745ad48304142cf",
             Self::InvalidFormat | Self::InvalidReplyObject => "msg.a6fad4d95fe7414c",
+            Self::EmptyReply => "msg.42fd556321ce18eb",
         };
         f.write_str(crate::i18n::text(key))
     }

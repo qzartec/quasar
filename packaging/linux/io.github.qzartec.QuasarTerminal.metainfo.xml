@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.40.0" date="2026-12-18">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.40.0-1.fc45</url>
+      <description>
+        <p>Introduces a standalone native Windows x64 installer with QUASAR cosmic hero artwork and 75%–175% DPI scaling, brings end-to-end SSH AI Assistant conversation continuity with full 64 KiB replies and safe retry, stabilizes long-lived SSH sessions and terminal clipboard copy/paste, and adds a dedicated Snippets icon.</p>
+      </description>
+    </release>
     <release version="6.39.0" date="2026-12-16">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.39.0-1.fc45</url>
       <description>

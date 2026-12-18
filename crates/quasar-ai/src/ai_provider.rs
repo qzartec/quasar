@@ -13,7 +13,12 @@ use zeroize::{Zeroize, Zeroizing};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
 const MAX_INPUT_BYTES: usize = 128 * 1024;
-const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+
+pub(crate) fn is_empty_or_fully_redacted(text: &str) -> bool {
+    let stripped = text.replace("[REDACTED: sensitive data]", "");
+    stripped.trim().is_empty()
+}
 const CANCELLED: &str = "msg.63917308b53a968b";
 #[derive(Debug)]
 struct ProviderPhrase(&'static str);
@@ -1888,6 +1893,12 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
         bail!(ProviderPhrase("msg.8e7df6cc2b0e0009"));
     }
     let message = redact(&reply.message, key);
+    if message.len() > MAX_MESSAGE_BYTES {
+        bail!(ProviderPhrase("msg.af99ba4236425722"));
+    }
+    if reply.action == Action::Reply && is_empty_or_fully_redacted(&message) {
+        return Err(crate::ai_failure::InferenceFailure::EmptyReply.into());
+    }
     reply.message.zeroize();
     reply.message = message;
     Ok(parsed.0.take().expect("validated reply is present"))

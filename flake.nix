@@ -37,7 +37,7 @@
 
       quasar-terminal = pkgs.rustPlatform.buildRustPackage {
         pname = "quasar-terminal";
-        version = "6.39.0";
+        version = "6.40.0";
 
         src = lib.cleanSource ./.;
 

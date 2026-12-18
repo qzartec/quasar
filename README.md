@@ -82,8 +82,8 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
-| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, long-running command support with instant Stop |
-| **Platforms & Updates** | Windows x64 (Direct3D 12 / WARP Software / Glow, AccessKit, Snap Layouts), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
+| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, **full 64 KiB replies**, **safe failed-question retry without re-running SSH commands**, parallel-tab history persistence, persistent pause status bar, and editable **Task goal** continuity |
+| **Platforms & Updates** | Windows x64 (**standalone native GUI installer `setup.exe`**, Portable ZIP, Direct3D 12 / WARP Software / Glow, AccessKit, Snap Layouts), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
 
 ---
 
@@ -135,6 +135,7 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```powershell
   choco install quasar-terminal
   ```
+- **Windows x64 (Native Installer — recommended):** Download and run `QUASAR-<version>-win64-setup.exe` from [GitHub Releases](https://github.com/qzartec/quasar/releases) for guided installation with Start Menu/Desktop shortcuts, Windows Installed apps registration (`uninstall.exe` preserves your profile and Vault), SHA-256 verification, and seamless in-app auto-updates (supports `--silent`).
 - **Windows x64 (Portable ZIP):** Download `QUASAR-<version>-win64.zip` from [GitHub Releases](https://github.com/qzartec/quasar/releases), extract, and launch `QUASAR.exe` (pass `--portable` for portable profile storage).
 - **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — recommended, Fedora 43–45 with automatic `dnf` updates):**
   ```bash
@@ -143,18 +144,18 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb` package):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

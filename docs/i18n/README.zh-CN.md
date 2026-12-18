@@ -52,7 +52,7 @@
 - **双栏文件管理器：** 左右面板独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索以及 Windows / GNOME Wayland / X11 原生拖拽。
 - **内置代码编辑器与错误日志：** `syntect`/`two-face` 语法高亮、正则浮动查找替换、JSON/XML 格式化、多阶段远程 `sudo`/`doas` 保存与 `0600 root` 读取，以及支持搜索与表头排序的错误日志表格（详情区支持持久化缩放与划选自动复制气泡提示）。
 - **网络拓扑、路由追踪与本地服务：** Windows 与 Linux 统一原生 3D 网络拓扑（防 VPN/透明代理拦截、按开放端口风险橙/红着色并显示主机名+IP）、5pt 红色地图路由追踪（Linux 原生 OpenStreetMap 视图）、多主机 Ping 监控与 RTT 图表/CSV 导出、端口扫描、网络唤醒、IPv6 及内置 SFTP/HTTP/TFTP/VNC/NFS 服务。
-- **内置更新、密码库、企业策略与 6 种语言：** 内置更新（Windows ZIP、Fedora RPM、`.deb`、AppImage）配备网页风格更新日志与完整 `UPDATE` 协议记录；集成“确认与记住的决定”中心、命名密码库凭据、`known_hosts` 管理器、只读企业策略模式、多格式会话导入与 `ssh_config`、`LowPower`/`Software`（Direct3D 12 WARP）/`HighPerformance` 图形模式及零空闲重绘极简界面；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–175% DPI 缩放。
+- **原生安装程序、AI 对话连续性、密码库、企业策略与 6 种语言：** 提供 Windows 原生安装程序 `setup.exe` 与内置更新（Windows 安装程序/ZIP、Fedora RPM、`.deb`、AppImage），配备网页风格更新日志与完整 `UPDATE` 协议记录；AI 助手支持 64 KiB 完整回复、安全重试而不重复执行 SSH 命令、持久暂停状态栏、可编辑任务目标与并行标签历史持久化；集成“确认与记住的决定”中心、命名密码库凭据、`known_hosts` 管理器、只读企业策略模式、多格式会话导入与 `ssh_config`、`LowPower`/`Software`（Direct3D 12 WARP）/`HighPerformance` 图形模式及零空闲重绘极简界面；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–175% DPI 缩放。
 
 ## 安装方式
 
@@ -69,6 +69,7 @@
   ```powershell
   choco install quasar-terminal
   ```
+- **Windows x64（原生安装程序 — 推荐）：** 前往 [GitHub Releases](https://github.com/qzartec/quasar/releases) 下载并运行 `QUASAR-<版本>-win64-setup.exe`，提供引导式安装、开始菜单/桌面快捷方式、Windows 已安装应用注册（`uninstall.exe` 保留用户配置与密码库）、SHA-256 校验与无缝应用内自动更新（支持 `--silent`）。
 - **Windows x64（便携版 ZIP）：** 前往 [GitHub Releases](https://github.com/qzartec/quasar/releases) 下载 `QUASAR-<版本>-win64.zip`，解压后运行 `QUASAR.exe`。
 - **Fedora Linux x86_64（[COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — 推荐，Fedora 43–45 支持 `dnf` 自动更新）：**
   ```bash
@@ -77,18 +78,18 @@
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64（`.deb` 安装包）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
   ```
 - **Linux x86_64（Homebrew）：**
   ```bash

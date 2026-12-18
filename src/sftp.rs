@@ -1952,7 +1952,7 @@ pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) ->
     let mut settings = tcp_keepalive {
         onoff: 1,
         keepalivetime: idle_ms,
-        keepaliveinterval: 10_000,
+        keepaliveinterval: 30_000,
     };
     let mut returned: u32 = 0;
     let sock = stream.as_raw_socket() as SOCKET;
@@ -1972,7 +1972,7 @@ pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) ->
     };
     if rc == 0 {
         const TCP_MAXRT: i32 = 5;
-        let max_rt_secs: u32 = 150;
+        let max_rt_secs: u32 = 600;
         // SAFETY: `sock` is a live WinSock socket owned by `stream`, and `max_rt_secs` is a valid 4-byte `u32` buffer for `TCP_MAXRT`.
         let _ = unsafe {
             setsockopt(

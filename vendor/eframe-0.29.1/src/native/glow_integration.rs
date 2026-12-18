@@ -896,19 +896,26 @@ impl<'app> GlowWinitRunning<'app> {
                 );
             }
 
+            let mut had_follow_up_action = false;
             for action in viewport.actions_requested.drain() {
                 match action {
                     ActionRequested::Screenshot => {}
                     ActionRequested::Cut => {
                         egui_winit.egui_input_mut().events.push(egui::Event::Cut);
+                        had_follow_up_action = true;
                     }
                     ActionRequested::Copy => {
                         egui_winit.egui_input_mut().events.push(egui::Event::Copy);
+                        had_follow_up_action = true;
                     }
                     ActionRequested::Paste => {
                         egui_winit.push_paste_event();
+                        had_follow_up_action = true;
                     }
                 }
+            }
+            if had_follow_up_action {
+                integration.egui_ctx.request_repaint_of(viewport_id);
             }
 
             integration.post_rendering(&window);
@@ -934,6 +941,7 @@ impl<'app> GlowWinitRunning<'app> {
             );
 
             {
+                let mut had_follow_up_action = false;
                 for action in viewport.actions_requested.drain() {
                     match action {
                         ActionRequested::Screenshot => {
@@ -945,17 +953,24 @@ impl<'app> GlowWinitRunning<'app> {
                                     viewport_id,
                                     image: screenshot.into(),
                                 });
+                            had_follow_up_action = true;
                         }
                         ActionRequested::Cut => {
                             egui_winit.egui_input_mut().events.push(egui::Event::Cut);
+                            had_follow_up_action = true;
                         }
                         ActionRequested::Copy => {
                             egui_winit.egui_input_mut().events.push(egui::Event::Copy);
+                            had_follow_up_action = true;
                         }
                         ActionRequested::Paste => {
                             egui_winit.push_paste_event();
+                            had_follow_up_action = true;
                         }
                     }
+                }
+                if had_follow_up_action {
+                    integration.egui_ctx.request_repaint_of(viewport_id);
                 }
 
                 integration.post_rendering(&window);
@@ -1985,6 +2000,7 @@ fn render_immediate_viewport(
 
         // Keep screenshot/clipboard requests functional for immediate native
         // viewports as well as for the root/deferred rendering path.
+        let mut had_follow_up_action = false;
         for action in viewport.actions_requested.drain() {
             match action {
                 ActionRequested::Screenshot => {
@@ -1996,17 +2012,24 @@ fn render_immediate_viewport(
                             viewport_id,
                             image: screenshot.into(),
                         });
+                    had_follow_up_action = true;
                 }
                 ActionRequested::Cut => {
                     egui_winit.egui_input_mut().events.push(egui::Event::Cut);
+                    had_follow_up_action = true;
                 }
                 ActionRequested::Copy => {
                     egui_winit.egui_input_mut().events.push(egui::Event::Copy);
+                    had_follow_up_action = true;
                 }
                 ActionRequested::Paste => {
                     egui_winit.push_paste_event();
+                    had_follow_up_action = true;
                 }
             }
+        }
+        if had_follow_up_action {
+            egui_ctx.request_repaint_of(viewport_id);
         }
 
         {

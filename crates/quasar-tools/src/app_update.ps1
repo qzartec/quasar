@@ -1,4 +1,4 @@
-param(
+﻿param(
     [Parameter(Mandatory=$true)][ValidateSet('Prepare','Install')][string]$Mode,
     [string]$Stage = ''
 )
@@ -28,6 +28,333 @@ function Write-ProtocolLog([string]$message) {
         $line = "[$ts] [PS:$Mode] $message`n"
         [IO.File]::AppendAllText($script:protocolLog, $line, [Text.UTF8Encoding]::new($false))
     } catch {}
+}
+
+$script:sha256Engine = [Security.Cryptography.SHA256]::Create()
+
+function Get-FastFileSha256([string]$path) {
+    $fs = [IO.File]::OpenRead($path)
+    try {
+        $hash = $script:sha256Engine.ComputeHash($fs)
+        return [BitConverter]::ToString($hash).Replace('-', '')
+    } finally {
+        $fs.Dispose()
+    }
+}
+
+$script:uiForm = $null
+$script:uiStepMarkers = @()
+$script:uiStepLabels = @()
+$script:uiBarPanel = $null
+$script:uiDetailLabel = $null
+$script:uiPctLabel = $null
+$script:uiProgress = 0
+$script:uiBarMode = 'normal'
+$script:uiLastPump = [Diagnostics.Stopwatch]::StartNew()
+$script:uiIcon = $null
+
+function Get-UiText([string]$name, [string]$fallback) {
+    if ($plan.PSObject.Properties['ui'] -and $plan.ui -and $plan.ui.PSObject.Properties[$name]) {
+        $v = [string]$plan.ui.$name
+        if (-not [string]::IsNullOrWhiteSpace($v)) { return $v }
+    }
+    return $fallback
+}
+
+function Initialize-InstallerUi {
+    if (-not [Environment]::UserInteractive -or $env:QUASAR_UPDATE_NO_UI -eq '1') { return }
+    try {
+        try {
+            Add-Type -Namespace 'QuasarWin32' -Name 'UiNative' -MemberDefinition @'
+[DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+[DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
+[DllImport("dwmapi.dll")] public static extern int DwmSetWindowAttribute(IntPtr hwnd, int attr, ref int attrValue, int attrSize);
+'@ -ErrorAction SilentlyContinue
+            if (-not [QuasarWin32.UiNative]::SetProcessDpiAwarenessContext([IntPtr](-4))) {
+                [void][QuasarWin32.UiNative]::SetProcessDPIAware()
+            }
+        } catch {}
+
+        Add-Type -AssemblyName System.Windows.Forms
+        Add-Type -AssemblyName System.Drawing
+        [Windows.Forms.Application]::EnableVisualStyles()
+
+        $dpiScale = 1.0
+        try {
+            $tmpBmp = [Drawing.Bitmap]::new(1, 1)
+            $tmpG = [Drawing.Graphics]::FromImage($tmpBmp)
+            $dpiScale = [Math]::Max(1.0, $tmpG.DpiX / 96.0)
+            $tmpG.Dispose()
+            $tmpBmp.Dispose()
+        } catch {}
+        $s = { param([double]$px) [int][Math]::Round($px * $dpiScale) }
+
+        $bgMain = [Drawing.Color]::FromArgb(18, 22, 20)
+        $bgHeader = [Drawing.Color]::FromArgb(24, 30, 27)
+        $borderCol = [Drawing.Color]::FromArgb(40, 54, 46)
+        $textPrimary = [Drawing.Color]::FromArgb(236, 244, 238)
+        $textMuted = [Drawing.Color]::FromArgb(124, 142, 132)
+        $accentGreen = [Drawing.Color]::FromArgb(76, 224, 118)
+
+        $form = [Windows.Forms.Form]::new()
+        $form.Text = if ($plan.title) { [string]$plan.title } else { 'QUASAR Update' }
+        $form.StartPosition = [Windows.Forms.FormStartPosition]::CenterScreen
+        $form.FormBorderStyle = [Windows.Forms.FormBorderStyle]::FixedDialog
+        $form.MaximizeBox = $false
+        $form.MinimizeBox = $true
+        $form.ControlBox = $false
+        $form.ShowInTaskbar = $true
+        $form.TopMost = $false
+        $form.BackColor = $bgMain
+        $form.ForeColor = $textPrimary
+        $form.ClientSize = [Drawing.Size]::new((& $s 500), (& $s 312))
+        $form.Font = [Drawing.Font]::new('Segoe UI', 9.5)
+
+        $icoCandidates = @(
+            (Join-Path $payload 'codebase.ico'),
+            (Join-Path $install 'codebase.ico')
+        )
+        foreach ($icoPath in $icoCandidates) {
+            if ([IO.File]::Exists($icoPath)) {
+                try {
+                    $script:uiIcon = [Drawing.Icon]::new($icoPath)
+                    $form.Icon = $script:uiIcon
+                    break
+                } catch {}
+            }
+        }
+
+        $header = [Windows.Forms.Panel]::new()
+        $header.Location = [Drawing.Point]::new(0, 0)
+        $header.Size = [Drawing.Size]::new((& $s 500), (& $s 68))
+        $header.BackColor = $bgHeader
+        $header.Add_Paint({
+            param($sender, $e)
+            $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(40, 54, 46), 1)
+            $e.Graphics.DrawLine($pen, 0, $sender.Height - 1, $sender.Width, $sender.Height - 1)
+            $pen.Dispose()
+        })
+
+        $textLeft = & $s 20
+        if ($script:uiIcon) {
+            $pic = [Windows.Forms.PictureBox]::new()
+            $pic.Location = [Drawing.Point]::new((& $s 20), (& $s 18))
+            $pic.Size = [Drawing.Size]::new((& $s 32), (& $s 32))
+            $pic.SizeMode = [Windows.Forms.PictureBoxSizeMode]::StretchImage
+            $pic.Image = $script:uiIcon.ToBitmap()
+            $header.Controls.Add($pic)
+            $textLeft = & $s 64
+        }
+
+        $titleLbl = [Windows.Forms.Label]::new()
+        $titleLbl.Text = if ($plan.title) { [string]$plan.title } else { 'QUASAR Update' }
+        $titleLbl.Font = [Drawing.Font]::new('Segoe UI', 12.0, [Drawing.FontStyle]::Bold)
+        $titleLbl.ForeColor = $textPrimary
+        $titleLbl.AutoSize = $false
+        $titleLbl.Location = [Drawing.Point]::new($textLeft, (& $s 12))
+        $titleLbl.Size = [Drawing.Size]::new((& $s 420), (& $s 24))
+        $header.Controls.Add($titleLbl)
+
+        $verLbl = [Windows.Forms.Label]::new()
+        $verLbl.Text = "v$($plan.current_version)  ->  v$($plan.version)"
+        $verLbl.Font = [Drawing.Font]::new('Consolas', 9.5)
+        $verLbl.ForeColor = $accentGreen
+        $verLbl.AutoSize = $false
+        $verLbl.Location = [Drawing.Point]::new($textLeft, (& $s 38))
+        $verLbl.Size = [Drawing.Size]::new((& $s 420), (& $s 20))
+        $header.Controls.Add($verLbl)
+        $form.Controls.Add($header)
+
+        $stepTexts = @(
+            (Get-UiText 'step_wait' 'Waiting for QUASAR to close...'),
+            (Get-UiText 'step_verify' 'Verifying update package integrity...'),
+            (Get-UiText 'step_backup' 'Backing up current version...'),
+            (Get-UiText 'step_install' 'Installing update files...'),
+            (Get-UiText 'step_launch' 'Launching updated QUASAR...')
+        )
+
+        $script:uiStepMarkers = @()
+        $script:uiStepLabels = @()
+        $y = & $s 84
+        for ($i = 0; $i -lt $stepTexts.Count; $i++) {
+            $marker = [Windows.Forms.Label]::new()
+            $marker.Text = [char]0x25CB
+            $marker.Font = [Drawing.Font]::new('Segoe UI Symbol', 10.0, [Drawing.FontStyle]::Bold)
+            $marker.ForeColor = [Drawing.Color]::FromArgb(76, 91, 83)
+            $marker.TextAlign = [Drawing.ContentAlignment]::MiddleCenter
+            $marker.Location = [Drawing.Point]::new((& $s 20), $y)
+            $marker.Size = [Drawing.Size]::new((& $s 22), (& $s 24))
+            $form.Controls.Add($marker)
+            $script:uiStepMarkers += $marker
+
+            $lbl = [Windows.Forms.Label]::new()
+            $lbl.Text = $stepTexts[$i]
+            $lbl.Font = [Drawing.Font]::new('Segoe UI', 9.5)
+            $lbl.ForeColor = [Drawing.Color]::FromArgb(106, 123, 114)
+            $lbl.TextAlign = [Drawing.ContentAlignment]::MiddleLeft
+            $lbl.AutoEllipsis = $true
+            $lbl.Location = [Drawing.Point]::new((& $s 46), $y)
+            $lbl.Size = [Drawing.Size]::new((& $s 434), (& $s 24))
+            $form.Controls.Add($lbl)
+            $script:uiStepLabels += $lbl
+
+            $y += & $s 26
+        }
+
+        $barPanel = [Windows.Forms.Panel]::new()
+        $barPanel.Location = [Drawing.Point]::new((& $s 20), (& $s 228))
+        $barPanel.Size = [Drawing.Size]::new((& $s 460), (& $s 18))
+        $barPanel.BackColor = [Drawing.Color]::FromArgb(28, 36, 32)
+        try {
+            $prop = [Windows.Forms.Control].GetProperty('DoubleBuffered', [Reflection.BindingFlags]'Instance,NonPublic')
+            if ($prop) { $prop.SetValue($barPanel, $true, $null) }
+        } catch {}
+        $barPanel.Add_Paint({
+            param($sender, $e)
+            $g = $e.Graphics
+            $w = $sender.Width
+            $h = $sender.Height
+            $trackBrush = [Drawing.SolidBrush]::new([Drawing.Color]::FromArgb(28, 36, 32))
+            $g.FillRectangle($trackBrush, 0, 0, $w, $h)
+            $trackBrush.Dispose()
+
+            $pct = [Math]::Max(0, [Math]::Min(100, [int]$script:uiProgress))
+            $fillW = [int][Math]::Round(($w - 2) * ($pct / 100.0))
+            if ($fillW -gt 0) {
+                $fillCol = if ($script:uiBarMode -eq 'rollback') {
+                    [Drawing.Color]::FromArgb(229, 148, 43)
+                } elseif ($script:uiBarMode -eq 'error') {
+                    [Drawing.Color]::FromArgb(224, 82, 82)
+                } else {
+                    [Drawing.Color]::FromArgb(76, 224, 118)
+                }
+                $fillBrush = [Drawing.SolidBrush]::new($fillCol)
+                $g.FillRectangle($fillBrush, 1, 1, $fillW, $h - 2)
+                $fillBrush.Dispose()
+            }
+            $pen = [Drawing.Pen]::new([Drawing.Color]::FromArgb(45, 61, 52), 1)
+            $g.DrawRectangle($pen, 0, 0, $w - 1, $h - 1)
+            $pen.Dispose()
+        })
+        $form.Controls.Add($barPanel)
+        $script:uiBarPanel = $barPanel
+
+        $detailLbl = [Windows.Forms.Label]::new()
+        $detailLbl.Text = ''
+        $detailLbl.Font = [Drawing.Font]::new('Consolas', 8.5)
+        $detailLbl.ForeColor = $textMuted
+        $detailLbl.AutoEllipsis = $true
+        $detailLbl.Location = [Drawing.Point]::new((& $s 20), (& $s 252))
+        $detailLbl.Size = [Drawing.Size]::new((& $s 380), (& $s 20))
+        $form.Controls.Add($detailLbl)
+        $script:uiDetailLabel = $detailLbl
+
+        $pctLbl = [Windows.Forms.Label]::new()
+        $pctLbl.Text = '0%'
+        $pctLbl.Font = [Drawing.Font]::new('Consolas', 9.0, [Drawing.FontStyle]::Bold)
+        $pctLbl.ForeColor = [Drawing.Color]::FromArgb(215, 231, 220)
+        $pctLbl.TextAlign = [Drawing.ContentAlignment]::TopRight
+        $pctLbl.Location = [Drawing.Point]::new((& $s 404), (& $s 251))
+        $pctLbl.Size = [Drawing.Size]::new((& $s 76), (& $s 20))
+        $form.Controls.Add($pctLbl)
+        $script:uiPctLabel = $pctLbl
+
+        $noticeLbl = [Windows.Forms.Label]::new()
+        $noticeLbl.Text = Get-UiText 'notice' 'Do not turn off your computer until the update finishes.'
+        $noticeLbl.Font = [Drawing.Font]::new('Segoe UI', 8.5)
+        $noticeLbl.ForeColor = $textMuted
+        $noticeLbl.AutoEllipsis = $true
+        $noticeLbl.Location = [Drawing.Point]::new((& $s 20), (& $s 280))
+        $noticeLbl.Size = [Drawing.Size]::new((& $s 460), (& $s 20))
+        $form.Controls.Add($noticeLbl)
+
+        $form.Show()
+        try {
+            $dark = 1
+            if ([QuasarWin32.UiNative]::DwmSetWindowAttribute($form.Handle, 20, [ref]$dark, 4) -ne 0) {
+                [void][QuasarWin32.UiNative]::DwmSetWindowAttribute($form.Handle, 19, [ref]$dark, 4)
+            }
+        } catch {}
+        $form.Refresh()
+        [Windows.Forms.Application]::DoEvents()
+        $script:uiForm = $form
+    } catch {
+        $script:uiForm = $null
+    }
+}
+
+function Update-InstallerUi(
+    [int]$stepIndex = -1,
+    [int]$percent = -1,
+    [string]$detail = $null,
+    [string]$barMode = '',
+    [switch]$Force
+) {
+    if (-not $script:uiForm -or $script:uiForm.IsDisposed) { return }
+    if (-not $Force -and $script:uiLastPump.ElapsedMilliseconds -lt 40) { return }
+    try {
+        if ($barMode) { $script:uiBarMode = $barMode }
+        if ($stepIndex -ge 0) {
+            for ($i = 0; $i -lt $script:uiStepMarkers.Count; $i++) {
+                $m = $script:uiStepMarkers[$i]
+                $l = $script:uiStepLabels[$i]
+                if ($i -lt $stepIndex) {
+                    $m.Text = [char]0x2713
+                    $m.ForeColor = [Drawing.Color]::FromArgb(76, 224, 118)
+                    $l.ForeColor = [Drawing.Color]::FromArgb(168, 190, 176)
+                    if ($l.Font.Bold) { $l.Font = [Drawing.Font]::new('Segoe UI', 9.5) }
+                } elseif ($i -eq $stepIndex) {
+                    $m.Text = [char]0x25CF
+                    $m.ForeColor = if ($script:uiBarMode -eq 'rollback') {
+                        [Drawing.Color]::FromArgb(229, 148, 43)
+                    } else {
+                        [Drawing.Color]::FromArgb(76, 224, 118)
+                    }
+                    $l.ForeColor = [Drawing.Color]::FromArgb(244, 250, 246)
+                    if (-not $l.Font.Bold) { $l.Font = [Drawing.Font]::new('Segoe UI', 9.5, [Drawing.FontStyle]::Bold) }
+                } else {
+                    $m.Text = [char]0x25CB
+                    $m.ForeColor = [Drawing.Color]::FromArgb(76, 91, 83)
+                    $l.ForeColor = [Drawing.Color]::FromArgb(106, 123, 114)
+                    if ($l.Font.Bold) { $l.Font = [Drawing.Font]::new('Segoe UI', 9.5) }
+                }
+            }
+        }
+        if ($percent -ge 0) {
+            $clamped = [Math]::Max(0, [Math]::Min(100, $percent))
+            $script:uiProgress = $clamped
+            $script:uiPctLabel.Text = "$clamped%"
+            $script:uiBarPanel.Invalidate()
+        }
+        if ($null -ne $detail) {
+            $script:uiDetailLabel.Text = $detail
+        }
+        [Windows.Forms.Application]::DoEvents()
+        $script:uiLastPump.Restart()
+    } catch {}
+}
+
+function Close-InstallerUi {
+    try {
+        if ($script:uiForm -and -not $script:uiForm.IsDisposed) {
+            $script:uiForm.Close()
+            $script:uiForm.Dispose()
+        }
+    } catch {}
+    $script:uiForm = $null
+    try {
+        if ($script:uiIcon) { $script:uiIcon.Dispose() }
+    } catch {}
+    $script:uiIcon = $null
+}
+
+function Wait-ProcessExitResponsive($proc, [DateTime]$deadline, [string]$timeoutMessage) {
+    while (-not $proc.WaitForExit(100)) {
+        Update-InstallerUi -Force
+        if ([DateTime]::UtcNow -ge $deadline) {
+            throw $timeoutMessage
+        }
+    }
 }
 
 function Set-PackageExecutable($paths) {
@@ -111,7 +438,7 @@ function Read-InstalledPaths {
     $manifest = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($manifest.schema_version -ne 2 -or $manifest.application -cne 'QUASAR' -or
         $manifest.version -cne $plan.current_version -or
-        (Get-FileHash -LiteralPath $plan.exe -Algorithm SHA256).Hash -ine $manifest.source_exe_sha256) {
+        (Get-FastFileSha256 $plan.exe) -ine $manifest.source_exe_sha256) {
         throw 'Expected a QUASAR ZIP installation matching its manifest'
     }
     foreach ($entry in $manifest.files) { [void]$paths.Add($entry.path) }
@@ -202,7 +529,7 @@ function Expand-Release {
         if (-not $seen.Remove($entry.path)) { throw "Missing or duplicate file: $($entry.path)" }
         $file = Get-Item -LiteralPath (Join-Path $payload $entry.path)
         if ($file.Length -ne $entry.bytes -or
-            (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash -ine $entry.sha256) {
+            (Get-FastFileSha256 $file.FullName) -ine $entry.sha256) {
             throw "File integrity check failed: $($entry.path)"
         }
         if ($entry.path -ceq $newExe -and $entry.sha256 -ine $manifest.source_exe_sha256) {
@@ -288,8 +615,21 @@ function Start-Quasar {
     if ($plan.portable) { $start.Arguments = '--portable' }
     $started = [Diagnostics.Process]::Start($start)
     try {
-        if ($started.WaitForExit(1500) -and $started.ExitCode -ne 0) {
-            throw "QUASAR exited immediately with code $($started.ExitCode)"
+        $launchDeadline = [DateTime]::UtcNow.AddMilliseconds(2500)
+        while ([DateTime]::UtcNow -lt $launchDeadline) {
+            if ($started.WaitForExit(100)) {
+                if ($started.ExitCode -ne 0) {
+                    throw "QUASAR exited immediately with code $($started.ExitCode)"
+                }
+                break
+            }
+            Update-InstallerUi -Force
+            try {
+                $started.Refresh()
+                if ($started.MainWindowHandle -ne [IntPtr]::Zero) {
+                    break
+                }
+            } catch {}
         }
     } finally { $started.Dispose() }
 }
@@ -328,6 +668,8 @@ $lock = $null
 $rollbackFailed = $false
 $changes = [Collections.Generic.List[object]]::new()
 Write-ProtocolLog "Install started: pid=$PID parent_pid=$($plan.pid) stage='$stageDir' install='$install' exe='$($plan.exe)' version='$($plan.current_version)' -> '$($plan.version)' portable=$($plan.portable)"
+Initialize-InstallerUi
+Update-InstallerUi -stepIndex 0 -percent 2 -detail "PID $($plan.pid)" -Force
 try {
     $deadline = [DateTime]::UtcNow.AddSeconds(60)
     $parent = Get-Process -Id $plan.pid -ErrorAction SilentlyContinue
@@ -337,8 +679,7 @@ try {
             $parentPath = $null
             try { $parentPath = $parent.Path } catch {}
             if ([string]::IsNullOrEmpty($parentPath) -or $parentPath -ieq $plan.exe) {
-                $remainingMs = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-                if (-not $parent.WaitForExit($remainingMs)) { throw "QUASAR (PID $($plan.pid)) did not exit within 60 seconds" }
+                Wait-ProcessExitResponsive $parent $deadline "QUASAR (PID $($plan.pid)) did not exit within 60 seconds"
             }
         } finally { $parent.Dispose() }
         Write-ProtocolLog "Parent PID $($plan.pid) exited."
@@ -351,13 +692,11 @@ try {
             $procPath = $null
             try { $procPath = $proc.Path } catch {}
             if ($procPath -and $procPath -ieq $plan.exe) {
-                $remainingMs = [int][Math]::Max(1, ($deadline - [DateTime]::UtcNow).TotalMilliseconds)
-                if (-not $proc.WaitForExit($remainingMs)) {
-                    throw "Another QUASAR instance (PID $($proc.Id)) did not exit within 60 seconds"
-                }
+                Wait-ProcessExitResponsive $proc $deadline "Another QUASAR instance (PID $($proc.Id)) did not exit within 60 seconds"
             }
         } finally { $proc.Dispose() }
     }
+    Update-InstallerUi -stepIndex 1 -percent 8 -detail 'manifest.json' -Force
     Assert-PlainPath $install
     Assert-PlainPath $plan.exe
     $lockPath = Join-Path $install '.batat-update.lock'
@@ -371,27 +710,33 @@ try {
     if (-not $plan.PSObject.Properties['manifest_sha256'] -or [string]::IsNullOrWhiteSpace($plan.manifest_sha256)) {
         throw 'Missing prepared manifest digest in plan'
     }
-    if ((Get-FileHash -LiteralPath $manifestPath -Algorithm SHA256).Hash -ine $plan.manifest_sha256) {
+    if ((Get-FastFileSha256 $manifestPath) -ine $plan.manifest_sha256) {
         throw 'Prepared manifest integrity check failed'
     }
     $manifest = Read-Manifest
     Set-PackageExecutable @($manifest.files | ForEach-Object path)
     $expectedHashes = @{}
     $expectedHashes['manifest.json'] = [string]$plan.manifest_sha256
+    $verifyTotal = [Math]::Max(1, @($manifest.files).Count)
+    $verifyDone = 0
     foreach ($entry in $manifest.files) {
         Assert-ReleasePath $entry.path
         $payloadFile = Join-Path $payload $entry.path
         Assert-PlainPath $payloadFile
         $item = Get-Item -LiteralPath $payloadFile
         if ($item.Length -ne $entry.bytes -or
-            (Get-FileHash -LiteralPath $payloadFile -Algorithm SHA256).Hash -ine $entry.sha256) {
+            (Get-FastFileSha256 $payloadFile) -ine $entry.sha256) {
             throw "Prepared payload integrity check failed: $($entry.path)"
         }
         if ($entry.path -ceq $newExe -and $entry.sha256 -ine $manifest.source_exe_sha256) {
             throw 'Executable digest differs from the manifest'
         }
         $expectedHashes[$entry.path] = [string]$entry.sha256
+        $verifyDone++
+        $pct = 8 + [int][Math]::Floor(27.0 * $verifyDone / $verifyTotal)
+        Update-InstallerUi -percent $pct -detail "$verifyDone / $verifyTotal"
     }
+    Update-InstallerUi -stepIndex 2 -percent 36 -detail '' -Force
     $transaction = Join-Path $install ('.batat-update-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($transaction)
     $recovery = Join-Path $transaction 'recovery'
@@ -425,8 +770,12 @@ try {
             }
         }
     }
+    Update-InstallerUi -stepIndex 3 -percent 42 -detail '' -Force
     # Replace the executable last. Keep the installed filename so existing shortcuts work.
-    foreach ($path in ($paths + @('manifest.json', $newExe))) {
+    $installList = @($paths + @('manifest.json', $newExe))
+    $installTotal = [Math]::Max(1, $installList.Count)
+    $installDone = 0
+    foreach ($path in $installList) {
         Assert-ReleasePath $path
         $destination = if ($path -ceq $newExe) { $plan.exe } else { Join-Path $install $path }
         Assert-Destination $path $destination $installedPaths
@@ -436,7 +785,7 @@ try {
         $payloadSource = Join-Path $payload $path
         Assert-PlainPath $payloadSource
         [IO.File]::Copy($payloadSource, $incoming, $true)
-        if ((Get-FileHash -LiteralPath $incoming -Algorithm SHA256).Hash -ine $expectedHashes[$path]) {
+        if ((Get-FastFileSha256 $incoming) -ine $expectedHashes[$path]) {
             throw "Incoming file integrity check failed: $path"
         }
         $existed = [IO.File]::Exists($destination)
@@ -447,18 +796,26 @@ try {
             Invoke-FileMoveWithRetry $incoming $destination
             $changes.Add(@{ Target = $destination; Backup = $backup; Existed = $false })
         }
+        $installDone++
+        $pct = 42 + [int][Math]::Floor(53.0 * $installDone / $installTotal)
+        Update-InstallerUi -percent $pct -detail "$installDone / $installTotal  ($path)"
     }
+    Update-InstallerUi -stepIndex 4 -percent 98 -detail "QUASAR v$($plan.version)" -Force
     Write-ProtocolLog "Replaced $($changes.Count) files cleanly; launching updated QUASAR..."
     Write-ProtocolLog "=== END OF UPDATE PROTOCOL (STATUS=SUCCESS_LAUNCHING) ==="
     Start-Quasar
+    Update-InstallerUi -stepIndex 5 -percent 100 -detail "QUASAR v$($plan.version)" -Force
+    Close-InstallerUi
 } catch {
     $reason = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message.Trim() } else { "$_" }
     Write-ProtocolLog "Install FAILED: $reason (changes applied=$($changes.Count); starting rollback)"
+    $rollbackLabel = Get-UiText 'rollback' 'Installation failed — rolling back changes...'
+    Update-InstallerUi -detail $rollbackLabel -barMode 'rollback' -Force
     for ($index = $changes.Count - 1; $index -ge 0; $index--) {
         $change = $changes[$index]
         try {
             if ($change.Existed -and [IO.File]::Exists($change.Target)) {
-                if ((Get-FileHash -LiteralPath $change.Backup).Hash -cne (Get-FileHash -LiteralPath $change.Target).Hash) {
+                if ((Get-FastFileSha256 $change.Backup) -cne (Get-FastFileSha256 $change.Target)) {
                     $discard = Join-Path $transaction ("rollback-discard-" + $index)
                     Invoke-FileReplaceWithRetry $change.Backup $change.Target $discard
                 }
@@ -471,9 +828,11 @@ try {
             $rollbackFailed = $true
             Write-ProtocolLog "Rollback error for '$($change.Target)': $($_.Exception.Message)"
         }
+        Update-InstallerUi -detail "$rollbackLabel ($($changes.Count - $index)/$($changes.Count))"
     }
     Write-ProtocolLog "Rollback complete (rollbackFailed=$rollbackFailed)."
     Write-ProtocolLog "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ==="
+    Close-InstallerUi
     # A second updater may own this installation. Leave its restart to it.
     if ($lock -and -not $rollbackFailed) {
         try { Start-Quasar } catch {}
@@ -489,6 +848,8 @@ try {
     }
     exit 1
 } finally {
+    Close-InstallerUi
+    if ($script:sha256Engine) { $script:sha256Engine.Dispose() }
     if ($transaction -and -not $rollbackFailed) {
         for ($cleanAttempt = 1; $cleanAttempt -le 8; $cleanAttempt++) {
             Remove-Item -LiteralPath $transaction -Recurse -Force -ErrorAction SilentlyContinue

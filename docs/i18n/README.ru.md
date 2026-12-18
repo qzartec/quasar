@@ -52,7 +52,7 @@
 - **Двухпанельный файловый менеджер:** независимые endpoints (локальный диск, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), межсерверное копирование, двухслойный индикатор прогресса, рекурсивный поиск и нативный Drag & Drop на Windows, GNOME/Wayland и X11.
 - **Встроенный редактор кода и логи ошибок:** подсветка синтаксиса (`syntect`/`two-face`), плавающий «Поиск и замена» с регулярными выражениями, форматирование JSON/XML, многоступенчатое сохранение удалённых файлов через `sudo`/`doas` и чтение `0600 root`, а также сортируемая таблица логов ошибок с поиском, зумом деталировки и копированием выделения.
 - **Сетевая топология, трассировка и серверы:** единая нативная 3D-топология на Windows и Linux с защитой от VPN-перехвата, цветовой индикацией открытых портов (оранжевый/красный) и подписями Имя + IP, трассировка на карте (нативный OpenStreetMap на Linux и WebView2 на Windows) с красной линией 5 pt, Ping-монитор с графиками RTT и CSV, сканер портов, Wake-on-LAN, IPv6 и локальные серверы SFTP/HTTP/TFTP/VNC/NFS.
-- **Удобные обновления, надёжный Vault, политики и 6 языков интерфейса:** встроенные обновления (Windows ZIP, Fedora RPM, `.deb`, AppImage) с веб-окном «Что нового» и протоколом `UPDATE`; центр «Подтверждения и запомненные решения», именованные учётные данные Vault, менеджер `known_hosts`, корпоративный режим политик (read-only), импортёры сессий и `ssh_config`, режимы графики `LowPower`/`Software` (Direct3D 12 WARP)/`HighPerformance`, минималистичный режим (`0` холостых перерисовок), English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–175%).
+- **Удобные обновления, ИИ-непрерывность, Vault, политики и 6 языков интерфейса:** нативный Windows-инсталлятор `setup.exe` и встроенные автообновления (Windows installer/ZIP, Fedora RPM, `.deb`, AppImage) с веб-окном «Что нового» и протоколом `UPDATE`; полные ответы ИИ до 64 КиБ, безопасный повтор вопросов без повторного запуска SSH-команд, строка статуса, редактируемая «Цель задачи» и сохранность истории параллельных вкладок; центр «Подтверждения и запомненные решения», именованные учётные данные Vault, менеджер `known_hosts`, корпоративный режим политик (read-only), импортёры сессий и `ssh_config`, режимы графики `LowPower`/`Software` (Direct3D 12 WARP)/`HighPerformance`, минималистичный режим (`0` холостых перерисовок), English, Deutsch, Español, Français, 简体中文, Русский (масштабирование DPI 75–175%).
 
 ## Установка
 
@@ -69,6 +69,7 @@
   ```powershell
   choco install quasar-terminal
   ```
+- **Windows x64 (нативный установщик — рекомендуется):** скачайте и запустите `QUASAR-<версия>-win64-setup.exe` на [GitHub Releases](https://github.com/qzartec/quasar/releases) — установка с ярлыками «Пуск»/Рабочий стол, регистрацией в «Приложения и возможности» (`uninstall.exe` сохраняет профиль и Vault), проверкой SHA-256 и бесшовными автообновлениями (поддерживается `--silent`).
 - **Windows x64 (Portable ZIP):** скачайте `QUASAR-<версия>-win64.zip` на [GitHub Releases](https://github.com/qzartec/quasar/releases), распакуйте и запустите `QUASAR.exe`.
 - **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — рекомендуется, Fedora 43–45, автообновления `dnf`):**
   ```bash
@@ -77,18 +78,18 @@
   ```
 - **Fedora Linux x86_64 (прямой RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (пакет `.deb`):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
   ```
 - **Linux x86_64 (универсальный AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

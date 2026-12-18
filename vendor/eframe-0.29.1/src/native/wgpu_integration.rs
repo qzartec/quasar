@@ -737,6 +737,7 @@ impl<'app> WgpuWinitRunning<'app> {
                 &textures_delta,
                 screenshot_requested,
             );
+            let mut had_follow_up_action = false;
             if let Some(screenshot) = screenshot {
                 egui_winit
                     .egui_input_mut()
@@ -745,6 +746,7 @@ impl<'app> WgpuWinitRunning<'app> {
                         viewport_id,
                         image: screenshot.into(),
                     });
+                had_follow_up_action = true;
             }
 
             for action in viewport.actions_requested.drain() {
@@ -754,14 +756,20 @@ impl<'app> WgpuWinitRunning<'app> {
                     }
                     ActionRequested::Cut => {
                         egui_winit.egui_input_mut().events.push(egui::Event::Cut);
+                        had_follow_up_action = true;
                     }
                     ActionRequested::Copy => {
                         egui_winit.egui_input_mut().events.push(egui::Event::Copy);
+                        had_follow_up_action = true;
                     }
                     ActionRequested::Paste => {
                         egui_winit.push_paste_event();
+                        had_follow_up_action = true;
                     }
                 }
+            }
+            if had_follow_up_action {
+                egui_ctx.request_repaint_of(viewport_id);
             }
 
             integration.post_rendering(window);
@@ -1142,6 +1150,7 @@ fn render_immediate_viewport(
             &textures_delta,
             screenshot_requested,
         );
+        let mut had_follow_up_action = false;
         if let Some(screenshot) = screenshot {
             egui_winit
                 .egui_input_mut()
@@ -1150,6 +1159,7 @@ fn render_immediate_viewport(
                     viewport_id: ids.this,
                     image: screenshot.into(),
                 });
+            had_follow_up_action = true;
         }
 
         for action in viewport.actions_requested.drain() {
@@ -1157,14 +1167,20 @@ fn render_immediate_viewport(
                 ActionRequested::Screenshot => {}
                 ActionRequested::Cut => {
                     egui_winit.egui_input_mut().events.push(egui::Event::Cut);
+                    had_follow_up_action = true;
                 }
                 ActionRequested::Copy => {
                     egui_winit.egui_input_mut().events.push(egui::Event::Copy);
+                    had_follow_up_action = true;
                 }
                 ActionRequested::Paste => {
                     egui_winit.push_paste_event();
+                    had_follow_up_action = true;
                 }
             }
+        }
+        if had_follow_up_action {
+            egui_ctx.request_repaint_of(ids.this);
         }
 
         egui_winit.handle_platform_output(window, platform_output);

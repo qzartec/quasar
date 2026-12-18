@@ -52,7 +52,7 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
 - **Gestionnaire de fichiers à double panneau :** endpoints indépendants (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copie serveur-à-serveur, progression à deux niveaux, recherche récursive et glisser-déposer natif sous Windows, GNOME/Wayland et X11.
 - **Éditeur de code & journal d'erreurs :** coloration syntaxique (`syntect`/`two-face`), Rechercher & Remplacer avec regex, formatage JSON/XML, sauvegarde distante multi-étapes avec `sudo`/`doas` et lecture `0600 root`, et tableau d'erreurs triable avec recherche, zoom persistant et copie à la sélection.
 - **Topologie réseau, Traceroute et serveurs locaux :** topologie 3D native unifiée sous Windows et Linux avec garde VPN/proxy, nœuds colorés selon la criticité des ports (orange/rouge) étiquetés Nom + IP, carte Traceroute en ligne rouge 5 pt (rendu natif Linux), moniteur Ping avec graphiques RTT et CSV, scanner de ports, Wake-on-LAN, IPv6 et serveurs locaux SFTP/HTTP/TFTP/VNC/NFS.
-- **Mises à jour, coffre-fort, politiques et 6 langues :** mises à jour intégrées (Windows ZIP, Fedora RPM, `.deb`, AppImage) avec fenêtre « Nouveautés » au style web et journal `UPDATE` ; centre « Confirmations et décisions mémorisées », identifiants nommés dans le coffre-fort, gestionnaire `known_hosts`, mode politique d'entreprise en lecture seule, importateurs de sessions & `ssh_config`, modes graphiques (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), mode minimaliste (`0` redessin au repos) ; English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–175 %).
+- **Mises à jour, continuité IA, coffre-fort, politiques et 6 langues :** installateur Windows natif `setup.exe` et mises à jour intégrées (installateur/ZIP Windows, Fedora RPM, `.deb`, AppImage) avec fenêtre « Nouveautés » au style web et journal `UPDATE` ; réponses IA complètes jusqu'à 64 Kio, relance sûre sans réexécuter les commandes SSH, barre d'état persistante, objectif de tâche modifiable et historique fiable sur onglets parallèles ; centre « Confirmations et décisions mémorisées », identifiants nommés dans le coffre-fort, gestionnaire `known_hosts`, mode politique d'entreprise en lecture seule, importateurs de sessions & `ssh_config`, modes graphiques (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), mode minimaliste (`0` redessin au repos) ; English, Deutsch, Español, Français, 简体中文, Русский (mise à l'échelle DPI 75–175 %).
 
 ## Installation
 
@@ -69,6 +69,7 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
   ```powershell
   choco install quasar-terminal
   ```
+- **Windows x64 (Installateur natif — recommandé) :** Téléchargez et exécutez `QUASAR-<version>-win64-setup.exe` depuis [GitHub Releases](https://github.com/qzartec/quasar/releases) pour une installation guidée avec raccourcis Menu Démarrer/Bureau, inscription dans Applications installées (`uninstall.exe` préserve le profil et le coffre-fort), vérification SHA-256 et mises à jour automatiques transparentes (`--silent` pris en charge).
 - **Windows x64 (ZIP portable) :** Téléchargez `QUASAR-<version>-win64.zip` depuis [GitHub Releases](https://github.com/qzartec/quasar/releases), extrayez-le et lancez `QUASAR.exe`.
 - **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — recommandé, Fedora 43–45, mises à jour automatiques `dnf`) :**
   ```bash
@@ -77,18 +78,18 @@ Gratuit et open source pour un usage personnel et professionnel — sans Electro
   ```
 - **Fedora Linux x86_64 (RPM direct) :**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal-6.39.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (paquet `.deb`) :**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/quasar-terminal_6.39.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.39.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
   ```
 - **Linux x86_64 (AppImage universel — Ubuntu, Debian, Mint, Arch, Fedora) :**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.39.0-1.fc45/QUASAR-Terminal-6.39.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.39.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.39.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew) :**
   ```bash

@@ -566,10 +566,12 @@ impl Dnd {
     pub(super) fn set_clipboard_text(&mut self, text: String) {
         let _ = self.queue.dispatch_pending(&mut self.state);
         self.state.clipboard_text = text;
-        if let Some(previous) = self.state.clipboard_source.take() {
-            previous.destroy();
-        }
+        let previous = self.state.clipboard_source.take();
         if self.state.latest_serial == 0 {
+            if let Some(prev) = previous {
+                prev.destroy();
+                let _ = self.connection.flush();
+            }
             return;
         }
         if let (Some(manager), Some(data_device), Some(qh)) = (
@@ -583,8 +585,14 @@ impl Dnd {
             source.offer("text/plain".into());
             source.offer(OWN_CLIPBOARD_MIME.into());
             data_device.set_selection(Some(&source), self.state.latest_serial);
-            let _ = self.connection.flush();
             self.state.clipboard_source = Some(source);
+            if let Some(prev) = previous {
+                prev.destroy();
+            }
+            let _ = self.connection.flush();
+        } else if let Some(prev) = previous {
+            prev.destroy();
+            let _ = self.connection.flush();
         }
     }
 }
@@ -710,7 +718,10 @@ impl Dispatch<WlPointer, ()> for DndState {
         _: &QueueHandle<Self>,
     ) {
         match event {
-            wl_pointer::Event::Enter { surface, .. } => {
+            wl_pointer::Event::Enter {
+                serial, surface, ..
+            } => {
+                state.latest_serial = serial;
                 state.pointer_surface = Some(surface);
             }
             wl_pointer::Event::Leave { surface, .. } => {
@@ -762,15 +773,7 @@ impl Dispatch<WlDataDevice, ()> for DndState {
                         .undetermined_offers
                         .remove(&offer.id())
                         .unwrap_or_default();
-                    let is_own = mimes.iter().any(|mime| mime == OWN_CLIPBOARD_MIME);
-                    if !is_own {
-                        if let Some(stale) = state.clipboard_source.take() {
-                            stale.destroy();
-                        }
-                    }
                     state.selection_offer = Some((offer, mimes));
-                } else if let Some(stale) = state.clipboard_source.take() {
-                    stale.destroy();
                 }
             }
             wl_data_device::Event::Enter {

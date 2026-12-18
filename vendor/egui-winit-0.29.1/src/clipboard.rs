@@ -66,6 +66,8 @@ pub struct Clipboard {
 struct ClipboardInner {
     #[cfg(all(feature = "arboard", not(target_os = "android")))]
     arboard: Option<arboard::Clipboard>,
+    #[cfg(all(feature = "arboard", not(target_os = "android")))]
+    use_os_clipboard: bool,
 
     #[cfg(all(
         any(
@@ -96,6 +98,8 @@ impl Clipboard {
             inner: Rc::new(RefCell::new(ClipboardInner {
                 #[cfg(feature = "arboard")]
                 arboard: None,
+                #[cfg(feature = "arboard")]
+                use_os_clipboard: false,
                 clipboard: text.to_owned(),
             })),
         }
@@ -117,6 +121,8 @@ impl Clipboard {
         let inner = Rc::new(RefCell::new(ClipboardInner {
             #[cfg(all(feature = "arboard", not(target_os = "android")))]
             arboard: init_arboard(),
+            #[cfg(all(feature = "arboard", not(target_os = "android")))]
+            use_os_clipboard: true,
 
             #[cfg(all(
                 any(
@@ -180,14 +186,26 @@ impl ClipboardInner {
         }
 
         #[cfg(all(feature = "arboard", not(target_os = "android")))]
-        if let Some(clipboard) = &mut self.arboard {
-            return match clipboard.get_text() {
-                Ok(text) => Some(text),
-                Err(err) => {
-                    log::error!("arboard paste error: {err}");
-                    None
+        if self.use_os_clipboard {
+            if self.arboard.is_none() {
+                self.arboard = init_arboard();
+            }
+            if let Some(clipboard) = &mut self.arboard {
+                const MAX_ATTEMPTS: usize = 12;
+                for attempt in 0..MAX_ATTEMPTS {
+                    match clipboard.get_text() {
+                        Ok(text) => return Some(text),
+                        Err(arboard::Error::ClipboardOccupied) if attempt + 1 < MAX_ATTEMPTS => {
+                            std::thread::sleep(std::time::Duration::from_millis(15));
+                        }
+                        Err(arboard::Error::ContentNotAvailable) => return None,
+                        Err(err) => {
+                            log::error!("arboard paste error: {err}");
+                            return None;
+                        }
+                    }
                 }
-            };
+            }
         }
 
         Some(self.clipboard.clone())
@@ -220,11 +238,29 @@ impl ClipboardInner {
         }
 
         #[cfg(all(feature = "arboard", not(target_os = "android")))]
-        if let Some(clipboard) = &mut self.arboard {
-            if let Err(err) = clipboard.set_text(text) {
-                log::error!("arboard copy/cut error: {err}");
+        if self.use_os_clipboard {
+            if self.arboard.is_none() {
+                self.arboard = init_arboard();
             }
-            return;
+            if let Some(clipboard) = &mut self.arboard {
+                const MAX_ATTEMPTS: usize = 12;
+                let mut last_err = None;
+                for attempt in 0..MAX_ATTEMPTS {
+                    match clipboard.set_text(text.clone()) {
+                        Ok(()) => return,
+                        Err(err) => {
+                            last_err = Some(err);
+                            if attempt + 1 < MAX_ATTEMPTS {
+                                std::thread::sleep(std::time::Duration::from_millis(15));
+                            }
+                        }
+                    }
+                }
+                if let Some(err) = last_err {
+                    log::error!("arboard copy/cut error: {err}");
+                }
+                return;
+            }
         }
     }
 }

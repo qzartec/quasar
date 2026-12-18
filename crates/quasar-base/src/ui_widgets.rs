@@ -277,6 +277,7 @@ pub fn show_notifications(ctx: &egui::Context) {
         success_notification(ctx, key);
     }
 
+    let already_copied = ctx.output(|o| !o.copied_text.is_empty());
     let pending_label_copy_id = egui::Id::new("pending-label-copy-toast");
     let has_label_selection =
         egui::text_selection::LabelSelectionState::load(ctx).has_selection();
@@ -287,13 +288,14 @@ pub fn show_notifications(ctx: &egui::Context) {
                 .zip(i.pointer.interact_pos())
                 .is_some_and(|(a, b)| a.distance(b) > 3.0)
     });
-    if dragged_release && has_label_selection {
+    if dragged_release && has_label_selection && !already_copied {
         let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
         ctx.data_mut(|d| d.insert_temp(pending_label_copy_id, cursor));
         ctx.send_viewport_cmd(egui::ViewportCommand::RequestCopy);
         ctx.request_repaint();
     }
-    let copy_event_for_label = has_label_selection
+    let copy_event_for_label = !already_copied
+        && has_label_selection
         && ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Copy)));
     if copy_event_for_label {
         let saved_cursor = ctx
@@ -302,7 +304,7 @@ pub fn show_notifications(ctx: &egui::Context) {
         let cursor = saved_cursor
             .or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
         cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
-    } else if ctx.output(|o| !o.copied_text.is_empty()) {
+    } else if already_copied {
         ctx.data_mut(|d| d.remove::<Option<egui::Pos2>>(pending_label_copy_id));
         let cursor = ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
         cursor_toast_with_fade(ctx, "msg.cfe5de1fa143a9e5", cursor, 2.5);
@@ -2703,6 +2705,7 @@ pub enum Icon {
     File,
     Log,
     Macros,
+    Snippets,
     Connections,
     Up,
     Down,
@@ -5568,6 +5571,11 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(5., 13.), (9.5, 13.)]);
         }
         Icon::Macros => paint_icon(ui, rect, Icon::Play, stroke),
+        Icon::Snippets => {
+            line(&[(5.0, 4.0), (1.5, 8.0), (5.0, 12.0)]);
+            line(&[(9.5, 2.5), (6.5, 13.5)]);
+            line(&[(11.0, 4.0), (14.5, 8.0), (11.0, 12.0)]);
+        }
         Icon::Connections => {
             for x in [1., 6., 11.] {
                 box_at(x, 2., x + 4., 15.);

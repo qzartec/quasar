@@ -9880,7 +9880,11 @@ impl App {
                     self.vnc.flush();
                     self.rdp.flush();
                     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
-                    self.app_update.commit_shutdown(ctx);
+                    if !self.app_update.commit_shutdown(ctx) {
+                        self.approved_exit_generation = None;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                        ui_dialogs::cancel_application_close(ctx);
+                    }
                 }
                 workspace_tabs::CloseGate::ReviewRequired => {
                     self.approved_exit_generation = None;
@@ -14886,6 +14890,7 @@ impl App {
                                 }
                             });
                             ctx.send_viewport_cmd_to(vp, egui::ViewportCommand::RequestPaste);
+                            ctx.request_repaint_of(vp);
                         }
                     }
                 }

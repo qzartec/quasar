@@ -2121,6 +2121,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("请选择未使用的名称，而不是 {}" $(, $($args)*)?),
         }
     };
+    ("Выбираю модель · {seconds} с" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.43b7fba32f77570a" $(, $($args)*)?)
+    };
+    ("msg.43b7fba32f77570a" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Selecting model · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Выбираю модель · {seconds} с" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Wähle Modell · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Seleccionando modelo · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Sélection du modèle · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在选择模型 · {seconds} 秒" $(, $($args)*)?),
+        }
+    };
     ("Выбран предустановленный пример: {label}. Личный файл не отправляется." $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.be19db62f3c5c6f6" $(, $($args)*)?)
     };
@@ -2262,6 +2275,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Dos paneles · {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Deux panneaux · {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("两个面板 · {}" $(, $($args)*)?),
+        }
+    };
+    ("Диагностика: код {code} · шаг {step} · получено {received} Б · показано {shown} Б · {duration} мс" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.72932b856f2b8ba3" $(, $($args)*)?)
+    };
+    ("msg.72932b856f2b8ba3" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Diagnostics: code {code} · step {step} · received {received} B · shown {shown} B · {duration} ms" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Диагностика: код {code} · шаг {step} · получено {received} Б · показано {shown} Б · {duration} мс" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Diagnose: Code {code} · Schritt {step} · empfangen {received} B · angezeigt {shown} B · {duration} ms" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Diagnóstico: código {code} · paso {step} · recibido {received} B · mostrado {shown} B · {duration} ms" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Diagnostic : code {code} · étape {step} · reçu {received} o · affiché {shown} o · {duration} ms" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("诊断：代码 {code} · 步骤 {step} · 接收 {received} 字节 · 显示 {shown} 字节 · {duration} 毫秒" $(, $($args)*)?),
         }
     };
     ("Диагностический архив сохранён: {path}" $(, $($args:tt)*)?) => {
@@ -2407,6 +2433,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("已添加配置：{added}" $(, $($args)*)?),
         }
     };
+    ("Достигнут лимит запусков ({completed}/{max}). Последний шаг завершён." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.18c7ee84b6184921" $(, $($args)*)?)
+    };
+    ("msg.18c7ee84b6184921" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Step limit reached ({completed}/{max}). Last step completed." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Достигнут лимит запусков ({completed}/{max}). Последний шаг завершён." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Schrittlimit erreicht ({completed}/{max}). Letzter Schritt abgeschlossen." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Límite de pasos alcanzado ({completed}/{max}). Último paso completado." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Limite d’étapes atteinte ({completed}/{max}). Dernière étape terminée." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("已达到步骤上限（{completed}/{max}）。上一步已完成。" $(, $($args)*)?),
+        }
+    };
     ("Достигнут лимит правил триггеров ({count}/{max}). Удалите существующее правило, чтобы добавить новое." $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.04117558df3fd608" $(, $($args)*)?)
     };
@@ -2496,6 +2535,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Cambios · {name}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Non enregistré · {name}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("有未保存的更改 · {name}" $(, $($args)*)?),
+        }
+    };
+    ("Жду ответ модели · {seconds} с" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.01a48c1c37f1a4cc" $(, $($args)*)?)
+    };
+    ("msg.01a48c1c37f1a4cc" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Waiting for model response · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Жду ответ модели · {seconds} с" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Warte auf Modellantwort · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Esperando respuesta del modelo · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Attente de la réponse du modèle · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在等待模型回复 · {seconds} 秒" $(, $($args)*)?),
         }
     };
     ("Заблокировано политикой организации: {reason}" $(, $($args:tt)*)?) => {
@@ -2823,6 +2875,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("终端写入：{error}" $(, $($args)*)?),
         }
     };
+    ("Запрос превышает окно контекста модели ({required}/{window})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.38c289597e1a0079" $(, $($args)*)?)
+    };
+    ("msg.38c289597e1a0079" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Request exceeds model context window ({required}/{window})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Запрос превышает окно контекста модели ({required}/{window})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Anfrage überschreitet das Kontextfenster des Modells ({required}/{window})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La solicitud supera la ventana de contexto del modelo ({required}/{window})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("La requête dépasse la fenêtre de contexte du modèle ({required}/{window})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("请求超出模型上下文窗口（{required}/{window}）。" $(, $($args)*)?),
+        }
+    };
     ("Запуск {SERVER_NAME} прерван" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.9243c95877e6dfb2" $(, $($args)*)?)
     };
@@ -3109,6 +3174,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("S3 上传结果未知：{path}。重试前请检查对象；它可能已写入。" $(, $($args)*)?),
         }
     };
+    ("Исчерпан бюджет токенов задачи ({committed}/{budget})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.03fdaa43628d3640" $(, $($args)*)?)
+    };
+    ("msg.03fdaa43628d3640" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Task token budget exhausted ({committed}/{budget})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Исчерпан бюджет токенов задачи ({committed}/{budget})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Token-Budget der Aufgabe erschöpft ({committed}/{budget})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Presupuesto de tokens de la tarea agotado ({committed}/{budget})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Budget de jetons de la tâche épuisé ({committed}/{budget})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("任务令牌预算已用尽（{committed}/{budget}）。" $(, $($args)*)?),
+        }
+    };
     ("Каждый монитор {}×{}; общий рабочий стол {}×{}. Автоматическое изменение размера отключено." $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.0a38ea2caa227424" $(, $($args)*)?)
     };
@@ -3302,6 +3380,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Comando bloqueado por la comprobación de seguridad: {reason}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Commande bloquée par le contrôle de sécurité : {reason}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("命令被安全检查拦截：{reason}" $(, $($args)*)?),
+        }
+    };
+    ("Команда отправлена. Жду приглашение оболочки · {seconds} с" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.f22144fb4aaac8d7" $(, $($args)*)?)
+    };
+    ("msg.f22144fb4aaac8d7" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Command sent. Waiting for shell prompt · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Команда отправлена. Жду приглашение оболочки · {seconds} с" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Befehl gesendet. Warte auf Shell-Prompt · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Comando enviado. Esperando prompt del shell · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Commande envoyée. Attente de l’invite shell · {seconds} s" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("命令已发送。正在等待 Shell 提示符 · {seconds} 秒" $(, $($args)*)?),
         }
     };
     ("Копирование · {}" $(, $($args:tt)*)?) => {
@@ -5280,6 +5371,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("某些字符无法以 {} 表示。请选择其他编码" $(, $($args)*)?),
         }
     };
+    ("Неотвеченный вопрос: {preview}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.1f659150fd26dc54" $(, $($args)*)?)
+    };
+    ("msg.1f659150fd26dc54" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Unanswered question: {preview}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Неотвеченный вопрос: {preview}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Unbeantwortete Frage: {preview}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Pregunta sin respuesta: {preview}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Question sans réponse : {preview}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("未回答的问题：{preview}" $(, $($args)*)?),
+        }
+    };
     ("Неподдерживаемая глубина пикселя клиента: {bits}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.968d015601db02a1" $(, $($args)*)?)
     };
@@ -5995,6 +6099,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("解析 .rdp 文件第 {line} 行时出错：{reason}" $(, $($args)*)?),
         }
     };
+    ("Ошибка сохранения истории чата: {error}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.247f99a841f776ea" $(, $($args)*)?)
+    };
+    ("msg.247f99a841f776ea" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Failed to save chat history: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Ошибка сохранения истории чата: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Fehler beim Speichern des Chatverlaufs: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Error al guardar el historial del chat: {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Erreur d’enregistrement de l’historique du chat : {error}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("保存聊天记录失败：{error}" $(, $($args)*)?),
+        }
+    };
     ("Ошибка сохранения триггеров: {error}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.99e4093f7df98bd3" $(, $($args)*)?)
     };
@@ -6385,6 +6502,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("我确认允许通过网络访问 {address} 上的 {service}。此服务没有密码保护。" $(, $($args)*)?),
         }
     };
+    ("Подтверждённые шаги ({count})" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.53ebea9ae868cb96" $(, $($args)*)?)
+    };
+    ("msg.53ebea9ae868cb96" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Confirmed steps ({count})" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Подтверждённые шаги ({count})" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Bestätigte Schritte ({count})" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Pasos confirmados ({count})" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Étapes confirmées ({count})" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("已确认步骤（{count}）" $(, $($args)*)?),
+        }
+    };
     ("Поиск: /{query}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.489ecb4198b8e766" $(, $($args)*)?)
     };
@@ -6448,6 +6578,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Mostrando {shown} de {total} entradas" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("{shown} entrées affichées sur {total}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("显示 {shown} / {total} 条记录" $(, $($args)*)?),
+        }
+    };
+    ("Показать полностью ({chars} симв.)" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.decc60de1b4e5b5e" $(, $($args)*)?)
+    };
+    ("msg.decc60de1b4e5b5e" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Show full text ({chars} chars)" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Показать полностью ({chars} симв.)" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Vollständig anzeigen ({chars} Zeichen)" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Mostrar completo ({chars} car.)" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Afficher tout ({chars} car.)" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("显示全部（{chars} 字符）" $(, $($args)*)?),
         }
     };
     ("Получение · {}" $(, $($args:tt)*)?) => {

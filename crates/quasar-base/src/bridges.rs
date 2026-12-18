@@ -18,6 +18,16 @@ pub trait AiTerminal {
     fn screen_revision(&self) -> u64;
     fn screen_contents(&self) -> String;
     fn write_bytes(&mut self, bytes: &[u8]) -> anyhow::Result<()>;
+    fn is_scrolled_up(&self) -> bool {
+        false
+    }
+    fn scroll_to_bottom(&mut self) {}
+    fn is_alternate_screen(&self) -> bool {
+        false
+    }
+    fn is_cursor_hidden(&self) -> bool {
+        false
+    }
 }
 
 pub trait RemoteMacroRecorder {

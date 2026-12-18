@@ -4164,6 +4164,25 @@ impl quasar_base::AiTerminal for Terminal {
     fn write_bytes(&mut self, bytes: &[u8]) -> Result<()> {
         self.write(bytes)
     }
+
+    fn is_scrolled_up(&self) -> bool {
+        self.parser.screen().scrollback() != 0
+    }
+
+    fn scroll_to_bottom(&mut self) {
+        if self.parser.screen().scrollback() != 0 {
+            self.parser.screen_mut().set_scrollback(0);
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    fn is_alternate_screen(&self) -> bool {
+        self.parser.screen().alternate_screen()
+    }
+
+    fn is_cursor_hidden(&self) -> bool {
+        self.parser.screen().hide_cursor()
+    }
 }
 
 

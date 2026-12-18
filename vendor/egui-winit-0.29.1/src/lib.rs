@@ -447,10 +447,10 @@ impl State {
 
     /// Places the text onto the clipboard.
     pub fn set_clipboard_text(&mut self, text: String) {
+        self.clipboard.set(text);
         if let Some(overlay) = clipboard::overlay(&self.egui_ctx) {
             overlay.revoke();
         }
-        self.clipboard.set(text);
     }
 
     /// Reads the clipboard and pushes an `egui::Event::Paste` into `egui_input`

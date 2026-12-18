@@ -56,8 +56,8 @@ pub(crate) fn default_lc_ctype(
     }
 }
 
-const KEEPALIVE_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
-const KEEPALIVE_REPLY_TIMEOUT_MS: u32 = 3_000;
+const KEEPALIVE_REPLY_TIMEOUT_MS: u32 = 15_000;
+const KEEPALIVE_MAX_CONSECUTIVE_TIMEOUTS: u32 = 6;
 const INTERACTIVE_GRACE: Duration = Duration::from_millis(1500);
 static WORKSPACE_WINDOW_VISIBLE: AtomicBool = AtomicBool::new(true);
 static WORKSPACE_MONITORING_ENABLED: AtomicBool = AtomicBool::new(true);
@@ -98,8 +98,10 @@ impl Drop for TimeoutGuard<'_> {
 
 pub(crate) struct KeepaliveRttMonitor {
     next_due: Instant,
+    interval: Duration,
     window_visible: Arc<AtomicBool>,
     last_rtt_ms: Option<u32>,
+    consecutive_timeouts: u32,
 }
 
 impl KeepaliveRttMonitor {
@@ -107,13 +109,15 @@ impl KeepaliveRttMonitor {
         let interval = Duration::from_secs(u64::from(interval_secs.max(2)));
         Self {
             next_due: Instant::now() + interval,
+            interval,
             window_visible,
             last_rtt_ms: None,
+            consecutive_timeouts: 0,
         }
     }
 
     pub(crate) fn configure_session(session: &ssh2::Session, interval_secs: u16) {
-        session.set_keepalive(true, u32::from(interval_secs.max(2)));
+        session.set_keepalive(false, u32::from(interval_secs.max(2)));
     }
 
     pub(crate) fn is_paused(&self) -> bool {
@@ -131,21 +135,37 @@ impl KeepaliveRttMonitor {
         session: &ssh2::Session,
         now: Instant,
     ) -> Result<Option<u32>> {
-        if self.is_paused() || now < self.next_due {
+        if now < self.next_due {
             return Ok(None);
         }
         let _timeout = TimeoutGuard::enter(session, KEEPALIVE_REPLY_TIMEOUT_MS);
         let started = Instant::now();
-        let next = keepalive_retry_seconds(session.keepalive_send())
-            .context(crate::file_ops::LocalizedFileError("msg.5130cdd65c588e42"))?;
-        let elapsed = started.elapsed();
-        if elapsed > KEEPALIVE_REPLY_TIMEOUT {
-            bail!(crate::file_ops::LocalizedFileError("msg.5130cdd65c588e42"));
+        match session.keepalive_send() {
+            Ok(seconds) => {
+                self.consecutive_timeouts = 0;
+                let elapsed = started.elapsed();
+                let rtt_ms = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
+                self.last_rtt_ms = Some(rtt_ms);
+                self.next_due = Instant::now() + Duration::from_secs(u64::from(seconds.max(1)));
+                Ok(Some(rtt_ms))
+            }
+            Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
+                self.next_due = Instant::now() + Duration::from_secs(1);
+                Ok(None)
+            }
+            Err(error) if error.code() == ssh2::ErrorCode::Session(-9) => {
+                self.consecutive_timeouts = self.consecutive_timeouts.saturating_add(1);
+                if self.consecutive_timeouts >= KEEPALIVE_MAX_CONSECUTIVE_TIMEOUTS {
+                    return Err(error)
+                        .context(crate::file_ops::LocalizedFileError("msg.5130cdd65c588e42"));
+                }
+                self.next_due = Instant::now() + self.interval;
+                Ok(None)
+            }
+            Err(error) => {
+                Err(error).context(crate::file_ops::LocalizedFileError("msg.5130cdd65c588e42"))
+            }
         }
-        let rtt_ms = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
-        self.last_rtt_ms = Some(rtt_ms);
-        self.next_due = Instant::now() + Duration::from_secs(next.max(1));
-        Ok(Some(rtt_ms))
     }
 }
 

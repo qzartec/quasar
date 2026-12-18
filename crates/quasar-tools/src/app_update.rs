@@ -921,13 +921,22 @@ fn select_release_with_notes(
                 return None;
             }
             let version = release.tag_name.trim_start_matches('v');
-            let name = platform.asset_name(version);
-            let url = format!("{DOWNLOADS}/{}/{name}", release.tag_name);
-            let asset = release.assets.iter().find(|asset| {
-                asset.name == name
-                    && asset.browser_download_url == url
-                    && asset.state == "uploaded"
-                    && (1..=MAX_ARCHIVE).contains(&asset.size)
+            let preferred_names: Vec<String> = match platform {
+                Platform::Windows => vec![
+                    format!("QUASAR-{version}-win64-setup.exe"),
+                    platform.asset_name(version),
+                ],
+                Platform::Fedora(_) => vec![platform.asset_name(version)],
+            };
+            let (name, url, asset) = preferred_names.into_iter().find_map(|candidate_name| {
+                let candidate_url = format!("{DOWNLOADS}/{}/{candidate_name}", release.tag_name);
+                let found = release.assets.iter().find(|asset| {
+                    asset.name == candidate_name
+                        && asset.browser_download_url == candidate_url
+                        && asset.state == "uploaded"
+                        && (1..=MAX_ARCHIVE).contains(&asset.size)
+                })?;
+                Some((candidate_name, candidate_url, found))
             })?;
             let sha256 = asset
                 .digest
@@ -2088,6 +2097,10 @@ struct Prepared {
     trace: UpdateTrace,
     #[cfg(windows)]
     powershell: PathBuf,
+    #[cfg(windows)]
+    setup_exe: Option<PathBuf>,
+    #[cfg(windows)]
+    portable: bool,
     #[cfg(target_os = "linux")]
     target: String,
     #[cfg(target_os = "linux")]
@@ -2157,6 +2170,9 @@ impl Prepared {
     fn command(&self, mode: &str) -> Command {
         let script = windows_powershell_command_script(mode);
         let mut command = Command::new(&self.powershell);
+        if mode == "Install" {
+            command.arg("-STA");
+        }
         command
             .args([
                 "-NoLogo",
@@ -2176,6 +2192,69 @@ impl Prepared {
         command
     }
 
+    #[cfg(windows)]
+    fn launch_windows_setup(&self) -> Result<u32> {
+        let setup_exe = self
+            .setup_exe
+            .as_ref()
+            .context("Missing native Windows setup installer path.")?;
+        let target_exe = std::env::current_exe()?;
+        let pid_str = std::process::id().to_string();
+        let lang_code = crate::i18n::language().code();
+        if let Some(log_path) = &self.protocol_log {
+            append_protocol_line(
+                log_path,
+                "LAUNCH",
+                &format!(
+                    "Spawning native Windows setup installer: exe={} target={} parent_pid={pid_str} portable={}",
+                    setup_exe.display(),
+                    target_exe.display(),
+                    self.portable
+                ),
+            );
+        }
+        let mut cmd = Command::new(setup_exe);
+        cmd.args(["--update", "--target-exe"])
+            .arg(&target_exe)
+            .args(["--parent-pid", &pid_str, "--lang", lang_code]);
+        if self.portable {
+            cmd.arg("--portable");
+        }
+        if let Some(log_path) = &self.protocol_log {
+            cmd.arg("--protocol-log").arg(log_path);
+        }
+        let mut child = cmd
+            .current_dir(self.stage.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()?;
+        let pid = child.id();
+        let probe_deadline = Instant::now() + Duration::from_millis(120);
+        while Instant::now() < probe_deadline {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    ensure!(
+                        status.success(),
+                        "Windows setup installer exited immediately with status {:?}.",
+                        status.code()
+                    );
+                    break;
+                }
+                Ok(None) => std::thread::sleep(Duration::from_millis(20)),
+                Err(_) => break,
+            }
+        }
+        if let Some(log_path) = &self.protocol_log {
+            append_protocol_line(
+                log_path,
+                "LAUNCH",
+                &format!("Spawned native Windows setup installer pid={pid}"),
+            );
+        }
+        Ok(pid)
+    }
+
     fn launch(self) -> Result<()> {
         #[cfg(target_os = "linux")]
         let protocol_log_arg = self
@@ -2185,24 +2264,28 @@ impl Prepared {
             .unwrap_or("");
         #[cfg(windows)]
         {
-            if let Some(log_path) = &self.protocol_log {
-                append_protocol_line(
-                    log_path,
-                    "LAUNCH",
-                    &format!(
-                        "Spawning Windows PowerShell Install helper: exe={} stage={}",
-                        self.powershell.display(),
-                        self.stage.path().display()
-                    ),
-                );
-            }
-            let child = self.command("Install").spawn()?;
-            if let Some(log_path) = &self.protocol_log {
-                append_protocol_line(
-                    log_path,
-                    "LAUNCH",
-                    &format!("Spawned Windows installer helper pid={}", child.id()),
-                );
+            if self.setup_exe.is_some() {
+                let _ = self.launch_windows_setup()?;
+            } else {
+                if let Some(log_path) = &self.protocol_log {
+                    append_protocol_line(
+                        log_path,
+                        "LAUNCH",
+                        &format!(
+                            "Spawning Windows PowerShell Install helper: exe={} stage={}",
+                            self.powershell.display(),
+                            self.stage.path().display()
+                        ),
+                    );
+                }
+                let child = self.command("Install").spawn()?;
+                if let Some(log_path) = &self.protocol_log {
+                    append_protocol_line(
+                        log_path,
+                        "LAUNCH",
+                        &format!("Spawned Windows installer helper pid={}", child.id()),
+                    );
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -2335,12 +2418,18 @@ fn prepare(
                 .unwrap_or_else(|| "(unavailable)".to_owned())
         ),
     );
+    #[cfg(windows)]
+    let is_setup_exe = release.url.ends_with("-win64-setup.exe");
     let mut prepared = Prepared {
         stage,
         protocol_log,
         trace: trace.clone(),
         #[cfg(windows)]
         powershell: powershell()?,
+        #[cfg(windows)]
+        setup_exe: None,
+        #[cfg(windows)]
+        portable,
         #[cfg(target_os = "linux")]
         target: release.version.clone(),
         #[cfg(target_os = "linux")]
@@ -2352,9 +2441,13 @@ fn prepare(
     };
     #[cfg(windows)]
     let _ = is_downgrade;
-    let dir = prepared.stage.path();
+    let dir = prepared.stage.path().to_path_buf();
     #[cfg(windows)]
-    let package_path = dir.join("package.zip");
+    let package_path = if is_setup_exe {
+        dir.join("setup.exe")
+    } else {
+        dir.join("package.zip")
+    };
     #[cfg(target_os = "linux")]
     let package_path = dir.join("candidate.rpm");
     let file = std::fs::File::create_new(&package_path)?;
@@ -2386,7 +2479,14 @@ fn prepare(
     );
     publish(ctx, sender, Event::Extracting);
     #[cfg(windows)]
-    prepare_windows(&prepared, release, portable, cancel, trace)?;
+    {
+        if is_setup_exe {
+            verify_windows_setup_binary(&package_path, &release.version, trace)?;
+            prepared.setup_exe = Some(package_path);
+        } else {
+            prepare_windows(&prepared, release, portable, cancel, trace)?;
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         let _ = portable;
@@ -2399,6 +2499,58 @@ fn prepare(
     trace.log("PREPARE", "Preparation completed successfully");
     prepared.trace = trace.clone();
     Ok(prepared)
+}
+
+#[cfg(windows)]
+fn verify_windows_setup_binary(
+    path: &std::path::Path,
+    expected_version: &str,
+    trace: &mut UpdateTrace,
+) -> Result<()> {
+    let mut file = std::fs::File::open(path)?;
+    let total_len = file.seek(SeekFrom::End(0))?;
+    ensure!(total_len > 88, "Windows setup installer is truncated.");
+    file.seek(SeekFrom::Start(0))?;
+    let mut mz = [0u8; 2];
+    file.read_exact(&mut mz)?;
+    ensure!(&mz == b"MZ", "Missing MZ header in Windows setup installer.");
+    file.seek(SeekFrom::Start(0x3c))?;
+    let mut pe_off = [0u8; 4];
+    file.read_exact(&mut pe_off)?;
+    file.seek(SeekFrom::Start(u64::from(u32::from_le_bytes(pe_off))))?;
+    let mut pe_sig = [0u8; 6];
+    file.read_exact(&mut pe_sig)?;
+    ensure!(
+        &pe_sig[0..4] == b"PE\0\0" && u16::from_le_bytes([pe_sig[4], pe_sig[5]]) == 0x8664,
+        "Expected a Windows x64 setup installer."
+    );
+    file.seek(SeekFrom::Start(total_len - 88))?;
+    let mut trailer = [0u8; 88];
+    file.read_exact(&mut trailer)?;
+    ensure!(
+        &trailer[0..8] == b"QSRSETUP",
+        "Missing QSRSETUP payload trailer in Windows setup installer."
+    );
+    let payload_offset = u64::from_le_bytes(trailer[8..16].try_into().unwrap());
+    let payload_len = u64::from_le_bytes(trailer[16..24].try_into().unwrap());
+    ensure!(
+        payload_offset > 0 && payload_len > 0 && payload_offset + payload_len + 88 == total_len,
+        "Invalid payload trailer bounds in Windows setup installer."
+    );
+    let ver_raw = &trailer[56..88];
+    let ver_end = ver_raw.iter().position(|&b| b == 0).unwrap_or(ver_raw.len());
+    let ver_str = std::str::from_utf8(&ver_raw[..ver_end])?.trim();
+    ensure!(
+        ver_str == expected_version,
+        "Windows setup installer version mismatch: {ver_str} != {expected_version}"
+    );
+    trace.log(
+        "WIN_SETUP",
+        format!(
+            "Verified native Windows setup installer: version={ver_str} payload_len={payload_len}"
+        ),
+    );
+    Ok(())
 }
 
 #[cfg(windows)]
@@ -2435,6 +2587,15 @@ fn prepare_windows(
         "error": crate::i18n::text(UPDATE_ERROR),
         "rollback_error": crate::i18n::text("msg.b23998989a319a48"),
         "title": crate::i18n::text(UPDATE_TITLE),
+        "ui": {
+            "step_wait": crate::i18n::text("msg.679d6ea3c76c7e39"),
+            "step_verify": crate::i18n::text("msg.2a11d20baaca625a"),
+            "step_backup": crate::i18n::text("msg.233153713b8ba1c2"),
+            "step_install": crate::i18n::text("msg.6523a43c08479d1f"),
+            "step_launch": crate::i18n::text("msg.da363c94e58917c7"),
+            "rollback": crate::i18n::text("msg.0eb9fab44b33f94c"),
+            "notice": crate::i18n::text("msg.e422d24ede1e25b8"),
+        },
     });
     std::fs::write(dir.join("plan.json"), serde_json::to_vec(&base_plan)?)?;
     trace.log(
@@ -3612,7 +3773,7 @@ impl Update {
         }
     }
 
-    pub fn commit_shutdown(&mut self, ctx: &egui::Context) {
+    pub fn commit_shutdown(&mut self, ctx: &egui::Context) -> bool {
         if self.closing
             && !self.waiting_restart_confirm
             && !self.waiting_disconnect
@@ -3631,9 +3792,46 @@ impl Update {
                         &prepared.trace.render_handoff_file("HANDOFF"),
                     );
                 }
+                #[cfg(windows)]
+                if prepared.setup_exe.is_some() {
+                    match prepared.launch_windows_setup() {
+                        Ok(pid) => {
+                            prepared.trace.log(
+                                "LAUNCH",
+                                format!(
+                                    "Native Windows setup installer started (pid={pid}); exiting QUASAR"
+                                ),
+                            );
+                            let _ = prepared.stage.keep();
+                            return true;
+                        }
+                        Err(error) => {
+                            let reason = format!("{error:#}");
+                            prepared
+                                .trace
+                                .log("LAUNCH_ERROR", format!("Failed to start installer: {reason}"));
+                            if let Some(log_path) = &prepared.protocol_log {
+                                append_protocol_line(log_path, "LAUNCH_ERROR", &reason);
+                                append_protocol_line(
+                                    log_path,
+                                    "LAUNCH_ERROR",
+                                    "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ===",
+                                );
+                            }
+                            self.push_trace_log(&prepared.trace, "LAUNCH FAIL");
+                            self.closing = false;
+                            self.failed = true;
+                            self.failure_detail = Some(reason);
+                            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                            crate::ui_dialogs::cancel_application_close(ctx);
+                            return false;
+                        }
+                    }
+                }
                 *self.exit.0.borrow_mut() = Some(prepared);
             }
         }
+        true
     }
 
     #[cfg(any(test, feature = "test-support"))]
