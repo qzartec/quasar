@@ -1,5 +1,103 @@
 # QUASAR Terminal — Release Notes
 
+## 6.40.0.1
+
+Introduces a standalone native Windows x64 installer with QUASAR cosmic hero artwork and 75%–175% DPI scaling, brings end-to-end SSH AI Assistant conversation continuity with full 64 KiB replies and safe retry, stabilizes long-lived SSH sessions and terminal clipboard copy/paste, and adds a dedicated Snippets icon.
+
+### Updates & Platform
+- **Standalone Native Windows Installer (`QUASAR-6.40.0.1-win64-setup.exe`)**: Introduces a zero-dependency native Win32 GUI installer with a procedural QUASAR cosmic hero artwork panel, double-buffered rendering, dynamic `75%`–`175%` DPI scaling (`WM_DPICHANGED`), custom folder selection, Start Menu/Desktop shortcuts, Windows **Installed apps** registration with `uninstall.exe` (preserving user profile and Vault data), embedded SHA-256/`manifest.json` verification, transactional rollback, and `--silent` deployment.
+- **Seamless In-App Windows Auto-Update**: Automatically prefers `QUASAR-<version>-win64-setup.exe` on Windows when updating from the in-app banner or What's New dialog (falling back to `.zip` with fast .NET `SHA256` verification and a native 5-stage progress window for older releases), cleanly closes the running instance, and relaunches the updated application.
+
+### New Features
+- **Full 64 KiB AI Replies & Empty-Reply Detection**: Removes the hidden 4096-character truncation on SSH AI Assistant responses, displays complete replies up to 64 KiB with collapsible **Show full text** controls and full-text copy/persistence, and reports empty or fully redacted responses clearly with a retry action instead of blank bubbles.
+- **Safe Failed-Question Recovery Without Duplicate SSH Commands**: Preserves unanswered AI questions across timeouts, broken streams, generation limits, and format errors with explicit **Retry question** and **Edit** controls, double-click protection, screen-change context preview, and model-only retry after already-sent SSH commands so commands are never executed twice.
+- **Reliable Parallel-Tab AI History & Persistent Status Strip**: Tracks per-tab AI history with monotonic entry sequence numbers, write-error rollback, and SSH profile identity isolation across 100+ messages regardless of tab close order; displays a unified pause/status bar next to the composer across all 6 languages and `75%`–`175%` DPI with live durations, 15-second prompt-wait explanations, scrollback return, accurate repeated-read detection, and distinct step/budget/window limits.
+- **Editable Task Goal & Confirmed-Steps Continuity**: Adds an editable local **Task goal** field and confirmed-steps summary (distinguishing sent vs confirmed commands) that stay pinned across 30+ exchanges, a **New task** reset action, explicit session-break isolation notices after reconnect, safe **Insert into draft** actions, and explicit context-shortage choices before sending.
+
+### Bug Fixes
+- **Long-Lived SSH Connections Without Spurious Reconnects**: Switches SSH keepalive probes to non-blocking `want_reply = false`, keeps keepalives active while the window is minimized or hidden, tolerates up to 6 consecutive 15-second timeouts instead of disconnecting on a single 3-second stall, and extends Windows `TCP_MAXRT` to `600 s` (`keepaliveinterval = 30 s`).
+- **Reliable SSH Terminal Clipboard Copy & Paste**: Requests immediate repaints on `RequestPaste`/`RequestCopy` so idle and minimalist terminal pastes never stall or expire, prevents stale label selections from overwriting terminal `copy_on_select`, writes new clipboard text before revoking Vault overlays (zeroizing secrets without `EmptyClipboard()` races), and adds `ClipboardOccupied` retries (`12 × 15 ms`) for Windows clipboard reads/writes.
+
+### Interface
+- **Dedicated SSH Toolbar Snippets Icon**: Replaces the duplicate play-triangle icon on the SSH command toolbar with a distinct `</>` vector icon (`Icon::Snippets`) so Snippets are immediately distinguishable from Macros across `75%`–`175%` DPI.
+- Synchronized with Fedora `6.40.0-1.fc45` from the same source tree.
+
+## 6.40.0-1.fc45
+
+Brings end-to-end SSH AI Assistant conversation continuity with full 64 KiB replies and safe retry, fixes long-lived SSH disconnects and Wayland clipboard selection races, and adds a dedicated Snippets toolbar icon for Fedora 45 x86_64 (GNOME/Wayland).
+
+### New Features
+- **Full 64 KiB AI Replies & Empty-Reply Detection**: Removes the hidden 4096-character truncation on SSH AI Assistant responses, displays complete replies up to 64 KiB with collapsible **Show full text** controls and full-text copy/persistence, and reports empty or fully redacted responses clearly with a retry action.
+- **Safe Failed-Question Recovery Without Duplicate SSH Commands**: Preserves unanswered AI questions across timeouts, broken streams, generation limits, and format errors with explicit **Retry question** and **Edit** controls, double-click protection, screen-change context preview, and model-only retry after already-sent SSH commands so commands are never executed twice.
+- **Reliable Parallel-Tab AI History & Persistent Status Strip**: Tracks per-tab AI history with monotonic entry sequence numbers, write-error rollback, and SSH profile identity isolation across 100+ messages regardless of tab close order; displays a unified pause/status bar next to the composer across all 6 languages and `75%`–`175%` DPI with live durations, 15-second prompt-wait explanations, scrollback return, accurate repeated-read detection, and distinct step/budget/window limits.
+- **Editable Task Goal & Confirmed-Steps Continuity**: Adds an editable local **Task goal** field and confirmed-steps summary (distinguishing sent vs confirmed commands) that stay pinned across 30+ exchanges, a **New task** reset action, explicit session-break isolation notices after reconnect, safe **Insert into draft** actions, and explicit context-shortage choices before sending.
+
+### Bug Fixes
+- **Long-Lived SSH Connections Without Spurious Reconnects**: Switches SSH keepalive probes to non-blocking `want_reply = false`, keeps keepalives active while the window is minimized or hidden, and tolerates up to 6 consecutive 15-second timeouts instead of disconnecting on a single 3-second stall.
+- **Reliable SSH Terminal Clipboard Copy & Paste on Wayland & X11**: Fixes Wayland `wl_data_source` clipboard selection races (setting the new selection before destroying the previous source and updating pointer serials), requests immediate repaints on `RequestPaste`/`RequestCopy` in idle/minimalist mode, prevents stale label selections from overwriting terminal `copy_on_select`, and revokes Vault clipboard overlays without blocking `wl-paste` calls on the UI thread.
+
+### Interface
+- **Dedicated SSH Toolbar Snippets Icon**: Replaces the duplicate play-triangle icon on the SSH command toolbar with a distinct `</>` vector icon (`Icon::Snippets`) so Snippets are immediately distinguishable from Macros across `75%`–`175%` DPI.
+- Synchronized with Windows `6.40.0.1` from the same source tree.
+
+## 6.39.1.5
+
+Improves SSH AI Assistant continuity across long conversations, full 64 KiB reply display without silent truncation, failed-question recovery without re-executing SSH commands, parallel-tab history persistence, persistent pause diagnostics, and user-controlled task goals.
+
+### AI Assistant & SSH Continuity
+- **Full 64 KiB Replies & Empty-Reply Detection**: Removes the hidden 4096-character truncation on assistant responses, displays replies up to 64 KiB with collapsible "Show full text" controls and full-text copy/persistence, and detects empty, whitespace-only, or fully redacted replies with an explicit reason and retry action instead of silent empty bubbles.
+- **Safe Failed-Question Recovery**: Preserves unanswered questions across timeouts, broken streams, generation limits, and format errors with explicit "Retry question" and "Edit" controls, double-click protection, screen-change context preview, and model-only retry after already-sent SSH commands so commands are never executed twice.
+- **Reliable Parallel-Tab History Persistence**: Replaces length-based indexing with monotonic entry sequence tracking and rollback on write errors so parallel tabs on the same host never lose entries past 48/100 messages regardless of tab close order, while isolating histories across different SSH profile identities.
+- **Persistent Status Strip & Accurate Pause Diagnostics**: Displays a unified status bar next to the composer in both normal and compact panels across all 6 languages and 75%–175% DPI, showing live durations, 15-second prompt-wait explanations, scrollback return controls, accurate repeated-read detection, and distinct step/budget/window limits.
+- **Task Goal & Context Management**: Adds an editable local "Task goal" field and confirmed-steps summary (distinguishing sent vs confirmed commands) that stay pinned across 30+ exchanges, a "New task" reset action, explicit session-break isolation notices after reconnect, safe "Insert into draft" actions, and explicit context-shortage choices before sending.
+
+## 6.39.1-5.fc45
+
+Brings all `6.39.1` improvements to Fedora 45 x86_64 (GNOME/Wayland), including full AI Assistant chat continuity, long-lived SSH stability, Wayland clipboard fixes, and the redesigned Snippets toolbar icon.
+
+### AI Assistant & SSH Continuity
+- **Full 64 KiB Replies & Empty-Reply Detection**: Displays complete assistant responses up to 64 KiB with collapsible controls, preserves them across reloads, and reports empty or fully redacted replies clearly with a retry action.
+- **Safe Failed-Question Recovery & Parallel-Tab Persistence**: Recovers unanswered questions with single-shot retry (never re-running already-sent SSH commands), tracks parallel-tab history by monotonic sequence with write-error rollback, and isolates sessions by SSH identity fingerprint.
+- **Persistent Status Bar & Task Goal Control**: Adds a persistent pause/status strip next to the input composer in both normal and compact panels, accurate repeated-read detection, an editable local "Task goal" with confirmed steps pinned across 30+ exchanges, and a "New task" reset action.
+
+### SSH, Clipboard & Interface
+- **Long-Lived SSH Connections & Reliable Wayland Clipboard**: Eliminates spurious SSH keepalive disconnects and fixes Wayland `wl_data_source` clipboard selection races and idle-mode paste repaints.
+- **Clearer SSH Toolbar Snippets Icon**: Uses a dedicated `</>` vector icon (`Icon::Snippets`) on the SSH command toolbar.
+
+## 6.39.1.4
+
+Upgrades the native Windows installer (`QUASAR-6.39.1.4-win64-setup.exe`) with a left-side QUASAR cosmic hero artwork panel, double-buffered flicker-free rendering, and dynamic DPI scaling across `75%`–`175%`.
+
+### Interface
+- **Redesigned Windows Installer with Left Hero Artwork & `75%`–`175%` Scaling**: Adds a dedicated left-side procedural QUASAR accretion-disk artwork panel with wordmark, version pill, and brand footer, double-buffered GDI rendering, rounded-corner buttons and progress bar, connected 5-stage progress timeline, `AdjustWindowRectExForDpi` exact client sizing, and live `WM_DPICHANGED` adaptation across `75%`, `100%`, `125%`, `150%`, and `175%` scales.
+
+## 6.39.1.3
+
+Adds a standalone native Windows x64 installer (`QUASAR-<version>-win64-setup.exe`) with dark DPI-aware Win32 GUI, Start Menu/Desktop shortcuts, Windows Apps & Features registration, clean uninstaller, and automatic integration with QUASAR's in-app updater.
+
+### Updates & Platform
+- **Standalone Native Windows Installer (`QUASAR-6.39.1.3-win64-setup.exe`)**: Introduces a zero-dependency native Win32 GUI installer carrying the complete verified release payload (with SHA-256 and `manifest.json` integrity checks), custom installation folder selection, Start Menu and Desktop shortcuts, per-user Windows **Installed apps** registration with `uninstall.exe` (preserving user profile and Vault data on uninstall), transactional rollback on error, and silent deployment (`--silent`).
+- **Seamless In-App Auto-Update via Native Setup**: Automatically prefers `QUASAR-<version>-win64-setup.exe` on Windows when available (falling back to `.zip` for older releases), closes the running QUASAR instance cleanly, displays live step-by-step installation progress, and relaunches the updated application automatically.
+
+## 6.39.1.2
+
+Fixes unexpected SSH session drops/reconnects during long-lived or background sessions and stabilizes Windows clipboard copy/paste from the SSH terminal.
+
+### Bug Fixes
+- **Long-Lived SSH Connections Without Spurious Reconnects**: Switches SSH workspace keepalive to non-blocking `want_reply = false`, keeps keepalive probes active even when the QUASAR window is minimized or hidden, removes the 3-second single-strike disconnect timeout (tolerating up to 6 consecutive 15-second timeouts), and extends Windows WinSock `TCP_MAXRT` to `600 s` (`keepaliveinterval = 30 s`) so healthy SSH sessions stay connected until explicitly closed.
+- **Reliable SSH Terminal Clipboard Copy & Paste (Windows & Wayland)**: Requests an immediate repaint whenever `ViewportCommand::RequestPaste`/`RequestCopy` queues a clipboard event so idle/minimalist terminal pastes never stall or expire; prevents stale `LabelSelectionState` drag-releases from overwriting terminal `copy_on_select`; writes new clipboard text before revoking active Vault overlays (zeroizing secrets without `EmptyClipboard()` races or Linux `wl-paste` UI-thread deadlocks); adds transient `ClipboardOccupied` retries (`12 × 15 ms`) for Windows `arboard` reads/writes; and fixes a Wayland `wl_data_source` selection race where replacing or updating the clipboard destroyed the new selection source.
+
+## 6.39.1.1
+
+Adds a visible native Windows update installer window with step-by-step progress and faster SHA-256 verification, and redraws the SSH command toolbar Snippets icon for clear visual distinction.
+
+### Updates & Platform
+- **Native Windows Update Installer Window**: After QUASAR downloads an update and closes, a dedicated dark-themed DPI-aware Windows installer window appears with the version transition (`old -> new`), a 5-stage progress checklist (waiting for close, package verification, backup, file installation with file counter and percentage, and relaunch), automatic rollback status on error, and seamless handoff until the updated QUASAR window opens.
+- **Faster Windows Update Integrity Verification**: Replaces per-file PowerShell `Get-FileHash` cmdlet overhead with direct .NET `SHA256` streaming while preserving full cryptographic verification before and during every file replacement.
+
+### Interface
+- **Clearer SSH Toolbar Snippets Icon**: Replaces the duplicate play-triangle icon on the SSH command toolbar with a dedicated `</>` vector icon (`Icon::Snippets`) so Snippets are immediately distinguishable from Macros at all DPI scales (`75%`–`175%`).
+
 ## 6.39.0.1
 
 Major release introducing low-latency terminal rendering with interactive SSH input priority, 1-second hold and fast double-tap `Shift`/`Alt` SSH quick submenus, keyboard-layout indicators on the terminal cursor and all password/Vault fields, a live selectable RDP connection log terminal with TLS 1.2 compatibility fallback, real authenticated RDP/SSH connection tests, quick per-group `+` connection creation, Smart Paste Guard, `PROD`/`STG`/`LAB` environment barriers, unified `Ctrl+K` Command Palette, tear-off session windows, terminal output highlighting, `OSC 8`/`OSC 133`, staged `Run on N Hosts`, built-in `ZMODEM` and `ssh-copy-id`, full OpenSSH SFTP, named Vault credentials and `known_hosts` manager, read-only Enterprise Policy mode, and a modular workspace architecture.
