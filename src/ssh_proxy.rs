@@ -226,7 +226,17 @@ impl Proxy {
         expand_argument(&self.ssh_command, validate_host(host)?, port)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn stdio_command(&self, host: &str, port: u16) -> Result<std::process::Command> {
+        self.stdio_command_with_ssh_options(host, port, &[])
+    }
+
+    fn stdio_command_with_ssh_options(
+        &self,
+        host: &str,
+        port: u16,
+        extra_ssh_options: &[&str],
+    ) -> Result<std::process::Command> {
         if self.kind == Kind::LocalCommand {
             return self.local_command(host, port);
         }
@@ -266,6 +276,9 @@ impl Proxy {
                 format!("{target}:{port}")
             };
             command.args(["-W", &destination]);
+        }
+        if !extra_ssh_options.is_empty() {
+            command.args(extra_ssh_options);
         }
         command.arg("--").arg(gateway);
         if self.kind == Kind::SshCommand {
@@ -539,8 +552,8 @@ pub fn run_stdio(token: &str) -> Result<()> {
     } = route;
     if proxy.kind.uses_stdio() {
         use std::process::Stdio;
-        let mut command = proxy.stdio_command(&host, port)?;
         let mut temp_proxy_file = None;
+        let mut extra_proxy_option = None;
         if proxy.kind.is_ssh() {
             if let Some(global) = global_proxy.as_ref() {
                 let gateway = validate_host(&proxy.host)?;
@@ -550,10 +563,23 @@ pub fn run_stdio(token: &str) -> Result<()> {
                     gateway,
                     proxy.port,
                 )?;
-                command.args(["-o", "ProxyUseFdpass=no", "-o", &option]);
+                extra_proxy_option = Some(option);
                 temp_proxy_file = Some(path);
             }
         }
+        let extra_args: Vec<&str> = match extra_proxy_option.as_deref() {
+            Some(option) => vec!["-o", "ProxyUseFdpass=no", "-o", option],
+            None => Vec::new(),
+        };
+        let mut command = match proxy.stdio_command_with_ssh_options(&host, port, &extra_args) {
+            Ok(cmd) => cmd,
+            Err(err) => {
+                if let Some(path) = temp_proxy_file {
+                    let _ = std::fs::remove_file(path);
+                }
+                return Err(err);
+            }
+        };
         command
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())

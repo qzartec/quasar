@@ -121,6 +121,12 @@ pub struct Session {
     pub totp_period: u64,
     #[serde(default)]
     pub forward_agent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prefer_agent: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piv_smartcard: bool,
+    #[serde(default, skip_serializing_if = "crate::piv_ssh::PivSlot::is_auto")]
+    pub piv_slot: crate::piv_ssh::PivSlot,
 }
 
 impl std::hash::Hash for Session {
@@ -165,6 +171,9 @@ impl std::hash::Hash for Session {
             totp_digits,
             totp_period,
             forward_agent,
+            prefer_agent,
+            piv_smartcard,
+            piv_slot,
         } = self;
         name.hash(state);
         group.hash(state);
@@ -221,6 +230,9 @@ impl std::hash::Hash for Session {
         totp_digits.hash(state);
         totp_period.hash(state);
         forward_agent.hash(state);
+        prefer_agent.hash(state);
+        piv_smartcard.hash(state);
+        piv_slot.hash(state);
     }
 }
 
@@ -280,6 +292,9 @@ impl Default for Session {
             totp_digits: totp_digits_default(),
             totp_period: totp_period_default(),
             forward_agent: false,
+            prefer_agent: false,
+            piv_smartcard: false,
+            piv_slot: crate::piv_ssh::PivSlot::Auto,
         }
     }
 }

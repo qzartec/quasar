@@ -7086,7 +7086,7 @@ checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
 name = "quasar-ai"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "anyhow",
  "aws-sdk-s3",
@@ -7120,7 +7120,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-base"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -7153,7 +7153,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-rdp"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -7189,7 +7189,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-setup"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "crc32fast",
  "flate2",
@@ -7200,7 +7200,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-terminal"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -7276,7 +7276,7 @@ dependencies = [
 
 [[package]]
 name = "quasar-tools"
-version = "6.40.0"
+version = "6.41.0"
 dependencies = [
  "anyhow",
  "chrono",

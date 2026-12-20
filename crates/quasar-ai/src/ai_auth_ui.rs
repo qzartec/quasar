@@ -2169,7 +2169,7 @@ fn cloud_summary(ui: &mut egui::Ui, profile: &ConnectionProfile) {
 }
 fn right_button(ui: &mut egui::Ui, enabled: bool, label: &str) -> bool {
     ui.with_layout(
-        egui::Layout::right_to_left(egui::Align::Center).with_main_wrap(true),
+        egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(true),
         |ui| {
             ui.add_enabled(enabled, egui::Button::new(label).wrap())
                 .clicked()

@@ -9,6 +9,64 @@ const WAIT_RESPONSE: &str = "msg.f702597b3dea59cc";
 const REJECTED_KEY: &str = "msg.2a90373efc483f71";
 const SIGNING_IN: &str = "msg.e5024bc5bba92efd";
 const CANCELLED: &str = "msg.f0ab4f33b9a78fb2";
+const WAIT_SMARTCARD_PIN: &str = "msg.853118ef35f85fbc";
+const SMARTCARD_PIN_TITLE: &str = "msg.e50700999ab433a8";
+const SMARTCARD_SIGN_IN_TITLE: &str = "msg.627a49286089c983";
+const PIV_CHECKBOX: &str = "msg.da385bec47006069";
+const PIV_CHECKBOX_HINT: &str = "msg.f67842913fddc938";
+const PIV_WINDOWS_ONLY: &str = "msg.8c933b007ea806b9";
+const PIV_SLOT_LABEL: &str = "msg.ce157f2d8a69e39d";
+const CANCEL_BUTTON: &str = "msg.8fbe9b75cbdfbfa6";
+const TOUCH_ACCENT: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
+const TOUCH_FILL: egui::Color32 = egui::Color32::from_rgb(17, 22, 19);
+
+pub(crate) fn auth_title_key(source: AuthSource) -> &'static str {
+    match source {
+        AuthSource::SmartCardPin => SMARTCARD_PIN_TITLE,
+        AuthSource::PrivateKey => "msg.8d10596ba7cc98fe",
+        AuthSource::Server | AuthSource::Password => "msg.e4d557ef8fa947ba",
+    }
+}
+
+pub(crate) fn smartcard_touch_window_title() -> &'static str {
+    SMARTCARD_SIGN_IN_TITLE
+}
+
+pub(crate) fn smartcard_touch_card(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, text: &str) -> bool {
+    let mut cancel = false;
+    let response = egui::Frame::none()
+        .fill(TOUCH_FILL)
+        .stroke(egui::Stroke::new(1.5_f32, TOUCH_ACCENT))
+        .rounding(egui::Rounding::same(6.0_f32))
+        .inner_margin(egui::Margin::same(12.0_f32))
+        .show(ui, |ui| {
+            ui.set_min_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.add(egui::Spinner::new().color(TOUCH_ACCENT));
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(text)
+                            .strong()
+                            .color(egui::Color32::from_rgb(226, 240, 230)),
+                    )
+                    .wrap(),
+                );
+            });
+            crate::ui_widgets::dialog_actions(ui, |ui| {
+                let button = ui.button(crate::i18n::text(CANCEL_BUTTON));
+                
+                if button.clicked() {
+                    cancel = true;
+                }
+            });
+        })
+        .response;
+    
+    #[cfg(not(test))]
+    let _ = (response, id_salt);
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+    cancel
+}
 
 pub(crate) enum DialogStatus {
     Phrase(&'static str),
@@ -47,6 +105,8 @@ struct Authentication {
 pub(crate) struct Dialog {
     key: Option<Key>,
     authentication: Option<Authentication>,
+    smartcard_touch: Option<String>,
+    touch_cancel_requested: bool,
     pending_notice: Option<(
         crate::sftp::NoticeKind,
         std::sync::Arc<anyhow::Error>,
@@ -57,7 +117,15 @@ pub(crate) struct Dialog {
 
 impl Dialog {
     pub fn active(&self) -> bool {
-        self.key.is_some() || self.authentication.is_some()
+        self.key.is_some() || self.authentication.is_some() || self.smartcard_touch.is_some()
+    }
+    #[allow(dead_code)]
+    pub fn smartcard_touch(&self) -> Option<&str> {
+        self.smartcard_touch.as_deref()
+    }
+    #[allow(dead_code)]
+    pub fn take_touch_cancel_requested(&mut self) -> bool {
+        std::mem::take(&mut self.touch_cancel_requested)
     }
     #[allow(dead_code)]
     pub fn has_otp_prompt(&self) -> bool {
@@ -96,6 +164,7 @@ impl Dialog {
                 let responses = (0..prompts.len())
                     .map(|_| Zeroizing::new(String::new()))
                     .collect();
+                self.smartcard_touch = None;
                 self.authentication = Some(Authentication {
                     source,
                     host,
@@ -106,11 +175,23 @@ impl Dialog {
                     answer,
                     focus: true,
                 });
-                Some(DialogStatus::Phrase(if source == AuthSource::PrivateKey {
-                    WAIT_PASSPHRASE
-                } else {
-                    WAIT_RESPONSE
+                Some(DialogStatus::Phrase(match source {
+                    AuthSource::PrivateKey => WAIT_PASSPHRASE,
+                    AuthSource::SmartCardPin => WAIT_SMARTCARD_PIN,
+                    AuthSource::Server | AuthSource::Password => WAIT_RESPONSE,
                 }))
+            }
+            Event::SmartCardTouch(Some(message)) => {
+                self.smartcard_touch = Some(message.clone());
+                Some(DialogStatus::External(message))
+            }
+            Event::SmartCardTouch(None) => self
+                .smartcard_touch
+                .take()
+                .map(|_| DialogStatus::Phrase(SIGNING_IN)),
+            Event::Connected { .. } | Event::Disconnected => {
+                self.smartcard_touch = None;
+                None
             }
             Event::NoticeDetail {
                 kind,
@@ -137,10 +218,13 @@ impl Dialog {
                     Some(DialogStatus::External(message))
                 }
             }
-            Event::ConnectionFailed(message) => Some(match self.pending_failure.take() {
-                Some(error) => DialogStatus::Failure(error),
-                None => DialogStatus::External(message),
-            }),
+            Event::ConnectionFailed(message) => {
+                self.smartcard_touch = None;
+                Some(match self.pending_failure.take() {
+                    Some(error) => DialogStatus::Failure(error),
+                    None => DialogStatus::External(message),
+                })
+            }
             _ => None,
         }
     }
@@ -148,6 +232,7 @@ impl Dialog {
     pub fn clear(&mut self) {
         self.pending_notice = None;
         self.pending_failure = None;
+        self.smartcard_touch = None;
         if let Some(key) = self.key.take() {
             let _ = key.answer.send(Trust::Reject);
         }
@@ -255,15 +340,20 @@ impl Dialog {
                 let _ = key.answer.send(trust);
             }
         }
+        if self.authentication.is_none() {
+            if let Some(message) = self.smartcard_touch.clone() {
+                if smartcard_touch_card(ui, "ssh-dialog", &message) {
+                    self.smartcard_touch = None;
+                    self.touch_cancel_requested = true;
+                    status = Some(CANCELLED);
+                }
+            }
+        }
         let mut submit = None;
         if let Some(auth) = &mut self.authentication {
             ui.strong(format!(
                 "{} · {}",
-                if auth.source == AuthSource::PrivateKey {
-                    crate::i18n::text("msg.8d10596ba7cc98fe")
-                } else {
-                    crate::i18n::text("msg.e4d557ef8fa947ba")
-                },
+                crate::i18n::text(auth_title_key(auth.source)),
                 auth.host
             ));
             if !auth.username.is_empty() {
@@ -577,6 +667,50 @@ fn next_port_forward_id(existing: &[crate::ssh_port_forward::PortForwardRule]) -
     format!("pf-{}", existing.len() + 1)
 }
 
+pub(crate) fn show_piv_smartcard_controls(ui: &mut egui::Ui, profile: &mut crate::session::Session) {
+    let available = cfg!(windows);
+    if !available && !profile.piv_smartcard {
+        return;
+    }
+    let hint = crate::i18n::text(if available {
+        PIV_CHECKBOX_HINT
+    } else {
+        PIV_WINDOWS_ONLY
+    });
+    crate::ui_widgets::checkbox_enabled(
+        ui,
+        available,
+        &mut profile.piv_smartcard,
+        crate::i18n::text(PIV_CHECKBOX),
+    )
+    .on_hover_text(hint)
+    .on_disabled_hover_text(hint);
+    if !available {
+        ui.add(
+            egui::Label::new(
+                egui::RichText::new(crate::i18n::text(PIV_WINDOWS_ONLY))
+                    .small()
+                    .color(egui::Color32::from_rgb(245, 166, 35)),
+            )
+            .wrap(),
+        );
+    }
+    let slot_enabled = available && profile.piv_smartcard;
+    ui.horizontal(|ui| {
+        crate::ui_widgets::field_label(ui, crate::i18n::text(PIV_SLOT_LABEL));
+        ui.add_enabled_ui(slot_enabled, |ui| {
+            egui::ComboBox::from_id_salt("ssh-profile-piv-slot")
+                .width(ui.available_width())
+                .selected_text(profile.piv_slot.label())
+                .show_ui(ui, |ui| {
+                    for slot in crate::piv_ssh::PivSlot::ALL {
+                        ui.selectable_value(&mut profile.piv_slot, slot, slot.label());
+                    }
+                });
+        });
+    });
+}
+
 pub(crate) fn show_profile_extensions(
     ui: &mut egui::Ui,
     profile: &mut crate::session::Session,
@@ -586,6 +720,14 @@ pub(crate) fn show_profile_extensions(
         &mut profile.options.shell_only,
         crate::i18n::text("msg.c6da9cb7b2a8e636"),
     );
+
+    show_piv_smartcard_controls(ui, profile);
+
+    ui.checkbox(
+        &mut profile.prefer_agent,
+        crate::i18n::text("msg.36fb052bc5d19fca"),
+    )
+    .on_hover_text(crate::i18n::text("msg.b4fa9c121bff1d2a"));
 
     ui.checkbox(
         &mut profile.forward_agent,

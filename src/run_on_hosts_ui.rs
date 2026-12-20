@@ -980,7 +980,7 @@ impl ExportFormat {
         match self {
             Self::Json => "JSON",
             Self::Tsv => "TSV",
-            Self::Xlsx => "Excel",
+            Self::Xlsx => "XLSX",
         }
     }
 }

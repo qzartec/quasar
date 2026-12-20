@@ -1718,6 +1718,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("在文件资源管理器中显示 · {}" $(, $($args)*)?),
         }
     };
+    ("Введите PIN для ключа PIV (слот {slot}). PIN не сохраняется в хранилище." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.0d116e38c54430e1" $(, $($args)*)?)
+    };
+    ("msg.0d116e38c54430e1" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Enter the PIN for the PIV key (slot {slot}). The PIN is not saved in the vault." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Введите PIN для ключа PIV (слот {slot}). PIN не сохраняется в хранилище." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Geben Sie die PIN für den PIV-Schlüssel ein (Slot {slot}). Die PIN wird nicht im Tresor gespeichert." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Introduzca el PIN de la clave PIV (ranura {slot}). El PIN no se guarda en el almacén." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Saisissez le code PIN de la clé PIV (emplacement {slot}). Le code PIN n’est pas enregistré dans le coffre." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("请输入 PIV 密钥（槽位 {slot}）的 PIN。PIN 不会保存到密钥库中。" $(, $($args)*)?),
+        }
+    };
     ("Введите точное число PROD-хостов ({count}) для подтверждения:" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.44336c254e61013a" $(, $($args)*)?)
     };
@@ -3876,6 +3889,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("未应用分辨率 {width} × {height}。{reason}" $(, $($args)*)?),
         }
     };
+    ("Не удалось выполнить вход по смарт-карте PIV ({code})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.1d59fafe85f45315" $(, $($args)*)?)
+    };
+    ("msg.1d59fafe85f45315" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("PIV smart card sign-in failed ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось выполнить вход по смарт-карте PIV ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Anmeldung mit PIV-Smartcard fehlgeschlagen ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Error al iniciar sesión con la tarjeta inteligente PIV ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Échec de la connexion par carte à puce PIV ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("PIV 智能卡登录失败（{code}）。" $(, $($args)*)?),
+        }
+    };
     ("Не удалось добавить операцию: {e}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.5f75c3cb12863641" $(, $($args)*)?)
     };
@@ -5215,6 +5241,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("无法删除上一组：{error:#}" $(, $($args)*)?),
         }
     };
+    ("Неверный PIN для слота {slot}, осталось попыток: {count}." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.45261dd3f7cb6265" $(, $($args)*)?)
+    };
+    ("msg.45261dd3f7cb6265" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Incorrect PIN for slot {slot}, attempts remaining: {count}." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Неверный PIN для слота {slot}, осталось попыток: {count}." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Falsche PIN für Slot {slot}, verbleibende Versuche: {count}." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("PIN incorrecto para la ranura {slot}; intentos restantes: {count}." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Code PIN incorrect pour l’emplacement {slot}, tentatives restantes : {count}." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("槽位 {slot} 的 PIN 不正确，剩余尝试次数：{count}。" $(, $($args)*)?),
+        }
+    };
     ("Недопустимый размер VNC-экрана: {width}×{height}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.c232ea6f56e97f75" $(, $($args)*)?)
     };
@@ -6476,6 +6515,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("连接到 {name}" $(, $($args)*)?),
         }
     };
+    ("Подтвердите вход касанием смарт-карты (слот {slot})…" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.2aa6a248e7c917d8" $(, $($args)*)?)
+    };
+    ("msg.2aa6a248e7c917d8" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Confirm sign-in by touching the smart card (slot {slot})…" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Подтвердите вход касанием смарт-карты (слот {slot})…" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Anmeldung durch Berühren der Smartcard bestätigen (Slot {slot})…" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Confirme el inicio de sesión tocando la tarjeta inteligente (ranura {slot})…" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Confirmez la connexion en touchant la carte à puce (emplacement {slot})…" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("请触摸智能卡以确认登录（槽位 {slot}）…" $(, $($args)*)?),
+        }
+    };
     ("Подтверждаю доступ из сети к {service} по адресу {address}." $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.512ea2bf2de994ed" $(, $($args)*)?)
     };
@@ -6715,12 +6767,12 @@ macro_rules! tr_format {
     };
     ("msg.53cf1d72cfd0d014" $(, $($args:tt)*)?) => {
         match $crate::i18n::language() {
-            $crate::i18n::Language::En => format!("SecureCRT XML maximum nesting depth exceeded ({max})" $(, $($args)*)?),
-            $crate::i18n::Language::Ru => format!("Превышена максимальная глубина вложенности XML SecureCRT ({max})" $(, $($args)*)?),
-            $crate::i18n::Language::De => format!("Maximale Verschachtelungstiefe für SecureCRT-XML überschritten ({max})" $(, $($args)*)?),
-            $crate::i18n::Language::Es => format!("Se superó la profundidad máxima de anidamiento XML de SecureCRT ({max})" $(, $($args)*)?),
-            $crate::i18n::Language::Fr => format!("Profondeur maximale d’imbrication XML SecureCRT dépassée ({max})" $(, $($args)*)?),
-            $crate::i18n::Language::Zh => format!("超出 SecureCRT XML 最大嵌套深度（{max}）" $(, $($args)*)?),
+            $crate::i18n::Language::En => format!("Imported XML maximum nesting depth exceeded ({max})" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Превышена максимальная глубина вложенности импортируемого XML ({max})" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Maximale Verschachtelungstiefe für importiertes XML überschritten ({max})" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Se superó la profundidad máxima de anidamiento del XML importado ({max})" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Profondeur maximale d’imbrication du XML importé dépassée ({max})" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("超出导入 XML 的最大嵌套深度（{max}）" $(, $($args)*)?),
         }
     };
     ("Предел вложенности: {directory}" $(, $($args:tt)*)?) => {
@@ -7204,6 +7256,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("会话数：{}" $(, $($args)*)?),
         }
     };
+    ("Сектор {number}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.353b5d239cf6637f" $(, $($args)*)?)
+    };
+    ("msg.353b5d239cf6637f" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Sector {number}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Сектор {number}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Bereich {number}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Sector {number}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Secteur {number}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("区域 {number}" $(, $($args)*)?),
+        }
+    };
     ("Сервер FTP вернул код {}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.c01b42ce3a6524f6" $(, $($args)*)?)
     };
@@ -7514,6 +7579,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Servicio: {count}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Service : {count}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("服务：{count}" $(, $($args)*)?),
+        }
+    };
+    ("Смарт-карта отклонила PIN ({code})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.ce0ae424d341eb30" $(, $($args)*)?)
+    };
+    ("msg.ce0ae424d341eb30" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Smart card rejected the PIN ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Смарт-карта отклонила PIN ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Die Smartcard hat die PIN abgelehnt ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La tarjeta inteligente rechazó el PIN ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("La carte à puce a refusé le code PIN ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("智能卡拒绝了 PIN（{code}）。" $(, $($args)*)?),
+        }
+    };
+    ("Смарт-карта отклонила подпись ({code})." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.1824243292272c44" $(, $($args)*)?)
+    };
+    ("msg.1824243292272c44" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Smart card rejected the signature ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Смарт-карта отклонила подпись ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Die Smartcard hat die Signatur abgelehnt ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La tarjeta inteligente rechazó la firma ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("La carte à puce a refusé la signature ({code})." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("智能卡拒绝了签名（{code}）。" $(, $($args)*)?),
         }
     };
     ("Смещение при летнем времени UTC{offset}" $(, $($args:tt)*)?) => {

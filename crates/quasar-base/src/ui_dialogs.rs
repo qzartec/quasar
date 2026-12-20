@@ -2127,9 +2127,6 @@ impl<'a> Window<'a> {
                 return None;
             }
             suspended_modal = true;
-            // On Windows, keep a non-topmost owner_modal parent (e.g. "New SSH Connection")
-            // visible while disabled behind its owned child modal (e.g. file picker), so
-            // it does not vanish abruptly and GWLP_HWNDPARENT points to a visible owner.
             hidden = !cfg!(windows) || self.is_topmost();
         }
         let placement_key = format!("{:016x}", self.id.value());

@@ -14,9 +14,6 @@ fn main() {
     let root = std::path::PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap());
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let rc = out.join("codebase-icon.rc");
-    // GNU windres forwards its filenames through a narrow popen command. Keep
-    // those arguments ASCII while CreateProcessW selects the Unicode OUT_DIR.
-    // This supports non-ASCII project directories and paths with spaces.
     std::fs::copy(
         root.join("assets/codebase.ico"),
         out.join("qzartec-icon.ico"),

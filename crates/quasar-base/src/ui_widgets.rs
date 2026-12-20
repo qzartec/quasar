@@ -1031,6 +1031,122 @@ impl SplitLayout {
     }
 }
 
+pub const SPLIT_SNAP_PRESETS: &[(SplitLayout, f32)] = &[
+    (SplitLayout::SideBySide, 0.50),
+    (SplitLayout::SideBySide, 0.65),
+    (SplitLayout::Stacked, 0.50),
+    (SplitLayout::OnePlusTwo, 0.50),
+    (SplitLayout::TwoPlusOne, 0.50),
+    (SplitLayout::Grid2x2, 0.50),
+];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SplitSnapSelection {
+    pub tab_index: usize,
+    pub layout: SplitLayout,
+    pub ratio: f32,
+    pub slot: usize,
+}
+
+pub const SPLIT_TAB_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
+
+const ACTIVE_SPLIT_SECTOR_RECTS_KEY: &str = "quasar-active-split-sector-rects";
+
+pub fn set_active_split_sector_rects(ctx: &egui::Context, rects: &[egui::Rect]) {
+    ctx.data_mut(|data| {
+        if rects.is_empty() {
+            data.remove_temp::<Vec<egui::Rect>>(egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY));
+        } else {
+            data.insert_temp(
+                egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY),
+                rects.to_vec(),
+            );
+        }
+    });
+}
+
+fn active_split_sector_rects(ctx: &egui::Context) -> Vec<egui::Rect> {
+    ctx.data(|data| {
+        data.get_temp::<Vec<egui::Rect>>(egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY))
+            .unwrap_or_default()
+    })
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveSplitPreview {
+    pub layout: SplitLayout,
+    pub ratio: f32,
+    pub secondary_ratio: f32,
+    pub slot_titles: Vec<Option<String>>,
+    pub tab_ids: Vec<u64>,
+}
+
+pub fn split_layout_preview_rects(
+    area: egui::Rect,
+    layout: SplitLayout,
+    ratio: f32,
+    secondary_ratio: f32,
+    gap: f32,
+) -> Vec<egui::Rect> {
+    if area.width() <= 0.0 || area.height() <= 0.0 {
+        return Vec::new();
+    }
+    let ratio = if ratio.is_finite() {
+        ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    } else {
+        SPLIT_RATIO_DEFAULT
+    };
+    let secondary = if secondary_ratio.is_finite() {
+        secondary_ratio.clamp(SPLIT_RATIO_MIN, SPLIT_RATIO_MAX)
+    } else {
+        SPLIT_RATIO_DEFAULT
+    };
+    let split_h = |rect: egui::Rect, r: f32| -> [egui::Rect; 2] {
+        let g = gap.max(0.0).min((rect.width() - 2.0).max(0.0));
+        let usable = (rect.width() - g).max(2.0);
+        let first_w = (usable * r).clamp(1.0, (usable - 1.0).max(1.0));
+        [
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.left() + first_w, rect.bottom())),
+            egui::Rect::from_min_max(
+                egui::pos2((rect.left() + first_w + g).min(rect.right() - 1.0), rect.top()),
+                rect.max,
+            ),
+        ]
+    };
+    let split_v = |rect: egui::Rect, r: f32| -> [egui::Rect; 2] {
+        let g = gap.max(0.0).min((rect.height() - 2.0).max(0.0));
+        let usable = (rect.height() - g).max(2.0);
+        let first_h = (usable * r).clamp(1.0, (usable - 1.0).max(1.0));
+        [
+            egui::Rect::from_min_max(rect.min, egui::pos2(rect.right(), rect.top() + first_h)),
+            egui::Rect::from_min_max(
+                egui::pos2(rect.left(), (rect.top() + first_h + g).min(rect.bottom() - 1.0)),
+                rect.max,
+            ),
+        ]
+    };
+    match layout {
+        SplitLayout::Auto | SplitLayout::SideBySide => split_h(area, ratio).to_vec(),
+        SplitLayout::Stacked => split_v(area, ratio).to_vec(),
+        SplitLayout::OnePlusTwo => {
+            let [left, right] = split_h(area, ratio);
+            let [top_right, bottom_right] = split_v(right, secondary);
+            vec![left, top_right, bottom_right]
+        }
+        SplitLayout::TwoPlusOne => {
+            let [left, right] = split_h(area, ratio);
+            let [top_left, bottom_left] = split_v(left, secondary);
+            vec![top_left, bottom_left, right]
+        }
+        SplitLayout::Grid2x2 => {
+            let [left, right] = split_h(area, ratio);
+            let [top_left, bottom_left] = split_v(left, secondary);
+            let [top_right, bottom_right] = split_v(right, secondary);
+            vec![top_left, top_right, bottom_left, bottom_right]
+        }
+    }
+}
+
 pub const CURSOR_ENGLISH_COLOR: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
 pub const CURSOR_NON_ENGLISH_COLOR: egui::Color32 = egui::Color32::from_rgb(255, 148, 42);
 
@@ -2680,6 +2796,7 @@ pub enum Icon {
     NewConnection,
     DualPane,
     SplitTerminals,
+    ResetSplit,
     Tools,
     Settings,
     Schedule,
@@ -3787,6 +3904,8 @@ pub struct TabAction {
     pub close_ended: bool,
     pub reorder: Option<(usize, usize)>,
     pub reopen_closed: bool,
+    pub split_snap: Option<SplitSnapSelection>,
+    pub reset_split: bool,
 }
 
 #[allow(dead_code)]
@@ -4168,6 +4287,64 @@ pub fn tab_strip_with_environments(
     can_copy_ssh: &[bool],
     can_reopen_closed: bool,
 ) -> TabAction {
+    tab_strip_with_split(
+        ui,
+        tabs,
+        selected,
+        offset,
+        duplicate,
+        active,
+        ended,
+        reconnected,
+        pinned,
+        supports_terminal_actions,
+        environments,
+        can_copy_host,
+        can_copy_ssh,
+        can_reopen_closed,
+        None,
+    )
+}
+
+const TAB_LONG_PRESS_SECS: f64 = 0.38;
+const TAB_LONG_PRESS_PROGRESS_DELAY_SECS: f64 = 0.10;
+const TAB_LONG_PRESS_MOVE_TOLERANCE_PT: f32 = 8.0;
+
+#[derive(Clone, Copy)]
+struct TabLongPressState {
+    tab_index: usize,
+    tab_id: u64,
+    press_time: f64,
+    press_pos: egui::Pos2,
+    tab_rect: egui::Rect,
+}
+
+#[derive(Clone, Copy)]
+struct SplitSnapPopupState {
+    tab_index: usize,
+    tab_id: u64,
+    anchor_rect: egui::Rect,
+    released_after_open: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tab_strip_with_split(
+    ui: &mut Ui,
+    tabs: &[(u64, String)],
+    selected: usize,
+    offset: &mut f32,
+    duplicate: bool,
+    active: &[bool],
+    ended: &[bool],
+    reconnected: &[bool],
+    pinned: &[bool],
+    supports_terminal_actions: &[bool],
+    environments: &[crate::env_labels::ResolvedEnvironment],
+    can_copy_host: &[bool],
+    can_copy_ssh: &[bool],
+    can_reopen_closed: bool,
+    active_split: Option<&ActiveSplitPreview>,
+) -> TabAction {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let reserved = if duplicate { CONTROL + GAP } else { 0.0 };
     const MIN_TAB_WIDTH: f32 = 148.;
@@ -4264,7 +4441,30 @@ pub fn tab_strip_with_environments(
                     .ctx()
                     .data(|data| data.get_temp::<Option<usize>>(drag_key).flatten())
                     .filter(|&idx| idx < tabs.len());
+                let long_press_key = ui.id().with("terminal-tab-long-press");
+                let mut long_press = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<Option<TabLongPressState>>(long_press_key).flatten())
+                    .filter(|lp| {
+                        lp.tab_index < tabs.len() && tabs[lp.tab_index].0 == lp.tab_id
+                    });
+                let snap_popup_key = ui.id().with("terminal-tab-split-snap-popup");
+                let mut snap_popup = ui
+                    .ctx()
+                    .data(|data| data.get_temp::<Option<SplitSnapPopupState>>(snap_popup_key).flatten())
+                    .filter(|sp| {
+                        sp.tab_index < tabs.len() && tabs[sp.tab_index].0 == sp.tab_id
+                    });
+                let now = ui.input(|i| i.time);
+                let primary_down = ui.input(|i| i.pointer.primary_down());
+                let primary_pressed = ui.input(|i| i.pointer.primary_pressed());
+                let pointer_pos =
+                    ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()));
+                if !primary_down {
+                    long_press = None;
+                }
                 let mut tab_rects = Vec::with_capacity(tabs.len());
+                let mut opened_snap_from_menu = false;
                 let has_ended = ended
                     .iter()
                     .enumerate()
@@ -4281,6 +4481,8 @@ pub fn tab_strip_with_environments(
                                     let is_ended = ended.get(index).copied().unwrap_or(false);
                                     let is_pinned = pinned.get(index).copied().unwrap_or(false);
                                     let env = environments.get(index).filter(|e| !e.is_none());
+                                    let is_in_split =
+                                        active_split.is_some_and(|s| s.tab_ids.contains(id));
                                     let (response, close, pin_resp) = plaque_with_env(
                                         ui,
                                         title,
@@ -4294,16 +4496,102 @@ pub fn tab_strip_with_environments(
                                         is_pinned,
                                         true,
                                         env,
+                                        is_in_split,
                                     );
                                     tab_rects.push(response.rect);
-                                    if tabs.len() > 1
+                                    let can_split = supports_terminal_actions
+                                        .get(index)
+                                        .copied()
+                                        .unwrap_or(true);
+                                    if can_split
+                                        && primary_pressed
+                                        && pointer_pos.is_some_and(|p| response.rect.contains(p))
+                                        && !close.hovered()
+                                        && !pin_resp.as_ref().is_some_and(|r| r.hovered())
+                                    {
+                                        long_press = Some(TabLongPressState {
+                                            tab_index: index,
+                                            tab_id: *id,
+                                            press_time: now,
+                                            press_pos: pointer_pos
+                                                .unwrap_or_else(|| response.rect.center()),
+                                            tab_rect: response.rect,
+                                        });
+                                        if snap_popup.is_some_and(|sp| sp.tab_id != *id) {
+                                            snap_popup = None;
+                                        }
+                                    }
+                                    if let Some(mut lp) = long_press.filter(|lp| lp.tab_id == *id) {
+                                        lp.tab_rect = response.rect;
+                                        if !primary_down {
+                                            long_press = None;
+                                        } else if pointer_pos.is_some_and(|p| {
+                                            p.distance(lp.press_pos) > TAB_LONG_PRESS_MOVE_TOLERANCE_PT
+                                        }) {
+                                            long_press = None;
+                                            if (tabs.len() > 1 || active_split.is_some())
+                                                && snap_popup.is_none()
+                                            {
+                                                dragging = Some(index);
+                                            }
+                                        } else {
+                                            let elapsed = (now - lp.press_time).max(0.0);
+                                            if elapsed >= TAB_LONG_PRESS_SECS {
+                                                snap_popup = Some(SplitSnapPopupState {
+                                                    tab_index: index,
+                                                    tab_id: *id,
+                                                    anchor_rect: response.rect,
+                                                    released_after_open: false,
+                                                });
+                                                long_press = None;
+                                                dragging = None;
+                                            } else {
+                                                long_press = Some(lp);
+                                                ui.ctx().request_repaint_after(
+                                                    std::time::Duration::from_millis(33),
+                                                );
+                                                if elapsed >= TAB_LONG_PRESS_PROGRESS_DELAY_SECS {
+                                                    let frac = ((elapsed
+                                                        - TAB_LONG_PRESS_PROGRESS_DELAY_SECS)
+                                                        / (TAB_LONG_PRESS_SECS
+                                                            - TAB_LONG_PRESS_PROGRESS_DELAY_SECS))
+                                                        .clamp(0.0, 1.0)
+                                                        as f32;
+                                                    let bar = egui::Rect::from_min_max(
+                                                        egui::pos2(
+                                                            response.rect.left() + 4.0,
+                                                            response.rect.bottom() - 3.5,
+                                                        ),
+                                                        egui::pos2(
+                                                            response.rect.left()
+                                                                + 4.0
+                                                                + (response.rect.width() - 8.0)
+                                                                    .max(0.0)
+                                                                    * frac,
+                                                            response.rect.bottom() - 1.5,
+                                                        ),
+                                                    );
+                                                    ui.painter().rect_filled(
+                                                        bar,
+                                                        1.0,
+                                                        ui.visuals().selection.stroke.color,
+                                                    );
+                                                }
+                                            }
+                                        }
+                                    }
+                                    let popup_owns_tab =
+                                        snap_popup.is_some_and(|sp| sp.tab_id == *id);
+                                    if (tabs.len() > 1 || (active_split.is_some() && can_split))
+                                        && !popup_owns_tab
+                                        && long_press.is_none()
                                         && response.drag_started_by(egui::PointerButton::Primary)
                                     {
                                         dragging = Some(index);
                                     }
                                     if response.double_clicked_by(egui::PointerButton::Primary) {
                                         action.double_clicked = Some(index);
-                                    } else if response.clicked() {
+                                    } else if response.clicked() && !popup_owns_tab {
                                         action.selected = Some(index);
                                     }
                                     if pin_resp.is_some_and(|r| r.clicked()) {
@@ -4351,6 +4639,43 @@ pub fn tab_strip_with_environments(
                                             .clicked()
                                         {
                                             action.detach = Some(index);
+                                            ui.close_menu();
+                                        }
+                                        let split_menu_key = if active_split.is_some() {
+                                            "msg.87cd63ae8c6cbff5"
+                                        } else {
+                                            "msg.0007a8c523693779"
+                                        };
+                                        if ui
+                                            .add_enabled(
+                                                can_manage,
+                                                egui::Button::new(crate::i18n::text(split_menu_key)),
+                                            )
+                                            .clicked()
+                                        {
+                                            snap_popup = Some(SplitSnapPopupState {
+                                                tab_index: index,
+                                                tab_id: *id,
+                                                anchor_rect: response.rect,
+                                                released_after_open: true,
+                                            });
+                                            long_press = None;
+                                            dragging = None;
+                                            opened_snap_from_menu = true;
+                                            ui.close_menu();
+                                        }
+                                        if active_split.is_some()
+                                            && ui
+                                                .add_enabled(
+                                                    can_manage,
+                                                    egui::Button::new(crate::i18n::text(
+                                                        "msg.df9cc9068b5cd284",
+                                                    )),
+                                                )
+                                                .clicked()
+                                        {
+                                            action.reset_split = true;
+                                            snap_popup = None;
                                             ui.close_menu();
                                         }
                                         ui.separator();
@@ -4485,7 +4810,80 @@ pub fn tab_strip_with_environments(
                     } else if let Some(pointer_pos) =
                         ui.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos()))
                     {
-                        if !tab_rects.is_empty() {
+                        let can_drop_in_split = active_split.is_some()
+                            && supports_terminal_actions
+                                .get(from_idx)
+                                .copied()
+                                .unwrap_or(true);
+                        let sector_rects = if can_drop_in_split {
+                            active_split_sector_rects(ui.ctx())
+                        } else {
+                            Vec::new()
+                        };
+                        let hovered_split_slot = sector_rects
+                            .iter()
+                            .position(|r| r.contains(pointer_pos));
+                        if let (Some(active), Some(target_slot)) =
+                            (active_split, hovered_split_slot)
+                        {
+                            let target_rect = sector_rects[target_slot];
+                            let fg = ui.ctx().layer_painter(egui::LayerId::new(
+                                egui::Order::Foreground,
+                                ui.id().with("split-drag-drop-overlay"),
+                            ));
+                            fg.rect(
+                                target_rect.shrink(2.0),
+                                5.0,
+                                SPLIT_TAB_BORDER_COLOR.gamma_multiply(0.20),
+                                Stroke::new(2.5_f32, SPLIT_TAB_BORDER_COLOR),
+                            );
+                            if let Some((_, drag_title)) = tabs.get(from_idx) {
+                                let pill_font = egui::TextStyle::Button.resolve(ui.style());
+                                let galley = ui.fonts(|f| {
+                                    f.layout_no_wrap(
+                                        drag_title.clone(),
+                                        pill_font,
+                                        ui.visuals().strong_text_color(),
+                                    )
+                                });
+                                let pill_size = galley.size() + egui::vec2(16.0, 10.0);
+                                let screen = ui.ctx().screen_rect();
+                                let pill_pos = egui::pos2(
+                                    (pointer_pos.x + 12.0).clamp(
+                                        screen.left() + 4.0,
+                                        (screen.right() - pill_size.x - 4.0)
+                                            .max(screen.left() + 4.0),
+                                    ),
+                                    (pointer_pos.y + 12.0).clamp(
+                                        screen.top() + 4.0,
+                                        (screen.bottom() - pill_size.y - 4.0)
+                                            .max(screen.top() + 4.0),
+                                    ),
+                                );
+                                let pill_rect = egui::Rect::from_min_size(pill_pos, pill_size);
+                                fg.rect(
+                                    pill_rect,
+                                    5.0,
+                                    egui::Color32::from_rgba_unmultiplied(18, 22, 28, 235),
+                                    Stroke::new(1.5_f32, SPLIT_TAB_BORDER_COLOR),
+                                );
+                                fg.galley(
+                                    pill_rect.min + egui::vec2(8.0, 5.0),
+                                    galley,
+                                    ui.visuals().strong_text_color(),
+                                );
+                            }
+                            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+                            if !ui.input(|i| i.pointer.primary_down()) {
+                                action.split_snap = Some(SplitSnapSelection {
+                                    tab_index: from_idx,
+                                    layout: active.layout,
+                                    ratio: active.ratio,
+                                    slot: target_slot,
+                                });
+                                dragging = None;
+                            }
+                        } else if !tab_rects.is_empty() && tabs.len() > 1 {
                             let insert_slot = tab_rects
                                 .iter()
                                 .enumerate()
@@ -4524,6 +4922,259 @@ pub fn tab_strip_with_environments(
                 }
                 ui.ctx()
                     .data_mut(|data| data.insert_temp(drag_key, dragging));
+                #[cfg(any(test, feature = "test-support"))]
+                if let Some(first) = tab_rects.first().copied() {
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(egui::Id::new("qa-first-tab-rect"), first));
+                }
+                if let Some(mut popup) = snap_popup {
+                    if let Some(rect) = tab_rects.get(popup.tab_index).copied() {
+                        popup.anchor_rect = rect;
+                    }
+                    let mut close_popup = ui.input(|i| i.key_pressed(egui::Key::Escape));
+                    let primary_released = ui.input(|i| i.pointer.primary_released());
+                    let any_pressed = ui.input(|i| i.pointer.any_pressed());
+                    let accent = ui.visuals().selection.stroke.color;
+                    let screen = ui.ctx().screen_rect();
+                    let popup_pos = egui::pos2(
+                        popup.anchor_rect.left().clamp(screen.left() + 6.0, (screen.right() - 240.0).max(screen.left() + 6.0)),
+                        (popup.anchor_rect.bottom() + 4.0).clamp(screen.top() + 6.0, (screen.bottom() - 160.0).max(screen.top() + 6.0)),
+                    );
+                    #[cfg(any(test, feature = "test-support"))]
+                    let mut qa_sector_rects: Vec<(SplitLayout, f32, usize, egui::Rect)> = Vec::new();
+                    let area_resp = egui::Area::new(snap_popup_key.with("area"))
+                        .order(egui::Order::Foreground)
+                        .fixed_pos(popup_pos)
+                        .constrain_to(screen.shrink(6.0))
+                        .show(ui.ctx(), |ui| {
+                            menu_popup_frame(ui.style()).show(ui, |ui| {
+                                ui.set_min_width(220.0);
+                                if let Some(active_preview) = active_split {
+                                    ui.strong(crate::i18n::text("msg.87cd63ae8c6cbff5"));
+                                    ui.add_space(6.0);
+                                    let card_size = egui::vec2(224.0, 132.0);
+                                    let (card_rect, _) =
+                                        ui.allocate_exact_size(card_size, Sense::hover());
+                                    ui.painter().rect(
+                                        card_rect,
+                                        6.0,
+                                        egui::Color32::from_rgb(24, 28, 34),
+                                        Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 68, 78)),
+                                    );
+                                    let sectors = split_layout_preview_rects(
+                                        card_rect.shrink(6.0),
+                                        active_preview.layout,
+                                        active_preview.ratio,
+                                        active_preview.secondary_ratio,
+                                        5.0,
+                                    );
+                                    let small_font = egui::TextStyle::Small.resolve(ui.style());
+                                    for (slot, sector_rect) in sectors.into_iter().enumerate() {
+                                        #[cfg(any(test, feature = "test-support"))]
+                                        qa_sector_rects.push((
+                                            active_preview.layout,
+                                            active_preview.ratio,
+                                            slot,
+                                            sector_rect,
+                                        ));
+                                        let resp = ui.interact(
+                                            sector_rect,
+                                            ui.id().with(("split-snap-active-slot", slot)),
+                                            Sense::click(),
+                                        );
+                                        let hovered = resp.hovered()
+                                            || pointer_pos.is_some_and(|p| sector_rect.contains(p));
+                                        let occupant = active_preview
+                                            .slot_titles
+                                            .get(slot)
+                                            .and_then(|t| t.as_deref());
+                                        let (fill, stroke) = if hovered {
+                                            (
+                                                accent.gamma_multiply(0.45),
+                                                Stroke::new(2.0_f32, accent),
+                                            )
+                                        } else if occupant.is_some() {
+                                            (
+                                                egui::Color32::from_rgb(50, 60, 72),
+                                                Stroke::new(1.2_f32, egui::Color32::from_rgb(96, 112, 128)),
+                                            )
+                                        } else {
+                                            (
+                                                egui::Color32::from_rgb(38, 44, 52),
+                                                Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 86, 98)),
+                                            )
+                                        };
+                                        ui.painter().rect(sector_rect, 4.0, fill, stroke);
+                                        let label_text = occupant.map(str::to_owned).unwrap_or_else(
+                                            || crate::tr_format!("msg.353b5d239cf6637f", number = slot + 1),
+                                        );
+                                        let label_color = if hovered {
+                                            ui.visuals().strong_text_color()
+                                        } else if occupant.is_some() {
+                                            ui.visuals().text_color()
+                                        } else {
+                                            ui.visuals().weak_text_color()
+                                        };
+                                        let inner = sector_rect.shrink(4.0);
+                                        let mut job = egui::text::LayoutJob::simple_singleline(
+                                            label_text,
+                                            small_font.clone(),
+                                            label_color,
+                                        );
+                                        job.wrap = egui::text::TextWrapping {
+                                            max_width: inner.width().max(8.0),
+                                            max_rows: 1,
+                                            break_anywhere: true,
+                                            overflow_character: Some('…'),
+                                        };
+                                        let galley = ui.fonts(|f| f.layout_job(job));
+                                        let text_pos = egui::pos2(
+                                            inner.center().x - galley.size().x * 0.5,
+                                            inner.center().y - galley.size().y * 0.5,
+                                        );
+                                        ui.painter_at(inner).galley(text_pos, galley, label_color);
+                                        if hovered {
+                                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        }
+                                        if resp.clicked()
+                                            || (!popup.released_after_open
+                                                && primary_released
+                                                && hovered)
+                                        {
+                                            action.split_snap = Some(SplitSnapSelection {
+                                                tab_index: popup.tab_index,
+                                                layout: active_preview.layout,
+                                                ratio: active_preview.ratio,
+                                                slot,
+                                            });
+                                            close_popup = true;
+                                        }
+                                    }
+                                } else {
+                                    ui.strong(crate::i18n::text("msg.0007a8c523693779"));
+                                    ui.small(
+                                        egui::RichText::new(crate::i18n::text("msg.d7a0de1c5e4a5e93"))
+                                            .color(ui.visuals().weak_text_color()),
+                                    );
+                                    ui.add_space(6.0);
+                                    let card_size = egui::vec2(84.0, 52.0);
+                                    for row in 0..2 {
+                                        ui.horizontal(|ui| {
+                                            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+                                            for col in 0..3 {
+                                                let preset_idx = row * 3 + col;
+                                                let (layout, ratio) = SPLIT_SNAP_PRESETS[preset_idx];
+                                                let (card_rect, _) = ui.allocate_exact_size(
+                                                    card_size,
+                                                    Sense::hover(),
+                                                );
+                                                ui.painter().rect(
+                                                    card_rect,
+                                                    6.0,
+                                                    egui::Color32::from_rgb(24, 28, 34),
+                                                    Stroke::new(
+                                                        1.0_f32,
+                                                        egui::Color32::from_rgb(56, 64, 74),
+                                                    ),
+                                                );
+                                                let sectors = split_layout_preview_rects(
+                                                    card_rect.shrink(4.0),
+                                                    layout,
+                                                    ratio,
+                                                    SPLIT_RATIO_DEFAULT,
+                                                    3.0,
+                                                );
+                                                for (slot, sector_rect) in
+                                                    sectors.into_iter().enumerate()
+                                                {
+                                                    #[cfg(any(test, feature = "test-support"))]
+                                                    qa_sector_rects
+                                                        .push((layout, ratio, slot, sector_rect));
+                                                    let resp = ui.interact(
+                                                        sector_rect,
+                                                        ui.id().with((
+                                                            "split-snap-preset",
+                                                            preset_idx,
+                                                            slot,
+                                                        )),
+                                                        Sense::click(),
+                                                    );
+                                                    let hovered = resp.hovered()
+                                                        || pointer_pos.is_some_and(|p| {
+                                                            sector_rect.contains(p)
+                                                        });
+                                                    let (fill, stroke) = if hovered {
+                                                        (
+                                                            accent.gamma_multiply(0.45),
+                                                            Stroke::new(1.8_f32, accent),
+                                                        )
+                                                    } else {
+                                                        (
+                                                            egui::Color32::from_rgb(44, 51, 60),
+                                                            Stroke::new(
+                                                                1.0_f32,
+                                                                egui::Color32::from_rgb(
+                                                                    78, 88, 100,
+                                                                ),
+                                                            ),
+                                                        )
+                                                    };
+                                                    ui.painter()
+                                                        .rect(sector_rect, 3.0, fill, stroke);
+                                                    if hovered {
+                                                        ui.ctx().set_cursor_icon(
+                                                            egui::CursorIcon::PointingHand,
+                                                        );
+                                                    }
+                                                    if resp.clicked()
+                                                        || (!popup.released_after_open
+                                                            && primary_released
+                                                            && hovered)
+                                                    {
+                                                        action.split_snap =
+                                                            Some(SplitSnapSelection {
+                                                                tab_index: popup.tab_index,
+                                                                layout,
+                                                                ratio,
+                                                                slot,
+                                                            });
+                                                        close_popup = true;
+                                                    }
+                                                }
+                                            }
+                                        });
+                                        if row == 0 {
+                                            ui.add_space(6.0);
+                                        }
+                                    }
+                                }
+                            });
+                        });
+                    let popup_rect = area_resp.response.rect;
+                    #[cfg(any(test, feature = "test-support"))]
+                    ui.ctx().data_mut(|data| {
+                        data.insert_temp(egui::Id::new("qa-split-snap-popup-rect"), popup_rect);
+                        data.insert_temp(
+                            egui::Id::new("qa-split-snap-sector-rects"),
+                            qa_sector_rects,
+                        );
+                    });
+                    if !popup.released_after_open {
+                        if !primary_down {
+                            popup.released_after_open = true;
+                        }
+                    } else if !opened_snap_from_menu
+                        && any_pressed
+                        && pointer_pos.is_some_and(|p| !popup_rect.contains(p))
+                    {
+                        close_popup = true;
+                    }
+                    snap_popup = (!close_popup).then_some(popup);
+                }
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(long_press_key, long_press));
+                ui.ctx()
+                    .data_mut(|data| data.insert_temp(snap_popup_key, snap_popup));
             },
         );
         if overflow {
@@ -5052,6 +5703,7 @@ fn plaque(
         pinned,
         show_pin,
         None,
+        false,
     )
 }
 
@@ -5069,6 +5721,7 @@ fn plaque_with_env(
     pinned: bool,
     show_pin: bool,
     env: Option<&crate::env_labels::ResolvedEnvironment>,
+    in_split: bool,
 ) -> (Response, Response, Option<Response>) {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
@@ -5126,7 +5779,7 @@ fn plaque_with_env(
     let ended_fill = egui::Color32::from_rgb(58, 60, 64);
     let ended_ink = egui::Color32::from_rgb(138, 142, 148);
     let pulse_green = reconnected && !selected && !ended;
-    let (fill, stroke, text_color) = if pulse_green {
+    let (fill, mut stroke, text_color) = if pulse_green {
         let reduced_motion = ui.style().animation_time <= 0.0;
         let phase = if reduced_motion {
             0.5
@@ -5168,6 +5821,12 @@ fn plaque_with_env(
     } else {
         (visuals.weak_bg_fill, visuals.bg_stroke, visuals.text_color())
     };
+    if in_split && !pulse_green {
+        stroke = Stroke::new(
+            if selected { 2.2_f32 } else { 1.8_f32 },
+            SPLIT_TAB_BORDER_COLOR,
+        );
+    }
     ui.painter().rect(rect.shrink(1.0), 5.0, fill, stroke);
     if let (Some(r), Some(pr)) = (pin_rect, &pin_resp) {
         if pr.hovered() {
@@ -5385,6 +6044,11 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(4., 11.), (6., 11.)]);
             line(&[(10.5, 5.), (12.5, 7.), (10.5, 9.)]);
             line(&[(13., 11.), (15., 11.)]);
+        }
+        Icon::ResetSplit => {
+            box_at(1., 2., 15., 14.);
+            line(&[(5.5, 5.5), (10.5, 10.5)]);
+            line(&[(10.5, 5.5), (5.5, 10.5)]);
         }
         Icon::Copy => {
             line(&[(2., 11.), (2., 2.), (11., 2.)]);

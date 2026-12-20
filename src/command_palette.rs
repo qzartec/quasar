@@ -505,12 +505,12 @@ impl Command {
             Self::Setting(Setting::TrustedCerts) => {
                 "trusted certificates rdp vnc ftps tls revoke fingerprint доверенные сертификаты отзыв"
             }
-            Self::Setting(Setting::Agent) => "ssh-agent pageant агент ключей",
+            Self::Setting(Setting::Agent) => "ssh-agent агент ключей",
             Self::Setting(Setting::Proxy) => "proxy socks http прокси сеть",
             Self::Setting(Setting::Storage) => "storage profile portable path хранилище профиль",
             Self::Setting(Setting::Links) => "protocol uri handler links ссылки протоколы",
             Self::Setting(Setting::X11) => "x11 display forwarding графика",
-            Self::Setting(Setting::Ai) => "ai assistant llm deepseek openai ollama ии помощник",
+            Self::Setting(Setting::Ai) => "ai assistant llm api model local ии помощник модель",
             Self::Setting(Setting::Log) => "log errors journal журнал ошибки логи",
             Self::Setting(Setting::Notices) => {
                 "notices licenses third party open source лицензии компоненты уведомления"

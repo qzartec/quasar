@@ -3097,6 +3097,7 @@ impl Manager {
                         }
                     });
                 }
+                #[cfg_attr(not(test), allow(unused_variables))]
                 let status_resp = ui.horizontal(|ui| {
                     let pending_confirm = session.rows.iter().any(|r| r.state == RowState::Pending);
                     if session.auto.as_ref().is_some_and(|auto| auto.job.is_some()) {
@@ -4072,7 +4073,7 @@ impl Manager {
             })));
         } else {
             let goal_trimmed = session.task_goal.trim();
-            if !goal_trimmed.is_empty() {
+            if !session.chat_only && !goal_trimmed.is_empty() {
                 let safe_goal = ai_security::redact_text(goal_trimmed);
                 let steps: Vec<serde_json::Value> = session
                     .confirmed_steps

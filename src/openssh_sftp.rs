@@ -1867,11 +1867,24 @@ fn build_ssh_common_args(
     Ok(args)
 }
 
+fn build_ssh_sftp_args_inner(
+    profile: &Session,
+    batch_mode: bool,
+    known_hosts_opts: Option<&[String]>,
+) -> Result<Vec<String>> {
+    let mut args = build_ssh_common_args(profile, batch_mode, known_hosts_opts)?;
+    let sep = args
+        .iter()
+        .position(|a| a == "--")
+        .unwrap_or(args.len());
+    args.insert(sep, "-s".to_owned());
+    args.push("sftp".to_owned());
+    Ok(args)
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub fn build_ssh_sftp_args(profile: &Session, batch_mode: bool) -> Result<Vec<String>> {
-    let mut args = build_ssh_common_args(profile, batch_mode, None)?;
-    args.extend(["-s".to_owned(), "sftp".to_owned()]);
-    Ok(args)
+    build_ssh_sftp_args_inner(profile, batch_mode, None)
 }
 
 fn build_ssh_sftp_args_with_kh(
@@ -1879,9 +1892,7 @@ fn build_ssh_sftp_args_with_kh(
     batch_mode: bool,
     known_hosts_opts: &[String],
 ) -> Result<Vec<String>> {
-    let mut args = build_ssh_common_args(profile, batch_mode, Some(known_hosts_opts))?;
-    args.extend(["-s".to_owned(), "sftp".to_owned()]);
-    Ok(args)
+    build_ssh_sftp_args_inner(profile, batch_mode, Some(known_hosts_opts))
 }
 
 fn build_ssh_exec_args_with_kh(
@@ -2296,6 +2307,8 @@ impl OpenSshSftpClient {
             _stderr_buf: stderr_buf,
         })
     }
+
+    
 
     pub(crate) fn transport_mut(&mut self) -> Result<&mut SftpTransport<ChildStdout, ChildStdin>> {
         self.transport

@@ -443,10 +443,21 @@ impl WorkspaceWaiter {
         self.woken.swap(false, Ordering::AcqRel)
     }
 
-    #[cfg(windows)]
+    #[cfg_attr(not(test), allow(dead_code))]
     fn wait_io(
         &self,
         tcp: Option<&std::net::TcpStream>,
+        want_write: bool,
+        timeout: Duration,
+    ) -> bool {
+        self.wait_io_directions(tcp, true, want_write, timeout)
+    }
+
+    #[cfg(windows)]
+    fn wait_io_directions(
+        &self,
+        tcp: Option<&std::net::TcpStream>,
+        want_read: bool,
         want_write: bool,
         timeout: Duration,
     ) -> bool {
@@ -456,9 +467,11 @@ impl WorkspaceWaiter {
         let mut read_set: FD_SET = unsafe { std::mem::zeroed() };
         read_set.fd_array[0] = self.wake_rx.as_raw_socket() as usize;
         read_set.fd_count = 1;
-        if let Some(stream) = tcp {
-            read_set.fd_array[1] = stream.as_raw_socket() as usize;
-            read_set.fd_count = 2;
+        if want_read {
+            if let Some(stream) = tcp {
+                read_set.fd_array[1] = stream.as_raw_socket() as usize;
+                read_set.fd_count = 2;
+            }
         }
 
         let mut write_set: FD_SET = unsafe { std::mem::zeroed() };
@@ -484,9 +497,10 @@ impl WorkspaceWaiter {
     }
 
     #[cfg(unix)]
-    fn wait_io(
+    fn wait_io_directions(
         &self,
         tcp: Option<&std::net::TcpStream>,
+        want_read: bool,
         want_write: bool,
         timeout: Duration,
     ) -> bool {
@@ -504,13 +518,19 @@ impl WorkspaceWaiter {
                 revents: 0,
             },
         ];
-        let count = if let Some(stream) = tcp {
-            fds[1] = libc::pollfd {
-                fd: stream.as_raw_fd(),
-                events: libc::POLLIN | if want_write { libc::POLLOUT } else { 0 },
-                revents: 0,
-            };
-            2
+        let tcp_events = (if want_read { libc::POLLIN } else { 0 })
+            | (if want_write { libc::POLLOUT } else { 0 });
+        let count = if tcp_events != 0 {
+            if let Some(stream) = tcp {
+                fds[1] = libc::pollfd {
+                    fd: stream.as_raw_fd(),
+                    events: tcp_events,
+                    revents: 0,
+                };
+                2
+            } else {
+                1
+            }
         } else {
             1
         };
@@ -1662,6 +1682,7 @@ impl Port {
         })? {
             return Ok(PumpState::Idle);
         }
+        let mut write_window_stalled = false;
         if self.resume != Some(ShellResume::Resize) {
             for _ in 0..64 {
                 let step = if let Some((bytes, offset)) = self.pending.front_mut() {
@@ -1700,7 +1721,12 @@ impl Port {
                             break;
                         }
                     }
-                    WriteStep::Window | WriteStep::Partial => {
+                    WriteStep::Window => {
+                        self.resume = None;
+                        write_window_stalled = true;
+                        break;
+                    }
+                    WriteStep::Partial => {
                         self.resume = None;
                         break;
                     }
@@ -1750,12 +1776,39 @@ impl Port {
                 Err(error) => return Err(error.into()),
             }
         }
-        let state = next_pump_state(channel.eof(), chunks_read, PUMP_READ_CHUNKS);
-        if state == PumpState::Idle && !self.pending.is_empty() && self.resume.is_none() {
-            Ok(PumpState::MoreData)
-        } else {
-            Ok(state)
-        }
+        Ok(next_pump_state_with_pending(
+            channel.eof(),
+            chunks_read,
+            PUMP_READ_CHUNKS,
+            !self.pending.is_empty(),
+            self.resume.is_some(),
+            write_window_stalled,
+        ))
+    }
+}
+
+fn next_pump_state_with_pending(
+    eof: bool,
+    chunks_read: usize,
+    max_chunks: usize,
+    has_pending_write: bool,
+    has_resume: bool,
+    write_window_stalled: bool,
+) -> PumpState {
+    let state = next_pump_state(eof, chunks_read, max_chunks);
+    if state == PumpState::Idle && has_pending_write && !has_resume && !write_window_stalled {
+        PumpState::MoreData
+    } else {
+        state
+    }
+}
+
+fn busy_wait_directions(directions: ssh2::BlockDirections) -> (bool, bool) {
+    match directions {
+        ssh2::BlockDirections::Inbound => (true, false),
+        ssh2::BlockDirections::Outbound => (false, true),
+        ssh2::BlockDirections::Both => (true, true),
+        ssh2::BlockDirections::None => (false, false),
     }
 }
 impl Drop for Port {
@@ -1802,6 +1855,19 @@ fn active_interactive_recent(window: Duration) -> bool {
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|(port, _, _)| port.last_interactive_at))
             .is_some_and(|at| at.elapsed() < window)
+    })
+}
+
+fn active_can_poll_tcp() -> bool {
+    ACTIVE_PUMP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| {
+                guard.as_ref().map(|(port, channel_slot, _)| {
+                    channel_slot.is_some() && port.pending_output.is_empty()
+                })
+            })
+            .unwrap_or(false)
     })
 }
 
@@ -2099,12 +2165,28 @@ impl Worker<'_> {
         let open_sftp = !shell_only
             && (self.profile.options.browser == Browser::Sftp
                 || workspace_mode == WorkspaceMode::SftpOnly);
+        if open_sftp {
+            match transport.session.sftp() {
+                Ok(sftp) => transport.sftp = Some(sftp),
+                Err(error) => {
+                    let error = Arc::new(anyhow::Error::new(error));
+                    let kind = NoticeKind::HomeOpen;
+                    let original = kind.display(&error);
+                    self.send.send(Event::NoticeDetail {
+                        kind,
+                        error,
+                        original: original.clone(),
+                    })?;
+                    self.send.send(Event::Notice(original))?;
+                }
+            }
+        }
         terminal.output.send(TerminalEvent::SshInfo(Box::new(
             crate::ssh_session_info::Info::new(
                 self.profile,
                 transport.authentication,
                 compression,
-                Some(open_sftp),
+                Some(transport.sftp.is_some()),
             ),
         )))?;
         let _ = terminal
@@ -2150,23 +2232,6 @@ impl Worker<'_> {
         });
         let _pump_guard = PumpGuard(terminal);
         let _ = pump_active()?;
-        if open_sftp {
-            match transport.session.sftp() {
-                Ok(sftp) => transport.sftp = Some(sftp),
-                Err(error) => {
-                    let error = Arc::new(anyhow::Error::new(error));
-                    let kind = NoticeKind::HomeOpen;
-                    let original = kind.display(&error);
-                    self.send.send(Event::NoticeDetail {
-                        kind,
-                        error,
-                        original: original.clone(),
-                    })?;
-                    self.send.send(Event::Notice(original))?;
-                }
-            }
-            let _ = pump_active()?;
-        }
         let mut files_available = !shell_only && self.profile.options.browser == Browser::Scp;
         let initial_listing = if shell_only {
             Ok(())
@@ -2248,7 +2313,19 @@ impl Worker<'_> {
                     ShellPump::Ended => break,
                     ShellPump::Busy => {
                         if let Some(waiter) = waiter.as_ref() {
-                            waiter.wait_io(wake_tcp.as_ref(), true, Duration::from_millis(4));
+                            let (want_read, want_write) =
+                                busy_wait_directions(transport.session.block_directions());
+                            let poll_tcp = if want_read || want_write {
+                                wake_tcp.as_ref()
+                            } else {
+                                None
+                            };
+                            waiter.wait_io_directions(
+                                poll_tcp,
+                                want_read,
+                                want_write,
+                                Duration::from_millis(4),
+                            );
                         } else {
                             std::thread::sleep(Duration::from_millis(2));
                         }
@@ -2407,11 +2484,15 @@ impl Worker<'_> {
                             Ok(request) => Some(request),
                             Err(mpsc::TryRecvError::Disconnected) => break,
                             Err(mpsc::TryRecvError::Empty) => {
-                                if waiter.wait_io(
-                                    wake_tcp.as_ref(),
-                                    false,
-                                    Duration::from_millis(8),
-                                ) {
+                                let poll_tcp = active_can_poll_tcp()
+                                    .then_some(wake_tcp.as_ref())
+                                    .flatten();
+                                let timeout = if poll_tcp.is_some() {
+                                    Duration::from_millis(8)
+                                } else {
+                                    Duration::from_millis(4)
+                                };
+                                if waiter.wait_io_directions(poll_tcp, true, false, timeout) {
                                     continue;
                                 }
                                 match receive.try_recv() {

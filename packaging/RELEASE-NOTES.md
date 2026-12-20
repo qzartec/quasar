@@ -1,5 +1,123 @@
 # QUASAR Terminal — Release Notes
 
+## 6.41.0.1
+
+Introduces interactive schematic split layouts with drag-and-drop and pinned-tab persistence, adds native PIV smart card SSH authentication over PC/SC with touch confirmation, adds an SSH agent priority option with automatic system agent fallback, unifies neutral terminology across all six languages, and includes seven stability fixes.
+
+### Interface
+- **Interactive Schematic Split Layouts**: Long-pressing any terminal tab or choosing **Split screen** from its context menu opens a schematic popup of 6 split layouts (`50/50`, `65/35`, top/bottom, `1+2`, `2+1`, and `2×2`) with hover highlighting; once a split is active, long-pressing another tab opens a direct sector picker, tabs can be dragged and dropped directly into green-highlighted sectors, active split tabs carry a bright green outline, a dedicated **Reset split** icon appears before the tab strip (and in the tab context menu), and pinned tabs restore their exact split layout, divider ratios, and sector positions across restarts.
+- **Neutral Standards-Based UI Terminology**: Standardizes interface labels, tooltips, and documentation across all 6 languages to describe features by open standards and file formats (`PIV`, `PC/SC`, system SSH agent, `.ppk`, `XLSX`, `Syslog / CLI`).
+
+### New Features
+- **Native PIV Smart Card SSH Over PC/SC**: Adds direct PC/SC (`winscard.dll`) smart card authentication for SSH connections supporting RSA-2048/3072/4096, ECDSA P-256/P-384, and Ed25519 keys, configurable PIV slot selection (`Auto`, `9A`, `9C`, `9D`, `9E`), two-factor authentication chains, and automatic fallback to other methods.
+- **Interactive Hardware Touch Prompt**: Displays a dark touch confirmation card only after the SSH server accepts the smart card public key (`PK_OK`), with a **Cancel** action that immediately aborts the pending PC/SC operation across all 6 interface languages.
+- **Prefer SSH Agent First & Agent Fallback**: Adds a **Prefer SSH agent first** toggle in SSH connection settings so system SSH agent keys can be tried before configured key files and passwords, and automatically falls back across available local SSH agents on Windows when the default agent pipe is unavailable or holds no matching keys.
+
+### Security
+- **Vault-Isolated Smart Card PIN Handling**: Keeps smart card PIN prompts strictly isolated from the Password Vault (never auto-filled or persisted), zeroes PIN and APDU buffers in memory immediately after use, and locks and resets smart card transactions upon completion or cancellation.
+
+### Bug Fixes
+- **Terminal, SSH, SMB, Picker & AI Stability**: Fixes a terminal paste-preview deadlock, a multi-byte UTF-8 slicing panic in SMB addresses, TCP half-close propagation on SSH port forwards after remote EOF, `Escape` handling in the saved-connections filter and during file-picker replace confirmations, a 64-entry cap on file-picker back history, and omission of `task_goal` payloads in chat-only SSH AI Assistant sessions.
+- Synchronized with Fedora `6.41.0-1.fc45` from the same source tree.
+
+## 6.41.0-1.fc45
+
+Brings interactive schematic split layouts with drag-and-drop and pinned-tab persistence, the `Prefer SSH agent first` profile option, neutral standards-based terminology across all six languages, and seven stability fixes to Fedora 45 x86_64 (GNOME/Wayland).
+
+### Interface
+- **Interactive Schematic Split Layouts**: Long-pressing any terminal tab or choosing **Split screen** from its context menu opens a schematic popup of 6 split layouts (`50/50`, `65/35`, top/bottom, `1+2`, `2+1`, and `2×2`) with hover highlighting; once a split is active, long-pressing another tab opens a direct sector picker, tabs can be dragged and dropped directly into green-highlighted sectors, active split tabs carry a bright green outline, a dedicated **Reset split** icon appears before the tab strip (and in the tab context menu), and pinned tabs restore their exact split layout, divider ratios, and sector positions across restarts.
+- **Neutral Standards-Based UI Terminology**: Standardizes interface labels, tooltips, and documentation across all 6 languages to describe features by open standards and file formats (`PIV`, `PC/SC`, system SSH agent, `.ppk`, `XLSX`, `Syslog / CLI`).
+
+### New Features
+- **Prefer SSH Agent First Profile Option**: Adds a **Prefer SSH agent first** toggle in SSH connection settings so keys from the system SSH agent can be tried before configured key files and passwords, with automatic fallback to standard profile authentication.
+
+### Bug Fixes
+- **Terminal, SSH, SMB, Picker & AI Stability**: Fixes a terminal paste-preview deadlock, a multi-byte UTF-8 slicing panic in SMB addresses, TCP half-close propagation on SSH port forwards after remote EOF, `Escape` handling in the saved-connections filter and during file-picker replace confirmations, a 64-entry cap on file-picker back history, and omission of `task_goal` payloads in chat-only SSH AI Assistant sessions.
+- Synchronized with Windows `6.41.0.1` from the same source tree.
+
+## 6.40.1.6
+
+Adds native Windows PIV smart card SSH authentication over PC/SC with touch confirmation and slot selection, adds an SSH profile option to prefer SSH agents first, and fixes Windows system SSH agent fallback.
+
+### New Features
+- **Native Windows PIV Smart Card SSH**: Adds direct PC/SC (`winscard.dll`) smart card authentication for SSH connections supporting RSA-2048/3072/4096, ECDSA P-256/P-384, and Ed25519 keys, configurable PIV slot selection (`Auto`, `9A`, `9C`, `9D`, `9E`), two-factor authentication chains, and automatic fallback to other methods.
+- **Interactive Hardware Touch Prompt**: Displays a dark touch confirmation card only after the SSH server accepts the smart card public key, with a **Cancel** action that immediately aborts the pending PC/SC operation across all 6 interface languages.
+- **Prefer SSH Agent First Profile Option**: Adds a **Prefer SSH agent first** toggle in SSH connection settings so agent keys can be tried before other configured credentials.
+
+### Security
+- **Vault-Isolated Smart Card PIN Handling**: Keeps smart card PIN prompts strictly isolated from the Password Vault (never auto-filled or persisted), clears PIN and APDU buffers in memory immediately after use, and locks and resets smart card transactions upon completion or cancellation.
+
+### Bug Fixes
+- **Windows System SSH Agent Fallback**: Fixed SSH and Run-on-Hosts authentication on Windows to fall back cleanly to an available local SSH agent when the Windows OpenSSH Agent named pipe is unavailable or holds no matching keys.
+
+## 6.40.1.5
+
+Stability and bug-fix release resolving seven reliability issues across terminal paste preview, SMB address handling, SSH port forwarding, saved connections, the file picker, and the SSH AI Assistant.
+
+### Bug Fixes
+- **Terminal Paste Preview Deadlock**: Fixed a deadlock that could occur when opening or resolving the terminal paste preview.
+- **SMB Address UTF-8 Slicing Panic**: Fixed a panic when slicing SMB addresses containing multi-byte UTF-8 characters.
+- **SSH Port-Forward Half-Close Propagation**: Fixed TCP half-close propagation for SSH port forwards after receiving remote EOF.
+- **Saved-Connections Filter Escape Behavior**: Fixed Escape handling in the saved-connections filter field.
+- **File Picker Escape Suppression During Replace Confirmation**: Fixed Escape handling so pressing Escape does not prematurely dismiss the file picker while a replace confirmation prompt is active.
+- **File Picker Back-History Cap**: Enforced a 64-entry cap on the file picker back-navigation history.
+- **AI Assistant Chat-Only `task_goal` Omission**: Fixed the SSH AI Assistant so chat-only sessions omit `task_goal` payloads when no task goal is active.
+
+## 6.40.1-5.fc45
+
+Rolls up user-facing improvements and stability fixes from `6.40.1.1` through `6.40.1.5` for Fedora 45 x86_64 (GNOME/Wayland).
+
+### Interface & Productivity
+- **Interactive Schematic Split Layouts on Tab Long-Press**: Holding the left mouse button on any terminal tab opens a schematic popup of 6 split layouts (50/50, 65/35, top/bottom, 1+2, 2+1, and 2×2) with dynamic hover highlighting; clicking a sector switches the workspace into that split layout and places the tab into the chosen sector.
+- **Direct Sector Placement While Split Is Active**: Once a split layout is active, holding the left mouse button on another terminal tab opens a single schematic of the active split so you can click the target sector directly without re-choosing the layout.
+- **Reset Split Toolbar Icon**: Adds a dedicated **Reset split** icon button placed immediately after the tab search button and before the tab strip while a split layout is active.
+- **Active Split Tab Highlight**: Highlights every terminal tab participating in the active split layout with a bright green outline.
+- **Persistent Split Layout for Pinned Tabs**: Restores the active split layout, divider ratios, and exact sector positions of pinned tabs across application restarts.
+- **Tab Context Menu Split & Reset Split**: Right-clicking a terminal tab provides **Split screen** / **Choose a split sector** and **Reset split** (while a split is active).
+- **Drag-and-Drop Tabs Into Split Sectors**: Dragging any terminal tab onto a visible split sector highlights the sector in green and attaches the tab there on drop.
+
+### Bug Fixes
+- **Terminal Paste Preview Deadlock**: Fixed a deadlock that could occur when opening or resolving the terminal paste preview.
+- **SMB Address UTF-8 Slicing Panic**: Fixed a panic when slicing SMB addresses containing multi-byte UTF-8 characters.
+- **SSH Port-Forward Half-Close Propagation**: Fixed TCP half-close propagation for SSH port forwards after receiving remote EOF.
+- **Saved-Connections Filter Escape Behavior**: Fixed Escape handling in the saved-connections filter field.
+- **File Picker Escape Suppression During Replace Confirmation**: Fixed Escape handling so pressing Escape does not prematurely dismiss the file picker while a replace confirmation prompt is active.
+- **File Picker Back-History Cap**: Enforced a 64-entry cap on the file picker back-navigation history.
+- **AI Assistant Chat-Only `task_goal` Omission**: Fixed the SSH AI Assistant so chat-only sessions omit `task_goal` payloads when no task goal is active.
+
+## 6.40.1.4
+
+Adds drag-and-drop tab placement into active split sectors and a Reset Split action in the tab right-click context menu.
+
+### Interface & Productivity
+- **Drag-and-Drop Tabs Into Split Sectors**: Dragging any terminal tab onto a visible split sector highlights the target sector in green and attaches the tab there on drop, automatically detaching whatever tab previously occupied that sector.
+- **Tab Context Menu Reset Split**: Right-clicking a terminal tab while a split layout is active now displays **Reset split** right below **Choose a split sector**, matching the Reset Split toolbar icon.
+
+## 6.40.1.3
+
+Preserves the active split layout, divider ratios, and exact sector positions of pinned tabs across application restarts, and adds a Split command to the tab right-click context menu.
+
+### Interface & Productivity
+- **Persistent Split Layout for Pinned Tabs**: When a split layout is active and contains pinned tabs, closing and reopening QUASAR now automatically restores not only the pinned tabs, but also the exact split layout (`50/50`, `65/35`, stacked, `1+2`, `2+1`, `2×2`), divider ratios, and each pinned tab's exact sector position.
+- **Tab Context Menu Split Action**: Right-clicking a terminal tab now includes a **Split screen** / **Choose a split sector** action that opens the same interactive schematic split layout or active-split sector picker as long-pressing the left mouse button.
+
+## 6.40.1.2
+
+Places the Reset Split toolbar icon right after the tab search button (before the tabs) and highlights tabs participating in an active split with a bright green border.
+
+### Interface
+- **Reset Split Button Placement**: Moves the **Reset split** icon immediately after the magnifying-glass tab search button and directly before the tab strip.
+- **Active Split Tab Highlight**: Adds a bright green outline to every terminal tab currently participating in the active split layout so split members are immediately recognizable in the tab bar.
+
+## 6.40.1.1
+
+Replaces the legacy terminal split controls with interactive schematic long-press tab splitting, slotted sectors, and a dedicated Reset Split toolbar icon.
+
+### Interface & Productivity
+- **Interactive Schematic Split Layouts on Tab Long-Press**: Holding the left mouse button on any terminal tab opens a schematic popup of 6 split layouts (50/50, 65/35, top/bottom, 1+2, 2+1, and 2×2) with dynamic hover highlighting; clicking a sector immediately switches the workspace into that split layout and places the tab into the chosen sector.
+- **Direct Sector Placement While Split Is Active**: Once a split layout is active, holding the left mouse button on another terminal tab opens a single schematic of the active split (showing occupied and free sectors) so you can click the target sector directly without re-choosing the layout.
+- **Dedicated Reset Split Icon**: Replaces the old split toggle button, layout dropdown, and legacy pane-management menu items with a clean **Reset split** icon button that appears in the tab bar only while a split layout is active.
+
 ## 6.40.0.1
 
 Introduces a standalone native Windows x64 installer with QUASAR cosmic hero artwork and 75%–175% DPI scaling, brings end-to-end SSH AI Assistant conversation continuity with full 64 KiB replies and safe retry, stabilizes long-lived SSH sessions and terminal clipboard copy/paste, and adds a dedicated Snippets icon.
@@ -138,7 +256,7 @@ Major release introducing low-latency terminal rendering with interactive SSH in
 - **File Picker Tree Click & Nested Modal Fixes**: Moves the file picker background focus/context-menu interaction behind directory rows, file rows, sort headers, and scrollbars so clicking and double-clicking works reliably in both compact and standard file pickers, and fixes nested modal stack handling so parent connection dialogs stay visible while disabled behind child pickers on Windows.
 - **Confirmations & Remembered Decisions Center & Settings Redesign**: Adds a unified **Settings → Confirmations and remembered decisions** page (searchable from Command Palette across all 6 languages) with a "Modified only" filter and one-click restore, redesigns the Settings menu with clean side submenus and single-line dynamic widths across all 6 languages (`75–175%` DPI), and surfaces **Trusted Certificates** directly in RDP/VNC/FTPS forms.
 - **Tear-Off Session Windows & Unified Command Palette (`Ctrl+K` / `Ctrl+Shift+P`)**: Detach SSH, Local, Serial, Telnet, and RDP tabs into separate native windows with full keyboard capture, live detached RDP rendering/fullscreen, and isolated `SSH Explorer`/AI panels; search open/detached tabs, Quick Connect targets, saved connections, and commands from one palette.
-- **Tab Management, Cold Tabs, Wave Launcher, Workspace Sets & Desktop UX**: Adds **Copy host address**, **Copy as `ssh` command**, **Close other / to the right**, `Ctrl+Shift+T` **Reopen closed tab** in Cold Tab mode, preserved scrollback across reconnects, 4-way wave launching holding `PROD` tabs cold, named **Workspace Sets** (`workspaces.json`), standardized right-click menus, full keyboard navigation across Saved Connections/Commander/SSH Explorer/Vault/S3/Tab Picker, RDP failure diagnostics with confirmed **Retry without NLA**, Image Viewer fullscreen navigation, VNC clipboard sync, Win32 Snap Layouts (`HTMAXBUTTON`), and Serial presets with native Windows Overlapped COM I/O.
+- **Tab Management, Cold Tabs, Wave Launcher, Workspace Sets & Desktop UX**: Adds **Copy host address**, **Copy as `ssh` command**, **Close other / to the right**, `Ctrl+Shift+T` **Reopen closed tab** in Cold Tab mode, preserved scrollback across reconnects, 4-way wave launching holding `PROD` tabs cold, named **Workspace Sets** (`workspaces.json`), standardized right-click menus, full keyboard navigation across Saved Connections/Commander/SSH Explorer/Vault/S3/Tab Picker, RDP failure diagnostics with confirmed **Retry without NLA**, Image Viewer fullscreen navigation, VNC clipboard sync, Win32 native maximize-button window tiling (`HTMAXBUTTON`), and Serial presets with native Windows Overlapped COM I/O.
 
 ### Updates & Platform
 - **Modular Workspace Architecture**: Organizes internal UI foundations, optional AI integrations, native RDP stack, and standalone tools into dedicated Cargo workspace crates (`quasar-base`, `quasar-ai`, `quasar-rdp`, and `quasar-tools`) linked into the single `QUASAR.exe` executable with unchanged external dependencies, saved profile compatibility, encrypted vault storage, and six-language localization.
@@ -286,7 +404,7 @@ Major release introducing low-latency terminal rendering with interactive SSH in
 - **Confirmations & Remembered Decisions Center & Settings Redesign**: Adds a unified **Settings → Confirmations and remembered decisions** page (searchable from Command Palette across all 6 languages) with a "Modified only" filter and one-click restore, redesigns the Settings menu with clean side submenus and single-line dynamic widths across all 6 languages (`75–175%` DPI), and surfaces **Trusted Certificates** directly in RDP/VNC/FTPS forms.
 - **Tear-Off Session Windows & Unified Command Palette (`Ctrl+K` / `Ctrl+Shift+P`)**: Detach SSH, Local, Serial, Telnet, and RDP tabs into separate native windows with full keyboard capture, live detached RDP rendering/fullscreen, and isolated `SSH Explorer`/AI panels; search open/detached tabs, Quick Connect targets, saved connections, and commands from one palette.
 - **Tab Management, Cold Tabs, Wave Launcher & Workspace Sets**: Adds **Copy host address**, **Copy as `ssh` command**, **Close other / to the right**, `Ctrl+Shift+T` **Reopen closed tab** in Cold Tab mode, preserved scrollback across reconnects, 4-way wave launching holding `PROD` tabs cold, and named **Workspace Sets** (`workspaces.json`).
-- **Desktop UX, Shortcuts & RDP Diagnostics**: Standardizes right-click menus and masked-password clipboard protection, adds full keyboard navigation across Saved Connections/Commander/SSH Explorer/Vault/S3/Tab Picker, classifies RDP failures with confirmed **Retry without NLA** (excluding `Restricted Admin` and `RDCleanPath`), adds Image Viewer fullscreen navigation, VNC clipboard sync, Win32 Snap Layouts (`HTMAXBUTTON`), and Serial presets with native Windows Overlapped COM I/O.
+- **Desktop UX, Shortcuts & RDP Diagnostics**: Standardizes right-click menus and masked-password clipboard protection, adds full keyboard navigation across Saved Connections/Commander/SSH Explorer/Vault/S3/Tab Picker, classifies RDP failures with confirmed **Retry without NLA** (excluding `Restricted Admin` and `RDCleanPath`), adds Image Viewer fullscreen navigation, VNC clipboard sync, Win32 native maximize-button window tiling (`HTMAXBUTTON`), and Serial presets with native Windows Overlapped COM I/O.
 - **RDP TLS 1.2 Compatibility Fallback**: Automatically retries direct RDP TLS upgrades with OpenSSL TLS 1.2 compatibility cipher suites when Windows Schannel or corporate firewalls reset modern TLS 1.3 / AEAD-only handshakes (`Connection reset by peer`), while preserving strict certificate validation and trusted-certificate prompts.
 - **Real RDP & SSH Connection Tests, RDP Ping Indicators, Password Layout Border & SSH Vault Save Prompt**: Upgrades **Test connection** in both RDP and SSH connection cards to perform real authenticated connections and cleanly disconnect on success, adds reachability ping markers to saved RDP cards in Saved Connections, colors password input borders green for English layout and orange for non-English layouts, prompts to save manually entered SSH passwords (including keyboard-interactive logins) in the Vault upon successful connection, and stops automatic SSH reconnect loops when the user cancels the authentication prompt.
 - Synchronized with Fedora `6.38.0-1.fc45` from the same source tree.
@@ -452,12 +570,12 @@ Introduces the unified **Confirmations and Remembered Decisions** settings cente
 
 ## 6.37.5.4
 
-Major platform-wide release introducing pipelined SFTP transfers and direct SFTP-to-SFTP relay, zero-plugin terminal completion, live `-L`/`-R`/`-D` port forwarding, BandedAscii cold scrollback compaction, 2x2 split panes with Vi Copy Mode, parameterized snippets, native Markdown/JSON/Diff/Large-Log readers, local `ctl` CLI control, built-in TOTP and PuTTY PPK decoding, inline terminal graphics, and deep SSH/RDP/VNC security, reliability, and UI refinements across all six languages.
+Major platform-wide release introducing pipelined SFTP transfers and direct SFTP-to-SFTP relay, zero-plugin terminal completion, live `-L`/`-R`/`-D` port forwarding, BandedAscii cold scrollback compaction, 2x2 split panes with Vi Copy Mode, parameterized snippets, native Markdown/JSON/Diff/Large-Log readers, local `ctl` CLI control, built-in TOTP and `.ppk` private key decoding, inline terminal graphics, and deep SSH/RDP/VNC security, reliability, and UI refinements across all six languages.
 
 ### Security
 - **Cross-Key-Type Host-Key Guard & Durable Storage**: Rejects any host-key mismatch across key algorithms (`ed25519`/`ecdsa`/`rsa`) with `ssh-keygen -lf` verification hints, strengthens `storage::write_atomic` with `MOVEFILE_WRITE_THROUGH` and directory flush, protects `ProxyCommand` against CVE-2023-51385 tokens and orphan processes, and adds a POSIX shell-word lexer for AI command validation and network identifier masking.
 - **Safe Remote File Open Policy & Release Signature Verification**: Blocks executable and trailing-dot masquerade extensions and inspects Windows file associations via `AssocQueryStringW` before launching external editors, enforces `Paste Guard` across clipboard, completion, and Markdown code insertion, validates `OSC 7` host authority, adds `CsiLimiter` and write-only `OSC 52`, and verifies Ed25519 `sshsig` release manifests.
-- **Built-in RFC 6238 TOTP, In-Memory PuTTY `.ppk`, Streamer Mode & Policy Enforcement**: Persists TOTP secrets in the encrypted Vault and clears temporary PuTTY `.ppk` import state on close, extends Streamer Mode masking across SSH status bars, detached window titles, bookmarks, link previews, port forwards, and notifications, enforces WinRM and `ctl` `allow_ssh` enterprise policies, guards `PROD` VNC sessions on exit and macro runs, and builds redacted diagnostic ZIP archives asynchronously.
+- **Built-in RFC 6238 TOTP, In-Memory `.ppk` Decoding, Streamer Mode & Policy Enforcement**: Persists TOTP secrets in the encrypted Vault and clears temporary `.ppk` import state on close, extends Streamer Mode masking across SSH status bars, detached window titles, bookmarks, link previews, port forwards, and notifications, enforces WinRM and `ctl` `allow_ssh` enterprise policies, guards `PROD` VNC sessions on exit and macro runs, and builds redacted diagnostic ZIP archives asynchronously.
 
 ### Performance & SFTP
 - **Pipelined SFTP, `tar` Streaming & Zero-Disk SFTP Relay**: Adds adaptive windowed SFTP pipelining with short-read tail completion, `readdir` OOM limits, 64 KiB tail SHA-256 resume verification and configurable transfer checksums, 15s stall watchdogs, atomic non-`sudo` remote saves, pure-Rust POSIX `ustar`/PAX `tar`-over-SSH streaming, direct RAM-buffered SFTP-to-SFTP relay, and Windows/Linux `KeepAwake` guards.
@@ -480,17 +598,17 @@ Major platform-wide release introducing pipelined SFTP transfers and direct SFTP
 - **Terminal Clipboard, Selection, Search & Quick Menus**: Unifies `Ctrl+Shift+C`, `Ctrl+Shift+V`, `Ctrl+Insert`, and `Shift+Insert` clipboard support, clears selection on `Ctrl+C`, adds double-click word and triple-click line selection (with configurable double-click mode), extends font zoom across all terminal protocols, adds toggleable `Ctrl+Shift+F` search (`Enter`/`Shift+Enter`/`F3` and query-preserving `Esc`), makes SSH `Shift`/`Alt` quick menus configurable (`Ctrl+Alt+P` / `Alt+Shift+H`), and standardizes the terminal right-click menu.
 - **Tabs, Navigation Menus & Global Keyboard Control**: Adds tab shortcuts (`Ctrl+Shift+W`, `Ctrl+F4`, `Ctrl+Tab`/`Ctrl+Shift+Tab`, `Ctrl+PgUp`/`Ctrl+PgDn`, and `Ctrl+T`/`Ctrl+W` outside terminal capture), middle-click close, drag-and-drop tab reordering, mouse-wheel scrolling, and **Close Ended Tabs**; displays shortcut labels across navigation menus, enables global `Ctrl+Shift+P` / `F1` Command Palette access from child windows, and provides full keyboard navigation (`Up`/`Down`/`Home`/`End`/`PgUp`/`PgDn`, type-ahead) plus `Enter`/`F2`/`Ctrl+D`/`Del`/`Ctrl+C`/`Ctrl+F`/`Ctrl+Shift+L` shortcuts across Saved Connections, Commander, SSH Explorer, Vault, AWS S3, and Tab Picker.
 - **Commander, Text Editor & Image Viewer**: Enables cross-pane `Ctrl+C`/`Ctrl+X` to `Ctrl+V` transfers, a Move progress bar, `Alt+Left`/`Alt+Right`/`Alt+Up` and mouse Back/Forward history, and opening images in the built-in Image Viewer; updates Text Editor with non-destructive drag selection, global `Ctrl+S`/`Ctrl+Shift+S`/`Ctrl+N`/`Ctrl+O`/`Ctrl+W`, `Ctrl+/` comment toggle, cursor-preserving Undo/Redo, read-only Find/Go-To, `Esc`-safe document windows, and a live status bar (`Ln/Col`, encoding, line endings, syntax, zoom); adds Image Viewer fullscreen navigation (`Left`/`Right`), zoom/pan, `Ctrl+C` copy, and `Esc` back to browse.
-- **Remote Desktop, Tools & Native Desktop Polish**: Adds RDP `Ctrl+Alt+Break`/`Ctrl+Alt+Home` shortcuts and an `Esc` cursor-release toast; adds VNC RFB clipboard sync toggle, type-text fallback, and fullscreen mode; upgrades the AI composer to multiline (`Shift+Enter` newline, smart `Up`/`Down` history); adds browser `Ctrl+L`, calculator `=`, macro hotkey labels with step Undo/Move, Ping delete and Scheduler unsaved-change confirmations, Key Generator short-passphrase warnings, sortable Sockets and Topology tables, Welcome 3D card context menus, `WinRM` under `+`, tray default action with **New Local Terminal**, root `F11` fullscreen, Win32 caption system menu and Snap Layouts (`HTMAXBUTTON`), logical left-to-right dialog `Tab` order, `Enter` confirmation on modals, and 6-language localization fixes.
+- **Remote Desktop, Tools & Native Desktop Polish**: Adds RDP `Ctrl+Alt+Break`/`Ctrl+Alt+Home` shortcuts and an `Esc` cursor-release toast; adds VNC RFB clipboard sync toggle, type-text fallback, and fullscreen mode; upgrades the AI composer to multiline (`Shift+Enter` newline, smart `Up`/`Down` history); adds browser `Ctrl+L`, calculator `=`, macro hotkey labels with step Undo/Move, Ping delete and Scheduler unsaved-change confirmations, Key Generator short-passphrase warnings, sortable Sockets and Topology tables, Welcome 3D card context menus, `WinRM` under `+`, tray default action with **New Local Terminal**, root `F11` fullscreen, Win32 caption system menu and native maximize-button window tiling (`HTMAXBUTTON`), logical left-to-right dialog `Tab` order, `Enter` confirmation on modals, and 6-language localization fixes.
 - Synchronized with Fedora `6.37.5-1.fc45` from the same source tree.
 
 ## 6.37.5-1.fc45
 
-Major platform-wide release introducing pipelined SFTP transfers and direct SFTP-to-SFTP relay, Fedora Secret Service auto-unlock, Linux RDP file clipboard parity, zero-plugin terminal completion, live `-L`/`-R`/`-D` port forwarding, BandedAscii cold scrollback compaction, 2x2 split panes with Vi Copy Mode, parameterized snippets, native Markdown/JSON/Diff/Large-Log readers, local `ctl` CLI control, built-in TOTP and PuTTY PPK decoding, inline terminal graphics, and deep SSH/RDP/VNC security, reliability, and UI refinements across all six languages.
+Major platform-wide release introducing pipelined SFTP transfers and direct SFTP-to-SFTP relay, Fedora Secret Service auto-unlock, Linux RDP file clipboard parity, zero-plugin terminal completion, live `-L`/`-R`/`-D` port forwarding, BandedAscii cold scrollback compaction, 2x2 split panes with Vi Copy Mode, parameterized snippets, native Markdown/JSON/Diff/Large-Log readers, local `ctl` CLI control, built-in TOTP and `.ppk` private key decoding, inline terminal graphics, and deep SSH/RDP/VNC security, reliability, and UI refinements across all six languages.
 
 ### Security
 - **Cross-Key-Type Host-Key Guard & Fedora Keyring Auto-Unlock**: Rejects any host-key mismatch across key algorithms (`ed25519`/`ecdsa`/`rsa`) with `ssh-keygen -lf` verification hints, automatically unlocks locked Freedesktop Secret Service collections before reporting missing Vault keys, flushes directories on atomic writes, protects `ProxyCommand` against CVE-2023-51385 tokens and orphan process groups, and adds a POSIX shell-word lexer for AI command validation and network identifier masking.
 - **Safe Remote File Open Policy & Release Signature Verification**: Blocks executable/desktop-entry masquerades before launching external editors, enforces `Paste Guard` across clipboard, completion, and Markdown code insertion, validates `OSC 7` host authority, adds `CsiLimiter` and write-only `OSC 52`, hardens Linux updater paths (`/usr/bin/rpm`, `/usr/bin/dnf5`, `/usr/bin/pkexec`), and verifies Ed25519 `sshsig` release manifests.
-- **Built-in RFC 6238 TOTP, In-Memory PuTTY `.ppk`, Streamer Mode & Policy Enforcement**: Persists TOTP secrets in the encrypted Vault and clears temporary PuTTY `.ppk` import state on close, auto-discovers Flatpak/Snap 1Password/Bitwarden/KeePassXC agent sockets, extends Streamer Mode masking across status bars, detached window titles, bookmarks, link previews, port forwards, and notifications, enforces WinRM and `ctl` `allow_ssh` policies, guards `PROD` VNC sessions, and builds redacted diagnostic ZIP archives asynchronously.
+- **Built-in RFC 6238 TOTP, In-Memory `.ppk` Decoding, Streamer Mode & Policy Enforcement**: Persists TOTP secrets in the encrypted Vault and clears temporary `.ppk` import state on close, auto-discovers standard Linux and containerized SSH agent sockets, extends Streamer Mode masking across status bars, detached window titles, bookmarks, link previews, port forwards, and notifications, enforces WinRM and `ctl` `allow_ssh` policies, guards `PROD` VNC sessions, and builds redacted diagnostic ZIP archives asynchronously.
 
 ### Performance & SFTP
 - **Pipelined SFTP, `tar` Streaming & Zero-Disk SFTP Relay**: Adds adaptive windowed SFTP pipelining with short-read tail completion, `readdir` OOM limits, 64 KiB tail SHA-256 resume verification and configurable transfer checksums, 15s stall watchdogs, atomic non-`sudo` remote saves, pure-Rust POSIX `ustar`/PAX `tar`-over-SSH streaming, direct RAM-buffered SFTP-to-SFTP relay, and `systemd-inhibit` sleep guards.
@@ -579,7 +697,7 @@ Comprehensive reliability, security, and workflow refinement release hardening d
 
 ### Interface
 - **Detached Windows, Cold Tabs & Workspace Sets**: Fixes keyboard input, deferred paste, and `PROD` close protection in detached terminal and RDP windows, lets Command Palette focus detached sessions, completes Cold Tab wave launching with `R` quick-launch and persistent cold state, and adds a **Workspace Sets** dialog for saving and restoring named tab groups.
-- **Importers, Diagnostics & Stability Fixes**: Improves OpenSSH `Match host` evaluation, avoids insecure fallback for SecureCRT `telnet/ssl` entries, adds `rdp://`, `vnc://`, and `sftp://` quick-connect routing in Command Palette, fixes Winsock `10061` / Linux `111` RDP error classification, eliminates idle repaint churn in minimalist mode, and fixes pinned-tab background persistence.
+- **Importers, Diagnostics & Stability Fixes**: Improves OpenSSH `Match host` evaluation, avoids insecure fallback for imported XML `telnet/ssl` entries, adds `rdp://`, `vnc://`, and `sftp://` quick-connect routing in Command Palette, fixes Winsock `10061` / Linux `111` RDP error classification, eliminates idle repaint churn in minimalist mode, and fixes pinned-tab background persistence.
 - Synchronized with Fedora `6.37.3-1.fc45` from the same source tree.
 
 ## 6.37.3-1.fc45
@@ -600,7 +718,7 @@ Comprehensive reliability, security, and workflow refinement release hardening d
 
 ### Interface
 - **Detached Windows, Cold Tabs & Workspace Sets**: Fixes keyboard input, deferred paste, and `PROD` close protection in detached terminal and RDP windows, lets Command Palette focus detached sessions, completes Cold Tab wave launching with `R` quick-launch and persistent cold state, and adds a **Workspace Sets** dialog for saving and restoring named tab groups.
-- **Importers, Diagnostics & Stability Fixes**: Improves OpenSSH `Match host` evaluation, avoids insecure fallback for SecureCRT `telnet/ssl` entries, adds `rdp://`, `vnc://`, and `sftp://` quick-connect routing in Command Palette, fixes Linux `111` / Winsock `10061` RDP error classification, eliminates idle repaint churn in minimalist mode, and fixes pinned-tab background persistence.
+- **Importers, Diagnostics & Stability Fixes**: Improves OpenSSH `Match host` evaluation, avoids insecure fallback for imported XML `telnet/ssl` entries, adds `rdp://`, `vnc://`, and `sftp://` quick-connect routing in Command Palette, fixes Linux `111` / Winsock `10061` RDP error classification, eliminates idle repaint churn in minimalist mode, and fixes pinned-tab background persistence.
 - Synchronized with Windows `6.37.3.1` from the same source tree.
 
 ## 6.37.2.1
@@ -858,7 +976,7 @@ Comprehensive password vault reliability, backup/recovery, and multi-protocol cr
 - **Rollback-Safe Key-File Replacement & Lost-Carrier Recovery**: Hardened `credentials.vault.json` key-file factor replacement with Windows file-lock retries and strict SHA-256 verification before cleanup so newly created factor files are never deleted on a failed rollback. Replacing factors or switching back to password-only mode now succeeds even when a previously used removable USB drive is permanently lost, with a confirmed **Forget unavailable carrier** option in the vault banner.
 - **Automatic Vault Backup (`credentials.vault.bak`) & Restore**: Automatically saves a verified backup of the previous encrypted vault envelope before overwriting `credentials.vault.json` and adds a confirmed **Restore from backup** workflow (preserving corrupted files as `.corrupt-*` for diagnostics) when a vault cannot be read.
 - **Encrypted Vault Backup in Connection Transfer**: Added an explicit notice that standard JSON connection export excludes secrets, an optional **Include encrypted password vault backup** mode that preserves key/certificate bindings without writing plaintext secrets, and confirmation-based export/import when no vault has been created yet.
-- **Non-Blocking Factor Provisioning & Cleaner Access Diagnostics**: Moved slow hardware key wrapping (`PIV / YubiKey` / `TPM`) and Argon2id derivation outside the `credentials.vault.lock` critical section, allowed `BUILTIN\Administrators` access on Windows recovery key files for OS reinstall recovery, and separated `NotFound`, `PermissionDenied`, and invalid-format factor errors.
+- **Non-Blocking Factor Provisioning & Cleaner Access Diagnostics**: Moved slow hardware key wrapping (`PIV` / `TPM`) and Argon2id derivation outside the `credentials.vault.lock` critical section, allowed `BUILTIN\Administrators` access on Windows recovery key files for OS reinstall recovery, and separated `NotFound`, `PermissionDenied`, and invalid-format factor errors.
 
 ### Bug Fixes
 - **Flush Pending Vault Writes on Exit & Lock**: `App::on_exit` now drains queued proxy and vault writes via `flush_and_lock` and joins the worker thread cleanly; queued writes are no longer dropped by out-of-band lock requests, and write failures surface with a **Retry** button in the vault error banner.
@@ -985,7 +1103,7 @@ Fixes in-app Fedora RPM updates on Russian and non-English locales and introduce
 - **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write (`posix-rename@openssh.com` with SFTP v3 fallback), SFTP in-place write for group-writable/ACL/read-only-dir/bind-mount files, direct `uid == 0` shell write, `sudo -n`, one-shot `sudo -k -S` session password reuse, and `doas`/`su -s /bin/sh` with non-blocking channel I/O, sanitized `stderr` reporting, symlink target resolution, CRLF/UTF-8 BOM preservation, `Enter` submission in the privilege dialog, and privileged `0600 root:root` reading.
 - **Unified Native 3D Network Topology & Scan Defaults**: Switched Network Topology results on Windows to the same built-in interactive 3D graph, host table, search, node actions (Scan, Ping, Trace), and XLSX export used on Linux, and updated default scan parameters to 50 worker threads and TCP ports 10–500.
 - **Manual Update Check, Window State & Appearance Setup**: Added **Check for updates** to the Settings menu and command palette (all 6 languages), fixed main window maximized/fullscreen state restoration on reopen without losing normal geometry, and updated Settings → **Appearance** to open the language and theme setup wizard.
-- **Cross-Module Stability, Connection Resilience & Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and RealVNC/macOS RFB negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, AWS S3 multipart retry/abort diagnostics, AI Assistant GitHub Copilot Device Flow/Refresh and context limits, and Windows auto-updater rollback retries.
+- **Cross-Module Stability, Connection Resilience & Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and extended RFB 3.8 negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, S3 multipart retry/abort diagnostics, AI Assistant OAuth Device Flow/token refresh and context limits, and Windows auto-updater rollback retries.
 - Synchronized with Fedora `6.35.0-1.fc45` from the same source tree.
 
 ## 6.35.0-1.fc45
@@ -1020,7 +1138,7 @@ Fixes in-app Fedora RPM updates on Russian and non-English locales and introduce
 
 - **SSH Terminal Quick Submenus (`Shift` & `Alt` Long-Hold)**: Holding `Shift` for more than 2 seconds in a focused SSH terminal opens the **Passwords** quick submenu with keyboard focus (`Up`/`Down` navigation, `Enter` to insert the selected password, `Esc` to cancel, and automatic focus return to the SSH terminal). While `Shift` is held, the first 9 passwords display circular `1`–`9` badges at top-left so `Shift+1`–`Shift+9` inserts the corresponding password immediately. Holding `Alt` for more than 2 seconds opens the **Command History** quick submenu with the same keyboard navigation, top-to-bottom circular `1`–`9` badges while `Alt` is held, `Alt+1`–`Alt+9` quick insertion, `Esc` cancel, and focus return.
 - **Reliable SSH Remote File Editing & Elevation**: Added a multi-stage remote save pipeline supporting SFTP atomic write (`posix-rename@openssh.com` with SFTP v3 fallback), SFTP in-place write for group-writable/ACL/read-only-dir/bind-mount files, direct `uid == 0` shell write, `sudo -n`, one-shot `sudo -k -S` session password reuse, and `doas`/`su -s /bin/sh` with non-blocking channel I/O, sanitized `stderr` reporting, symlink target resolution, CRLF/UTF-8 BOM preservation, `Enter` submission in the privilege dialog, and privileged `0600 root:root` reading.
-- **Cross-Module Stability, Connection Resilience & Error Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and RealVNC/macOS RFB negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, AWS S3 multipart retry/abort diagnostics, AI Assistant GitHub Copilot Device Flow/Refresh/context byte limits/security checks, Network Topology/Map/Ping Monitor diagnostics, and Windows auto-updater rollback retries.
+- **Cross-Module Stability, Connection Resilience & Error Diagnostics**: Fixed Windows Unicode key/`known_hosts` paths in `libssh2`, RDP Windows `WinClipboard` STA threading and channel isolation, VNC VeNCrypt TLS handshake/flush handling and extended RFB 3.8 negotiation, built-in browser proxy authentication (`407`), `vt100` terminal resize after fullscreen apps (`vim`/`nano`/`htop`), Connection Error Log IP sorting, Serial UTF-8 device validation, FTP/FTPS keepalive/TLS 1.3 reuse/resume, S3 multipart retry/abort diagnostics, AI Assistant OAuth Device Flow/token refresh/context byte limits/security checks, Network Topology/Map/Ping Monitor diagnostics, and Windows auto-updater rollback retries.
 - Synchronized with Fedora `6.34.3-1.fc45` from the same source tree.
 
 ## 6.34.3-1.fc45
@@ -1070,7 +1188,7 @@ Fixes in-app Fedora RPM updates on Russian and non-English locales and introduce
 ## 6.34.0-1.fc45
 
 - **Full Windows/Linux Parity & Native Linux Topology/Map**: Added built-in native egui 3D Network Topology and OpenStreetMap Traceroute views inside Linux windows, Linux system tray (`--tray-helper`), full Linux RDP parity (USB redirection, Entra ID / AAD, multi-folder RDPDR, Touch Input, Relative Mouse, multi-monitor), Linux SMB/NFS/WinRM clients, TPM/PIV hardware vault support, and Linux X11/Wayland desktop macro recording.
-- **GNOME / Wayland & X11 Drag-and-Drop Fixes**: Fixed bidirectional Drag & Drop between GNOME Files / Nautilus and QUASAR's SSH Explorer and File Manager — draining the Wayland socket before `start_drag` so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files on X11, fixing XWayland detection, and showing clear inline error banners and localized notifications.
+- **GNOME / Wayland & X11 Drag-and-Drop Fixes**: Fixed bidirectional Drag & Drop between GNOME Files and QUASAR's SSH Explorer and File Manager — draining the Wayland socket before `start_drag` so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files on X11, fixing XWayland detection, and showing clear inline error banners and localized notifications.
 - **Adaptive SSH Connection Routing & Automatic 20s Keepalive**: Added automatic multi-method SSH probing under active VPN/TUN adapters (`SO_BINDTODEVICE` physical-NIC bypass + direct uplink DNS, GNOME/env system proxy, IPv4-only, VPN/MTU compat, OpenSSH) with per-server route memory, plus automatic 20-second SSH keepalives and TCP `SO_KEEPALIVE`.
 - **SSH Workspace, Passwords Submenu & Error Logs**: Added SSH terminal auto-focus, per-connection right-click **Passwords** submenu with fading cursor bubble, Saved Connections collapse persistence with pinned tabs, and the redesigned 5-column sortable Connection Error Log table with framed zoomable select-to-copy details.
 - **Network Topology & Map Traceroute Upgrades**: Added transparent-proxy / VPN catch-all detection, multi-layer local discovery, Reset button, severity-colored topology nodes (orange/red/green) with two-line Name + IP labels, dark-gray CIDR placeholder with bright-white input text, and 5-point red map traceroute lines.
@@ -1087,7 +1205,7 @@ Fixes in-app Fedora RPM updates on Russian and non-English locales and introduce
 
 ## 6.33.6-1.fc45
 
-- **SSH Explorer & File Manager Drag-and-Drop and Error Feedback**: Fixed GNOME/Wayland and X11 drag-and-drop between Nautilus / OS file managers and QUASAR's SSH Explorer and File Manager panels — draining the Wayland socket before starting outgoing drags so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files during asynchronous X11 transfers, and fixing XWayland backend detection. Added dismissible error banners and localized notifications for transfer, virtual-URI, and disconnected-panel drops.
+- **SSH Explorer & File Manager Drag-and-Drop and Error Feedback**: Fixed GNOME/Wayland and X11 drag-and-drop between OS file managers and QUASAR's SSH Explorer and File Manager panels — draining the Wayland socket before starting outgoing drags so Mutter accepts pointer serials, using POSIX `pipe()` for `wl_data_offer.receive`, supporting `text/uri-list` and `x-special/gnome-copied-files`, emitting live `HoveredFile` highlights, retaining staged remote files during asynchronous X11 transfers, and fixing XWayland backend detection. Added dismissible error banners and localized notifications for transfer, virtual-URI, and disconnected-panel drops.
 - **Error Logs Redesign**: Rebuilt the Connection Error Log window with a full-width search field on top and a 5-column sortable table (**Protocol**, **Name**, **IP**, European **Date** `DD.MM.YYYY`, **Time** `HH:MM:SS`) supporting click-to-sort headers. Replaced the right pane with a framed detail box showing the active row's protocol, name, IP, date, and time on the top-left border, zoomable details (`Ctrl+Wheel`, `Ctrl++`/`-`/`0`) with persisted zoom, and automatic select-to-copy to clipboard with a fading confirmation bubble near the mouse pointer.
 - **Saved Connections Collapse Persistence**: When the Saved Connections sidebar panel is closed while collapsed and at least one pinned connection tab exists, QUASAR now reopens with the Saved Connections panel collapsed; without pinned connections, the panel reopens expanded as before.
 - **Map Traceroute & Network Topology UI Polish**: Styled native map traceroute lines (both contiguous and dashed segments) to be consistently red (`#e53935`) with 5-point line width, colored native topology host nodes orange (`#ff9800`) for open ports and red (`#e53935`) for critical/high-exposure open ports (green when none), labeled topology host nodes with both hostname and IP address underneath, and styled the Network Topology IPv4 range (`CIDR`) field with a subtle dark-gray placeholder hint and bright-white typed input text.
@@ -1539,7 +1657,7 @@ Fixes in-app Fedora RPM updates on Russian and non-English locales and introduce
 
 ## 6.19.0-1.fc45
 
-- Added native bi-directional Wayland drag-and-drop between QUASAR (SSH Explorer and File Manager) and desktop applications such as GNOME Files (Nautilus) and Chrome (`text/uri-list` and `x-special/gnome-copied-files`).
+- Added native bi-directional Wayland drag-and-drop between QUASAR (SSH Explorer and File Manager) and desktop applications such as OS file managers and web browsers (`text/uri-list` and `x-special/gnome-copied-files`).
 - Fixed SSH last-50 command history recording after `sudo su`, including root shell prompts, Tab-completed commands, wrapped terminal lines, and bracketed paste input.
 - Added a "Refresh directory" action to the right-click context menus in SSH Explorer and File Manager, and added a reconnect button to the SSH tab top toolbar.
 - Made the SSH bottom status bar CPU load indicator clickable to open an expandable CPU load chart with a 0–100% grid, load threshold guides, timestamps, min/avg/max summary, and hover readout.

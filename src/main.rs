@@ -31,6 +31,10 @@ pub(crate) use quasar_tools::{calculator, image_viewer, saved_snippets};
 
 
 
+
+
+
+
 mod asciicast;
 mod browser;
 mod command_proxy;
@@ -84,6 +88,7 @@ mod nfs_server;
 mod openssh_sftp;
 mod open_policy;
 mod output_triggers;
+mod piv_ssh;
 mod ports;
 mod ppk_decoder;
 mod process_tree;
@@ -1514,7 +1519,6 @@ struct App {
     tunnels: tunnel::Manager,
     multi_split: Option<workspace_tabs::MultiSplit>,
     split_resize_throttle: workspace_tabs::SplitResizeThrottle,
-    pane_label_editor: Option<(usize, String)>,
     broadcast_groups: workspace_tabs::BroadcastGroups,
     diagnostic_export_status: Option<String>,
     diagnostic_export_pick_requested: bool,
@@ -2286,6 +2290,7 @@ impl App {
             .clicked();
         });
         let filter_id = ui.make_persistent_id("saved-connections-filter");
+        let filter_had_focus_id = filter_id.with("had-focus");
         if !self.terminal_keyboard_active(ui.ctx())
             && !self.rdp_keyboard_active(ui.ctx())
             && !self.command_palette.is_open()
@@ -2295,12 +2300,15 @@ impl App {
             self.connection_search = true;
             focus_search = true;
         }
+        let filter_had_focus = ui.data(|d| d.get_temp::<bool>(filter_had_focus_id).unwrap_or(false));
+        let mut filter_escaped = false;
         if self.connection_search
-            && ui.memory(|m| m.has_focus(filter_id))
+            && (ui.memory(|m| m.has_focus(filter_id)) || filter_had_focus)
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {
             self.filter.clear();
             ui.memory_mut(|m| m.surrender_focus(filter_id));
+            filter_escaped = true;
         }
         if self.connection_search {
             let response = ui_widgets::pasteable_singleline_with_id(
@@ -2313,6 +2321,10 @@ impl App {
             if focus_search {
                 response.request_focus();
             }
+            let now_focused = !filter_escaped && (focus_search || response.has_focus());
+            ui.data_mut(|d| d.insert_temp(filter_had_focus_id, now_focused));
+        } else if filter_had_focus {
+            ui.data_mut(|d| d.insert_temp(filter_had_focus_id, false));
         }
         ui.separator();
         let mut launch = None;
@@ -6728,9 +6740,9 @@ impl App {
 
     fn sync_split_tabs_from_multi_split(&mut self) {
         if let Some(ms) = &self.multi_split {
+            self.split_layout = ms.layout;
             if ms.uses_tab_ids() && ms.tab_ids.len() >= 2 {
                 self.split_tabs = Some([ms.tab_ids[0], ms.tab_ids[1]]);
-                self.split_layout = ms.layout;
                 return;
             }
         }
@@ -7317,7 +7329,6 @@ impl App {
             tunnels: tunnel::Manager::new(),
             multi_split: None,
             split_resize_throttle: workspace_tabs::SplitResizeThrottle::new(),
-            pane_label_editor: None,
             broadcast_groups: workspace_tabs::BroadcastGroups::default(),
             diagnostic_export_status: None,
             diagnostic_export_pick_requested: false,
@@ -7804,6 +7815,9 @@ impl App {
         terminal.ssh_active_method = active_method;
         terminal.ssh_fallback_tried_openssh.push(active_method);
         terminal.ssh_fallback_origin_profile = Some(origin);
+        if !allow_openssh_fallback {
+            terminal.ssh_fallback_exhausted = true;
+        }
         terminal.push_ssh_connect_log(format!("[OpenSSH] Method: {}", active_method.log_name()));
         Ok(terminal)
     }
@@ -8169,6 +8183,7 @@ impl App {
             self.monitoring_leases.release(&host, port, &user);
         }
         self.auto_reconnect_pending.remove(&target);
+        self.post_reconnect_restore.remove(&target);
         self.auto_reconnect_seen_ended.remove(&target);
         self.tab_trigger_highlights.remove(&target);
         if let Some(visible) = self.ssh_explorer_visible.remove(&target) {
@@ -9772,11 +9787,18 @@ impl App {
 
     fn collect_pinned_snapshot(&self) -> workspace_tabs::Snapshot {
         let mut snapshot = workspace_tabs::Snapshot::default();
-        for tab in &self.tabs {
+        let mut id_to_snapshot_idx: std::collections::HashMap<u64, usize> =
+            std::collections::HashMap::new();
+        for (index, tab) in self.tabs.iter().enumerate() {
             if !tab.pinned {
                 continue;
             }
             if let Some(saved_tab) = tab.workspace_tab() {
+                let snap_idx = snapshot.tabs.len();
+                id_to_snapshot_idx.insert(tab.id, snap_idx);
+                if index == self.selected {
+                    snapshot.selected = Some(snap_idx);
+                }
                 snapshot.tabs.push(saved_tab);
                 snapshot.tab_meta.push(workspace_tabs::TabMeta {
                     pinned: true,
@@ -9794,7 +9816,19 @@ impl App {
             }
         }
         if !snapshot.tabs.is_empty() {
-            snapshot.selected = Some(0);
+            let active_tab_id = self.tabs.get(self.selected).map(|t| t.id);
+            let saved_multi = self.multi_split.as_ref().and_then(|ms| {
+                ms.to_snapshot_with_indices(
+                    |id| id_to_snapshot_idx.get(&id).copied(),
+                    active_tab_id,
+                )
+            });
+            if let Some(ms) = saved_multi {
+                snapshot.set_multi_split(Some(ms));
+            }
+            if snapshot.selected.is_none() {
+                snapshot.selected = Some(0);
+            }
             snapshot.sessions_collapsed = !self.sessions_visible;
         }
         snapshot
@@ -11556,6 +11590,27 @@ impl App {
                                 )
                             })
                             .flatten();
+                        if active_rdp_strip_index.is_none()
+                            && (self.split_tabs.is_some() || self.multi_split.is_some())
+                        {
+                            if ui_widgets::icon_button(
+                                ui,
+                                ui_widgets::Icon::ResetSplit,
+                                crate::i18n::text("msg.df9cc9068b5cd284"),
+                                true,
+                                true,
+                            )
+                            .clicked()
+                            {
+                                self.split_tabs = None;
+                                self.multi_split = None;
+                                self.compact_inactive_terminals();
+                                if self.tabs.iter().any(|t| t.pinned) {
+                                    self.save_pinned_tabs();
+                                }
+                                focus_terminal = true;
+                            }
+                        }
                         let env_registry = self.appearance.env_registry().clone();
                         let mut environments: Vec<env_labels::ResolvedEnvironment> = attached_terms
                             .iter()
@@ -11571,7 +11626,33 @@ impl App {
                             .collect();
                         can_copy_host.resize(titles.len(), false);
                         let can_copy_ssh = can_copy_host.clone();
-                        let mut action = ui_widgets::tab_strip_with_environments(
+                        let active_split_preview = self.multi_split.as_ref().map(|ms| {
+                            let slot_count = ms.active_pane_count().max(ms.layout.max_panes());
+                            let title_for = |id: u64| -> Option<String> {
+                                titles
+                                    .iter()
+                                    .find(|(tid, _)| *tid == id)
+                                    .map(|(_, label)| label.clone())
+                            };
+                            let slot_titles: Vec<Option<String>> = if ms.uses_slots() {
+                                ms.slot_tab_ids
+                                    .iter()
+                                    .map(|slot_id| slot_id.and_then(title_for))
+                                    .collect()
+                            } else {
+                                (0..slot_count)
+                                    .map(|slot| ms.tab_ids.get(slot).copied().and_then(title_for))
+                                    .collect()
+                            };
+                            ui_widgets::ActiveSplitPreview {
+                                layout: ms.layout,
+                                ratio: ms.ratio,
+                                secondary_ratio: ms.secondary_ratio,
+                                slot_titles,
+                                tab_ids: ms.tab_ids.clone(),
+                            }
+                        });
+                        let mut action = ui_widgets::tab_strip_with_split(
                             ui,
                             &titles,
                             unified_selected,
@@ -11586,11 +11667,53 @@ impl App {
                             &can_copy_host,
                             &can_copy_ssh,
                             !self.closed_tabs.is_empty(),
+                            active_split_preview.as_ref(),
                         );
                         action.selected = picked.or(action.selected);
                         action
                     })
                     .inner;
+                if action.reset_split {
+                    self.split_tabs = None;
+                    self.multi_split = None;
+                    self.compact_inactive_terminals();
+                    if self.tabs.iter().any(|t| t.pinned) {
+                        self.save_pinned_tabs();
+                    }
+                    focus_terminal = true;
+                }
+                if let Some(snap) = action.split_snap {
+                    if snap.tab_index < terminal_count {
+                        let real_idx = attached_terms[snap.tab_index];
+                        let tab_id = self.tabs[real_idx].id;
+                        if self.active_rdp_tab.is_some() {
+                            self.rdp.release_all_input();
+                        }
+                        self.active_rdp_tab = None;
+                        if let Some(ms) = &mut self.multi_split {
+                            ms.assign_tab_to_slot(snap.slot, tab_id);
+                        } else {
+                            self.multi_split = Some(workspace_tabs::MultiSplit::with_slot(
+                                snap.layout,
+                                snap.ratio,
+                                snap.slot,
+                                tab_id,
+                            ));
+                        }
+                        if let Some(ms) = &self.multi_split {
+                            self.split_layout = ms.layout;
+                        }
+                        self.sync_split_tabs_from_multi_split();
+                        if self.tabs.iter().any(|t| t.pinned) {
+                            self.save_pinned_tabs();
+                        }
+                        self.selected = real_idx;
+                        self.compact_inactive_terminals();
+                        self.tabs[real_idx].mark_output_read();
+                        self.tabs[real_idx].reconnected_attention = false;
+                        focus_terminal = true;
+                    }
+                }
                 if let Some(strip_idx) = action.selected {
                     if strip_idx < terminal_count {
                         let real_idx = attached_terms[strip_idx];
@@ -11884,6 +12007,7 @@ impl App {
                     }
                 }
                 if self.rdp_tab_active() {
+                    ui_widgets::set_active_split_sector_rects(ctx, &[]);
                     ui.separator();
                     self.rdp.show_active_tab(ui, |viewport, id| {
                         if let Err(error) =
@@ -11916,19 +12040,46 @@ impl App {
                         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                     }
                 }
-                if let Some(ms) = &mut self.multi_split {
-                    if ms.uses_tab_ids() && !ms.contains_tab_id(active_id) {
-                        if let Some(last) = ms.tab_ids.last_mut() {
-                            *last = active_id;
+                let uses_slotted_split = self
+                    .multi_split
+                    .as_ref()
+                    .is_some_and(workspace_tabs::MultiSplit::uses_slots);
+                if !uses_slotted_split {
+                    if let Some(ms) = &mut self.multi_split {
+                        if ms.uses_tab_ids() && !ms.contains_tab_id(active_id) {
+                            if let Some(last) = ms.tab_ids.last_mut() {
+                                *last = active_id;
+                            }
+                        }
+                    } else if let Some(pair) = &mut self.split_tabs {
+                        if !pair.contains(&active_id) {
+                            pair[1] = active_id;
                         }
                     }
-                } else if let Some(pair) = &mut self.split_tabs {
-                    if !pair.contains(&active_id) {
-                        pair[1] = active_id;
-                    }
                 }
-                let pane_indices: Vec<usize> = if let Some(ms) = &self.multi_split {
-                    if ms.uses_tab_ids() {
+                let slotted_indices: Option<Vec<Option<usize>>> =
+                    if let Some(ms) = self.multi_split.as_ref().filter(|ms| ms.uses_slots()) {
+                        ms.contains_tab_id(active_id).then(|| {
+                            ms.slot_tab_ids
+                                .iter()
+                                .map(|slot_id| {
+                                    slot_id.and_then(|id| {
+                                        self.tabs
+                                            .iter()
+                                            .position(|t| t.id == id && !self.detached_tabs.contains(&id))
+                                    })
+                                })
+                                .collect()
+                        })
+                    } else {
+                        None
+                    };
+                let pane_indices: Vec<usize> = if let Some(slots) = &slotted_indices {
+                    slots.iter().copied().flatten().collect()
+                } else if let Some(ms) = &self.multi_split {
+                    if ms.uses_slots() {
+                        Vec::new()
+                    } else if ms.uses_tab_ids() {
                         ms.tab_ids
                             .iter()
                             .filter_map(|&id| self.tabs.iter().position(|t| t.id == id))
@@ -11963,10 +12114,27 @@ impl App {
                 let selected = self.selected;
                 let zoomed_pane = self.multi_split.as_ref().and_then(|ms| ms.zoomed_pane);
                 let zoomed_index = zoomed_pane
-                    .and_then(|slot| pane_indices.get(slot).copied())
+                    .and_then(|slot| {
+                        if let Some(slots) = &slotted_indices {
+                            slots.get(slot).copied().flatten()
+                        } else {
+                            pane_indices.get(slot).copied()
+                        }
+                    })
                     .unwrap_or(selected);
                 let mut inputs: Vec<Option<TerminalInput>> = Vec::new();
-                if pane_indices.len() >= 2 && zoomed_pane.is_none() {
+                let render_slots: Option<Vec<Option<usize>>> = if zoomed_pane.is_none() {
+                    if let Some(slots) = slotted_indices {
+                        (slots.len() >= 2).then_some(slots)
+                    } else if pane_indices.len() >= 2 {
+                        Some(pane_indices.iter().copied().map(Some).collect())
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if let Some(slots) = render_slots {
                     let (_, area) = ui.allocate_space(ui.available_size().max(egui::Vec2::ZERO));
                     let mut ratio = self
                         .multi_split
@@ -11976,7 +12144,7 @@ impl App {
                         .multi_split
                         .as_ref()
                         .map_or(0.5_f32, |ms| ms.secondary_ratio);
-                    let effective_layout = match pane_indices.len() {
+                    let effective_layout = match slots.len() {
                         2 => match self.split_layout {
                             SplitLayout::Auto | SplitLayout::SideBySide | SplitLayout::Stacked => {
                                 self.split_layout
@@ -11997,6 +12165,7 @@ impl App {
                         &mut ratio,
                         &mut secondary_ratio,
                     );
+                    ui_widgets::set_active_split_sector_rects(ctx, &rectangles);
                     if let Some(ms) = &mut self.multi_split {
                         ms.ratio = ratio;
                         ms.secondary_ratio = secondary_ratio;
@@ -12022,41 +12191,81 @@ impl App {
                         .as_ref()
                         .map(|ms| ms.pane_labels.clone())
                         .unwrap_or_default();
-                    for (slot, (&index, rect)) in
-                        pane_indices.iter().zip(rectangles.into_iter()).enumerate()
+                    for (slot, (slot_tab, rect)) in
+                        slots.into_iter().zip(rectangles.into_iter()).enumerate()
                     {
-                        let mut pane = ui.new_child(
-                            egui::UiBuilder::new()
-                                .id_salt(("split-terminal-pane", self.tabs[index].id))
-                                .max_rect(rect)
-                                .layout(egui::Layout::top_down(egui::Align::Min)),
-                        );
-                        pane.set_clip_rect(ui.clip_rect().intersect(rect));
-                        if let Some(Some(label)) = pane_labels.get(slot) {
-                            pane.small(
-                                egui::RichText::new(label)
-                                    .strong()
-                                    .color(self.appearance.accent()),
+                        if let Some(index) = slot_tab {
+                            let mut pane = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("split-terminal-pane", self.tabs[index].id))
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::top_down(egui::Align::Min)),
                             );
-                        }
-                        let pane_input = self.show_terminal_pane(
-                            &mut pane,
-                            index,
-                            focus_terminal && index == selected,
-                            &mut reconnect,
-                            &mut start_macro,
-                        );
-                        if index != selected {
-                            if let Some(dim) = dim_color {
-                                let is_prod = self.tab_is_prod(&self.tabs[index]);
-                                let dim_rect =
-                                    workspace_tabs::inactive_pane_dim_rect(rect, is_prod);
-                                ui.painter().rect_filled(dim_rect, 0.0, dim);
+                            pane.set_clip_rect(ui.clip_rect().intersect(rect));
+                            if let Some(Some(label)) = pane_labels.get(slot) {
+                                pane.small(
+                                    egui::RichText::new(label)
+                                        .strong()
+                                        .color(self.appearance.accent()),
+                                );
                             }
+                            let pane_input = self.show_terminal_pane(
+                                &mut pane,
+                                index,
+                                focus_terminal && index == selected,
+                                &mut reconnect,
+                                &mut start_macro,
+                            );
+                            if index != selected {
+                                if let Some(dim) = dim_color {
+                                    let is_prod = self.tab_is_prod(&self.tabs[index]);
+                                    let dim_rect =
+                                        workspace_tabs::inactive_pane_dim_rect(rect, is_prod);
+                                    ui.painter().rect_filled(dim_rect, 0.0, dim);
+                                }
+                            }
+                            inputs.push(pane_input);
+                        } else {
+                            let mut empty_pane = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("split-empty-sector", slot))
+                                    .max_rect(rect)
+                                    .layout(egui::Layout::centered_and_justified(
+                                        egui::Direction::TopDown,
+                                    )),
+                            );
+                            empty_pane.set_clip_rect(ui.clip_rect().intersect(rect));
+                            empty_pane.painter().rect(
+                                rect.shrink(1.0),
+                                4.0,
+                                Color32::from_rgb(16, 19, 24),
+                                egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 66)),
+                            );
+                            empty_pane.vertical_centered(|ui| {
+                                let avail_h = ui.available_height();
+                                ui.add_space(((avail_h - 44.0) * 0.5).max(8.0));
+                                ui.label(
+                                    RichText::new(crate::tr_format!(
+                                        "msg.353b5d239cf6637f",
+                                        number = slot + 1
+                                    ))
+                                    .strong()
+                                    .color(ui.visuals().text_color()),
+                                );
+                                ui.add_space(4.0);
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::i18n::text("msg.86185a9830ea621c"))
+                                            .small()
+                                            .color(ui.visuals().weak_text_color()),
+                                    )
+                                    .wrap(),
+                                );
+                            });
                         }
-                        inputs.push(pane_input);
                     }
                 } else {
+                    ui_widgets::set_active_split_sector_rects(ctx, &[]);
                     inputs.push(self.show_terminal_pane(
                         ui,
                         zoomed_index,
@@ -12279,187 +12488,9 @@ impl App {
     }
 
     fn terminal_layout_controls(&mut self, ui: &mut egui::Ui, active_id: u64) -> bool {
-        let mut changed = false;
-        let attached_terms = self.attached_terminal_indices();
-        let split_label = if self.split_tabs.is_some() {
-            crate::i18n::text("msg.c482d476c65d4e53")
-        } else {
-            crate::i18n::text("msg.619ebf990f6eb6cf")
-        };
-        if ui_widgets::icon_button(
-            ui,
-            ui_widgets::Icon::SplitTerminals,
-            split_label,
-            self.split_tabs.is_some() || self.multi_split.is_some(),
-            attached_terms.len() > 1,
-        )
-        .clicked()
-        {
-            if self.split_tabs.is_some() || self.multi_split.is_some() {
-                self.split_tabs = None;
-                self.multi_split = None;
-                self.compact_inactive_terminals();
-            } else if let Some(next_idx) = attached_terms
-                .iter()
-                .copied()
-                .find(|&idx| self.tabs[idx].id != active_id)
-            {
-                let second_id = self.tabs[next_idx].id;
-                self.split_tabs = Some([active_id, second_id]);
-                self.multi_split = Some(workspace_tabs::MultiSplit::with_tab_ids(
-                    vec![active_id, second_id],
-                    self.split_layout,
-                ));
-            }
-            changed = true;
-        }
-        if self.split_tabs.is_some() || self.multi_split.is_some() {
-            egui::ComboBox::from_id_salt("terminal-split-layout")
-                .selected_text(self.split_layout.label())
-                .show_ui(ui, |ui| {
-                    for layout in [
-                        SplitLayout::Auto,
-                        SplitLayout::SideBySide,
-                        SplitLayout::Stacked,
-                        SplitLayout::OnePlusTwo,
-                        SplitLayout::TwoPlusOne,
-                        SplitLayout::Grid2x2,
-                    ] {
-                        if ui
-                            .selectable_value(&mut self.split_layout, layout, layout.label())
-                            .changed()
-                        {
-                            if let Some(ms) = &mut self.multi_split {
-                                ms.layout = layout;
-                            }
-                            changed = true;
-                        }
-                    }
-                });
-            let active_pane = self.active_split_pane_index().unwrap_or(0);
-            let hidden_needs_input = self.multi_split.as_ref().is_some_and(|ms| {
-                if let Some(z) = ms.zoomed_pane {
-                    ms.tab_ids.iter().enumerate().any(|(slot, &tid)| {
-                        slot != z
-                            && self.tabs.iter().any(|t| {
-                                t.id == tid
-                                    && (t.activity() == terminal_activity::TabActivity::NeedsInput
-                                        || t.unread_output())
-                            })
-                    })
-                } else {
-                    false
-                }
-            });
-            let zoomed_badge = self
-                .multi_split
-                .as_ref()
-                .and_then(|ms| ms.zoom_badge(hidden_needs_input));
-            let zoom_label = zoomed_badge
-                .as_ref()
-                .map(|b| b.text.as_str())
-                .unwrap_or_else(|| crate::i18n::text("msg.f66e719066e7152f"));
-            if ui.small_button(zoom_label).clicked() {
-                self.toggle_active_pane_zoom(active_pane);
-                changed = true;
-            }
-        }
+        let changed = false;
         ui.menu_button("⋯", |ui| {
             crate::ui_widgets::configure_singleline_menu(ui);
-            let can_add_pane = self.multi_split.as_ref().map_or(
-                attached_terms.len() > 1,
-                |ms| ms.active_pane_count() < workspace_tabs::MAX_SPLIT_PANES,
-            ) && attached_terms.iter().any(|&idx| {
-                let tid = self.tabs[idx].id;
-                self.multi_split
-                    .as_ref()
-                    .map_or(tid != active_id, |ms| !ms.contains_tab_id(tid))
-            });
-            if ui
-                .add_enabled(
-                    can_add_pane,
-                    egui::Button::new(crate::i18n::text("msg.9361fa9a0e9dc842")),
-                )
-                .clicked()
-            {
-                if let Some(next_id) = attached_terms.iter().find_map(|&idx| {
-                    let tid = self.tabs[idx].id;
-                    let already = self
-                        .multi_split
-                        .as_ref()
-                        .map_or(tid == active_id, |ms| ms.contains_tab_id(tid));
-                    (!already).then_some(tid)
-                }) {
-                    if let Some(ms) = &mut self.multi_split {
-                        if ms.add_pane_id(next_id) {
-                            if ms.active_pane_count() == 3 {
-                                ms.layout = SplitLayout::OnePlusTwo;
-                            } else if ms.active_pane_count() >= 4 {
-                                ms.layout = SplitLayout::Grid2x2;
-                            }
-                            self.split_layout = ms.layout;
-                        }
-                    } else {
-                        self.multi_split = Some(workspace_tabs::MultiSplit::with_tab_ids(
-                            vec![active_id, next_id],
-                            self.split_layout,
-                        ));
-                    }
-                    self.sync_split_tabs_from_multi_split();
-                    changed = true;
-                }
-                ui.close_menu();
-            }
-            if let Some(pane_idx) = self.active_split_pane_index() {
-                if ui
-                    .button(crate::i18n::text("msg.0f2adc96a2449264"))
-                    .clicked()
-                {
-                    if let Some(ms) = &mut self.multi_split {
-                        let valid = if ms.uses_tab_ids() {
-                            ms.remove_pane_id(active_id)
-                        } else {
-                            ms.remove_pane(pane_idx)
-                        };
-                        if !valid {
-                            self.multi_split = None;
-                            self.split_tabs = None;
-                        } else {
-                            self.sync_split_tabs_from_multi_split();
-                        }
-                        changed = true;
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(crate::i18n::text("msg.9ae5df4d5a4b4069"))
-                    .clicked()
-                {
-                    if let Some(ms) = &mut self.multi_split {
-                        let count = ms.active_pane_count();
-                        if count >= 2 {
-                            let next = (pane_idx + 1) % count;
-                            let _ = ms.swap_panes(pane_idx, next);
-                            self.sync_split_tabs_from_multi_split();
-                            changed = true;
-                        }
-                    }
-                    ui.close_menu();
-                }
-                if ui
-                    .button(crate::i18n::text("msg.6c9294bbcc1be3e1"))
-                    .clicked()
-                {
-                    let current = self
-                        .multi_split
-                        .as_ref()
-                        .and_then(|ms| ms.pane_labels.get(pane_idx).cloned().flatten())
-                        .unwrap_or_default();
-                    self.pane_label_editor = Some((pane_idx, current));
-                    ui.close_menu();
-                }
-            }
-            ui.separator();
             let mut excluded = self.broadcast_groups.is_receive_excluded(active_id);
             if ui
                 .checkbox(
@@ -12503,56 +12534,6 @@ impl App {
                 }
             });
         });
-        if let Some((pane_idx, mut draft_label)) = self.pane_label_editor.take() {
-            let mut keep_open = true;
-            let mut close_dialog = false;
-            let mut save_label = false;
-            ui_dialogs::Window::new("msg.6c9294bbcc1be3e1")
-                .id(egui::Id::new("split-pane-label-dialog"))
-                .modal(true)
-                .collapsible(false)
-                .resizable(false)
-                .default_width(360.0)
-                .open(&mut keep_open)
-                .show(ui.ctx(), |ui| {
-                    ui.horizontal(|ui| {
-                        ui_widgets::field_label(ui, crate::i18n::text("msg.c4d189e0e39ef5b8"));
-                        ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(&mut draft_label),
-                        );
-                    });
-                    ui_widgets::dialog_actions(ui, |ui| {
-                        if ui
-                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
-                            .clicked()
-                        {
-                            close_dialog = true;
-                        }
-                        if ui_widgets::primary_action(ui, crate::i18n::text("msg.b4d30cae52894cf0"))
-                            .clicked()
-                        {
-                            save_label = true;
-                            close_dialog = true;
-                        }
-                    });
-                    if !close_dialog && ui_widgets::modal_enter_pressed(ui) {
-                        save_label = true;
-                        close_dialog = true;
-                    }
-                });
-            if save_label {
-                if let Some(ms) = &mut self.multi_split {
-                    let trimmed = draft_label.trim();
-                    let _ = ms.set_pane_label(
-                        pane_idx,
-                        (!trimmed.is_empty()).then_some(trimmed),
-                    );
-                }
-            } else if keep_open && !close_dialog {
-                self.pane_label_editor = Some((pane_idx, draft_label));
-            }
-        }
 
         changed
     }
@@ -14342,10 +14323,11 @@ impl App {
                             !is_detached && self.broadcast && self.multiple_live_terminals();
                         let preview_id =
                             egui::Id::new(("terminal-explicit-paste-preview", tab_id));
+                        let now = ctx.input(|i| i.time);
                         let force_preview = ctx.data_mut(|data| {
                             let hit = data
                                 .get_temp::<f64>(preview_id)
-                                .is_some_and(|time| ctx.input(|i| i.time) - time < 2.);
+                                .is_some_and(|time| now - time < 2.);
                             data.remove::<f64>(preview_id);
                             hit
                         });
@@ -15795,7 +15777,7 @@ impl App {
                 }
             }
             if tab.ended
-                && !tab.ssh_authenticated()
+                && !tab.ssh_ever_authenticated()
                 && !tab.exit_pending()
                 && tab.ssh_active_method.is_openssh()
                 && !tab.ssh_fallback_exhausted

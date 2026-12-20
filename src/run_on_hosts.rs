@@ -1092,15 +1092,15 @@ fn spawn_jump_bridge(
     ))
 }
 
-fn authenticate_with_agent(
+fn authenticate_with_agent_path(
     session: &ssh2::Session,
     user: &str,
-    agent_socket: Option<&Path>,
+    identity_path: Option<&Path>,
 ) {
     let Ok(mut agent) = session.agent() else {
         return;
     };
-    if let Some(path) = agent_socket {
+    if let Some(path) = identity_path {
         if agent.set_identity_path(path).is_err() {
             return;
         }
@@ -1114,6 +1114,18 @@ fn authenticate_with_agent(
                 break;
             }
         }
+    }
+}
+
+fn authenticate_with_agent(
+    session: &ssh2::Session,
+    user: &str,
+    agent_socket: Option<&Path>,
+) {
+    authenticate_with_agent_path(session, user, agent_socket);
+    #[cfg(windows)]
+    if !session.authenticated() && agent_socket.is_none() && crate::sftp::windows_pageant_running() {
+        authenticate_with_agent_path(session, user, Some(Path::new("")));
     }
 }
 
@@ -1273,20 +1285,27 @@ where
         .or(disk_cert_path.as_deref());
 
     let clean_passphrase = passphrase.filter(|value| !value.is_empty());
-    if !hop_profile.key.trim().is_empty() {
-        let key_path = crate::ssh_session_info::expand_user_path(&hop_profile.key);
-        if let Some(cert_p) = effective_cert_path {
-            let _ = session.userauth_pubkey_file(user, Some(cert_p), &key_path, clean_passphrase);
+    let mut tried_agent = false;
+    if hop_profile.prefer_agent {
+        tried_agent = true;
+        authenticate_with_agent(&session, user, transport.agent_socket.as_deref());
+    }
+    if !session.authenticated() {
+        if !hop_profile.key.trim().is_empty() {
+            let key_path = crate::ssh_session_info::expand_user_path(&hop_profile.key);
+            if let Some(cert_p) = effective_cert_path {
+                let _ = session.userauth_pubkey_file(user, Some(cert_p), &key_path, clean_passphrase);
+            }
+            if !session.authenticated() {
+                let _ = session.userauth_pubkey_file(user, None, &key_path, clean_passphrase);
+            }
+        } else if let Some(cert_p) = effective_cert_path {
+            try_default_unencrypted_keys(&session, user, clean_host, Some(cert_p));
         }
-        if !session.authenticated() {
-            let _ = session.userauth_pubkey_file(user, None, &key_path, clean_passphrase);
-        }
-    } else if let Some(cert_p) = effective_cert_path {
-        try_default_unencrypted_keys(&session, user, clean_host, Some(cert_p));
     }
     drop(staged_vault_cert);
 
-    if !session.authenticated() {
+    if !session.authenticated() && !tried_agent {
         authenticate_with_agent(&session, user, transport.agent_socket.as_deref());
     }
     if !session.authenticated() && hop_profile.key.trim().is_empty() {

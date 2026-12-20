@@ -1596,7 +1596,7 @@ mod platform {
         }
     }
 
-    fn virtual_key(keysym: u32) -> Option<u16> {
+    pub(super) fn virtual_key(keysym: u32) -> Option<u16> {
         Some(match keysym {
             0xff08 => 0x08,
             0xff09 => 0x09,
@@ -1621,7 +1621,7 @@ mod platform {
         })
     }
 
-    fn character(keysym: u32) -> Option<u16> {
+    pub(super) fn character(keysym: u32) -> Option<u16> {
         if keysym & 0xff00 == 0xff00 {
             return None;
         }

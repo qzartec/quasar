@@ -11,7 +11,7 @@
   <description>
     <p>
       QUASAR Terminal is a fast, open-source native Rust remote-access workspace for Linux and Windows.
-      Built without Electron, cloud accounts, or telemetry, it combines everything needed for daily server
+      Built without a browser runtime, cloud accounts, or telemetry, it combines everything needed for daily server
       administration in a single native executable.
     </p>
     <ul>
@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.41.0" date="2026-12-20">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.41.0-1.fc45</url>
+      <description>
+        <p>Introduces interactive schematic split layouts with drag-and-drop and pinned-tab persistence, adds native PIV smart card SSH authentication over PC/SC with touch confirmation, adds an SSH agent priority option with automatic system agent fallback, unifies neutral terminology across all six languages, and includes seven stability fixes.</p>
+      </description>
+    </release>
     <release version="6.40.0" date="2026-12-18">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.40.0-1.fc45</url>
       <description>

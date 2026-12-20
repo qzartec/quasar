@@ -6,7 +6,7 @@
 
 **Free, open-source native Rust SSH/SFTP, RDP, and VNC client with a dual-pane file manager, code editor, and network diagnostics for Windows and Linux.**
 
-Built for speed and transparency — no Electron, no account, no subscription, and no telemetry.
+Built for speed and transparency — no browser runtime, no account, no subscription, and no telemetry.
 
 [![License](https://img.shields.io/badge/License-Apache--2.0-2ea043?style=flat-square)](LICENSE)
 [![CI](https://github.com/qzartec/quasar/actions/workflows/ci.yml/badge.svg)](https://github.com/qzartec/quasar/actions/workflows/ci.yml)
@@ -76,41 +76,41 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + full OpenSSH SFTP `ssh -s sftp` & KEX diagnostics) with **low-latency batched rendering & interactive SSH priority**, **adaptive VPN-bypass routing**, **`Shift`/`Alt` quick submenus (1-second hold or fast double-tap)** (Passwords & Command History with `1`–`9` shortcuts), **keyboard-layout indicator on the cursor and password/Vault fields** (green for English, orange for other layouts), **real authenticated SSH/RDP connection tests & SSH Vault save prompt**, **quick per-group `+` connection creation**, **global toggleable SSH monitoring**, **Smart Paste Guard**, **`PROD`/`STG`/`LAB` environment barriers**, **Output Highlighting** with regex rules editor, **`OSC 8` hyperlinks & `OSC 133` shell integration**, **built-in `ZMODEM` (`sz`/`rz`)**, **`ssh-copy-id`**, **staged `Run on N Hosts`**, **auto-logging & HTML/TXT export**, **Tear-off session windows**, **Command Palette (`Ctrl+K`) + Quick Connect**, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM presets & Overlapped I/O, Jump Hosts, SOCKS5 & HTTP proxies |
+| **Terminal & Shell** | SSH (`libssh2` + full OpenSSH SFTP `ssh -s sftp` & KEX diagnostics) with **low-latency batched rendering & interactive SSH priority**, **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, active-split highlight, Reset Split button, and pinned-tab persistence), **native PIV smart card SSH authentication over PC/SC** (RSA-2048/3072/4096, ECDSA P-256/P-384, Ed25519, slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation), **`Prefer SSH agent first` profile option & automatic system SSH agent fallback**, **adaptive VPN-bypass routing**, **`Shift`/`Alt` quick submenus (1-second hold or fast double-tap)** (Passwords & Command History with `1`–`9` shortcuts), **keyboard-layout indicator on the cursor and password/Vault fields** (green for English, orange for other layouts), **real authenticated SSH/RDP connection tests & SSH Vault save prompt**, **quick per-group `+` connection creation**, **global toggleable SSH monitoring**, **Smart Paste Guard**, **`PROD`/`STG`/`LAB` environment barriers**, **Output Highlighting** with regex rules editor, **`OSC 8` hyperlinks & `OSC 133` shell integration**, **built-in `ZMODEM` (`sz`/`rz`)**, **`ssh-copy-id`**, **staged `Run on N Hosts`**, **auto-logging & HTML/TXT export**, **Tear-off session windows**, **Command Palette (`Ctrl+K`) + Quick Connect**, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM presets & Overlapped I/O, Jump Hosts, SOCKS5 & HTTP proxies |
 | **Remote Desktop** | RDP (IronRDP on Windows & Linux: **live selectable connection log terminal**, **TLS 1.2 compatibility fallback**, **real connection test & reachability ping markers**, multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, failure diagnostics & confirmed NLA retry, `.rdp` import/export), VNC (RFB with clipboard sync & fullscreen) |
-| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, **interactive SFTP conflict cards**, **Open terminal here**, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, **SMB/network shares**, NFS, and **virtualized AWS S3 / S3-compatible browser** with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
+| **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, **interactive SFTP conflict cards**, **Open terminal here**, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, **SMB/network shares**, NFS, and **virtualized S3 / S3-compatible object storage browser** with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
-| **Optional AI Assistant** | Disabled by default; per-session consent, local LLM (Ollama, LM Studio, vLLM) & OpenAI-compatible APIs, secret masking, manual command confirmation, **full 64 KiB replies**, **safe failed-question retry without re-running SSH commands**, parallel-tab history persistence, persistent pause status bar, and editable **Task goal** continuity |
-| **Platforms & Updates** | Windows x64 (**standalone native GUI installer `setup.exe`**, Portable ZIP, Direct3D 12 / WARP Software / Glow, AccessKit, Snap Layouts), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
+| **Optional AI Assistant** | Disabled by default; per-session consent, local loopback Chat Completions HTTP inference servers & HTTPS APIs, secret masking, manual command confirmation, **full 64 KiB replies**, **safe failed-question retry without re-running SSH commands**, parallel-tab history persistence, persistent pause status bar, and editable **Task goal** continuity |
+| **Platforms & Updates** | Windows x64 (**standalone native GUI installer `setup.exe`**, Portable ZIP, Direct3D 12 / WARP Software / Glow, AccessKit, native window tiling), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
 
 ---
 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the high-throughput interactive terminal and the side **SSH Explorer** panel. Hold **`Shift`** (1 second) or fast double-tap **`Shift`** for the **Passwords** quick submenu (`Shift+1`–`9`) — or **`Alt`** for **Command History** (`Alt+1`–`9`) — right at the cursor, see your active keyboard layout at a glance via the **green (English) / orange (other layout) terminal cursor and password/Vault field borders**, create connections directly inside any group via the inline **`+`** header button, toggle server monitoring globally from the compact status bar, protect production sessions with **Smart Paste Guard** and **`PROD`/`STG`/`LAB` barriers**, highlight output with regex rules, jump across `OSC 133` commands, click `OSC 8` links, transfer files with built-in **`ZMODEM`** or full **OpenSSH SFTP**, run staged **`Run on N Hosts`** rollouts, detach tabs into **tear-off windows**, and search everything via **`Ctrl+K` Command Palette**.
+A single SSH connection powers both the high-throughput interactive terminal and the side **SSH Explorer** panel. Arrange multi-pane workspaces with **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, active-split green tab highlight, and pinned-tab persistence), authenticate via **native PIV smart cards over PC/SC** (with slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation) or prioritize the **system SSH agent** per profile, hold **`Shift`** (1 second) or fast double-tap **`Shift`** for the **Passwords** quick submenu (`Shift+1`–`9`) — or **`Alt`** for **Command History** (`Alt+1`–`9`) — right at the cursor, see your active keyboard layout at a glance via the **green (English) / orange (other layout) terminal cursor and password/Vault field borders**, create connections directly inside any group via the inline **`+`** header button, toggle server monitoring globally from the compact status bar, protect production sessions with **Smart Paste Guard** and **`PROD`/`STG`/`LAB` barriers**, highlight output with regex rules, jump across `OSC 133` commands, click `OSC 8` links, transfer files with built-in **`ZMODEM`** or full **OpenSSH SFTP**, run staged **`Run on N Hosts`** rollouts, detach tabs into **tear-off windows**, and search everything via **`Ctrl+K` Command Palette**.
 
 ### Dual-Pane Cross-Protocol File Manager
-Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and Amazon S3 / S3-compatible storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
+Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and S3 / S3-compatible object storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
 
 ### Built-in Code Editor, Network Topology & Error Logs
 Edit remote configuration files and scripts directly with syntax highlighting, regex Find & Replace, JSON/XML formatting, and a multi-stage `sudo` / `doas` remote save pipeline (supporting atomic SFTP, bind-mount/ACL in-place fallback, session password reuse, and privileged `0600 root` reading). Map local networks in a unified native **3D Network Topology** across Windows and Linux with severity-colored open-port nodes (orange/red) labeled by hostname and IP, trace routes on a live OpenStreetMap canvas with bold red 5pt paths, monitor multi-host Ping RTT charts, and inspect connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
 
 ### Privacy-Preserving Optional AI Assistant
-The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local model server (Ollama, vLLM, LM Studio) or an external OpenAI-compatible provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
+The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local loopback Chat Completions HTTP inference server or an external HTTPS API provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
 
 ---
 
 ## Why Native Rust?
 
-| Dimension | QUASAR Terminal | Electron-based Clients | Proprietary Commercial Suites |
+| Dimension | QUASAR Terminal | Browser-based Clients | Proprietary Commercial Suites |
 |---|---|---|---|
-| **Runtime & Startup** | Single native Rust (`egui`) binary, instant start | Bundled Chromium + Node.js runtime | Native or .NET/Java, heavier installers |
+| **Runtime & Startup** | Single native Rust (`egui`) binary, instant start | Bundled browser + JavaScript runtime | Native or managed runtimes, heavier installers |
 | **Idle CPU / GPU Load** | Event-driven wakeup (`~0%` idle CPU/GPU) | Persistent browser/renderer processes | Varies by engine |
 | **Protocols Included** | SSH/SFTP/SCP, RDP, VNC, FTP/FTPS, SMB, NFS, S3, Serial | Usually SSH/SFTP only (RDP/VNC via plugins or missing) | Full suite often gated behind paid tiers |
-| **Linux & Wayland** | First-class Linux support + native Wayland DnD & clipboard | XWayland or Chromium wrapper | Often Windows-only or limited Linux support |
+| **Linux & Wayland** | First-class Linux support + native Wayland DnD & clipboard | XWayland or webview wrapper | Often Windows-only or limited Linux support |
 | **Commercial / Team Use** | **100% free** — unlimited sessions, no per-seat fees | Free core, paid sync/team add-ons | Per-seat license or recurring subscription |
 | **Privacy & Accounts** | Offline-first, zero telemetry, no account required | Often prompts for cloud account / sync | License activation or cloud sync |
 | **License & Auditability** | **Apache-2.0** + CycloneDX SBOM included | Open source (varies) | Closed source |
@@ -144,18 +144,18 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb` package):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash
@@ -210,7 +210,7 @@ No. It runs entirely locally without registration or background telemetry. Exter
 QUASAR Terminal runs natively on Windows x64 (Direct3D/WGPU) and Linux x86_64, including native Wayland clipboard and Drag & Drop support alongside X11.
 
 **Can I use a local LLM with the SSH AI assistant?**  
-Yes. The AI assistant is disabled by default; once enabled for a session, it works with local loopback OpenAI-compatible servers (such as Ollama, LM Studio, or vLLM) as well as HTTPS API providers.
+Yes. The AI assistant is disabled by default; once enabled for a session, it works with local loopback Chat Completions HTTP inference servers as well as HTTPS API providers.
 
 ---
 

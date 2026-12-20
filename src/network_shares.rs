@@ -399,7 +399,10 @@ fn parse_smb_address(raw: &str) -> Option<ParsedSmbAddress> {
     if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
         return None;
     }
-    if trimmed.len() >= 6 && trimmed[..6].eq_ignore_ascii_case("smb://") {
+    if trimmed
+        .get(..6)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("smb://"))
+    {
         let rest = &trimmed[6..];
         let (authority, path_raw) = match rest.find(['/', '\\']) {
             Some(pos) => (&rest[..pos], Some(&rest[pos + 1..])),

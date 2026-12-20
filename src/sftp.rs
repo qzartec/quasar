@@ -383,6 +383,7 @@ pub enum Event {
     },
     ConnectionFailed(String),
     Notice(String),
+    SmartCardTouch(Option<String>),
     Disconnected,
 }
 
@@ -396,6 +397,7 @@ pub enum AuthSource {
     Server,
     Password,
     PrivateKey,
+    SmartCardPin,
 }
 
 static TOTP_SECRETS: std::sync::OnceLock<Mutex<HashMap<(String, u16, String), Zeroizing<String>>>> =
@@ -4035,6 +4037,73 @@ fn ssh_blob_key_type(blob: &[u8]) -> String {
     String::from_utf8_lossy(&blob[4..4 + len]).into_owned()
 }
 
+pub(crate) fn smartcard_slot_code(slot: u8) -> String {
+    format!("{slot:02X}")
+}
+
+pub(crate) fn smartcard_touch_message(slot: u8) -> String {
+    crate::tr_format!("msg.2aa6a248e7c917d8", slot = smartcard_slot_code(slot))
+}
+
+fn ask_smartcard_pin(
+    send: &EventSender,
+    stop: &AtomicBool,
+    host: &str,
+    username: &str,
+    slot: u8,
+    remaining_attempts: Option<u8>,
+) -> Result<Zeroizing<String>> {
+    if stop.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    let slot_code = smartcard_slot_code(slot);
+    let base = crate::tr_format!("msg.0d116e38c54430e1", slot = slot_code.as_str());
+    let instructions = match remaining_attempts {
+        Some(count) => format!(
+            "{}\n{base}",
+            crate::tr_format!(
+                "msg.45261dd3f7cb6265",
+                slot = slot_code.as_str(),
+                count = count
+            )
+        ),
+        None => base,
+    };
+    let (answer, receive) = mpsc::channel();
+    send.send(Event::Authentication {
+        source: AuthSource::SmartCardPin,
+        host: host.chars().take(512).collect(),
+        username: username.chars().take(256).collect(),
+        instructions,
+        prompts: vec![AuthPrompt {
+            text: crate::i18n::text("msg.e50700999ab433a8").into(),
+            echo: false,
+        }],
+        answer,
+    })
+    .map_err(|_| anyhow::Error::new(crate::file_ops::LocalizedFileError("msg.8f7e1b76b9afbe31")))?;
+    let deadline = Instant::now() + Duration::from_secs(180);
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+        }
+        match receive.recv_timeout(Duration::from_millis(200)) {
+            Ok(Some(mut answers)) if answers.len() == 1 => {
+                if let Some(pin) = answers.pop() {
+                    return Ok(pin);
+                }
+                break;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => continue,
+            _ => break,
+        }
+    }
+    if stop.load(Ordering::Relaxed) {
+        bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    bail!(crate::file_ops::LocalizedFileError("msg.8f7e1b76b9afbe31"))
+}
+
 fn authenticate_session(
     profile: &Session,
     session: ssh2::Session,
@@ -4078,16 +4147,10 @@ fn authenticate_session(
     if stop.load(Ordering::Relaxed) {
         bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
     }
-    let prompted_passphrase = key_prompt::request(profile, passphrase, reconnect, send, stop)?;
-    if stop.load(Ordering::Relaxed) {
-        bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
-    }
-    let key_passphrase = prompted_passphrase
-        .as_ref()
-        .map(|value| value.as_str())
-        .unwrap_or(passphrase);
     use crate::ssh_session_info::Authentication;
-    let mut authentication = if !profile.key.is_empty() {
+    let mut authentication = if profile.prefer_agent {
+        Authentication::Agent
+    } else if !profile.key.is_empty() {
         Authentication::Key
     } else if !password.is_empty() {
         Authentication::Password
@@ -4099,7 +4162,9 @@ fn authenticate_session(
         format!(
             "Authenticating as {} ({})...",
             profile.user,
-            if !profile.key.is_empty() {
+            if profile.prefer_agent {
+                "agent"
+            } else if !profile.key.is_empty() {
                 "publickey"
             } else if !password.is_empty() {
                 "password"
@@ -4149,7 +4214,190 @@ fn authenticate_session(
             None
         }
     };
-    let initial = if !profile.key.is_empty() {
+    let mut preferred_agent_tried = false;
+    let mut preferred_agent_outcome: Option<std::result::Result<(), ssh2::Error>> = None;
+    let mut preferred_agent_last_err: Option<ssh2::Error> = None;
+    if profile.piv_smartcard && !reconnect && server_offers("publickey", initial_methods.as_deref())
+    {
+        log_connect(log, "Trying PIV smart card publickey authentication...");
+        let auth_host = format!("{}:{}", profile.host, profile.port);
+        let mut ask_pin = |slot: u8, remaining: Option<u8>| -> Result<Option<Zeroizing<String>>> {
+            ask_smartcard_pin(send, stop, &auth_host, &profile.user, slot, remaining).map(Some)
+        };
+        let mut on_touch = |slot: Option<u8>| match slot {
+            Some(slot) => {
+                let message = smartcard_touch_message(slot);
+                log_connect(
+                    log,
+                    format!(
+                        "Waiting for PIV smart card touch (slot {}).",
+                        smartcard_slot_code(slot)
+                    ),
+                );
+                let _ = send.send(Event::SmartCardTouch(Some(message)));
+            }
+            None => {
+                let _ = send.send(Event::SmartCardTouch(None));
+            }
+        };
+        let piv_result = {
+            let _timeout = SessionTimeoutGuard::new(
+                &session,
+                INTERACTIVE_AUTH_TIMEOUT_MS,
+                DEFAULT_SESSION_TIMEOUT_MS,
+            );
+            crate::piv_ssh::sign_in(
+                &session,
+                &profile.user,
+                profile.piv_slot,
+                stop,
+                log,
+                &mut ask_pin,
+                &mut on_touch,
+            )
+        };
+        let _ = send.send(Event::SmartCardTouch(None));
+        emit_userauth_banner_once(&session, &mut banner_emitted, log, send);
+        if stop.load(Ordering::Relaxed) {
+            bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+        }
+        match piv_result? {
+            crate::piv_ssh::SignInOutcome::Authenticated => {
+                authentication = Authentication::Key;
+                log_connect(log, "PIV smart card publickey accepted.");
+                preferred_agent_outcome = Some(Ok(()));
+            }
+            crate::piv_ssh::SignInOutcome::PartialSuccess => {
+                authentication = Authentication::Key;
+                log_connect(log, "PIV smart card publickey partial success; continuing auth chain.");
+                let after_piv_methods = session
+                    .auth_methods(&profile.user)
+                    .ok()
+                    .map(str::to_owned);
+                let mut res = Ok(());
+                if !session.authenticated()
+                    && !password.is_empty()
+                    && server_offers("password", after_piv_methods.as_deref())
+                {
+                    authentication = Authentication::Password;
+                    match session.userauth_password(&profile.user, password) {
+                        Ok(()) if session.authenticated() => {
+                            let pw = Zeroizing::new(password.to_owned());
+                            accepted_password = Some(pw.clone());
+                            let _ = send.send(Event::PasswordAccepted {
+                                profile: profile.clone(),
+                                password: pw,
+                            });
+                        }
+                        Ok(()) => {}
+                        Err(error) => {
+                            supplied_password_rejected = true;
+                            if !transient_ssh(&error) {
+                                let _ = send.send(Event::AuthRejected {
+                                    profile: profile.clone(),
+                                });
+                            }
+                            res = Err(error);
+                        }
+                    }
+                }
+                preferred_agent_outcome = Some(res);
+            }
+            crate::piv_ssh::SignInOutcome::Fallback => {
+                log_connect(log, "No matching PIV smart card key; continuing with other methods.");
+            }
+        }
+    }
+    if preferred_agent_outcome.is_none()
+        && profile.prefer_agent
+        && server_offers("publickey", initial_methods.as_deref())
+    {
+        preferred_agent_tried = true;
+        let mut configured_keys = Vec::new();
+        if !profile.key.is_empty() {
+            configured_keys.push(crate::ssh_session_info::expand_user_path(&profile.key));
+        }
+        for path in crate::ssh_config::lookup(profile.host.trim().trim_matches(['[', ']'])).identity_files
+        {
+            if !configured_keys.contains(&path) {
+                configured_keys.push(path);
+            }
+        }
+        let mut res = authenticate_agent_capped(
+            &session,
+            &profile.user,
+            agent_socket,
+            &configured_keys,
+            MAX_AUTO_AGENT_KEYS,
+            send,
+            log,
+        );
+        emit_userauth_banner_once(&session, &mut banner_emitted, log, send);
+        if session.authenticated() {
+            preferred_agent_outcome = Some(Ok(()));
+        } else if res.as_ref().err().is_some_and(transient_ssh) {
+            preferred_agent_outcome = Some(res);
+        } else {
+            let after_agent_methods = session
+                .auth_methods(&profile.user)
+                .ok()
+                .map(str::to_owned);
+            if detect_auth_chain(initial_methods.as_deref(), after_agent_methods.as_deref())
+                .is_some()
+            {
+                res = Ok(());
+                log_connect(log, "Agent publickey partial success; continuing auth chain.");
+                if !password.is_empty()
+                    && server_offers("password", after_agent_methods.as_deref())
+                {
+                    authentication = Authentication::Password;
+                    match session.userauth_password(&profile.user, password) {
+                        Ok(()) if session.authenticated() => {
+                            let pw = Zeroizing::new(password.to_owned());
+                            accepted_password = Some(pw.clone());
+                            let _ = send.send(Event::PasswordAccepted {
+                                profile: profile.clone(),
+                                password: pw,
+                            });
+                            res = Ok(());
+                        }
+                        Ok(()) => {
+                            res = Ok(());
+                        }
+                        Err(error) => {
+                            supplied_password_rejected = true;
+                            if !transient_ssh(&error) {
+                                let _ = send.send(Event::AuthRejected {
+                                    profile: profile.clone(),
+                                });
+                            }
+                            res = Err(error);
+                        }
+                    }
+                }
+                preferred_agent_outcome = Some(res);
+            } else {
+                preferred_agent_last_err = res.err();
+            }
+        }
+    }
+    let prompted_passphrase = if preferred_agent_outcome.is_none() && !profile.key.is_empty() {
+        let value = key_prompt::request(profile, passphrase, reconnect, send, stop)?;
+        if stop.load(Ordering::Relaxed) {
+            bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+        }
+        value
+    } else {
+        None
+    };
+    let key_passphrase = prompted_passphrase
+        .as_ref()
+        .map(|value| value.as_str())
+        .unwrap_or(passphrase);
+    let initial = if let Some(outcome) = preferred_agent_outcome {
+        outcome
+    } else if !profile.key.is_empty() {
+        authentication = Authentication::Key;
         let key_path = crate::ssh_session_info::expand_user_path(&profile.key);
         let mut current_passphrase = Zeroizing::new(key_passphrase.to_owned());
         let is_ppk = {
@@ -4289,6 +4537,7 @@ fn authenticate_session(
         }
         attempt_result
     } else if !password.is_empty() {
+        authentication = Authentication::Password;
         let res = session.userauth_password(&profile.user, password);
         if res.is_ok() && session.authenticated() {
             let pw = Zeroizing::new(password.to_owned());
@@ -4307,25 +4556,39 @@ fn authenticate_session(
         }
         res
     } else if server_offers("publickey", initial_methods.as_deref()) {
-        let configured_keys = crate::ssh_config::lookup(
-            profile.host.trim().trim_matches(['[', ']']),
-        )
-        .identity_files;
-        let mut res = authenticate_agent_capped(
-            &session,
-            &profile.user,
-            agent_socket,
-            &configured_keys,
-            MAX_AUTO_AGENT_KEYS,
-            send,
-            log,
-        );
-        emit_userauth_banner_once(&session, &mut banner_emitted, log, send);
+        let mut res = if preferred_agent_tried {
+            Err(preferred_agent_last_err.unwrap_or_else(|| {
+                ssh2::Error::new(
+                    ssh2::ErrorCode::Session(-18),
+                    crate::i18n::text("msg.ad39ee5715d9a0e0"),
+                )
+            }))
+        } else {
+            let configured_keys = crate::ssh_config::lookup(
+                profile.host.trim().trim_matches(['[', ']']),
+            )
+            .identity_files;
+            let res = authenticate_agent_capped(
+                &session,
+                &profile.user,
+                agent_socket,
+                &configured_keys,
+                MAX_AUTO_AGENT_KEYS,
+                send,
+                log,
+            );
+            emit_userauth_banner_once(&session, &mut banner_emitted, log, send);
+            res
+        };
         if !session.authenticated() {
-            let after_agent_methods = session
-                .auth_methods(&profile.user)
-                .ok()
-                .map(str::to_owned);
+            let after_agent_methods = if preferred_agent_tried {
+                None
+            } else {
+                session
+                    .auth_methods(&profile.user)
+                    .ok()
+                    .map(str::to_owned)
+            };
             if detect_auth_chain(initial_methods.as_deref(), after_agent_methods.as_deref())
                 .is_some()
             {
@@ -4745,6 +5008,57 @@ fn probe_windows_agent_pipe(path: Option<&Path>) -> std::result::Result<(), ssh2
     }
 }
 
+#[cfg(windows)]
+pub(crate) fn windows_pageant_running() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    const PAGEANT_WIDE: [u16; 8] = [
+        b'P' as u16,
+        b'a' as u16,
+        b'g' as u16,
+        b'e' as u16,
+        b'a' as u16,
+        b'n' as u16,
+        b't' as u16,
+        0,
+    ];
+    // SAFETY: `PAGEANT_WIDE` is a static null-terminated UTF-16 string passed as read-only class and window title.
+    let hwnd = unsafe { FindWindowW(PAGEANT_WIDE.as_ptr(), PAGEANT_WIDE.as_ptr()) };
+    !hwnd.is_null()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgentCandidate {
+    Socket(Option<PathBuf>),
+    #[cfg(any(windows, test))]
+    WindowsPageant,
+}
+
+fn build_agent_candidates(
+    path: Option<&Path>,
+    discovered: &[crate::ssh_agent::DiscoveredAgent],
+    windows_pageant_available: bool,
+) -> Vec<AgentCandidate> {
+    let mut candidates = Vec::new();
+    if let Some(explicit) = path {
+        candidates.push(AgentCandidate::Socket(Some(explicit.to_path_buf())));
+        return candidates;
+    }
+    for entry in discovered {
+        candidates.push(AgentCandidate::Socket(Some(entry.endpoint.clone())));
+    }
+    #[cfg(any(windows, test))]
+    if windows_pageant_available {
+        candidates.push(AgentCandidate::WindowsPageant);
+    }
+    #[cfg(not(any(windows, test)))]
+    let _ = windows_pageant_available;
+    if candidates.is_empty() {
+        candidates.push(AgentCandidate::Socket(None));
+    }
+    candidates
+}
+
 fn authenticate_agent_capped(
     session: &ssh2::Session,
     username: &str,
@@ -4754,17 +5068,16 @@ fn authenticate_agent_capped(
     send: &EventSender,
     log: Option<&crate::terminal_io::Output>,
 ) -> std::result::Result<(), ssh2::Error> {
-    let mut candidate_sockets: Vec<Option<PathBuf>> = Vec::new();
-    if let Some(explicit) = path {
-        candidate_sockets.push(Some(explicit.to_path_buf()));
+    let discovered = if path.is_none() {
+        crate::ssh_agent::discover_agent_sockets(None)
     } else {
-        for discovered in crate::ssh_agent::discover_agent_sockets(None) {
-            candidate_sockets.push(Some(discovered.endpoint));
-        }
-        if candidate_sockets.is_empty() {
-            candidate_sockets.push(None);
-        }
-    }
+        Vec::new()
+    };
+    #[cfg(windows)]
+    let pageant_available = path.is_none() && windows_pageant_running();
+    #[cfg(not(windows))]
+    let pageant_available = false;
+    let candidates = build_agent_candidates(path, &discovered, pageant_available);
 
     let mut last_error = ssh2::Error::new(
         ssh2::ErrorCode::Session(-18),
@@ -4773,16 +5086,31 @@ fn authenticate_agent_capped(
     let mut tried_blobs: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::new();
     let mut attempts = 0usize;
 
-    for socket_opt in candidate_sockets {
+    for candidate in candidates {
         if attempts >= max_keys {
             break;
         }
-        let socket_ref = socket_opt.as_deref();
-        #[cfg(windows)]
-        if let Err(err) = probe_windows_agent_pipe(socket_ref) {
-            last_error = err;
-            continue;
-        }
+        let identity_override: Option<PathBuf> = match candidate {
+            AgentCandidate::Socket(socket_opt) => {
+                #[cfg(windows)]
+                if let Err(err) = probe_windows_agent_pipe(socket_opt.as_deref()) {
+                    last_error = err;
+                    continue;
+                }
+                socket_opt
+            }
+            #[cfg(any(windows, test))]
+            AgentCandidate::WindowsPageant => {
+                #[cfg(windows)]
+                {
+                    Some(PathBuf::new())
+                }
+                #[cfg(not(windows))]
+                {
+                    continue;
+                }
+            }
+        };
         let mut agent = match session.agent() {
             Ok(agent) => agent,
             Err(err) => {
@@ -4790,7 +5118,7 @@ fn authenticate_agent_capped(
                 continue;
             }
         };
-        if let Some(sock) = socket_ref {
+        if let Some(sock) = identity_override.as_deref() {
             if let Err(err) = agent.set_identity_path(sock) {
                 last_error = err;
                 continue;
@@ -5444,6 +5772,14 @@ pub(crate) fn short_sibling_path(path: &str, prefix: &str) -> Result<String> {
     crate::files::remote_child(&parent, &format!("{prefix}{hex}"))
 }
 
+fn is_sftp_permission_denied(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<ssh2::Error>()
+            .is_some_and(|e| matches!(e.code(), ssh2::ErrorCode::SFTP(3)))
+    })
+}
+
 fn is_sftp_perm_or_failure(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         cause
@@ -5457,10 +5793,16 @@ fn apply_best_effort_stat(file: &mut ssh2::File, attributes: &ssh2::FileStat) ->
         let mut mode_stat = empty_stat();
         mode_stat.perm = Some(perm & 0o7777);
         if let Err(err) = file.setstat(mode_stat) {
-            if matches!(err.code(), ssh2::ErrorCode::SFTP(3 | 4 | 8)) {
+            if matches!(err.code(), ssh2::ErrorCode::SFTP(8)) {
                 let mut basic = empty_stat();
                 basic.perm = Some(perm & 0o777);
                 let _ = file.setstat(basic);
+            } else if (perm & 0o7000) != 0
+                && matches!(err.code(), ssh2::ErrorCode::SFTP(3 | 4))
+            {
+                let mut basic = empty_stat();
+                basic.perm = Some(perm & 0o777);
+                file.setstat(basic)?;
             } else {
                 return Err(err.into());
             }
@@ -6459,13 +6801,13 @@ fn execute_write_text(
                         send.send(Event::TextSaved(path.to_owned()))?;
                         return Ok(());
                     }
-                    Err(err) if is_sftp_perm_or_failure(&err) => {
+                    Err(err) if is_sftp_permission_denied(&err) => {
                         match inplace_write_text(sftp, &target_path, text, original, stop, cancel) {
                             Ok(()) => {
                                 send.send(Event::TextSaved(path.to_owned()))?;
                                 return Ok(());
                             }
-                            Err(inplace_err) if is_sftp_perm_or_failure(&inplace_err) => {}
+                            Err(inplace_err) if is_sftp_permission_denied(&inplace_err) => {}
                             Err(inplace_err) => return Err(inplace_err),
                         }
                     }

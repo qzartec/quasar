@@ -994,7 +994,7 @@ impl Picker {
         if let Some(generation) = self.worker.request(directory.clone()) {
             if record_history && directory != self.directory {
                 self.back_history.push(self.directory.clone());
-                if self.back_history.len() > 64 {
+                while self.back_history.len() > 64 {
                     self.back_history.remove(0);
                 }
                 self.forward_history.clear();
@@ -1269,7 +1269,7 @@ impl Picker {
         };
         let root_viewport = ctx.viewport_id();
         let dialog_viewport = egui::ViewportId::from_hash_of(("codebase-dialog", self.request.id));
-        if self.creating_folder {
+        if self.creating_folder || self.replace_path.is_some() {
             ctx.data_mut(|data| {
                 data.insert_temp(egui::Id::new(("suppress-escape-close", root_viewport)), true);
                 data.insert_temp(
@@ -2731,15 +2731,16 @@ impl Picker {
             {
                 cancel = true;
             }
+            let suppress_escape = self.creating_folder || self.replace_path.is_some();
             let inner_viewport = ui.ctx().viewport_id();
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
                     egui::Id::new(("suppress-escape-close", inner_viewport)),
-                    self.creating_folder,
+                    suppress_escape,
                 );
             });
         });
-        if !self.creating_folder {
+        if !self.creating_folder && self.replace_path.is_none() {
             ctx.data_mut(|data| {
                 data.insert_temp(
                     egui::Id::new(("suppress-escape-close", root_viewport)),

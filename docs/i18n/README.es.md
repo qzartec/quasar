@@ -6,7 +6,7 @@
 
 **Espacio de trabajo nativo en Rust para SSH/SFTP, RDP, VNC, gestión de archivos, edición de código y diagnóstico de red.**
 
-Gratuito y de código abierto para uso personal y empresarial — sin Electron, sin cuentas, sin muros de pago y sin telemetría.
+Gratuito y de código abierto para uso personal y empresarial — sin motor de navegador, sin cuentas, sin muros de pago y sin telemetría.
 
 [English](../../README.md) | [Deutsch](README.de.md) | **Español** | [Français](README.fr.md) | [简体中文](README.zh-CN.md) | [Русский](README.ru.md)
 
@@ -47,7 +47,7 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
 
 ## Características principales
 
-- **SSH + SSH Explorer:** Terminal de baja latencia y árbol de archivos en una sola sesión SSH, submenús rápidos al mantener pulsado `1 s` o hacer doble toque rápido en `Shift` (Contraseñas, `Shift+1..9`) y `Alt` (Historial de comandos, `Alt+1..9`), indicador de distribución de teclado en el cursor y los campos de contraseña/Vault (verde para inglés, naranja para otros idiomas), botón `+` en cada grupo para crear conexiones rápidamente, prueba real de conexión SSH y guardado opcional en Vault, interruptor global de monitoreo SSH en la barra compacta, Smart Paste Guard, etiquetas `PROD`/`STG`/`LAB`, resaltado de salida con reglas regex, `OSC 8`/`OSC 133`, `ZMODEM` integrado, `ssh-copy-id`, `Run on N Hosts`, registro automático y exportación HTML/TXT, ventanas desacoplables (`Tear-off`), paleta de comandos `Ctrl+K`, SFTP completo sobre OpenSSH (`ssh -s sftp`) y Drag & Drop nativo (Windows, GNOME/Wayland, X11).
+- **SSH + SSH Explorer:** Terminal de baja latencia y árbol de archivos en una sola sesión SSH, diseños divididos esquemáticos interactivos (6 diseños con pulsación larga o menú contextual, arrastrar y soltar en sectores, resaltado verde de pestañas divididas y persistencia en pestañas fijadas), autenticación SSH nativa con tarjeta inteligente PIV sobre PC/SC (selección de ranura, PIN aislado y confirmación táctil), opción de perfil para priorizar el agente SSH del sistema con respaldo automático, submenús rápidos al mantener pulsado `1 s` o hacer doble toque rápido en `Shift` (Contraseñas, `Shift+1..9`) y `Alt` (Historial de comandos, `Alt+1..9`), indicador de distribución de teclado en el cursor y los campos de contraseña/Vault (verde para inglés, naranja para otros idiomas), botón `+` en cada grupo para crear conexiones rápidamente, prueba real de conexión SSH y guardado opcional en Vault, interruptor global de monitoreo SSH en la barra compacta, Smart Paste Guard, etiquetas `PROD`/`STG`/`LAB`, resaltado de salida con reglas regex, `OSC 8`/`OSC 133`, `ZMODEM` integrado, `ssh-copy-id`, `Run on N Hosts`, registro automático y exportación HTML/TXT, ventanas desacoplables (`Tear-off`), paleta de comandos `Ctrl+K`, SFTP completo sobre OpenSSH (`ssh -s sftp`) y Drag & Drop nativo (Windows, GNOME/Wayland, X11).
 - **RDP y VNC (Windows y Linux):** terminal en vivo del registro de conexión RDP (seleccionable y copiable en errores), respaldo de compatibilidad TLS 1.2, prueba real de conexión e indicadores ping en tarjetas RDP, diagnóstico de fallos y reintento sin NLA confirmado, multimonitor, control de portapapeles, redirección de discos y USB, Entra ID, entrada táctil y ratón relativo, audio, tarjetas inteligentes, RD Gateway, importación/exportación `.rdp` y VNC (RFB) con sincronización de portapapeles y pantalla completa.
 - **Gestor de archivos de doble panel:** endpoints independientes (Local, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), copia directa servidor a servidor, indicador de progreso en dos capas, búsqueda recursiva y Drag & Drop nativo en Windows, GNOME/Wayland y X11.
 - **Editor de código y registro de errores:** resaltado de sintaxis (`syntect`/`two-face`), Buscar y Reemplazar con regex, formateo JSON/XML, guardado remoto multietapa con `sudo`/`doas` y lectura `0600 root`, y tabla de errores ordenable con búsqueda, zoom persistente y copia al seleccionar.
@@ -78,18 +78,18 @@ Gratuito y de código abierto para uso personal y empresarial — sin Electron, 
   ```
 - **Fedora Linux x86_64 (RPM directo):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (paquete `.deb`):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
   ```
 - **Linux x86_64 (AppImage universal — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

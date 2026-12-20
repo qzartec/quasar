@@ -37,7 +37,7 @@ impl ExportTask {
             suggested_name: format!("{name}.{extension}").into(),
             filters: vec![crate::file_picker::Filter {
                 label: if xlsx {
-                    "Excel"
+                    "XLSX"
                 } else {
                     "msg.ad618e866cee3838"
                 },

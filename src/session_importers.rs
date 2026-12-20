@@ -46,12 +46,12 @@ impl ImportFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::QuasarJson => "QUASAR JSON",
-            Self::MobaXterm => "MobaXterm",
-            Self::Putty => "PuTTY",
-            Self::SecureCrt => "SecureCRT",
+            Self::MobaXterm => ".mxtsessions / .moba (INI)",
+            Self::Putty => ".reg / INI",
+            Self::SecureCrt => "XML / INI",
             Self::OpenSsh => "OpenSSH config",
             Self::CsvTsv => "CSV / TSV",
-            Self::RdcMan => "RDCMan (.rdg)",
+            Self::RdcMan => "RDG (.rdg)",
         }
     }
 
@@ -319,7 +319,7 @@ fn parse_mobaxterm_entry(name: &str, group: &str, raw_value: &str, report: &mut 
     if payload.is_empty() {
         report.skipped.push(SkippedEntry {
             name: name.to_owned(),
-            reason: "Malformed MobaXterm session entry".into(),
+            reason: "Malformed session entry".into(),
         });
         return;
     }
@@ -560,7 +560,7 @@ fn parse_mobaxterm_entry(name: &str, group: &str, raw_value: &str, report: &mut 
         other => {
             report.skipped.push(SkippedEntry {
                 name: name.to_owned(),
-                reason: format!("Unsupported MobaXterm session type '{other}'"),
+                reason: format!("Unsupported session type '{other}'"),
             });
         }
     }
@@ -819,7 +819,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
             if raw_host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing PuTTY SSH HostName".into(),
+                    reason: "Missing SSH HostName".into(),
                 });
                 return;
             }
@@ -850,7 +850,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
                     if phost.is_empty() {
                         report.skipped.push(SkippedEntry {
                             name: name.to_owned(),
-                            reason: "PuTTY proxy enabled without ProxyHost".into(),
+                            reason: "Proxy enabled without ProxyHost".into(),
                         });
                         return;
                     }
@@ -872,7 +872,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
                     report.skipped.push(SkippedEntry {
                         name: name.to_owned(),
                         reason: format!(
-                            "PuTTY ProxyMethod={proxy_method} (local/telnet proxy command) skipped to avoid bypassing proxy"
+                            "ProxyMethod={proxy_method} (local/telnet proxy command) skipped to avoid bypassing proxy"
                         ),
                     });
                     return;
@@ -900,7 +900,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
             if raw_host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing PuTTY Telnet HostName".into(),
+                    reason: "Missing Telnet HostName".into(),
                 });
                 return;
             }
@@ -917,7 +917,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
             if raw_host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing PuTTY Raw HostName".into(),
+                    reason: "Missing Raw HostName".into(),
                 });
                 return;
             }
@@ -934,7 +934,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
             if serial_line.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing PuTTY SerialLine".into(),
+                    reason: "Missing SerialLine".into(),
                 });
                 return;
             }
@@ -983,7 +983,7 @@ fn convert_putty_session(name: &str, kv: &BTreeMap<String, String>, report: &mut
         other => {
             report.skipped.push(SkippedEntry {
                 name: name.to_owned(),
-                reason: format!("Unsupported PuTTY protocol '{other}'"),
+                reason: format!("Unsupported protocol '{other}'"),
             });
         }
     }
@@ -1351,7 +1351,7 @@ fn convert_securecrt_session(
         report.skipped.push(SkippedEntry {
             name: name.to_owned(),
             reason: format!(
-                "SecureCRT session uses Firewall '{firewall}'; skipped to avoid bypassing jump/proxy"
+                "Session uses Firewall '{firewall}'; skipped to avoid bypassing jump/proxy"
             ),
         });
         return;
@@ -1382,7 +1382,7 @@ fn convert_securecrt_session(
             if host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing SecureCRT SSH Hostname".into(),
+                    reason: "Missing SSH Hostname".into(),
                 });
                 return;
             }
@@ -1419,7 +1419,7 @@ fn convert_securecrt_session(
             if host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing SecureCRT SFTP Hostname".into(),
+                    reason: "Missing SFTP Hostname".into(),
                 });
                 return;
             }
@@ -1427,7 +1427,7 @@ fn convert_securecrt_session(
             if user.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "SecureCRT SFTP session requires Username".into(),
+                    reason: "SFTP session requires Username".into(),
                 });
                 return;
             }
@@ -1452,7 +1452,7 @@ fn convert_securecrt_session(
         "telnet/ssl" => {
             report.skipped.push(SkippedEntry {
                 name: name.to_owned(),
-                reason: "SecureCRT Telnet/SSL is not supported (refusing downgrade to unencrypted Telnet)".into(),
+                reason: "Telnet/SSL is not supported (refusing downgrade to unencrypted Telnet)".into(),
             });
             return;
         }
@@ -1460,7 +1460,7 @@ fn convert_securecrt_session(
             if host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing SecureCRT Telnet Hostname".into(),
+                    reason: "Missing Telnet Hostname".into(),
                 });
                 return;
             }
@@ -1477,7 +1477,7 @@ fn convert_securecrt_session(
             if host.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing SecureCRT Raw Hostname".into(),
+                    reason: "Missing Raw Hostname".into(),
                 });
                 return;
             }
@@ -1494,7 +1494,7 @@ fn convert_securecrt_session(
             if com_port.is_empty() {
                 report.skipped.push(SkippedEntry {
                     name: name.to_owned(),
-                    reason: "Missing SecureCRT Serial port".into(),
+                    reason: "Missing Serial port".into(),
                 });
                 return;
             }
@@ -1538,7 +1538,7 @@ fn convert_securecrt_session(
         other => {
             report.skipped.push(SkippedEntry {
                 name: name.to_owned(),
-                reason: format!("Unsupported SecureCRT protocol '{other}'"),
+                reason: format!("Unsupported protocol '{other}'"),
             });
         }
     }
@@ -2243,7 +2243,7 @@ pub fn parse_rdcman_bytes(bytes: &[u8]) -> Result<ImportReport> {
                             if host.is_empty() {
                                 report.skipped.push(SkippedEntry {
                                     name: if name.is_empty() {
-                                        "RDCMan".into()
+                                        "RDG".into()
                                     } else {
                                         name
                                     },

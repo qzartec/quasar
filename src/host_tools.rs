@@ -448,6 +448,7 @@ pub fn detect_service_manager(probe_output: &str) -> ServiceManagerKind {
 pub fn is_safe_identifier(value: &str) -> bool {
     let trimmed = value.trim();
     !trimmed.is_empty()
+        && !trimmed.starts_with('-')
         && trimmed.len() <= 128
         && trimmed
             .bytes()

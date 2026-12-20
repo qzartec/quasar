@@ -6,7 +6,7 @@
 
 **基于 Rust 构建的高性能原生远程工作台，集 SSH/SFTP、RDP、VNC、双栏文件管理、代码编辑与网络诊断于一体。**
 
-面向个人与企业永久免费开源 —— 非 Electron、无需账号、无付费墙、无遥测。
+面向个人与企业永久免费开源 —— 非浏览器运行时、无需账号、无付费墙、无遥测。
 
 [English](../../README.md) | [Deutsch](README.de.md) | [Español](README.es.md) | [Français](README.fr.md) | **简体中文** | [Русский](README.ru.md)
 
@@ -47,7 +47,7 @@
 
 ## 核心功能
 
-- **SSH + SSH Explorer：** 低延迟高吞吐终端与侧边文件树共享单条 SSH 连接，长按 `1 秒` 或快速双击 `Shift`（密码，`Shift+1..9`）与 `Alt`（命令历史，`Alt+1..9`）即可呼出快捷子菜单，光标与密码/密码库输入框边框按键盘布局变色（英文绿色、其他语言橙色），分组标题内联 `+` 按钮快速新建连接，支持真实 SSH 连接测试与自动提示保存密码至密码库，紧凑状态栏内置全局 SSH 监控开关，支持 Smart Paste Guard、`PROD`/`STG`/`LAB` 环境隔离、正则输出高亮、`OSC 8`/`OSC 133`、内置 `ZMODEM`、`ssh-copy-id`、分阶段 `Run on N Hosts`、自动日志与 HTML/TXT 导出、独立分离窗口（`Tear-off`）、`Ctrl+K` 命令面板、完整 OpenSSH SFTP（`ssh -s sftp`）及 Windows / GNOME Wayland / X11 原生拖拽。
+- **SSH + SSH Explorer：** 低延迟高吞吐终端与侧边文件树共享单条 SSH 连接，交互式示意分屏布局（长按标签页或右键菜单提供 6 种布局、支持拖拽放入分屏区域、活跃分屏标签绿色边框高亮及固定标签布局持久化），基于 PC/SC 的原生 PIV 智能卡 SSH 认证（支持槽位选择、独立 PIN 与触摸确认），支持优先使用系统 SSH 代理配置项及自动代理回退，长按 `1 秒` 或快速双击 `Shift`（密码，`Shift+1..9`）与 `Alt`（命令历史，`Alt+1..9`）即可呼出快捷子菜单，光标与密码/密码库输入框边框按键盘布局变色（英文绿色、其他语言橙色），分组标题内联 `+` 按钮快速新建连接，支持真实 SSH 连接测试与自动提示保存密码至密码库，紧凑状态栏内置全局 SSH 监控开关，支持 Smart Paste Guard、`PROD`/`STG`/`LAB` 环境隔离、正则输出高亮、`OSC 8`/`OSC 133`、内置 `ZMODEM`、`ssh-copy-id`、分阶段 `Run on N Hosts`、自动日志与 HTML/TXT 导出、独立分离窗口（`Tear-off`）、`Ctrl+K` 命令面板、完整 OpenSSH SFTP（`ssh -s sftp`）及 Windows / GNOME Wayland / X11 原生拖拽。
 - **RDP 与 VNC（Windows 与 Linux 全功能对等）：** RDP 实时连接日志终端（连接失败时可直接选中复制），TLS 1.2 兼容回退、真实连接测试与 RDP 卡片 Ping 可达性标记，故障诊断与确认无 NLA 重试，多显示器、剪贴板控制、驱动器与 USB 重定向、Entra ID、触控与相对鼠标、音频、智能卡认证、RD 网关、`.rdp` 导入导出及 VNC（RFB）剪贴板同步与全屏。
 - **双栏文件管理器：** 左右面板独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索以及 Windows / GNOME Wayland / X11 原生拖拽。
 - **内置代码编辑器与错误日志：** `syntect`/`two-face` 语法高亮、正则浮动查找替换、JSON/XML 格式化、多阶段远程 `sudo`/`doas` 保存与 `0600 root` 读取，以及支持搜索与表头排序的错误日志表格（详情区支持持久化缩放与划选自动复制气泡提示）。
@@ -78,18 +78,18 @@
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal-6.40.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64（`.deb` 安装包）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/quasar-terminal_6.40.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.40.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.40.0-1.fc45/QUASAR-Terminal-6.40.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.40.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.40.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
   ```
 - **Linux x86_64（Homebrew）：**
   ```bash

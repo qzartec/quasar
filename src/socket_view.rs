@@ -206,6 +206,21 @@ impl Manager {
         }
         ui.horizontal(|ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.da82e80563d75a61"));
+            let focus_state_id = filter_id.with("had-focus");
+            let filter_had_focus =
+                ui.data(|data| data.get_temp::<bool>(focus_state_id).unwrap_or(false));
+            if filter_had_focus {
+                crate::ui_dialogs::suppress_escape_close(ui.ctx());
+                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
+                {
+                    if !self.filter.is_empty() {
+                        self.filter.clear();
+                        ui.memory_mut(|memory| memory.request_focus(filter_id));
+                    } else {
+                        ui.memory_mut(|memory| memory.surrender_focus(filter_id));
+                    }
+                }
+            }
             let filter_resp = crate::ui_widgets::pasteable_singleline_with_id(
                 ui,
                 filter_id,
@@ -216,17 +231,8 @@ impl Manager {
                     ))
                     .desired_width(f32::INFINITY),
             );
-            if filter_resp.has_focus() {
-                crate::ui_dialogs::suppress_escape_close(ui.ctx());
-                if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-                {
-                    if !self.filter.is_empty() {
-                        self.filter.clear();
-                    } else {
-                        filter_resp.surrender_focus();
-                    }
-                }
-            }
+            let filter_has_focus = filter_resp.has_focus();
+            ui.data_mut(|data| data.insert_temp(focus_state_id, filter_has_focus));
         });
         ui.horizontal_wrapped(|ui| {
             self.protocol_filter.show(
@@ -470,8 +476,12 @@ fn header_cells(
         child.set_clip_rect(inner.intersect(ui.clip_rect()));
         child.spacing_mut().item_spacing.x = 3.0;
         let active = col == sort_column;
-        child
-            .add(egui::Label::new(egui::RichText::new(value).strong()).truncate())
+        let label_resp = child
+            .add(
+                egui::Label::new(egui::RichText::new(value).strong())
+                    .truncate()
+                    .sense(egui::Sense::click()),
+            )
             .on_hover_text(value);
         if active {
             child.label(
@@ -480,7 +490,7 @@ fn header_cells(
                     .weak(),
             );
         }
-        if resp.clicked() {
+        if resp.clicked() || label_resp.clicked() {
             clicked = Some(col);
         }
         ui.painter().line_segment(
@@ -589,14 +599,14 @@ fn run_command_with_timeout(
         }
         std::thread::sleep(std::time::Duration::from_millis(25));
     };
-    let stdout = out_t.join().unwrap_or_default();
-    let stderr = err_t.join().unwrap_or_default();
     if timed_out {
         bail!(SocketCommandFailure {
             windows,
             stderr: "timeout".into(),
         });
     }
+    let stdout = out_t.join().unwrap_or_default();
+    let stderr = err_t.join().unwrap_or_default();
     Ok(std::process::Output {
         status,
         stdout,

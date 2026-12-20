@@ -1416,17 +1416,30 @@ impl Client {
                 if !self.transport_ending {
                     connection.close();
                     self.transport_ending = true;
+                    if self.close_started.is_none() {
+                        self.close_started = Some(Instant::now());
+                    }
                     self.connected = false;
                     self.certificate = None;
                     self.surface = Surface::new(format!("rdp-{}", self.id));
                     self.clear_input_state();
                 }
-                if !worker_finished {
+                let hard_expired = self
+                    .close_started
+                    .is_some_and(|started| started.elapsed() >= Duration::from_secs(15));
+                if !worker_finished && !hard_expired {
                     let slow = self
                         .close_started
                         .is_some_and(|started| started.elapsed() >= Duration::from_secs(3));
                     ctx.request_repaint_after(Duration::from_millis(if slow { 300 } else { 25 }));
                     return false;
+                }
+                if !worker_finished && hard_expired {
+                    tracing::error!(
+                        id = self.id,
+                        endpoint = %self.endpoint,
+                        "RDP worker did not exit within 15s; detaching stuck worker and releasing resources"
+                    );
                 }
             }
             self.transport_ending = false;
@@ -4861,7 +4874,15 @@ impl Manager {
             }
             client.sync_output_suppression(present || client.profile.remote_app.is_some(), true);
             if client.close_requested && client.connection.is_some() {
-                ctx.request_repaint_after(Duration::from_millis(50));
+                let interval = if client
+                    .close_started
+                    .is_some_and(|started| started.elapsed() >= CLOSING_SLOW_POLL_AFTER)
+                {
+                    Duration::from_millis(300)
+                } else {
+                    Duration::from_millis(50)
+                };
+                ctx.request_repaint_after(interval);
             }
         }
         if let Some(index) = select {

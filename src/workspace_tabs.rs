@@ -130,6 +130,67 @@ impl Restoration {
             .and_then(|idx| self.opened.get(idx).copied().flatten())
             .filter(|id| alive_tab_ids.contains(id));
 
+        if !source.slot_tabs.is_empty() {
+            let slot_count = source.slot_tabs.len().clamp(2, MAX_SPLIT_PANES);
+            let mut slot_tab_ids = vec![None; slot_count];
+            let mut tab_ids = Vec::with_capacity(slot_count);
+            let mut pane_labels = vec![None; slot_count];
+            let mut next_active = None;
+            for (slot, slot_idx) in source.slot_tabs.iter().take(slot_count).enumerate() {
+                let Some(tab_idx) = slot_idx else {
+                    continue;
+                };
+                let Some(tab_id) = self.opened.get(*tab_idx).copied().flatten() else {
+                    continue;
+                };
+                if !alive_tab_ids.contains(&tab_id) || tab_ids.contains(&tab_id) {
+                    continue;
+                }
+                slot_tab_ids[slot] = Some(tab_id);
+                tab_ids.push(tab_id);
+                pane_labels[slot] = source
+                    .pane_labels
+                    .get(slot)
+                    .and_then(|value| sanitize_pane_label(value.as_deref()));
+                if source.active_pane == Some(slot) {
+                    next_active = Some(slot);
+                }
+            }
+            if tab_ids.is_empty() {
+                return None;
+            }
+            let chosen_tab_id = if let Some(sel_id) = selected_tab_id {
+                if let Some(pos) = slot_tab_ids.iter().position(|&item| item == Some(sel_id)) {
+                    next_active = Some(pos);
+                    Some(sel_id)
+                } else {
+                    next_active
+                        .and_then(|pane| slot_tab_ids.get(pane).copied().flatten())
+                        .or_else(|| tab_ids.first().copied())
+                }
+            } else {
+                next_active
+                    .and_then(|pane| slot_tab_ids.get(pane).copied().flatten())
+                    .or_else(|| tab_ids.first().copied())
+            };
+            if next_active.is_none() {
+                next_active = slot_tab_ids.iter().position(|item| item.is_some());
+            }
+            let restored = MultiSplit {
+                tabs: Vec::new(),
+                tab_ids,
+                slot_tab_ids,
+                slot_tabs: Vec::new(),
+                layout: source.layout,
+                ratio: clamp_split_ratio(source.ratio),
+                secondary_ratio: clamp_split_ratio(source.secondary_ratio),
+                zoomed_pane: None,
+                active_pane: next_active,
+                pane_labels,
+            };
+            return Some((restored, chosen_tab_id));
+        }
+
         let mut tab_ids = Vec::with_capacity(source.tabs.len().min(MAX_SPLIT_PANES));
         let mut pane_labels = Vec::with_capacity(source.tabs.len().min(MAX_SPLIT_PANES));
         let mut next_zoomed = None;
@@ -179,6 +240,8 @@ impl Restoration {
         let mut restored = MultiSplit {
             tabs: Vec::new(),
             tab_ids,
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout: source.layout,
             ratio: source.ratio,
             secondary_ratio: source.secondary_ratio,
@@ -231,7 +294,20 @@ impl Split {
     }
 
     pub fn from_multi_split(mut multi: MultiSplit) -> Option<Self> {
-        if !multi.normalize_internal(None) || multi.tabs.len() < 2 {
+        if !multi.normalize_internal(None) {
+            return None;
+        }
+        if !multi.slot_tabs.is_empty() {
+            let first = *multi.tabs.first()?;
+            let second = *multi.tabs.get(1).unwrap_or(&first);
+            let layout = multi.layout;
+            return Some(Self {
+                tabs: [first, second],
+                layout,
+                multi: Some(multi),
+            });
+        }
+        if multi.tabs.len() < 2 {
             return None;
         }
         let tabs = [multi.tabs[0], multi.tabs[1]];
@@ -298,6 +374,10 @@ pub struct MultiSplit {
     pub tabs: Vec<usize>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tab_ids: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_tab_ids: Vec<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slot_tabs: Vec<Option<usize>>,
     #[serde(default)]
     pub layout: SplitLayout,
     #[serde(default = "default_split_ratio")]
@@ -317,6 +397,8 @@ impl Default for MultiSplit {
         Self {
             tabs: Vec::new(),
             tab_ids: Vec::new(),
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout: SplitLayout::Auto,
             ratio: SPLIT_RATIO_DEFAULT,
             secondary_ratio: SPLIT_RATIO_DEFAULT,
@@ -336,6 +418,8 @@ impl From<Split> for MultiSplit {
         Self {
             tabs: vec![split.tabs[0], split.tabs[1]],
             tab_ids: Vec::new(),
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout: split.layout,
             ratio: SPLIT_RATIO_DEFAULT,
             secondary_ratio: SPLIT_RATIO_DEFAULT,
@@ -353,6 +437,8 @@ impl MultiSplit {
         let mut split = Self {
             tabs,
             tab_ids: Vec::new(),
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout,
             ratio: SPLIT_RATIO_DEFAULT,
             secondary_ratio: SPLIT_RATIO_DEFAULT,
@@ -368,6 +454,8 @@ impl MultiSplit {
         let mut split = Self {
             tabs: Vec::new(),
             tab_ids,
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout,
             ratio: SPLIT_RATIO_DEFAULT,
             secondary_ratio: SPLIT_RATIO_DEFAULT,
@@ -379,8 +467,63 @@ impl MultiSplit {
         split
     }
 
+    pub fn with_slot(layout: SplitLayout, ratio: f32, slot: usize, tab_id: u64) -> Self {
+        let resolved_layout = match layout {
+            SplitLayout::Auto => SplitLayout::SideBySide,
+            other => other,
+        };
+        let total_slots = resolved_layout.max_panes().clamp(2, MAX_SPLIT_PANES);
+        let target_slot = slot.min(total_slots - 1);
+        let mut slot_tab_ids = vec![None; total_slots];
+        slot_tab_ids[target_slot] = Some(tab_id);
+        Self {
+            tabs: Vec::new(),
+            tab_ids: vec![tab_id],
+            slot_tab_ids,
+            slot_tabs: Vec::new(),
+            layout: resolved_layout,
+            ratio: clamp_split_ratio(ratio),
+            secondary_ratio: SPLIT_RATIO_DEFAULT,
+            zoomed_pane: None,
+            active_pane: Some(target_slot),
+            pane_labels: vec![None; total_slots],
+        }
+    }
+
+    pub fn uses_slots(&self) -> bool {
+        !self.slot_tab_ids.is_empty()
+    }
+
+    pub fn assign_tab_to_slot(&mut self, slot: usize, tab_id: u64) -> bool {
+        if self.slot_tab_ids.is_empty() {
+            let total_slots = self.layout.max_panes().clamp(2, MAX_SPLIT_PANES);
+            self.slot_tab_ids = vec![None; total_slots];
+            for (idx, &existing_id) in self.tab_ids.iter().take(total_slots).enumerate() {
+                self.slot_tab_ids[idx] = Some(existing_id);
+            }
+        }
+        if slot >= self.slot_tab_ids.len() {
+            return false;
+        }
+        for item in &mut self.slot_tab_ids {
+            if *item == Some(tab_id) {
+                *item = None;
+            }
+        }
+        self.slot_tab_ids[slot] = Some(tab_id);
+        self.active_pane = Some(slot);
+        self.zoomed_pane = None;
+        self.tab_ids = self.slot_tab_ids.iter().copied().flatten().collect();
+        if self.pane_labels.len() < self.slot_tab_ids.len() {
+            self.pane_labels.resize(self.slot_tab_ids.len(), None);
+        }
+        true
+    }
+
     pub fn active_pane_count(&self) -> usize {
-        if !self.tab_ids.is_empty() {
+        if !self.slot_tab_ids.is_empty() {
+            self.slot_tab_ids.len()
+        } else if !self.tab_ids.is_empty() {
             self.tab_ids.len()
         } else {
             self.tabs.len()
@@ -388,7 +531,7 @@ impl MultiSplit {
     }
 
     pub fn uses_tab_ids(&self) -> bool {
-        !self.tab_ids.is_empty()
+        !self.tab_ids.is_empty() || !self.slot_tab_ids.is_empty()
     }
 
     fn normalize_tab_ids(&mut self) -> bool {
@@ -454,6 +597,19 @@ impl MultiSplit {
     }
 
     pub fn remove_pane_id(&mut self, tab_id: u64) -> bool {
+        if !self.slot_tab_ids.is_empty() {
+            if let Some(pos) = self.slot_tab_ids.iter().position(|&item| item == Some(tab_id)) {
+                self.slot_tab_ids[pos] = None;
+                if self.zoomed_pane == Some(pos) {
+                    self.zoomed_pane = None;
+                }
+                if self.active_pane == Some(pos) {
+                    self.active_pane = self.slot_tab_ids.iter().position(|item| item.is_some());
+                }
+            }
+            self.tab_ids = self.slot_tab_ids.iter().copied().flatten().collect();
+            return !self.tab_ids.is_empty();
+        }
         if let Some(pos) = self.tab_ids.iter().position(|&id| id == tab_id) {
             self.tab_ids.remove(pos);
             if pos < self.pane_labels.len() {
@@ -478,6 +634,19 @@ impl MultiSplit {
     }
 
     pub fn remap_tab_id(&mut self, old_id: u64, new_id: u64) -> bool {
+        if !self.slot_tab_ids.is_empty() {
+            let mut changed = false;
+            for item in &mut self.slot_tab_ids {
+                if *item == Some(old_id) {
+                    *item = Some(new_id);
+                    changed = true;
+                }
+            }
+            if changed {
+                self.tab_ids = self.slot_tab_ids.iter().copied().flatten().collect();
+            }
+            return changed;
+        }
         let mut changed = false;
         for id in &mut self.tab_ids {
             if *id == old_id {
@@ -492,6 +661,34 @@ impl MultiSplit {
     }
 
     pub fn retain_valid_tab_ids(&mut self, is_alive: impl Fn(u64) -> bool) -> bool {
+        if !self.slot_tab_ids.is_empty() {
+            let mut seen = Vec::with_capacity(self.slot_tab_ids.len());
+            for item in &mut self.slot_tab_ids {
+                if let Some(id) = *item {
+                    if !is_alive(id) || seen.contains(&id) {
+                        *item = None;
+                    } else {
+                        seen.push(id);
+                    }
+                }
+            }
+            self.tab_ids = seen;
+            self.ratio = clamp_split_ratio(self.ratio);
+            self.secondary_ratio = clamp_split_ratio(self.secondary_ratio);
+            if self
+                .zoomed_pane
+                .is_some_and(|pane| self.slot_tab_ids.get(pane).copied().flatten().is_none())
+            {
+                self.zoomed_pane = None;
+            }
+            if self
+                .active_pane
+                .is_some_and(|pane| self.slot_tab_ids.get(pane).copied().flatten().is_none())
+            {
+                self.active_pane = self.slot_tab_ids.iter().position(|item| item.is_some());
+            }
+            return !self.tab_ids.is_empty();
+        }
         let mut next_ids = Vec::with_capacity(self.tab_ids.len());
         let mut next_labels = Vec::with_capacity(self.tab_ids.len());
         let old_zoomed_id = self
@@ -517,10 +714,16 @@ impl MultiSplit {
     }
 
     pub fn pane_index_for_tab_id(&self, tab_id: u64) -> Option<usize> {
+        if !self.slot_tab_ids.is_empty() {
+            return self.slot_tab_ids.iter().position(|&item| item == Some(tab_id));
+        }
         self.tab_ids.iter().position(|&id| id == tab_id)
     }
 
     pub fn contains_tab_id(&self, tab_id: u64) -> bool {
+        if !self.slot_tab_ids.is_empty() {
+            return self.slot_tab_ids.contains(&Some(tab_id));
+        }
         self.tab_ids.contains(&tab_id)
     }
 
@@ -550,6 +753,54 @@ impl MultiSplit {
         index_for_tab_id: impl Fn(u64) -> Option<usize>,
         active_tab_id: Option<u64>,
     ) -> Option<MultiSplit> {
+        if !self.slot_tab_ids.is_empty() {
+            let slot_count = self.slot_tab_ids.len().clamp(2, MAX_SPLIT_PANES);
+            let mut slot_tabs = vec![None; slot_count];
+            let mut tabs = Vec::with_capacity(slot_count);
+            let mut pane_labels = vec![None; slot_count];
+            let mut next_active = None;
+            for (slot, slot_id) in self.slot_tab_ids.iter().take(slot_count).enumerate() {
+                let Some(tab_id) = slot_id else {
+                    continue;
+                };
+                let Some(idx) = index_for_tab_id(*tab_id) else {
+                    continue;
+                };
+                if tabs.contains(&idx) {
+                    continue;
+                }
+                slot_tabs[slot] = Some(idx);
+                tabs.push(idx);
+                pane_labels[slot] = self
+                    .pane_labels
+                    .get(slot)
+                    .and_then(|v| sanitize_pane_label(v.as_deref()));
+                if active_tab_id == Some(*tab_id)
+                    || (active_tab_id.is_none() && self.active_pane == Some(slot))
+                {
+                    next_active = Some(slot);
+                }
+            }
+            if tabs.is_empty() {
+                return None;
+            }
+            if next_active.is_none() {
+                next_active = slot_tabs.iter().position(|item| item.is_some());
+            }
+            let mut out = MultiSplit {
+                tabs,
+                tab_ids: Vec::new(),
+                slot_tab_ids: Vec::new(),
+                slot_tabs,
+                layout: self.layout,
+                ratio: self.ratio,
+                secondary_ratio: self.secondary_ratio,
+                zoomed_pane: None,
+                active_pane: next_active,
+                pane_labels,
+            };
+            return out.normalize_internal(None).then_some(out);
+        }
         let mut tabs = Vec::with_capacity(self.active_pane_count().min(MAX_SPLIT_PANES));
         let mut pane_labels = Vec::with_capacity(self.active_pane_count().min(MAX_SPLIT_PANES));
         let mut next_zoomed = None;
@@ -610,6 +861,8 @@ impl MultiSplit {
         let mut out = MultiSplit {
             tabs,
             tab_ids: Vec::new(),
+            slot_tab_ids: Vec::new(),
+            slot_tabs: Vec::new(),
             layout: self.layout,
             ratio: self.ratio,
             secondary_ratio: self.secondary_ratio,
@@ -621,6 +874,21 @@ impl MultiSplit {
     }
 
     pub fn valid(&self, tab_count: usize) -> bool {
+        if !self.slot_tabs.is_empty() {
+            if self.slot_tabs.len() < 2 || self.slot_tabs.len() > MAX_SPLIT_PANES {
+                return false;
+            }
+            let mut seen = Vec::with_capacity(self.slot_tabs.len());
+            for &slot in &self.slot_tabs {
+                if let Some(index) = slot {
+                    if index >= tab_count || seen.contains(&index) {
+                        return false;
+                    }
+                    seen.push(index);
+                }
+            }
+            return !seen.is_empty();
+        }
         if self.tabs.len() < 2 || self.tabs.len() > MAX_SPLIT_PANES {
             return false;
         }
@@ -635,6 +903,46 @@ impl MultiSplit {
     }
 
     fn normalize_internal(&mut self, tab_count: Option<usize>) -> bool {
+        if !self.slot_tabs.is_empty() {
+            let slot_count = self.slot_tabs.len().min(MAX_SPLIT_PANES);
+            if slot_count < 2 {
+                self.slot_tabs.clear();
+                self.tabs.clear();
+                self.zoomed_pane = None;
+                self.active_pane = None;
+                return false;
+            }
+            self.slot_tabs.truncate(slot_count);
+            let mut seen = Vec::with_capacity(slot_count);
+            let mut next_labels = vec![None; slot_count];
+            for slot in 0..slot_count {
+                if let Some(tab_index) = self.slot_tabs[slot] {
+                    if tab_count.is_some_and(|limit| tab_index >= limit) || seen.contains(&tab_index) {
+                        self.slot_tabs[slot] = None;
+                    } else {
+                        seen.push(tab_index);
+                        next_labels[slot] = self
+                            .pane_labels
+                            .get(slot)
+                            .and_then(|value| sanitize_pane_label(value.as_deref()));
+                    }
+                }
+            }
+            self.tabs = seen;
+            self.pane_labels = next_labels;
+            self.ratio = clamp_split_ratio(self.ratio);
+            self.secondary_ratio = clamp_split_ratio(self.secondary_ratio);
+            self.zoomed_pane = None;
+            if self.tabs.is_empty() {
+                self.active_pane = None;
+                return false;
+            }
+            self.active_pane = self
+                .active_pane
+                .filter(|&pane| self.slot_tabs.get(pane).copied().flatten().is_some())
+                .or_else(|| self.slot_tabs.iter().position(|item| item.is_some()));
+            return true;
+        }
         let mut next_tabs = Vec::with_capacity(self.tabs.len().min(MAX_SPLIT_PANES));
         let mut next_labels = Vec::with_capacity(self.tabs.len().min(MAX_SPLIT_PANES));
         let mut next_zoomed = None;

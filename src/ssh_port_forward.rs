@@ -820,7 +820,7 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
             }
         }
 
-        if self.tcp_to_ssh.is_empty() && !self.tcp_eof && !self.ssh_eof {
+        if self.tcp_to_ssh.is_empty() && !self.tcp_eof {
             let mut scratch = [0u8; STREAM_BUFFER_SIZE];
             match self.tcp.read(&mut scratch) {
                 Ok(0) => {

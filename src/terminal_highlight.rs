@@ -110,7 +110,7 @@ impl HighlightPreset {
     pub fn label(self) -> &'static str {
         match self {
             Self::Default => crate::i18n::text("msg.fd0560ebbf83d2d5"),
-            Self::CiscoIos => "Cisco IOS",
+            Self::CiscoIos => "Syslog / CLI",
         }
     }
 
@@ -843,7 +843,7 @@ pub fn show_rules_editor(
                 )
                 .changed();
             changed |= ui
-                .checkbox(&mut config.presets.cisco_ios, "Cisco IOS")
+                .checkbox(&mut config.presets.cisco_ios, "Syslog / CLI")
                 .changed();
         });
 

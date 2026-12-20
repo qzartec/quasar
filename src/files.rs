@@ -624,9 +624,18 @@ impl Authentication {
     fn accepts_password(&self) -> bool {
         match self.source {
             sftp::AuthSource::Password => true,
+            sftp::AuthSource::SmartCardPin => false,
             sftp::AuthSource::Server | sftp::AuthSource::PrivateKey => {
                 self.prompts.len() == 1 && !self.prompts.first().is_some_and(|prompt| prompt.echo)
             }
+        }
+    }
+
+    fn status_phrase(source: sftp::AuthSource) -> &'static str {
+        match source {
+            sftp::AuthSource::PrivateKey => "msg.c62ccf52390239df",
+            sftp::AuthSource::SmartCardPin => "msg.853118ef35f85fbc",
+            sftp::AuthSource::Server | sftp::AuthSource::Password => "msg.44fcf062434a42bc",
         }
     }
 
@@ -1009,6 +1018,7 @@ struct SavedRemote {
     credential_profile: Option<String>,
     used_named_credential: Option<String>,
     is_openssh_sftp: bool,
+    smartcard_touch: Option<String>,
 }
 
 pub struct Manager {
@@ -1062,6 +1072,7 @@ pub struct Manager {
     login_secret: Option<(String, Zeroizing<String>)>,
     challenge: Option<Challenge>,
     authentication: Option<Authentication>,
+    smartcard_touch: Option<String>,
     local_cwd: PathBuf,
     local_edit: String,
     local_entries: Vec<LocalEntry>,
@@ -1375,6 +1386,7 @@ impl Manager {
             login_secret: None,
             challenge: None,
             authentication: None,
+            smartcard_touch: None,
             local_edit: home.to_string_lossy().into_owned(),
             local_cwd: home.clone(),
             local_entries: Vec::new(),
@@ -1560,6 +1572,7 @@ impl Manager {
                         credential_profile: self.credential_profile.take(),
                         used_named_credential: self.active_used_named_credential.take(),
                         is_openssh_sftp: self.is_openssh_sftp,
+                        smartcard_touch: self.smartcard_touch.take(),
                     },
                 );
             } else {
@@ -1591,6 +1604,7 @@ impl Manager {
         self.credential_profile = None;
         self.pending_vault_store = None;
         self.ready_vault_store = None;
+        self.smartcard_touch = None;
     }
 
     pub fn ssh_terminal(
@@ -1762,9 +1776,15 @@ impl Manager {
         socket: Option<&Path>,
         attach_explorer: bool,
     ) {
-        let use_native_slot =
-            self.native_terminals.contains(&tab) && !(attach_explorer && profile.separate_explorer());
-        if use_native_slot || self.parked.contains_key(&tab) {
+        let separate_native_explorer =
+            self.native_terminals.contains(&tab) && attach_explorer && profile.separate_explorer();
+        let use_native_slot = self.native_terminals.contains(&tab) && !separate_native_explorer;
+        let parked_matches_target = self.parked.get(&tab).is_some_and(|saved| {
+            !separate_native_explorer
+                || saved.transport_endpoint.as_ref()
+                    == Some(&Endpoint::from_profile(profile.explorer_profile().as_ref()))
+        });
+        if use_native_slot || parked_matches_target {
             if self.active_terminal == Some(tab) {
                 return;
             }
@@ -1801,6 +1821,7 @@ impl Manager {
                 self.latest_list = saved.latest_list;
                 self.challenge = saved.challenge;
                 self.authentication = saved.authentication;
+                self.smartcard_touch = saved.smartcard_touch;
                 self.tree = saved.tree;
                 self.tree_loading = saved.tree_loading;
                 self.tree_requests = saved.tree_requests;
@@ -1860,6 +1881,21 @@ impl Manager {
             if self.active_terminal == Some(tab)
                 && self.active_endpoint().as_ref() == Some(&endpoint)
                 && self.connection.is_some()
+                && self.is_openssh_sftp
+                && self.active_profile.as_ref().is_some_and(|active| {
+                    active.options.browser == explorer_profile.options.browser
+                })
+            {
+                return;
+            }
+            if self.connection.is_none()
+                && self.auto_profile.as_ref().is_some_and(
+                    |(last_tab, last_endpoint, last_browser)| {
+                        *last_tab == tab
+                            && *last_endpoint == endpoint
+                            && *last_browser == explorer_profile.options.browser
+                    },
+                )
             {
                 return;
             }
@@ -1873,6 +1909,7 @@ impl Manager {
             self.transport_endpoint = Some(endpoint.clone());
             self.auto_profile = Some((tab, endpoint, explorer_profile.options.browser));
             self.configure_ssh_browser(explorer_profile.as_ref());
+            self.clear_file_error();
             let password = self.login_password(explorer_profile.as_ref());
             let is_prod = self.is_profile_prod(explorer_profile.as_ref());
             self.connection = Some(self.start_openssh_sftp_for_tab(
@@ -2097,6 +2134,7 @@ impl Manager {
                     && ui.button(crate::i18n::text("msg.5189135a6110bd31")).clicked()
                 {
                     self.auto_profile = None;
+                    self.clear_file_error();
                     ui.ctx().request_repaint();
                 }
             });
@@ -2142,6 +2180,9 @@ impl Manager {
                 saved.status = FileStatus::Phrase(block_key);
                 saved.error = crate::i18n::text(block_key).to_owned();
             }
+            return;
+        }
+        if self.active_terminal != Some(tab) && !self.parked.contains_key(&tab) {
             return;
         }
         let explorer_profile = profile.explorer_profile();
@@ -2261,6 +2302,7 @@ impl Manager {
                 credential_profile: None,
                 used_named_credential: None,
                 is_openssh_sftp: needs_openssh_sftp,
+                smartcard_touch: None,
             },
         );
     }
@@ -2344,6 +2386,8 @@ impl Manager {
         let orig_used_named =
             std::mem::replace(&mut self.active_used_named_credential, saved.used_named_credential);
         let orig_is_openssh = std::mem::replace(&mut self.is_openssh_sftp, saved.is_openssh_sftp);
+        let orig_smartcard_touch =
+            std::mem::replace(&mut self.smartcard_touch, saved.smartcard_touch);
         let orig_ftp_mode = std::mem::replace(&mut self.ftp_mode, false);
 
         let result = work(self);
@@ -2395,6 +2439,8 @@ impl Manager {
         let slot_used_named =
             std::mem::replace(&mut self.active_used_named_credential, orig_used_named);
         let slot_is_openssh = std::mem::replace(&mut self.is_openssh_sftp, orig_is_openssh);
+        let slot_smartcard_touch =
+            std::mem::replace(&mut self.smartcard_touch, orig_smartcard_touch);
         self.ftp_mode = orig_ftp_mode;
         self.active_terminal = orig_active_terminal;
 
@@ -2436,6 +2482,7 @@ impl Manager {
                     credential_profile: slot_credential_profile,
                     used_named_credential: slot_used_named,
                     is_openssh_sftp: slot_is_openssh,
+                    smartcard_touch: slot_smartcard_touch,
                 },
             );
         }
@@ -4062,6 +4109,7 @@ impl Manager {
         self.pending_initial_path = None;
         self.challenge = None;
         self.authentication = None;
+        self.smartcard_touch = None;
         self.active_used_named_credential = None;
         while let Some(mut pending) = self.conflict_queue.pop_front() {
             pending.cancel();
@@ -4246,13 +4294,8 @@ impl Manager {
                             self.record_rejected_credential(&cid);
                         }
                         if let Some(saved) = self.parked.get_mut(&tab_id) {
-                            saved.status = FileStatus::Phrase(
-                                if source == sftp::AuthSource::PrivateKey {
-                                    "msg.c62ccf52390239df"
-                                } else {
-                                    "msg.44fcf062434a42bc"
-                                },
-                            );
+                            saved.status = FileStatus::Phrase(Authentication::status_phrase(source));
+                            saved.smartcard_touch = None;
                             let responses = (0..prompts.len())
                                 .map(|_| Zeroizing::new(String::new()))
                                 .collect();
@@ -4265,7 +4308,7 @@ impl Manager {
                                 prompts,
                                 responses,
                                 answer,
-                                saved_requested: false,
+                                saved_requested: source == sftp::AuthSource::SmartCardPin,
                                 vault_unlock_epoch: None,
                                 vault_fetching: false,
                                 confirm_username: false,
@@ -4303,6 +4346,7 @@ impl Manager {
                         if let Some(saved) = self.parked.get_mut(&tab_id) {
                             saved.connected = true;
                             saved.connecting = false;
+                            saved.smartcard_touch = None;
                             saved.used_named_credential = None;
                             saved.status = FileStatus::External(format!(
                                 "SSH · {}@{}:{}",
@@ -4578,6 +4622,7 @@ impl Manager {
                             saved.connecting = false;
                             saved.challenge = None;
                             saved.authentication = None;
+                            saved.smartcard_touch = None;
                             while let Some(mut pending) = saved.parked_conflicts.pop_front() {
                                 pending.cancel();
                             }
@@ -4596,6 +4641,7 @@ impl Manager {
                             saved.connecting = false;
                             saved.challenge = None;
                             saved.authentication = None;
+                            saved.smartcard_touch = None;
                             while let Some(mut pending) = saved.parked_conflicts.pop_front() {
                                 pending.cancel();
                             }
@@ -4618,6 +4664,14 @@ impl Manager {
                             self.editor.admin_attempt_sent = false;
                             self.editor.admin_error.clear();
                             self.set_file_error_phrase("msg.f60fc92b2f4245b3");
+                        }
+                    }
+                    Event::SmartCardTouch(message) => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            if let Some(text) = &message {
+                                saved.status = FileStatus::External(text.clone());
+                            }
+                            saved.smartcard_touch = message;
                         }
                     }
                     _ => {}
@@ -4679,11 +4733,8 @@ impl Manager {
                         }
                     }
                     self.pending_vault_store = None;
-                    self.status = FileStatus::Phrase(if source == sftp::AuthSource::PrivateKey {
-                        "msg.c62ccf52390239df"
-                    } else {
-                        "msg.44fcf062434a42bc"
-                    });
+                    self.smartcard_touch = None;
+                    self.status = FileStatus::Phrase(Authentication::status_phrase(source));
 
                     let responses = (0..prompts.len())
                         .map(|_| Zeroizing::new(String::new()))
@@ -4697,7 +4748,7 @@ impl Manager {
                         prompts,
                         responses,
                         answer,
-                        saved_requested: false,
+                        saved_requested: source == sftp::AuthSource::SmartCardPin,
                         vault_unlock_epoch: None,
                         vault_fetching: false,
                         confirm_username: false,
@@ -4733,6 +4784,7 @@ impl Manager {
                 Event::Connected { home } => {
                     self.connected = true;
                     self.connecting = false;
+                    self.smartcard_touch = None;
                     self.active_used_named_credential = None;
                     if let Some(pending) = self.pending_vault_store.take() {
                         self.ready_vault_store = Some(pending);
@@ -5253,6 +5305,7 @@ impl Manager {
                     self.connecting = false;
                     self.challenge = None;
                     self.authentication = None;
+                    self.smartcard_touch = None;
                     self.pending_vault_store = None;
                     self.ready_vault_store = None;
                     let is_native_terminal = self
@@ -5304,6 +5357,12 @@ impl Manager {
                     if failed {
                         self.status = FileStatus::Phrase("msg.119f4ad16eeb9188");
                     }
+                }
+                Event::SmartCardTouch(message) => {
+                    if let Some(text) = &message {
+                        self.status = FileStatus::External(text.clone());
+                    }
+                    self.smartcard_touch = message;
                 }
             }
         }
@@ -5732,6 +5791,7 @@ impl Manager {
                 }
             }
         }
+        self.smartcard_touch_windows(ctx);
         if !self.visible {
             if let Some(commander) = &mut self.commander {
                 commander.show_dialogs(ctx);
@@ -5789,6 +5849,87 @@ impl Manager {
         }
         self.finish_file_drag();
         self.panel_dialogs(ctx);
+    }
+
+    fn smartcard_touch_windows(&mut self, ctx: &egui::Context) {
+        let mut cancel_active = false;
+        if let Some(message) = self.smartcard_touch.clone() {
+            if self.authentication.is_none() && self.challenge.is_none() {
+                let mut touch_open = true;
+                let namespace = self.ui_namespace;
+                crate::ui_dialogs::Window::new(crate::ssh_dialog::smartcard_touch_window_title())
+                    .open(&mut touch_open)
+                    .id(egui::Id::new(("workspace-ssh-touch", namespace, self.active_terminal)))
+                    .collapsible(false)
+                    .owner_modal(true)
+                    .resizable(false)
+                    .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                    .show(ctx, |ui| {
+                        if crate::ssh_dialog::smartcard_touch_card(
+                            ui,
+                            ("files-touch", namespace, self.active_terminal),
+                            &message,
+                        ) {
+                            cancel_active = true;
+                        }
+                    });
+                cancel_active |= !touch_open;
+            }
+        }
+        if cancel_active {
+            self.cancel_smartcard_touch();
+        }
+        let mut touch_tabs: Vec<(u64, String)> = self
+            .parked
+            .iter()
+            .filter(|(_, saved)| saved.authentication.is_none() && saved.challenge.is_none())
+            .filter_map(|(&tab_id, saved)| Some((tab_id, saved.smartcard_touch.clone()?)))
+            .collect();
+        touch_tabs.sort_unstable_by_key(|(tab_id, _)| *tab_id);
+        for (tab_id, message) in touch_tabs {
+            let mut touch_open = true;
+            let mut cancel = false;
+            let namespace = self.ui_namespace;
+            crate::ui_dialogs::Window::new(crate::ssh_dialog::smartcard_touch_window_title())
+                .open(&mut touch_open)
+                .id(egui::Id::new(("workspace-ssh-touch", namespace, Some(tab_id))))
+                .collapsible(false)
+                .owner_modal(true)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+                .show(ctx, |ui| {
+                    cancel = crate::ssh_dialog::smartcard_touch_card(
+                        ui,
+                        ("files-touch", namespace, Some(tab_id)),
+                        &message,
+                    );
+                });
+            if cancel || !touch_open {
+                self.cancel_parked_smartcard_touch(tab_id);
+            }
+        }
+    }
+
+    pub(in crate::files) fn cancel_smartcard_touch(&mut self) {
+        if self.smartcard_touch.take().is_none() {
+            return;
+        }
+        if let Some(tab_id) = self.active_terminal {
+            self.auth_cancelled_tabs.push(tab_id);
+        }
+        self.disconnect();
+        self.status = FileStatus::Phrase("msg.5b7b44047877229a");
+    }
+
+    pub(in crate::files) fn cancel_parked_smartcard_touch(&mut self, tab_id: u64) {
+        if self
+            .parked
+            .get(&tab_id)
+            .is_some_and(|saved| saved.smartcard_touch.is_some())
+        {
+            self.parked.remove(&tab_id);
+            self.auth_cancelled_tabs.push(tab_id);
+        }
     }
 
     pub(in crate::files) fn poll_authentication_vault(
@@ -6171,11 +6312,7 @@ impl Manager {
         let mut enter = false;
         let mut button_denied: Option<vault::NamedCredentialDeny> = None;
         ui.group(|ui| {
-            let title = if authentication.source == sftp::AuthSource::PrivateKey {
-                crate::i18n::text("msg.8d10596ba7cc98fe")
-            } else {
-                crate::i18n::text("msg.e4d557ef8fa947ba")
-            };
+            let title = crate::i18n::text(crate::ssh_dialog::auth_title_key(authentication.source));
             ui.strong(format!("{title} · {}", authentication.host));
             if authentication.source == sftp::AuthSource::Password {
                 ui.horizontal(|ui| {
@@ -6419,13 +6556,15 @@ impl Manager {
                     }
                 }
                 self.pending_vault_store = None;
-                let is_saveable_password_prompt = matches!(
-                    authentication.source,
-                    sftp::AuthSource::Password | sftp::AuthSource::PrivateKey
-                ) || (authentication.source == sftp::AuthSource::Server
-                    && authentication.prompts.len() == 1
-                    && !authentication.prompts[0].echo
-                    && !crate::ssh_totp::is_otp_prompt(&authentication.prompts[0].text));
+                let is_saveable_password_prompt = authentication.source
+                    != sftp::AuthSource::SmartCardPin
+                    && (matches!(
+                        authentication.source,
+                        sftp::AuthSource::Password | sftp::AuthSource::PrivateKey
+                    ) || (authentication.source == sftp::AuthSource::Server
+                        && authentication.prompts.len() == 1
+                        && !authentication.prompts[0].echo
+                        && !crate::ssh_totp::is_otp_prompt(&authentication.prompts[0].text)));
                 if submit
                     && is_saveable_password_prompt
                     && authentication.responses.len() == 1
@@ -10590,6 +10729,29 @@ fn start_openssh_sftp_connection(
         let _ = send.send(Event::Disconnected);
     })
 }
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 
 

@@ -56,11 +56,21 @@ fn log_protocol(path: Option<&Path>, message: &str) {
 }
 
 pub fn default_install_dir() -> PathBuf {
-    if let Some(existing) = read_registered_install_dir() {
+    default_install_dir_from(
+        read_registered_install_dir(),
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from),
+    )
+}
+
+fn default_install_dir_from(
+    registered: Option<PathBuf>,
+    local_appdata: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(existing) = registered {
         return existing;
     }
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        return PathBuf::from(local).join("Programs").join("QUASAR");
+    if let Some(local) = local_appdata {
+        return local.join("Programs").join("QUASAR");
     }
     PathBuf::from(r"C:\QUASAR")
 }
@@ -342,6 +352,17 @@ fn rollback_changes(changes: &[AppliedChange]) {
 
 pub fn run_install(
     config: &InstallConfig,
+    on_progress: impl FnMut(ProgressEvent),
+) -> Result<String, String> {
+    let self_exe =
+        std::env::current_exe().map_err(|e| format!("Failed to resolve installer path: {e}"))?;
+    run_install_from_binary(config, &self_exe, true, on_progress)
+}
+
+fn run_install_from_binary(
+    config: &InstallConfig,
+    self_exe: &Path,
+    system_integration: bool,
     mut on_progress: impl FnMut(ProgressEvent),
 ) -> Result<String, String> {
     let log = config.protocol_log.as_deref();
@@ -355,8 +376,6 @@ pub fn run_install(
         ),
     );
 
-    let self_exe =
-        std::env::current_exe().map_err(|e| format!("Failed to resolve installer path: {e}"))?;
     let target_exe = config
         .target_exe
         .clone()
@@ -368,7 +387,9 @@ pub fn run_install(
         detail: String::new(),
         rollback: false,
     });
-    close_and_wait_quasar(&target_exe, config.parent_pid, log)?;
+    if system_integration {
+        close_and_wait_quasar(&target_exe, config.parent_pid, log)?;
+    }
 
     on_progress(ProgressEvent {
         step: 1,
@@ -554,23 +575,25 @@ pub fn run_install(
             let bkp = backup_dir.join(format!("bkp-{}", changes.len()));
             replace_file_transactional(&staged_uninstaller, &uninstaller_path, &bkp, &mut changes)?;
 
-            let total_kb: u32 = (manifest.files.iter().map(|f| f.bytes).sum::<u64>() / 1024)
-                .min(u64::from(u32::MAX)) as u32;
-            let _ = register_uninstall_entry(
-                &config.install_dir,
-                &target_exe,
-                &uninstaller_path,
-                &manifest.version,
-                total_kb,
-            );
-            if config.create_start_menu {
-                if let Some(link) = start_menu_shortcut_path() {
-                    let _ = create_windows_shortcut(&target_exe, &config.install_dir, &link);
+            if system_integration {
+                let total_kb: u32 = (manifest.files.iter().map(|f| f.bytes).sum::<u64>() / 1024)
+                    .min(u64::from(u32::MAX)) as u32;
+                let _ = register_uninstall_entry(
+                    &config.install_dir,
+                    &target_exe,
+                    &uninstaller_path,
+                    &manifest.version,
+                    total_kb,
+                );
+                if config.create_start_menu {
+                    if let Some(link) = start_menu_shortcut_path() {
+                        let _ = create_windows_shortcut(&target_exe, &config.install_dir, &link);
+                    }
                 }
-            }
-            if config.create_desktop {
-                if let Some(link) = desktop_shortcut_path() {
-                    let _ = create_windows_shortcut(&target_exe, &config.install_dir, &link);
+                if config.create_desktop {
+                    if let Some(link) = desktop_shortcut_path() {
+                        let _ = create_windows_shortcut(&target_exe, &config.install_dir, &link);
+                    }
                 }
             }
         }
@@ -589,10 +612,10 @@ pub fn run_install(
         rollback_changes(&changes);
         let _ = fs::remove_dir_all(&tx_dir);
         log_protocol(log, "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ===");
-        if config.is_update && target_exe.exists() {
+        if system_integration && config.is_update && target_exe.exists() {
             let _ = launch_quasar(&target_exe, &config.install_dir, config.portable);
         }
-        if config.is_update {
+        if system_integration && config.is_update {
             schedule_update_stage_cleanup();
         }
         return Err(err);
@@ -614,10 +637,10 @@ pub fn run_install(
         ),
     );
     log_protocol(log, "=== END OF UPDATE PROTOCOL (STATUS=SUCCESS_LAUNCHING) ===");
-    if config.launch_after || config.is_update {
+    if system_integration && (config.launch_after || config.is_update) {
         launch_quasar(&target_exe, &config.install_dir, config.portable)?;
     }
-    if config.is_update {
+    if system_integration && config.is_update {
         schedule_update_stage_cleanup();
     }
     on_progress(ProgressEvent {
@@ -648,9 +671,15 @@ fn write_stub_copy(src: &mut File, stub_len: u64, dst: &Path) -> Result<(), Stri
 }
 
 pub fn run_uninstall(install_dir: &Path) -> Result<(), String> {
+    run_uninstall_in(install_dir, true)
+}
+
+fn run_uninstall_in(install_dir: &Path, system_integration: bool) -> Result<(), String> {
     assert_no_reparse_ancestors(install_dir)?;
     let target_exe = install_dir.join("QUASAR.exe");
-    close_and_wait_quasar(&target_exe, None, None)?;
+    if system_integration {
+        close_and_wait_quasar(&target_exe, None, None)?;
+    }
 
     let installed = read_installed_manifest_paths(install_dir);
     for rel in &installed {
@@ -665,14 +694,16 @@ pub fn run_uninstall(install_dir: &Path) -> Result<(), String> {
             let _ = remove_empty_dirs_recursive(&sub_dir);
         }
     }
-    if let Some(link) = start_menu_shortcut_path() {
-        let _ = fs::remove_file(link);
+    if system_integration {
+        if let Some(link) = start_menu_shortcut_path() {
+            let _ = fs::remove_file(link);
+        }
+        if let Some(link) = desktop_shortcut_path() {
+            let _ = fs::remove_file(link);
+        }
+        unregister_uninstall_entry();
+        schedule_self_delete(install_dir);
     }
-    if let Some(link) = desktop_shortcut_path() {
-        let _ = fs::remove_file(link);
-    }
-    unregister_uninstall_entry();
-    schedule_self_delete(install_dir);
     Ok(())
 }
 

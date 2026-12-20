@@ -24,13 +24,7 @@ impl Lang {
     }
 
     #[cfg(windows)]
-    pub fn detect_system() -> Self {
-        #[link(name = "kernel32")]
-        extern "system" {
-            fn GetUserDefaultUILanguage() -> u16;
-        }
-        // SAFETY: Win32 GetUserDefaultUILanguage takes no pointers and returns a LANGID.
-        let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+    fn from_primary_lang_id(primary: u16) -> Self {
         match primary {
             0x19 => Self::Ru,
             0x07 => Self::De,
@@ -39,6 +33,17 @@ impl Lang {
             0x04 => Self::Zh,
             _ => Self::En,
         }
+    }
+
+    #[cfg(windows)]
+    pub fn detect_system() -> Self {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        // SAFETY: Win32 GetUserDefaultUILanguage takes no pointers and returns a LANGID.
+        let primary = unsafe { GetUserDefaultUILanguage() } & 0x03FF;
+        Self::from_primary_lang_id(primary)
     }
 
     #[cfg(not(windows))]
@@ -267,3 +272,5 @@ static ZH: Strings = Strings {
     uninstall_done: "QUASAR Terminal 已卸载。",
     uninstall_failed: "无法卸载 QUASAR Terminal。",
 };
+
+

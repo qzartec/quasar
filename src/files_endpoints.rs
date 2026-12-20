@@ -457,6 +457,7 @@ pub(in crate::files) struct Commander {
     compare_key: Option<(u64, String, u64, String, u64)>,
     compare_diff_cache: Option<Arc<HashMap<String, CompareDiffKind>>>,
     last_sync_cwds: [String; 2],
+    sync_expecting: [Option<String>; 2],
 }
 
 enum CommanderError {
@@ -746,6 +747,7 @@ impl Commander {
             compare_key: None,
             compare_diff_cache: None,
             last_sync_cwds: [String::new(), String::new()],
+            sync_expecting: [None, None],
         };
         commander.start_workflows_load();
         commander
@@ -998,12 +1000,24 @@ impl Commander {
         let cwd1 = self.pane_cwd(parent, 1);
         if !self.workflows.sync_browsing.enabled {
             self.last_sync_cwds = [cwd0, cwd1];
+            self.sync_expecting = [None, None];
             return;
         }
-        let left_changed = cwd0 != self.last_sync_cwds[0];
-        let right_changed = cwd1 != self.last_sync_cwds[1];
-        if left_changed {
+        let mut left_user_changed = false;
+        let mut right_user_changed = false;
+        if cwd0 != self.last_sync_cwds[0] {
             self.last_sync_cwds[0] = cwd0.clone();
+            if self.sync_expecting[0].take().as_deref() != Some(cwd0.as_str()) {
+                left_user_changed = true;
+            }
+        }
+        if cwd1 != self.last_sync_cwds[1] {
+            self.last_sync_cwds[1] = cwd1.clone();
+            if self.sync_expecting[1].take().as_deref() != Some(cwd1.as_str()) {
+                right_user_changed = true;
+            }
+        }
+        if left_user_changed {
             let target_side = self.panes[1].side();
             if self.panes[1].ready(parent) {
                 if let Some(target_path) = compute_synced_target_path(
@@ -1013,13 +1027,12 @@ impl Commander {
                     target_side,
                 ) {
                     if target_path != cwd1 {
-                        self.last_sync_cwds[1] = target_path.clone();
+                        self.sync_expecting[1] = Some(target_path.clone());
                         self.navigate_pane(parent, 1, target_path);
                     }
                 }
             }
-        } else if right_changed {
-            self.last_sync_cwds[1] = cwd1.clone();
+        } else if right_user_changed {
             let target_side = self.panes[0].side();
             if self.panes[0].ready(parent) {
                 if let Some(target_path) = compute_synced_target_path(
@@ -1029,7 +1042,7 @@ impl Commander {
                     target_side,
                 ) {
                     if target_path != cwd0 {
-                        self.last_sync_cwds[0] = target_path.clone();
+                        self.sync_expecting[0] = Some(target_path.clone());
                         self.navigate_pane(parent, 0, target_path);
                     }
                 }
@@ -1136,6 +1149,7 @@ impl Commander {
                     self.workflows.sync_browsing.right_root = right_cwd.clone();
                     self.last_sync_cwds = [left_cwd.clone(), right_cwd.clone()];
                 }
+                self.sync_expecting = [None, None];
             }
 
             ui.menu_button(crate::i18n::text("msg.2f9306ea939c2745"), |ui| {

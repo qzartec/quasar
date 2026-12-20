@@ -825,9 +825,7 @@ fn mount_cifs(
         Command::new(&mount)
     };
     cmd.env("LC_ALL", "C")
-        .args(["-t", "cifs", &source])
-        .arg(&mountpoint)
-        .args(["-o", &opts])
+        .args(build_linux_mount_args("cifs", &opts, &source, &mountpoint))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -869,6 +867,22 @@ fn mount_cifs(
     Ok((final_path, lease))
 }
 
+fn build_linux_mount_args(
+    fs_type: &str,
+    opts: &str,
+    source: &str,
+    mountpoint: &Path,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        std::ffi::OsString::from("-t"),
+        std::ffi::OsString::from(fs_type),
+        std::ffi::OsString::from("-o"),
+        std::ffi::OsString::from(opts),
+        std::ffi::OsString::from(source),
+        mountpoint.as_os_str().to_os_string(),
+    ]
+}
+
 fn mount_nfs(profile: &Profile, cancel: &AtomicBool) -> Result<(PathBuf, Lease)> {
     let (mount, _) = nfs_tools().context(ShareText("msg.d97084bf3ba2cf66"))?;
     let mountpoint = create_mountpoint("nfs")?;
@@ -891,9 +905,7 @@ fn mount_nfs(profile: &Profile, cancel: &AtomicBool) -> Result<(PathBuf, Lease)>
         Command::new(&mount)
     };
     cmd.env("LC_ALL", "C")
-        .args(["-t", "nfs", &source])
-        .arg(&mountpoint)
-        .args(["-o", &opts])
+        .args(build_linux_mount_args("nfs", &opts, &source, &mountpoint))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

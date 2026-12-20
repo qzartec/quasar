@@ -283,7 +283,13 @@ impl Manager {
             .id(self.window_id())
             .resizable(true)
             .body_scroll(body_scroll)
-            .close_on_escape(self.record_edit.is_none() && !self.record_save_confirm)
+            .close_on_escape(
+                self.record_edit.is_none()
+                    && !self.record_save_confirm
+                    && !ctx.memory(|memory| {
+                        memory.has_focus(egui::Id::new("vault-record-search-input"))
+                    }),
+            )
             .show(ctx, |ui| {
                 if unlocked {
                     ui.heading(crate::i18n::text("msg.3e23c9d59f3f62a3"));
@@ -1216,7 +1222,7 @@ impl Manager {
                         .width(ui.available_width())
                         .selected_text(match self.hardware_provider {
                             None => plain,
-                            Some(hardware::Provider::SmartCard) => "PIV / YubiKey",
+                            Some(hardware::Provider::SmartCard) => "PIV",
                             Some(hardware::Provider::Tpm) => "TPM",
                         })
                         .show_ui(ui, |ui| {
@@ -1224,7 +1230,7 @@ impl Manager {
                             ui.selectable_value(
                                 &mut self.hardware_provider,
                                 Some(hardware::Provider::SmartCard),
-                                "PIV / YubiKey",
+                                "PIV",
                             );
                             ui.selectable_value(
                                 &mut self.hardware_provider,
@@ -1866,6 +1872,7 @@ impl Manager {
             && !self.record_save_confirm
             && self.protect_confirmation.is_none()
             && !self.forget_cleanup_confirm;
+        let mut focus_search = false;
         if no_modal_open
             && ui.input_mut(|input| {
                 input.consume_shortcut(&egui::KeyboardShortcut::new(
@@ -1875,6 +1882,7 @@ impl Manager {
             })
         {
             ui.memory_mut(|memory| memory.request_focus(search_id));
+            focus_search = true;
         }
         let search_response = crate::ui_widgets::pasteable_singleline_with_id(
             ui,
@@ -1883,15 +1891,8 @@ impl Manager {
                 .desired_width(f32::INFINITY)
                 .hint_text(search_hint),
         );
-        if search_response.has_focus() {
+        if search_response.has_focus() || focus_search {
             crate::ui_dialogs::suppress_escape_close(ui.ctx());
-            if ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                if !ui_state.search.is_empty() {
-                    ui_state.search.clear();
-                } else {
-                    search_response.surrender_focus();
-                }
-            }
         }
         let query = ui_state.search.trim().to_lowercase();
         let standard_entries: Vec<SavedRecord> = if query.is_empty() {

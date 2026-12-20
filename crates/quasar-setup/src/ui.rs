@@ -966,6 +966,71 @@ mod win32 {
         }
     }
 
+    fn draw_owner_button(
+        state: &AppState,
+        hdc: HDC,
+        rc_item: &RECT,
+        is_primary: bool,
+        pressed: bool,
+        focused: bool,
+        label: &str,
+    ) {
+        let bg = if is_primary {
+            if pressed {
+                COL_ACCENT_PRESS
+            } else {
+                COL_ACCENT_DARK
+            }
+        } else if pressed {
+            COL_BG_BTN_PRESSED
+        } else {
+            COL_BG_INPUT
+        };
+        let border = if is_primary || focused {
+            COL_ACCENT
+        } else {
+            COL_BORDER
+        };
+        // SAFETY: Drawing owner-drawn button into valid HDC using caller-owned brush/font state.
+        unsafe {
+            let br = CreateSolidBrush(bg);
+            let pen = CreatePen(PS_SOLID as i32, 1, border);
+            let old_br = SelectObject(hdc, br);
+            let old_pen = SelectObject(hdc, pen);
+            FillRect(hdc, rc_item, state.br_main);
+            let rad = state.px(6.0);
+            if rad >= 4 {
+                RoundRect(
+                    hdc,
+                    rc_item.left,
+                    rc_item.top,
+                    rc_item.right,
+                    rc_item.bottom,
+                    rad,
+                    rad,
+                );
+            } else {
+                Rectangle(hdc, rc_item.left, rc_item.top, rc_item.right, rc_item.bottom);
+            }
+            SelectObject(hdc, old_br);
+            SelectObject(hdc, old_pen);
+            DeleteObject(br);
+            DeleteObject(pen);
+            draw_text_line(
+                hdc,
+                label,
+                rc_item,
+                if is_primary {
+                    state.fonts.bold
+                } else {
+                    state.fonts.body
+                },
+                COL_TEXT,
+                DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+            );
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -1031,63 +1096,15 @@ mod win32 {
                 let is_primary = dis.ctl_id == ID_INSTALL_BTN as u32;
                 let pressed = (dis.item_state & ODS_SELECTED) != 0;
                 let focused = (dis.item_state & ODS_FOCUS) != 0;
-                let bg = if is_primary {
-                    if pressed {
-                        COL_ACCENT_PRESS
-                    } else {
-                        COL_ACCENT_DARK
-                    }
-                } else if pressed {
-                    COL_BG_BTN_PRESSED
-                } else {
-                    COL_BG_INPUT
-                };
-                let border = if is_primary || focused {
-                    COL_ACCENT
-                } else {
-                    COL_BORDER
-                };
-                let br = CreateSolidBrush(bg);
-                let pen = CreatePen(PS_SOLID as i32, 1, border);
-                let old_br = SelectObject(dis.hdc, br);
-                let old_pen = SelectObject(dis.hdc, pen);
-                FillRect(dis.hdc, &dis.rc_item, state.br_main);
-                let rad = state.px(6.0);
-                if rad >= 4 {
-                    RoundRect(
-                        dis.hdc,
-                        dis.rc_item.left,
-                        dis.rc_item.top,
-                        dis.rc_item.right,
-                        dis.rc_item.bottom,
-                        rad,
-                        rad,
-                    );
-                } else {
-                    Rectangle(
-                        dis.hdc,
-                        dis.rc_item.left,
-                        dis.rc_item.top,
-                        dis.rc_item.right,
-                        dis.rc_item.bottom,
-                    );
-                }
-                SelectObject(dis.hdc, old_br);
-                SelectObject(dis.hdc, old_pen);
-                DeleteObject(br);
-                DeleteObject(pen);
                 let label = read_hwnd_text(dis.hwnd_item);
-                draw_text_line(
+                draw_owner_button(
+                    state,
                     dis.hdc,
-                    &label,
                     &dis.rc_item,
-                    if is_primary {
-                        state.fonts.bold
-                    } else {
-                        state.fonts.body
-                    },
-                    COL_TEXT,
-                    DT_SINGLELINE | DT_VCENTER | DT_CENTER,
+                    is_primary,
+                    pressed,
+                    focused,
+                    &label,
                 );
                 1
             }
@@ -1514,6 +1531,8 @@ mod win32 {
         // SAFETY: Standard Win32 MessageBoxW notification.
         unsafe { MessageBoxW(std::ptr::null_mut(), wm.as_ptr(), wt.as_ptr(), flags) };
     }
+
+    
 }
 
 #[cfg(windows)]

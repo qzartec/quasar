@@ -1521,3 +1521,5 @@ pub(super) fn show_release_notes_view(
             ui.add_space(4.0);
         });
 }
+
+
