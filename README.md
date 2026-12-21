@@ -76,21 +76,21 @@ It combines a fast SSH terminal emulator, integrated SFTP file browser, RDP and 
 
 | Category | Supported Protocols & Features |
 |---|---|
-| **Terminal & Shell** | SSH (`libssh2` + full OpenSSH SFTP `ssh -s sftp` & KEX diagnostics) with **low-latency batched rendering & interactive SSH priority**, **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, active-split highlight, Reset Split button, and pinned-tab persistence), **native PIV smart card SSH authentication over PC/SC** (RSA-2048/3072/4096, ECDSA P-256/P-384, Ed25519, slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation), **`Prefer SSH agent first` profile option & automatic system SSH agent fallback**, **adaptive VPN-bypass routing**, **`Shift`/`Alt` quick submenus (1-second hold or fast double-tap)** (Passwords & Command History with `1`–`9` shortcuts), **keyboard-layout indicator on the cursor and password/Vault fields** (green for English, orange for other layouts), **real authenticated SSH/RDP connection tests & SSH Vault save prompt**, **quick per-group `+` connection creation**, **global toggleable SSH monitoring**, **Smart Paste Guard**, **`PROD`/`STG`/`LAB` environment barriers**, **Output Highlighting** with regex rules editor, **`OSC 8` hyperlinks & `OSC 133` shell integration**, **built-in `ZMODEM` (`sz`/`rz`)**, **`ssh-copy-id`**, **staged `Run on N Hosts`**, **auto-logging & HTML/TXT export**, **Tear-off session windows**, **Command Palette (`Ctrl+K`) + Quick Connect**, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM presets & Overlapped I/O, Jump Hosts, SOCKS5 & HTTP proxies |
+| **Terminal & Shell** | SSH (`libssh2` + full OpenSSH SFTP `ssh -s sftp` & KEX diagnostics) with **low-latency batched rendering & interactive SSH priority**, **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, active-split highlight, Reset Split button, and pinned-tab persistence), **light-green active tab highlight & SSH top-right frame identity (group, name, IP with streamer-mode masking)**, **hardened SSH `Ctrl+C` & arrow-key input reliability**, **native PIV smart card SSH authentication over PC/SC** (RSA-2048/3072/4096, ECDSA P-256/P-384, Ed25519, slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation), **`Prefer SSH agent first` profile option & automatic system SSH agent fallback**, **adaptive VPN-bypass routing**, **`Shift`/`Alt` quick submenus (1-second hold or fast double-tap)** (Passwords & Command History with `1`–`9` shortcuts), **keyboard-layout indicator on the cursor and password/Vault fields** (green for English, orange for other layouts), **real authenticated SSH/RDP connection tests & SSH Vault save prompt**, **quick per-group `+` connection creation**, **global toggleable SSH monitoring**, **Smart Paste Guard**, **`PROD`/`STG`/`LAB` environment barriers**, **Output Highlighting** with regex rules editor, **`OSC 8` hyperlinks & `OSC 133` shell integration**, **built-in `ZMODEM` (`sz`/`rz`)**, **`ssh-copy-id`**, **staged `Run on N Hosts`**, **auto-logging & HTML/TXT export**, **Tear-off session windows**, **Command Palette (`Ctrl+K`) + Quick Connect**, Local Shell (PowerShell, cmd, WSL, bash/zsh), Serial / COM presets & Overlapped I/O, Jump Hosts, SOCKS5 & HTTP proxies |
 | **Remote Desktop** | RDP (IronRDP on Windows & Linux: **live selectable connection log terminal**, **TLS 1.2 compatibility fallback**, **real connection test & reachability ping markers**, multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, failure diagnostics & confirmed NLA retry, `.rdp` import/export), VNC (RFB with clipboard sync & fullscreen) |
 | **File Transfer & Explorer** | Integrated SSH Explorer (directory tree, follow-terminal sync, resumable transfers, **interactive SFTP conflict cards**, **Open terminal here**, inline error banners), Dual-Pane File Manager across Local Disk, SFTP, SCP, FTP/FTPS, **SMB/network shares**, NFS, and **virtualized S3 / S3-compatible object storage browser** with server-to-server copy and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11) |
 | **Code & Text Editor** | Syntax highlighting (`syntect` / `two-face`), floating Find & Replace (regex, case, whole word), JSON/XML formatting, undo/redo, multi-stage `sudo` / `doas` remote file save & `0600 root` reading |
 | **Network Diagnostics** | Unified native **3D Network Topology** on Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored nodes with Name + IP labels, XLSX export), Traceroute with 5pt red route map (WebView2 on Windows, native OSM view on Linux), multi-host Ping monitor with RTT charts & CSV export, TCP port scanner, Wake-on-LAN, searchable sortable Error Logs with zoomable copy-on-select details, full IPv6 support |
 | **Local Servers & Automation** | Built-in SFTP/SSH, HTTP, TFTP, VNC, and NFS servers; terminal macro recording and replay; SSH port-forwarding tunnels |
-| **Optional AI Assistant** | Disabled by default; per-session consent, local loopback Chat Completions HTTP inference servers & HTTPS APIs, secret masking, manual command confirmation, **full 64 KiB replies**, **safe failed-question retry without re-running SSH commands**, parallel-tab history persistence, persistent pause status bar, and editable **Task goal** continuity |
-| **Platforms & Updates** | Windows x64 (**standalone native GUI installer `setup.exe`**, Portable ZIP, Direct3D 12 / WARP Software / Glow, AccessKit, native window tiling), Linux x86_64 (native Wayland clipboard & Drag & Drop, X11, system tray, Fedora RPM, `.deb` & AppImage), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
+| **Optional AI Assistant & Agent Control** | Disabled by default (unified under **Settings → AI**); built-in SSH AI Assistant with per-session consent, local loopback Chat Completions HTTP inference servers & HTTPS APIs, secret masking, manual command & **`ui_action`** confirmation (including direct remote file open in editor), **full 64 KiB replies**, safe failed-question retry, parallel-tab history persistence, and editable **Task goal** continuity; plus **opt-in four-level External AI Agent Control** (`quasar-terminal mcp` with 23 tools & 4 resources, `quasar-terminal ctl` with 14 subcommands, AccessKit/UIA & AT-SPI2, Set-of-Mark redacted screenshots, in-app **AI Agent Guide**, and bundled `AI-AGENT-GUIDE.md` & `llms.txt`) |
+| **Platforms & Updates** | Windows x64 (**standalone native GUI installer `setup.exe` with animated quasar sidebar**, Portable ZIP, Direct3D 12 / WARP Software / Glow, AccessKit/UIA, native window tiling), Linux x86_64 (native Wayland clipboard, Drag & Drop & AT-SPI2, X11, system tray, Fedora RPM, `.deb`, AppImage, Homebrew & Nix Flake), **Minimalist zero-repaint mode**, **Confirmations & Remembered Decisions center**, **Named Vault Credentials & `known_hosts` manager**, **read-only Enterprise Policy mode**, external session importers & full `ssh_config`, locale-independent in-app updates with **web-style What's New modal** & `UPDATE` logging, 75%–175% DPI scaling, 6 UI languages |
 
 ---
 
 ## Key Highlights
 
 ### Unified SSH Terminal & SFTP Explorer
-A single SSH connection powers both the high-throughput interactive terminal and the side **SSH Explorer** panel. Arrange multi-pane workspaces with **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, active-split green tab highlight, and pinned-tab persistence), authenticate via **native PIV smart cards over PC/SC** (with slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation) or prioritize the **system SSH agent** per profile, hold **`Shift`** (1 second) or fast double-tap **`Shift`** for the **Passwords** quick submenu (`Shift+1`–`9`) — or **`Alt`** for **Command History** (`Alt+1`–`9`) — right at the cursor, see your active keyboard layout at a glance via the **green (English) / orange (other layout) terminal cursor and password/Vault field borders**, create connections directly inside any group via the inline **`+`** header button, toggle server monitoring globally from the compact status bar, protect production sessions with **Smart Paste Guard** and **`PROD`/`STG`/`LAB` barriers**, highlight output with regex rules, jump across `OSC 133` commands, click `OSC 8` links, transfer files with built-in **`ZMODEM`** or full **OpenSSH SFTP**, run staged **`Run on N Hosts`** rollouts, detach tabs into **tear-off windows**, and search everything via **`Ctrl+K` Command Palette**.
+A single SSH connection powers both the high-throughput interactive terminal and the side **SSH Explorer** panel. Arrange multi-pane workspaces with **interactive schematic split layouts** (6 layouts on tab long-press or context menu, drag-and-drop into sectors, light-green active tab highlight, bright green active-split outline, and pinned-tab persistence), identify every remote session at a glance via the **SSH top-right frame badge (group, name, and IP with streamer-mode masking)**, rely on hardened **`Ctrl+C` & arrow-key handling** across resizes and `sh`/`bash` hosts, authenticate via **native PIV smart cards over PC/SC** (with slot selection, Vault-isolated PIN, and post-`PK_OK` touch confirmation) or prioritize the **system SSH agent** per profile, hold **`Shift`** (1 second) or fast double-tap **`Shift`** for the **Passwords** quick submenu (`Shift+1`–`9`) — or **`Alt`** for **Command History** (`Alt+1`–`9`) — right at the cursor, see your active keyboard layout at a glance via the **green (English) / orange (other layout) terminal cursor and password/Vault field borders**, create connections directly inside any group via the inline **`+`** header button, toggle server monitoring globally from the compact status bar, protect production sessions with **Smart Paste Guard** and **`PROD`/`STG`/`LAB` barriers**, highlight output with regex rules, jump across `OSC 133` commands, click `OSC 8` links, transfer files with built-in **`ZMODEM`** or full **OpenSSH SFTP**, run staged **`Run on N Hosts`** rollouts, detach tabs into **tear-off windows**, and search everything via **`Ctrl+K` Command Palette**.
 
 ### Dual-Pane Cross-Protocol File Manager
 Manage files across **Local Disk, SSH/SFTP, FTP/FTPS, SMB, NFS, and S3 / S3-compatible object storage** in two independent panels. Run direct server-to-server transfers with two-layer progress tracking (active file + batch total), recursive search, and native Drag & Drop on Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
@@ -100,6 +100,12 @@ Edit remote configuration files and scripts directly with syntax highlighting, r
 
 ### Privacy-Preserving Optional AI Assistant
 The built-in AI assistant makes **zero network requests** unless explicitly enabled and approved for a specific SSH session. Connect it to a local loopback Chat Completions HTTP inference server or an external HTTPS API provider. Sensitive output is masked programmatically before transmission, and every proposed command requires explicit user review and confirmation.
+
+### AI Agent Control & Automation Documentation
+QUASAR Terminal exposes opt-in, fail-closed four-level AI agent control (stdio MCP server, `ctl` CLI, native AccessKit/UIA & AT-SPI2 accessibility trees, Set-of-Mark redacted screenshots, and confirmed built-in `ui_action` proposals) organized under **Settings → AI** alongside a self-contained in-app **AI Agent Guide**:
+- [llms.txt](llms.txt) — concise machine-readable index for AI agents.
+- [AI-AGENT-GUIDE.md](AI-AGENT-GUIDE.md) — quickstart operational playbook, MCP config snippet, fastest call order, and error-code recovery.
+- [docs/AI-AGENT-CONTROL.md](docs/AI-AGENT-CONTROL.md) — full technical reference covering all 23 MCP tools, 4 MCP resources, 14 `ctl` subcommands, `automation_id` taxonomy, built-in `ui_action` allowlist, and Enterprise Policy controls.
 
 ---
 
@@ -127,7 +133,7 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (`winget` — all checks & CLA passed in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404), awaiting final merge):**
+- **Windows x64 (`winget` — automated checks & CLA passed in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+Qzartec.QuasarTerminal), awaiting final merge):**
   ```powershell
   winget install Qzartec.QuasarTerminal
   ```
@@ -144,18 +150,18 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb` package):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash
