@@ -737,6 +737,7 @@ impl State {
             WindowEvent::Focused(focused) => {
                 self.egui_input.focused = *focused;
                 if !*focused {
+                    self.egui_input.modifiers = egui::Modifiers::NONE;
                     #[cfg(windows)]
                     self.rdp_cursor_capture.invalidate();
                     self.rdp_keyboard = RdpKeyboardBatch::default();
@@ -1263,7 +1264,7 @@ impl State {
         if let Some(accesskit) = self.accesskit.as_mut() {
             if let Some(update) = accesskit_update {
                 crate::profile_scope!("accesskit");
-                accesskit.update_if_active(|| update);
+                accesskit.update_if_active(|| sanitize_accesskit_update(update));
             }
         }
     }
@@ -1296,6 +1297,67 @@ fn to_egui_theme(theme: winit::window::Theme) -> Theme {
     match theme {
         winit::window::Theme::Dark => Theme::Dark,
         winit::window::Theme::Light => Theme::Light,
+    }
+}
+
+/// Ensures `TreeUpdate.focus` always references a node present in `update.nodes`
+/// when `egui` retains a newly-requested focus ID for a widget not rendered in
+/// the current frame (which otherwise panics `accesskit_consumer::Tree::update`).
+#[cfg(feature = "accesskit")]
+fn sanitize_accesskit_update(mut update: accesskit::TreeUpdate) -> accesskit::TreeUpdate {
+    if !update.nodes.iter().any(|(id, _)| *id == update.focus) {
+        if let Some(root) = update
+            .tree
+            .as_ref()
+            .map(|tree| tree.root)
+            .filter(|root| update.nodes.iter().any(|(id, _)| id == root))
+        {
+            update.focus = root;
+        }
+    }
+    update
+}
+
+#[cfg(all(test, feature = "accesskit"))]
+mod accesskit_sanitize_tests {
+    use super::sanitize_accesskit_update;
+    use crate::accesskit::{NodeBuilder, NodeId, Role, Tree, TreeUpdate};
+
+    #[test]
+    fn missing_focus_node_falls_back_to_tree_root() {
+        let root_id = NodeId(1);
+        let child_id = NodeId(2);
+        let missing_focus = NodeId(99);
+        let mut root = NodeBuilder::new(Role::Window);
+        root.set_children(vec![child_id]);
+        let update = TreeUpdate {
+            nodes: vec![
+                (root_id, root.build()),
+                (child_id, NodeBuilder::new(Role::Button).build()),
+            ],
+            tree: Some(Tree::new(root_id)),
+            focus: missing_focus,
+        };
+        let sanitized = sanitize_accesskit_update(update);
+        assert_eq!(sanitized.focus, root_id);
+    }
+
+    #[test]
+    fn existing_focus_node_is_preserved() {
+        let root_id = NodeId(1);
+        let child_id = NodeId(2);
+        let mut root = NodeBuilder::new(Role::Window);
+        root.set_children(vec![child_id]);
+        let update = TreeUpdate {
+            nodes: vec![
+                (root_id, root.build()),
+                (child_id, NodeBuilder::new(Role::Button).build()),
+            ],
+            tree: Some(Tree::new(root_id)),
+            focus: child_id,
+        };
+        let sanitized = sanitize_accesskit_update(update);
+        assert_eq!(sanitized.focus, child_id);
     }
 }
 

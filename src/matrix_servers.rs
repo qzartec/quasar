@@ -24,6 +24,43 @@ pub enum CardContextAction {
     ResetPosition(usize),
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WelcomeCardSnapshot {
+    pub key: String,
+    pub label: String,
+    pub address: String,
+    pub group: String,
+    pub selected: bool,
+    pub reachability: String,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WelcomeSnapshot {
+    pub query: String,
+    pub page: usize,
+    pub total_matches: usize,
+    pub selected_key: Option<String>,
+    pub cards: Vec<WelcomeCardSnapshot>,
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn sanitize_snapshot_address(address: &str) -> String {
+    let trimmed = address.trim();
+    let (prefix, rest) = if let Some(idx) = trimmed.find("://") {
+        (&trimmed[..idx + 3], &trimmed[idx + 3..])
+    } else {
+        ("", trimmed)
+    };
+    if let Some((userinfo, host)) = rest.rsplit_once('@') {
+        if let Some((user, _)) = userinfo.split_once(':') {
+            return format!("{prefix}{user}@{host}");
+        }
+    }
+    trimmed.to_owned()
+}
+
 const DEFAULT_PING_PORT: u16 = 22;
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -118,6 +155,15 @@ impl Reachability {
             Self::Waiting => None,
             Self::Replied => Some((1. - (phase * 2. - 1.).abs(), [68, 255, 128])),
             Self::Unanswered => Some((phase, [255, 135, 25])),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Replied => "replied",
+            Self::Unanswered => "unanswered",
         }
     }
 }
@@ -298,6 +344,43 @@ impl Scene {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn export_welcome_snapshot(&self, servers: &[ServerTarget]) -> WelcomeSnapshot {
+        let matched = matching(servers, &self.displayed_query);
+        let cards = matched
+            .iter()
+            .map(|&index| {
+                let server = &servers[index];
+                let status = Reachability::from_probe(
+                    server
+                        .ping_endpoint()
+                        .and_then(|(host, port)| self.reachability.state_endpoint(&host, port)),
+                );
+                let safe_address = sanitize_snapshot_address(&server.address);
+                let label = if server.label.trim().is_empty() {
+                    safe_address.clone()
+                } else {
+                    server.label.clone()
+                };
+                WelcomeCardSnapshot {
+                    key: server.key.clone(),
+                    label,
+                    address: safe_address,
+                    group: server.group.clone(),
+                    selected: self.selected.as_deref() == Some(server.key.as_str()),
+                    reachability: status.as_str().to_owned(),
+                }
+            })
+            .collect();
+        WelcomeSnapshot {
+            query: self.displayed_query.clone(),
+            page: self.page,
+            total_matches: matched.len(),
+            selected_key: self.selected.clone(),
+            cards,
+        }
+    }
+
     
 
     pub fn show_with_actions(
@@ -448,69 +531,209 @@ impl Scene {
         let page = self.page;
         let mut target = page;
         let mut search_changed = false;
+        let mut search_had_focus = false;
         let narrow = width < 335. && page_count > 1;
         ui.horizontal_wrapped(|ui| {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if page_count > 1 {
                     use crate::ui_widgets::{icon_button, Icon};
-                    if icon_button(
+                    let next_enabled = page + 1 < page_count;
+                    let next_label = crate::i18n::text("msg.fe23379de9dc0d92");
+                    let next_resp = icon_button(
                         ui,
                         Icon::ChevronRight,
-                        crate::i18n::text("msg.fe23379de9dc0d92"),
+                        next_label,
                         false,
-                        page + 1 < page_count,
-                    )
-                    .clicked()
+                        next_enabled,
+                    );
+                    next_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            next_enabled,
+                            next_label,
+                        )
+                    });
+                    let next_id = crate::ui_automation::register_node(
+                        ui.ctx(),
+                        Some("welcome.pager.next"),
+                        Some("msg.fe23379de9dc0d92"),
+                        crate::ui_automation::UiRole::IconButton,
+                        next_label,
+                        &next_resp,
+                        false,
+                        None,
+                        crate::ui_automation::UiNodeSecurityClass::Public,
+                    );
+                    if next_resp.clicked()
+                        || (!next_id.is_empty()
+                            && crate::ui_automation::take_invoke_for(
+                                ui.ctx(),
+                                &next_id,
+                                crate::ui_automation::UiNodeSecurityClass::Public,
+                                next_enabled,
+                            ))
                     {
                         target = page + 1;
                     }
                     let first = page / active_pages * active_pages;
                     for number in (first..(first + active_pages).min(page_count)).rev() {
-                        if ui
-                            .add_sized(
-                                [26., 32.],
-                                egui::Button::new((number + 1).to_string())
-                                    .selected(number == page),
+                        let page_label = (number + 1).to_string();
+                        let page_selected = number == page;
+                        let page_resp = ui.add_sized(
+                            [26., 32.],
+                            egui::Button::new(page_label.clone()).selected(page_selected),
+                        );
+                        page_resp.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Button,
+                                true,
+                                page_selected,
+                                &page_label,
                             )
-                            .clicked()
+                        });
+                        let page_auto_id = format!("welcome.pager.page.{}", number + 1);
+                        let page_id = crate::ui_automation::register_node(
+                            ui.ctx(),
+                            Some(&page_auto_id),
+                            None,
+                            crate::ui_automation::UiRole::Button,
+                            &page_label,
+                            &page_resp,
+                            page_selected,
+                            None,
+                            crate::ui_automation::UiNodeSecurityClass::Public,
+                        );
+                        if page_resp.clicked()
+                            || (!page_id.is_empty()
+                                && crate::ui_automation::take_invoke_for(
+                                    ui.ctx(),
+                                    &page_id,
+                                    crate::ui_automation::UiNodeSecurityClass::Public,
+                                    true,
+                                ))
                         {
                             target = number;
                         }
                     }
-                    if icon_button(
+                    let prev_enabled = page > 0;
+                    let prev_label = crate::i18n::text("msg.1a9fb1f3cf8e189a");
+                    let prev_resp = icon_button(
                         ui,
                         Icon::ChevronLeft,
-                        crate::i18n::text("msg.1a9fb1f3cf8e189a"),
+                        prev_label,
                         false,
-                        page > 0,
-                    )
-                    .clicked()
+                        prev_enabled,
+                    );
+                    prev_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(
+                            egui::WidgetType::Button,
+                            prev_enabled,
+                            prev_label,
+                        )
+                    });
+                    let prev_id = crate::ui_automation::register_node(
+                        ui.ctx(),
+                        Some("welcome.pager.prev"),
+                        Some("msg.1a9fb1f3cf8e189a"),
+                        crate::ui_automation::UiRole::IconButton,
+                        prev_label,
+                        &prev_resp,
+                        false,
+                        None,
+                        crate::ui_automation::UiNodeSecurityClass::Public,
+                    );
+                    if prev_resp.clicked()
+                        || (!prev_id.is_empty()
+                            && crate::ui_automation::take_invoke_for(
+                                ui.ctx(),
+                                &prev_id,
+                                crate::ui_automation::UiNodeSecurityClass::Public,
+                                prev_enabled,
+                            ))
                     {
                         target = page - 1;
                     }
                 }
                 let search_width = ui.available_width().min(280.);
                 if !narrow {
-                    search_changed = crate::ui_widgets::pasteable_singleline_with_id(
+                    let search_hint = crate::i18n::text("msg.2539fd163c97d98b");
+                    let search_resp = crate::ui_widgets::pasteable_singleline_with_id(
                         ui,
                         ui.make_persistent_id("welcome-server-search"),
                         egui::TextEdit::singleline(&mut self.query)
                             .desired_width((search_width - 10.).max(24.))
-                            .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
-                    )
-                    .changed();
+                            .hint_text(search_hint),
+                    );
+                    search_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, search_hint)
+                    });
+                    let search_id = crate::ui_automation::register_node(
+                        ui.ctx(),
+                        Some("welcome.search"),
+                        Some("msg.2539fd163c97d98b"),
+                        crate::ui_automation::UiRole::TextInput,
+                        search_hint,
+                        &search_resp,
+                        false,
+                        Some(&self.query),
+                        crate::ui_automation::UiNodeSecurityClass::Public,
+                    );
+                    search_changed = search_resp.changed();
+                    search_had_focus |= search_resp.has_focus() || search_resp.lost_focus();
+                    if !search_id.is_empty() {
+                        if let Some(next_query) = crate::ui_automation::take_set_value_for(
+                            ui.ctx(),
+                            &search_id,
+                            crate::ui_automation::UiNodeSecurityClass::Public,
+                            true,
+                        ) {
+                            if self.query != next_query {
+                                self.query = next_query;
+                                search_changed = true;
+                            }
+                        }
+                    }
                 }
             });
         });
         if narrow {
-            search_changed |= crate::ui_widgets::pasteable_singleline_with_id(
+            let search_hint = crate::i18n::text("msg.2539fd163c97d98b");
+            let search_resp = crate::ui_widgets::pasteable_singleline_with_id(
                 ui,
                 ui.make_persistent_id("welcome-server-search-narrow"),
                 egui::TextEdit::singleline(&mut self.query)
                     .desired_width((width - 10.).max(24.))
-                    .hint_text(crate::i18n::text("msg.2539fd163c97d98b")),
-            )
-            .changed();
+                    .hint_text(search_hint),
+            );
+            search_resp.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, search_hint)
+            });
+            let search_id = crate::ui_automation::register_node(
+                ui.ctx(),
+                Some("welcome.search"),
+                Some("msg.2539fd163c97d98b"),
+                crate::ui_automation::UiRole::TextInput,
+                search_hint,
+                &search_resp,
+                false,
+                Some(&self.query),
+                crate::ui_automation::UiNodeSecurityClass::Public,
+            );
+            search_changed |= search_resp.changed();
+            search_had_focus |= search_resp.has_focus() || search_resp.lost_focus();
+            if !search_id.is_empty() {
+                if let Some(next_query) = crate::ui_automation::take_set_value_for(
+                    ui.ctx(),
+                    &search_id,
+                    crate::ui_automation::UiNodeSecurityClass::Public,
+                    true,
+                ) {
+                    if self.query != next_query {
+                        self.query = next_query;
+                        search_changed = true;
+                    }
+                }
+            }
         }
         if search_changed {
             self.search_at = Some(now + 0.18);
@@ -589,6 +812,7 @@ impl Scene {
         }
         let mut cards = Vec::with_capacity(items.len());
         let mut card_action = None;
+        let mut selected_visible_index = None;
         let pointer = ui.input(|input| input.pointer.hover_pos());
         for (slot, index) in items.into_iter().enumerate() {
             let server = &servers[index];
@@ -677,9 +901,51 @@ impl Scene {
                 }
                 if response.clicked() || response.secondary_clicked() {
                     self.selected = Some(key.clone());
+                    response.request_focus();
                     if response.clicked() {
                         self.ripple = Some((key.clone(), self.time));
                     }
+                }
+                let card_selected = self.selected.as_deref() == Some(key.as_str());
+                let card_label = if server.label.trim().is_empty() {
+                    server.address.as_str()
+                } else {
+                    server.label.as_str()
+                };
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        true,
+                        card_selected,
+                        card_label,
+                    )
+                });
+                let card_auto_id = format!("welcome.card.{key}");
+                let card_reg_id = crate::ui_automation::register_node(
+                    ui.ctx(),
+                    Some(&card_auto_id),
+                    None,
+                    crate::ui_automation::UiRole::ServerCard,
+                    card_label,
+                    &response,
+                    card_selected,
+                    None,
+                    crate::ui_automation::UiNodeSecurityClass::Public,
+                );
+                if card_action.is_none()
+                    && !card_reg_id.is_empty()
+                    && crate::ui_automation::take_invoke_for(
+                        ui.ctx(),
+                        &card_reg_id,
+                        crate::ui_automation::UiNodeSecurityClass::Public,
+                        true,
+                    )
+                {
+                    self.selected = Some(key.clone());
+                    card_action = Some(CardContextAction::Connect(index));
+                }
+                if self.selected.as_deref() == Some(key.as_str()) {
+                    selected_visible_index = Some(index);
                 }
                 let has_custom_position = self.positions.contains_key(key);
                 let mut reset_position = false;
@@ -779,6 +1045,30 @@ impl Scene {
                 scan,
                 status,
             ));
+        }
+        let text_edit_focused = search_had_focus
+            || ui
+                .ctx()
+                .memory(|m| m.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+        if card_action.is_none()
+            && self.turn.is_none()
+            && !modal_open
+            && !ui.memory(|m| m.any_popup_open())
+            && !text_edit_focused
+        {
+            if let Some(index) = selected_visible_index {
+                let enter_pressed = ui.input(|input| {
+                    input.key_pressed(egui::Key::Enter)
+                        && !input.modifiers.alt
+                        && !input.modifiers.ctrl
+                        && !input.modifiers.command
+                        && !input.modifiers.shift
+                });
+                if enter_pressed {
+                    card_action = Some(CardContextAction::Connect(index));
+                }
+            }
         }
         let core_hovered = ui.rect_contains_pointer(hit);
         if quasar_active && (self.turn.is_some() || !reduced) {

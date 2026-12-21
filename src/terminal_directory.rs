@@ -507,6 +507,13 @@ pub fn shell_command_with_nonce_and_monitoring(nonce: &str, monitoring_enabled: 
          else exec \"$SHELL\" -il; fi ;; \
          fish) exec \"$SHELL\" --login --interactive --init-command {fish_init} ;; \
          csh|tcsh) exec \"$SHELL\" -l ;; \
+         sh|dash|\"\") _b=$(command -v bash 2>/dev/null); \
+         if [ -n \"$_b\" ] && [ -x \"$_b\" ]; then \
+         _q=$(mktemp \"${{TMPDIR:-/tmp}}/quasar-bash.XXXXXX\" 2>/dev/null); \
+         if [ -n \"$_q\" ] && printf '%s\\n' {bash_rc} >\"$_q\" 2>/dev/null; then \
+         export SHELL=\"$_b\"; exec \"$_b\" --rcfile \"$_q\" -i; \
+         else export SHELL=\"$_b\"; exec \"$_b\" --login -i; fi; \
+         else exec \"${{SHELL:-/bin/sh}}\" -l 2>/dev/null || exec \"${{SHELL:-/bin/sh}}\"; fi ;; \
          *) exec \"${{SHELL:-/bin/sh}}\" -l 2>/dev/null || exec \"${{SHELL:-/bin/sh}}\" ;; \
          esac",
         bash_rc = quote(&bash_rc),

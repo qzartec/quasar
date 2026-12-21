@@ -356,6 +356,7 @@ pub enum Action {
     TerminalCommand,
     TerminalCommands,
     ReadTerminal,
+    UiAction,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -368,12 +369,122 @@ pub struct Reply {
     pub danger_rating: Option<u8>,
     #[serde(default)]
     pub commands: Option<Vec<Command>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ui_action: Option<crate::ai_ui_actions::AiUiAction>,
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Command {
     pub command: String,
     pub danger_rating: u8,
+}
+
+pub fn reply_json_schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "action": {
+                "type": "string",
+                "enum": ["reply", "read_terminal", "terminal_command", "terminal_commands", "ui_action"]
+            },
+            "message": { "type": "string" },
+            "command": { "type": ["string", "null"] },
+            "danger_rating": { "type": ["integer", "null"] },
+            "commands": {
+                "type": ["array", "null"],
+                "items": {
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "command": { "type": "string" },
+                        "danger_rating": { "type": "integer" }
+                    },
+                    "required": ["command", "danger_rating"]
+                }
+            },
+            "ui_action": {
+                "anyOf": [
+                    { "type": "null" },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["open_ssh_explorer"] },
+                            "path": { "type": ["string", "null"] }
+                        },
+                        "required": ["kind", "path"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["open_file_in_editor"] },
+                            "remote_path": { "type": "string" }
+                        },
+                        "required": ["kind", "remote_path"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["open_tool"] },
+                            "tool": {
+                                "type": "string",
+                                "enum": [
+                                    "ping",
+                                    "traceroute",
+                                    "port_forwards",
+                                    "host_tools",
+                                    "files",
+                                    "snippets",
+                                    "network_diagnostics"
+                                ]
+                            }
+                        },
+                        "required": ["kind", "tool"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["set_split_layout"] },
+                            "layout": {
+                                "type": "string",
+                                "enum": [
+                                    "auto",
+                                    "side_by_side",
+                                    "stacked",
+                                    "one_plus_two",
+                                    "two_plus_one",
+                                    "grid_2x2"
+                                ]
+                            }
+                        },
+                        "required": ["kind", "layout"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["reset_split"] }
+                        },
+                        "required": ["kind"]
+                    },
+                    {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "properties": {
+                            "kind": { "type": "string", "enum": ["focus_tab"] },
+                            "tab_id": { "type": "integer" }
+                        },
+                        "required": ["kind", "tab_id"]
+                    }
+                ]
+            }
+        },
+        "required": ["action", "message", "command", "danger_rating", "commands", "ui_action"]
+    })
 }
 
 struct ParsedReply(Option<Reply>);
@@ -388,6 +499,9 @@ impl Drop for ParsedReply {
                 for command in commands {
                     command.command.zeroize();
                 }
+            }
+            if let Some(ui_action) = &mut reply.ui_action {
+                crate::ai_ui_actions::zeroize_ai_ui_action(ui_action);
             }
         }
     }
@@ -1831,7 +1945,7 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
     }
     match reply.action {
         Action::TerminalCommand => {
-            if reply.commands.is_some() {
+            if reply.commands.is_some() || reply.ui_action.is_some() {
                 bail!(ProviderPhrase("msg.27599bbc31ecaeec"));
             }
             if !reply.danger_rating.is_some_and(|rating| rating <= 10) {
@@ -1850,7 +1964,9 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
             }
         }
         Action::TerminalCommands => {
-            if reply.command.as_deref().is_some_and(|c| !c.is_empty()) {
+            if reply.command.as_deref().is_some_and(|c| !c.is_empty())
+                || reply.ui_action.is_some()
+            {
                 bail!(ProviderPhrase("msg.2244297b46d5a545"));
             }
             reply.command = None;
@@ -1875,11 +1991,40 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
                 }
             }
         }
+        Action::UiAction => {
+            if reply.command.is_some() || reply.danger_rating.is_some() || reply.commands.is_some()
+            {
+                bail!(ProviderPhrase("msg.2b2fd7b98cf4cb96"));
+            }
+            let ui_action = reply.ui_action.as_ref().ok_or_else(invalid)?;
+            if crate::ai_ui_actions::validate_ai_ui_action(
+                ui_action,
+                &crate::enterprise_policy::Policy::unrestricted(),
+            )
+            .is_err()
+            {
+                return Err(invalid());
+            }
+            let secret_in_field = match ui_action {
+                crate::ai_ui_actions::AiUiAction::OpenSshExplorer { path: Some(value) }
+                | crate::ai_ui_actions::AiUiAction::OpenFileInEditor { remote_path: value }
+                | crate::ai_ui_actions::AiUiAction::SetSplitLayout { layout: value } => {
+                    redact(value, key) != *value
+                }
+                _ => false,
+            };
+            if secret_in_field {
+                bail!(ProviderPhrase("msg.b97120334ce59056"));
+            }
+        }
         Action::Reply | Action::ReadTerminal => {
             if reply.command.as_deref().is_some_and(|c| c.is_empty()) {
                 reply.command = None;
             }
-            if reply.command.is_some() || reply.danger_rating.is_some() || reply.commands.is_some()
+            if reply.command.is_some()
+                || reply.danger_rating.is_some()
+                || reply.commands.is_some()
+                || reply.ui_action.is_some()
             {
                 bail!(ProviderPhrase("msg.2b2fd7b98cf4cb96"));
             }
@@ -1887,7 +2032,7 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
     }
     if matches!(
         reply.action,
-        Action::TerminalCommand | Action::TerminalCommands
+        Action::TerminalCommand | Action::TerminalCommands | Action::UiAction
     ) && serde_json::to_vec(reply)?.len() > 16 * 1024
     {
         bail!(ProviderPhrase("msg.8e7df6cc2b0e0009"));

@@ -1,6 +1,6 @@
 [package]
 name = "quasar-terminal"
-version = "6.41.0"
+version = "6.42.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ homepage = "https://github.com/qzartec/quasar"
 # Supported and tested compiler baseline, not the minimum possible compiler.
 # Pinned AWS packages alone already require at least 1.94.1.
 rust-version = "1.99.1"
-description = "QUASAR Terminal — native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, and network tools"
+description = "QUASAR Terminal — native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, network tools, and opt-in AI agent control"
 readme = "README.md"
 
 [workspace]
@@ -43,7 +43,7 @@ quasar-tools = { path = "crates/quasar-tools" }
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Static SVG preview: explicit bundled font only; no system font discovery, SVGZ or raster loaders.
 resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 egui-winit = { version = "=0.29.1", default-features = false }
 portable-pty = "0.9"
 vt100 = "0.18.1"

@@ -388,7 +388,338 @@ pub(crate) enum Command {
     Setting(Setting),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSafety {
+    SafeRead,
+    OpenTool,
+    MutateWorkspace,
+    SecuritySensitive,
+}
+
+impl CommandSafety {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::SafeRead => "safe_read",
+            Self::OpenTool => "open_tool",
+            Self::MutateWorkspace => "mutate_workspace",
+            Self::SecuritySensitive => "security_sensitive",
+        }
+    }
+}
+
 impl Command {
+    pub(crate) fn stable_id(self) -> &'static str {
+        use crate::remembered_decisions::DecisionTopic as Topic;
+        match self {
+            Self::Terminal => "terminal",
+            Self::Ssh => "ssh",
+            Self::Ftp => "ftp",
+            Self::Smb => "smb",
+            Self::Nfs => "nfs",
+            Self::S3 => "s3",
+            Self::Rdp => "rdp",
+            Self::Vnc => "vnc",
+            Self::WinRm => "winrm",
+            Self::Serial => "serial",
+            Self::Servers => "servers",
+            Self::Explorer => "explorer",
+            Self::Files => "files",
+            Self::Macros => "macros",
+            Self::Scheduler => "scheduler",
+            Self::Calculator => "calculator",
+            Self::Editor => "editor",
+            Self::Images => "images",
+            Self::Wake => "wake",
+            Self::Sockets => "sockets",
+            Self::Scanner => "scanner",
+            Self::Topology => "topology",
+            Self::Ping => "ping",
+            Self::Trace => "trace",
+            Self::TraceMap => "trace_map",
+            Self::Catalog => "catalog",
+            Self::Shared => "shared",
+            Self::Workspace => "workspace",
+            Self::RunOnHosts => "run_on_hosts",
+            Self::ReopenClosedTab => "reopen_closed_tab",
+            Self::CopyLastCommandOutput => "copy_last_command_output",
+            Self::Snippets => "snippets",
+            Self::HostTools => "host_tools",
+            Self::PortForwards => "port_forwards",
+            Self::StandaloneTunnels => "standalone_tunnels",
+            Self::StreamerMode => "streamer_mode",
+            Self::AsciicastPlayer => "asciicast_player",
+            Self::ExportDiagnosticZip => "export_diagnostic_zip",
+            Self::ToggleCopyMode => "toggle_copy_mode",
+            Self::ZoomSplitPane => "zoom_split_pane",
+            Self::PasteWithPreview => "paste_with_preview",
+            Self::LockVault => "lock_vault",
+            Self::DecisionTopic(topic) => match topic {
+                Topic::AppClose => "decision_app_close",
+                Topic::TabClose => "decision_tab_close",
+                Topic::PasteNewlines => "decision_paste_newlines",
+                Topic::MouseAndMenus => "decision_mouse_and_menus",
+                Topic::SshMonitoring => "decision_ssh_monitoring",
+                Topic::TransferConflicts => "decision_transfer_conflicts",
+                Topic::ExternalEditor => "decision_external_editor",
+                Topic::AiPermissions => "decision_ai_permissions",
+                Topic::TrustedCerts => "decision_trusted_certs",
+                Topic::Updates => "decision_updates",
+                Topic::VaultMasterPassword => "decision_vault_master_password",
+                Topic::ZoomAndLayout => "decision_zoom_and_layout",
+            },
+            Self::Setting(setting) => match setting {
+                Setting::Appearance => "setting_appearance",
+                Setting::Language => "setting_language",
+                Setting::Vault => "setting_vault",
+                Setting::Keys => "setting_keys",
+                Setting::KnownHosts => "setting_known_hosts",
+                Setting::TrustedCerts => "setting_trusted_certs",
+                Setting::Agent => "setting_agent",
+                Setting::AgentControl => "setting_agent_control",
+                Setting::Proxy => "setting_proxy",
+                Setting::Tunnels => "setting_tunnels",
+                Setting::PortForwards => "setting_port_forwards",
+                Setting::Storage => "setting_storage",
+                Setting::Links => "setting_links",
+                Setting::X11 => "setting_x11",
+                Setting::Ai => "setting_ai",
+                Setting::AiAgentGuide => "setting_ai_agent_guide",
+                Setting::Snippets => "setting_snippets",
+                Setting::OutputTriggers => "setting_output_triggers",
+                Setting::HostTools => "setting_host_tools",
+                Setting::AsciicastPlayer => "setting_asciicast_player",
+                Setting::SummonHotkey => "setting_summon_hotkey",
+                Setting::StreamerMode => "setting_streamer_mode",
+                Setting::Log => "setting_log",
+                Setting::IncidentReport => "setting_incident_report",
+                Setting::DiagnosticBundle => "setting_diagnostic_bundle",
+                Setting::Notices => "setting_notices",
+                Setting::CheckUpdates => "setting_check_updates",
+                Setting::RememberedDecisions => "setting_remembered_decisions",
+                Setting::ResetClosePrompt => "setting_reset_close_prompt",
+            },
+        }
+    }
+
+    pub(crate) fn from_stable_id(id: &str) -> Option<Self> {
+        use crate::remembered_decisions::DecisionTopic as Topic;
+        match id {
+            "terminal" => Some(Self::Terminal),
+            "ssh" => Some(Self::Ssh),
+            "ftp" => Some(Self::Ftp),
+            "smb" => Some(Self::Smb),
+            "nfs" => Some(Self::Nfs),
+            "s3" => Some(Self::S3),
+            "rdp" => Some(Self::Rdp),
+            "vnc" => Some(Self::Vnc),
+            "winrm" => Some(Self::WinRm),
+            "serial" => Some(Self::Serial),
+            "servers" => Some(Self::Servers),
+            "explorer" => Some(Self::Explorer),
+            "files" => Some(Self::Files),
+            "macros" => Some(Self::Macros),
+            "scheduler" => Some(Self::Scheduler),
+            "calculator" => Some(Self::Calculator),
+            "editor" => Some(Self::Editor),
+            "images" => Some(Self::Images),
+            "wake" => Some(Self::Wake),
+            "sockets" => Some(Self::Sockets),
+            "scanner" => Some(Self::Scanner),
+            "topology" => Some(Self::Topology),
+            "ping" => Some(Self::Ping),
+            "trace" => Some(Self::Trace),
+            "trace_map" => Some(Self::TraceMap),
+            "catalog" => Some(Self::Catalog),
+            "shared" => Some(Self::Shared),
+            "workspace" => Some(Self::Workspace),
+            "run_on_hosts" => Some(Self::RunOnHosts),
+            "reopen_closed_tab" => Some(Self::ReopenClosedTab),
+            "copy_last_command_output" => Some(Self::CopyLastCommandOutput),
+            "snippets" => Some(Self::Snippets),
+            "host_tools" => Some(Self::HostTools),
+            "port_forwards" => Some(Self::PortForwards),
+            "standalone_tunnels" => Some(Self::StandaloneTunnels),
+            "streamer_mode" => Some(Self::StreamerMode),
+            "asciicast_player" => Some(Self::AsciicastPlayer),
+            "export_diagnostic_zip" => Some(Self::ExportDiagnosticZip),
+            "toggle_copy_mode" => Some(Self::ToggleCopyMode),
+            "zoom_split_pane" => Some(Self::ZoomSplitPane),
+            "paste_with_preview" => Some(Self::PasteWithPreview),
+            "lock_vault" => Some(Self::LockVault),
+            "decision_app_close" => Some(Self::DecisionTopic(Topic::AppClose)),
+            "decision_tab_close" => Some(Self::DecisionTopic(Topic::TabClose)),
+            "decision_paste_newlines" => Some(Self::DecisionTopic(Topic::PasteNewlines)),
+            "decision_mouse_and_menus" => Some(Self::DecisionTopic(Topic::MouseAndMenus)),
+            "decision_ssh_monitoring" => Some(Self::DecisionTopic(Topic::SshMonitoring)),
+            "decision_transfer_conflicts" => Some(Self::DecisionTopic(Topic::TransferConflicts)),
+            "decision_external_editor" => Some(Self::DecisionTopic(Topic::ExternalEditor)),
+            "decision_ai_permissions" => Some(Self::DecisionTopic(Topic::AiPermissions)),
+            "decision_trusted_certs" => Some(Self::DecisionTopic(Topic::TrustedCerts)),
+            "decision_updates" => Some(Self::DecisionTopic(Topic::Updates)),
+            "decision_vault_master_password" => {
+                Some(Self::DecisionTopic(Topic::VaultMasterPassword))
+            }
+            "decision_zoom_and_layout" => Some(Self::DecisionTopic(Topic::ZoomAndLayout)),
+            "setting_appearance" => Some(Self::Setting(Setting::Appearance)),
+            "setting_language" => Some(Self::Setting(Setting::Language)),
+            "setting_vault" => Some(Self::Setting(Setting::Vault)),
+            "setting_keys" => Some(Self::Setting(Setting::Keys)),
+            "setting_known_hosts" => Some(Self::Setting(Setting::KnownHosts)),
+            "setting_trusted_certs" => Some(Self::Setting(Setting::TrustedCerts)),
+            "setting_agent" => Some(Self::Setting(Setting::Agent)),
+            "setting_agent_control" => Some(Self::Setting(Setting::AgentControl)),
+            "setting_proxy" => Some(Self::Setting(Setting::Proxy)),
+            "setting_tunnels" => Some(Self::Setting(Setting::Tunnels)),
+            "setting_port_forwards" => Some(Self::Setting(Setting::PortForwards)),
+            "setting_storage" => Some(Self::Setting(Setting::Storage)),
+            "setting_links" => Some(Self::Setting(Setting::Links)),
+            "setting_x11" => Some(Self::Setting(Setting::X11)),
+            "setting_ai" => Some(Self::Setting(Setting::Ai)),
+            "setting_ai_agent_guide" => Some(Self::Setting(Setting::AiAgentGuide)),
+            "setting_snippets" => Some(Self::Setting(Setting::Snippets)),
+            "setting_output_triggers" => Some(Self::Setting(Setting::OutputTriggers)),
+            "setting_host_tools" => Some(Self::Setting(Setting::HostTools)),
+            "setting_asciicast_player" => Some(Self::Setting(Setting::AsciicastPlayer)),
+            "setting_summon_hotkey" => Some(Self::Setting(Setting::SummonHotkey)),
+            "setting_streamer_mode" => Some(Self::Setting(Setting::StreamerMode)),
+            "setting_log" => Some(Self::Setting(Setting::Log)),
+            "setting_incident_report" => Some(Self::Setting(Setting::IncidentReport)),
+            "setting_diagnostic_bundle" => Some(Self::Setting(Setting::DiagnosticBundle)),
+            "setting_notices" => Some(Self::Setting(Setting::Notices)),
+            "setting_check_updates" => Some(Self::Setting(Setting::CheckUpdates)),
+            "setting_remembered_decisions" => Some(Self::Setting(Setting::RememberedDecisions)),
+            "setting_reset_close_prompt" => Some(Self::Setting(Setting::ResetClosePrompt)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn safety(self) -> CommandSafety {
+        match self {
+            Self::LockVault
+            | Self::ExportDiagnosticZip
+            | Self::PasteWithPreview
+            | Self::DecisionTopic(_)
+            | Self::Setting(
+                Setting::Vault
+                | Setting::Keys
+                | Setting::KnownHosts
+                | Setting::TrustedCerts
+                | Setting::Agent
+                | Setting::AgentControl
+                | Setting::RememberedDecisions
+                | Setting::ResetClosePrompt
+                | Setting::DiagnosticBundle
+                | Setting::IncidentReport,
+            ) => CommandSafety::SecuritySensitive,
+            Self::CopyLastCommandOutput
+            | Self::Setting(
+                Setting::Log | Setting::Notices | Setting::CheckUpdates | Setting::AiAgentGuide,
+            ) => CommandSafety::SafeRead,
+            Self::Terminal
+            | Self::Ssh
+            | Self::RunOnHosts
+            | Self::ReopenClosedTab
+            | Self::StreamerMode
+            | Self::ToggleCopyMode
+            | Self::ZoomSplitPane => CommandSafety::MutateWorkspace,
+            Self::Ftp
+            | Self::Smb
+            | Self::Nfs
+            | Self::S3
+            | Self::Rdp
+            | Self::Vnc
+            | Self::WinRm
+            | Self::Serial
+            | Self::Servers
+            | Self::Explorer
+            | Self::Files
+            | Self::Macros
+            | Self::Scheduler
+            | Self::Calculator
+            | Self::Editor
+            | Self::Images
+            | Self::Wake
+            | Self::Sockets
+            | Self::Scanner
+            | Self::Topology
+            | Self::Ping
+            | Self::Trace
+            | Self::TraceMap
+            | Self::Catalog
+            | Self::Shared
+            | Self::Workspace
+            | Self::Snippets
+            | Self::HostTools
+            | Self::PortForwards
+            | Self::StandaloneTunnels
+            | Self::AsciicastPlayer
+            | Self::Setting(
+                Setting::Appearance
+                | Setting::Language
+                | Setting::Proxy
+                | Setting::Tunnels
+                | Setting::PortForwards
+                | Setting::Storage
+                | Setting::Links
+                | Setting::X11
+                | Setting::Ai
+                | Setting::Snippets
+                | Setting::OutputTriggers
+                | Setting::HostTools
+                | Setting::AsciicastPlayer
+                | Setting::SummonHotkey
+                | Setting::StreamerMode,
+            ) => CommandSafety::OpenTool,
+        }
+    }
+
+    pub(crate) fn allowed_by_policy(self, policy: &crate::enterprise_policy::Policy) -> bool {
+        match self {
+            Self::Ssh
+            | Self::RunOnHosts
+            | Self::PortForwards
+            | Self::StandaloneTunnels
+            | Self::Setting(Setting::PortForwards | Setting::Tunnels) => policy.allow_ssh,
+            Self::Ftp => policy.allow_ftp || policy.allow_sftp,
+            Self::Smb => policy.allow_smb,
+            Self::Nfs => policy.allow_nfs,
+            Self::S3 => policy.allow_s3,
+            Self::Rdp => policy.allow_rdp,
+            Self::Vnc => policy.allow_vnc,
+            Self::WinRm => policy.allow_winrm,
+            Self::Serial => policy.allow_serial || policy.allow_telnet,
+            Self::Servers => policy.allow_local_servers,
+            Self::Wake => policy.allow_wol,
+            Self::Scanner | Self::Topology => policy.allow_network_scanner,
+            Self::Ping => policy.allow_ping,
+            Self::Trace => policy.allow_traceroute,
+            Self::TraceMap => policy.allow_traceroute && policy.allow_online_maps,
+            Self::Setting(Setting::Ai) => policy.allow_ai_assistant,
+            Self::Setting(Setting::CheckUpdates) => policy.allow_auto_update,
+            _ => true,
+        }
+    }
+
+    pub(crate) fn all_descriptors(
+        policy: &crate::enterprise_policy::Policy,
+    ) -> Vec<quasar_base::agent_protocol::CommandDescriptor> {
+        COMMANDS
+            .iter()
+            .copied()
+            .map(|cmd| {
+                let hint = cmd.shortcut_hint();
+                quasar_base::agent_protocol::CommandDescriptor {
+                    id: cmd.stable_id().to_owned(),
+                    label: cmd.label().to_owned(),
+                    shortcut: (!hint.is_empty()).then(|| hint.to_owned()),
+                    safety: cmd.safety().as_str().to_owned(),
+                    enabled: cmd.allowed_by_policy(policy),
+                }
+            })
+            .collect()
+    }
+
     fn label(self) -> &'static str {
         i18n::text(match self {
             Self::Terminal => "msg.8927965126ebb27d",
@@ -506,11 +837,17 @@ impl Command {
                 "trusted certificates rdp vnc ftps tls revoke fingerprint доверенные сертификаты отзыв"
             }
             Self::Setting(Setting::Agent) => "ssh-agent агент ключей",
+            Self::Setting(Setting::AgentControl) => {
+                "agent mcp automation ui control агент автоматизация управление интерфейсом"
+            }
             Self::Setting(Setting::Proxy) => "proxy socks http прокси сеть",
             Self::Setting(Setting::Storage) => "storage profile portable path хранилище профиль",
             Self::Setting(Setting::Links) => "protocol uri handler links ссылки протоколы",
             Self::Setting(Setting::X11) => "x11 display forwarding графика",
             Self::Setting(Setting::Ai) => "ai assistant llm api model local ии помощник модель",
+            Self::Setting(Setting::AiAgentGuide) => {
+                "ai guide instructions mcp cli automation agent инструкция ии агент управление anleitung ki guía ia aide guide 指南 代理"
+            }
             Self::Setting(Setting::Log) => "log errors journal журнал ошибки логи",
             Self::Setting(Setting::Notices) => {
                 "notices licenses third party open source лицензии компоненты уведомления"
@@ -589,11 +926,13 @@ const COMMANDS: &[Command] = &[
     Command::Setting(Setting::KnownHosts),
     Command::Setting(Setting::TrustedCerts),
     Command::Setting(Setting::Agent),
+    Command::Setting(Setting::AgentControl),
     Command::Setting(Setting::Proxy),
     Command::Setting(Setting::Storage),
     Command::Setting(Setting::Links),
     Command::Setting(Setting::X11),
     Command::Setting(Setting::Ai),
+    Command::Setting(Setting::AiAgentGuide),
     Command::Setting(Setting::Log),
     Command::Setting(Setting::Notices),
     Command::Setting(Setting::CheckUpdates),
@@ -1441,28 +1780,7 @@ fn command_allowed_by_policy(
     command: Command,
     policy: &crate::enterprise_policy::Policy,
 ) -> bool {
-    match command {
-        Command::Ssh | Command::RunOnHosts | Command::PortForwards | Command::StandaloneTunnels => {
-            policy.allow_ssh
-        }
-        Command::Ftp => policy.allow_ftp || policy.allow_sftp,
-        Command::Smb => policy.allow_smb,
-        Command::Nfs => policy.allow_nfs,
-        Command::S3 => policy.allow_s3,
-        Command::Rdp => policy.allow_rdp,
-        Command::Vnc => policy.allow_vnc,
-        Command::WinRm => policy.allow_winrm,
-        Command::Serial => policy.allow_serial || policy.allow_telnet,
-        Command::Servers => policy.allow_local_servers,
-        Command::Wake => policy.allow_wol,
-        Command::Scanner | Command::Topology => policy.allow_network_scanner,
-        Command::Ping => policy.allow_ping,
-        Command::Trace => policy.allow_traceroute,
-        Command::TraceMap => policy.allow_traceroute && policy.allow_online_maps,
-        Command::Setting(crate::navigation_menu::Setting::Ai) => policy.allow_ai_assistant,
-        Command::Setting(crate::navigation_menu::Setting::CheckUpdates) => policy.allow_auto_update,
-        _ => true,
-    }
+    command.allowed_by_policy(policy)
 }
 
 fn command_matches(command: Command, terms: &[&str]) -> bool {
@@ -2166,7 +2484,7 @@ impl App {
         self.command_runtime_available(command)
     }
 
-    fn run_command(&mut self, ctx: &Context, command: Command) {
+    pub(crate) fn run_command(&mut self, ctx: &Context, command: Command) {
         let policy = crate::enterprise_policy::current();
         if !command_allowed_by_policy(command, &policy) {
             self.error = crate::i18n::text(if command == Command::WinRm {
@@ -2400,6 +2718,10 @@ impl App {
                         return;
                     }
                     crate::navigation_menu::Setting::Agent => (&mut self.ssh_agent.visible, window),
+                    crate::navigation_menu::Setting::AgentControl => {
+                        self.agent_settings_window.open(&self.agent_config);
+                        return;
+                    }
                     crate::navigation_menu::Setting::Proxy => {
                         (&mut self.network_proxy.open, window)
                     }
@@ -2416,6 +2738,14 @@ impl App {
                         &mut self.ai.settings_visible,
                         ui_dialogs::Window::new("msg.de885e7fab91760a").id(Id::new("ai-settings")),
                     ),
+                    crate::navigation_menu::Setting::AiAgentGuide => {
+                        self.ai_agent_guide_window.open();
+                        return ui_dialogs::Window::new(
+                            crate::agent_settings_ui::I18N_AI_AGENT_GUIDE_TITLE,
+                        )
+                        .id(Id::new(crate::agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
+                        .focus_existing(ctx);
+                    }
                     crate::navigation_menu::Setting::Log => {
                         (&mut self.connection_error_log.visible, window)
                     }

@@ -69,6 +69,31 @@ pub enum CtlCommand {
         tab: String,
         text: String,
     },
+    WorkspaceSnapshot,
+    ReadScreen {
+        tab: String,
+        #[serde(default)]
+        max_chars: Option<usize>,
+    },
+    ListBlocks {
+        tab: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    ListWindows,
+    RunCommand {
+        command_id: String,
+    },
+    UiTree {
+        #[serde(default)]
+        window: Option<String>,
+    },
+    ResetSplit,
+    SetSplitLayout {
+        layout: String,
+        #[serde(default)]
+        tabs: Vec<String>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -141,6 +166,8 @@ pub struct CtlResponse {
     pub message: Option<String>,
     pub tabs: Option<Vec<CtlTabInfo>>,
     pub tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data: Option<serde_json::Value>,
 }
 
 impl CtlResponse {
@@ -152,6 +179,7 @@ impl CtlResponse {
             message: None,
             tabs: None,
             tab_id: None,
+            data: None,
         }
     }
 
@@ -163,6 +191,7 @@ impl CtlResponse {
             message: Some(message.into()),
             tabs: None,
             tab_id: None,
+            data: None,
         }
     }
 }
@@ -312,8 +341,63 @@ pub fn verify_ctl_request(
         now.mono_ms.abs_diff(req.stamp.mono_ms) <= MAX_CLOCK_SKEW_MS,
         "Control request monotonic clock skew exceeds 5 seconds."
     );
-    if let CtlCommand::Paste { tab, text } = &req.command {
-        let _ = prepare_ctl_paste(tab, text, &policy)?;
+    match &req.command {
+        CtlCommand::Paste { tab, text } => {
+            let _ = prepare_ctl_paste(tab, text, &policy)?;
+        }
+        CtlCommand::ReadScreen { tab, max_chars } => {
+            ensure!(
+                !tab.trim().is_empty() && !tab.contains('\0'),
+                "Target tab is required for read-screen."
+            );
+            if let Some(n) = max_chars {
+                ensure!(*n > 0, "max_chars must be greater than zero.");
+            }
+        }
+        CtlCommand::ListBlocks { tab, limit } => {
+            ensure!(
+                !tab.trim().is_empty() && !tab.contains('\0'),
+                "Target tab is required for list-blocks."
+            );
+            if let Some(n) = limit {
+                ensure!(*n > 0, "limit must be greater than zero.");
+            }
+        }
+        CtlCommand::RunCommand { command_id } => {
+            ensure!(
+                !command_id.trim().is_empty()
+                    && !command_id.chars().any(|c| c.is_whitespace() || c.is_control()),
+                "Valid command_id is required for run-command."
+            );
+        }
+        CtlCommand::UiTree { window } => {
+            if let Some(w) = window {
+                ensure!(
+                    !w.trim().is_empty() && !w.contains('\0'),
+                    "Window key must not be empty."
+                );
+            }
+        }
+        CtlCommand::SetSplitLayout { layout, tabs } => {
+            ensure!(
+                !layout.trim().is_empty() && !layout.contains('\0'),
+                "Split layout is required for set-split."
+            );
+            for tab in tabs {
+                ensure!(
+                    !tab.trim().is_empty() && !tab.contains('\0'),
+                    "Split layout tab id must not be empty."
+                );
+            }
+        }
+        CtlCommand::ListTabs { .. }
+        | CtlCommand::NewTab { .. }
+        | CtlCommand::Split { .. }
+        | CtlCommand::Focus { .. }
+        | CtlCommand::Notify { .. }
+        | CtlCommand::WorkspaceSnapshot
+        | CtlCommand::ListWindows
+        | CtlCommand::ResetSplit => {}
     }
     Ok(())
 }

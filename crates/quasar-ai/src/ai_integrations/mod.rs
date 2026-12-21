@@ -419,22 +419,7 @@ pub(crate) fn apply_batat_reply_schema(
     let google = provider == "google" && matches!(model,
         "gemini-3.8-flash" | "gemini-4-carbon" | "gemini-4-hydrogen"
     ) && destination.host_str() == Some("generativelanguage.googleapis.com");
-    let schema = || serde_json::json!({
-        "type":"object",
-        "additionalProperties":false,
-        "properties":{
-            "action":{"type":"string","enum":["reply","read_terminal","terminal_command","terminal_commands"]},
-            "message":{"type":"string"},
-            "command":{"type":["string","null"]},
-            "danger_rating":{"type":["integer","null"]},
-            "commands":{"type":["array","null"],"items":{
-                "type":"object","additionalProperties":false,
-                "properties":{"command":{"type":"string"},"danger_rating":{"type":"integer"}},
-                "required":["command","danger_rating"]
-            }}
-        },
-        "required":["action","message","command","danger_rating","commands"]
-    });
+    let schema = crate::ai_provider::reply_json_schema;
     match protocol {
         Protocol::ChatCompletions if openai && host_path == (Some("api.openai.com"), "/v1/chat/completions") => {
             body["response_format"] = serde_json::json!({

@@ -459,10 +459,12 @@ impl Screen {
         end_row: u16,
         end_col: u16,
     ) -> String {
+        let (_, cols) = self.size();
+        let cols = cols.get();
+        let start_col = start_col.min(cols);
+        let end_col = end_col.min(cols);
         match start_row.cmp(&end_row) {
             core::cmp::Ordering::Less => {
-                let (_, cols) = self.size();
-                let cols = cols.get();
                 let mut contents = String::new();
                 for (i, row) in self
                     .grid()
@@ -472,7 +474,12 @@ impl Screen {
                     .take(usize::from(end_row) - usize::from(start_row) + 1)
                 {
                     if i == usize::from(start_row) {
-                        row.write_contents(&mut contents, start_col, cols - start_col, false);
+                        row.write_contents(
+                            &mut contents,
+                            start_col,
+                            cols.saturating_sub(start_col),
+                            false,
+                        );
                         if !row.wrapped() {
                             contents.push('\n');
                         }
@@ -489,7 +496,7 @@ impl Screen {
             }
             core::cmp::Ordering::Equal => {
                 if start_col < end_col {
-                    self.rows(start_col, end_col - start_col)
+                    self.rows(start_col, end_col.saturating_sub(start_col))
                         .nth(usize::from(start_row))
                         .unwrap_or_default()
                 } else {
@@ -858,6 +865,11 @@ impl Screen {
     #[must_use]
     pub fn application_cursor(&self) -> bool {
         self.mode(MODE_APPLICATION_CURSOR)
+    }
+
+    /// Clears application cursor mode (`DECCKM`).
+    pub fn clear_application_cursor(&mut self) {
+        self.clear_mode(MODE_APPLICATION_CURSOR);
     }
 
     /// Returns whether the terminal should be in hide cursor mode.
@@ -1614,6 +1626,7 @@ impl<CB: crate::Callbacks> WrappedScreen<CB> {
                 mark.flags |= crate::row::PromptMark::PROMPT_START;
                 self.screen.last_prompt_abs_row = Some(abs_row);
                 self.screen.prompt_phase = PromptPhase::Prompt;
+                self.screen.clear_mode(MODE_APPLICATION_CURSOR);
             }
             b"B" => {
                 self.screen
@@ -2495,5 +2508,24 @@ mod osc_tests {
               $ \x1b]133;B\x07mysql -pSuperSecret",
         );
         assert_eq!(parser.screen().last_command_output(), None);
+    }
+
+    #[test]
+    fn osc133_prompt_start_clears_stale_application_cursor_on_primary_screen_only() {
+        let mut parser = make_parser(4, 40, 10);
+        parser.process(b"\x1b[?1h");
+        assert!(parser.screen().application_cursor());
+        parser.process(b"\x1b[?1049h\x1b]133;A\x07");
+        assert!(parser.screen().application_cursor());
+        parser.process(b"\x1b[?1049l\x1b]133;A\x07$ ");
+        assert!(!parser.screen().application_cursor());
+    }
+
+    #[test]
+    fn contents_between_clamps_out_of_bounds_columns_without_panicking() {
+        let mut parser = make_parser(3, 10, 0);
+        parser.process(b"hello\r\nworld");
+        assert_eq!(parser.screen().contents_between(0, 25, 1, 30), "\nworld");
+        assert_eq!(parser.screen().contents_between(0, 25, 0, 30), "");
     }
 }

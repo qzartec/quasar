@@ -1,5 +1,5 @@
 {
-  description = "QUASAR Terminal - native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, and network tools";
+  description = "QUASAR Terminal - native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, network tools, and opt-in AI agent control";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -37,7 +37,7 @@
 
       quasar-terminal = pkgs.rustPlatform.buildRustPackage {
         pname = "quasar-terminal";
-        version = "6.41.0";
+        version = "6.42.0";
 
         src = lib.cleanSource ./.;
 
@@ -70,6 +70,8 @@
             "$out/share/metainfo/io.github.qzartec.QuasarTerminal.metainfo.xml"
           install -Dm0644 assets/codebase-256.png \
             "$out/share/icons/hicolor/256x256/apps/codebase.png"
+          install -Dm0644 AI-AGENT-GUIDE.md "$out/share/doc/quasar-terminal/AI-AGENT-GUIDE.md"
+          install -Dm0644 llms.txt "$out/share/doc/quasar-terminal/llms.txt"
           install -Dm0644 LICENSE "$out/share/licenses/quasar-terminal/LICENSE"
           install -Dm0644 NOTICE "$out/share/licenses/quasar-terminal/NOTICE"
         '';
@@ -82,7 +84,7 @@
         '';
 
         meta = with lib; {
-          description = "QUASAR Terminal - native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, and network tools";
+          description = "QUASAR Terminal - native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, network tools, and opt-in AI agent control";
           homepage = "https://github.com/qzartec/quasar";
           license = licenses.asl20;
           mainProgram = "quasar-terminal";

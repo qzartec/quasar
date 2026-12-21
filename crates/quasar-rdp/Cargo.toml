@@ -1,6 +1,6 @@
 [package]
 name = "quasar-rdp"
-version = "6.41.0"
+version = "6.42.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
@@ -17,7 +17,7 @@ quasar-base = { path = "../quasar-base" }
 anyhow = "1"
 chrono = "0.4"
 directories = "6"
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11"] }
+eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
 egui-winit = { version = "=0.29.1", default-features = false }
 httparse = "1"
 ironrdp-client = { git = "https://github.com/Devolutions/IronRDP", rev = "d5e70f02b670dbe79ad7ef47203bfa82d32c16f4", features = ["rustls", "clipboard", "sound", "gateway", "remote-guard", "rdpdr", "udp", "smartcard-logon", "experimental-classic-glyph", "location", "usb", "entra-auth"] }

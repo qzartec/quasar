@@ -1,5 +1,5 @@
 Name:           quasar-terminal
-Version:        6.41.0
+Version:        6.42.0
 Release:        1%{?dist}
 Summary:        QUASAR Terminal - native Rust remote access workspace
 
@@ -39,8 +39,10 @@ Requires:       gtk3
 Requires:       webkit2gtk4.1
 
 %description
-QUASAR Terminal combines SSH/SFTP, RDP, VNC, file management, code editing,
-tunnels, and network utilities in a single native Rust workspace.
+QUASAR Terminal combines SSH/SFTP, RDP, VNC, interactive split layouts,
+dual-pane file management, code editing, tunnels, network utilities, and
+opt-in four-level AI agent control (MCP/CLI/AT-SPI2) in a single native
+Rust workspace.
 
 %prep
 %autosetup -n quasar-main
@@ -57,6 +59,8 @@ install -Dm0644 packaging/linux/io.github.qzartec.QuasarTerminal.metainfo.xml %{
 install -Dm0644 assets/codebase-256.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/codebase.png
 install -Dm0644 README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -Dm0644 packaging/RELEASE-NOTES.md %{buildroot}%{_docdir}/%{name}/RELEASE-NOTES.md
+install -Dm0644 AI-AGENT-GUIDE.md %{buildroot}%{_docdir}/%{name}/AI-AGENT-GUIDE.md
+install -Dm0644 llms.txt %{buildroot}%{_docdir}/%{name}/llms.txt
 install -Dm0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -Dm0644 LICENSE.txt %{buildroot}%{_licensedir}/%{name}/LICENSE.txt
 install -Dm0644 NOTICE %{buildroot}%{_licensedir}/%{name}/NOTICE
@@ -84,6 +88,9 @@ gtk-update-icon-cache -q %{_datadir}/icons/hicolor &>/dev/null || :
 %license %{_licensedir}/%{name}/
 
 %changelog
+* Tue Dec 22 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.42.0-1
+- Release QUASAR Terminal 6.42.0 for Fedora COPR (Apache-2.0).
+
 * Sun Dec 20 2026 Andrey Filatov <druid123@users.noreply.github.com> - 6.41.0-1
 - Release QUASAR Terminal 6.41.0 for Fedora COPR (Apache-2.0).
 

@@ -47,12 +47,19 @@
 
 ## 核心功能
 
-- **SSH + SSH Explorer：** 低延迟高吞吐终端与侧边文件树共享单条 SSH 连接，交互式示意分屏布局（长按标签页或右键菜单提供 6 种布局、支持拖拽放入分屏区域、活跃分屏标签绿色边框高亮及固定标签布局持久化），基于 PC/SC 的原生 PIV 智能卡 SSH 认证（支持槽位选择、独立 PIN 与触摸确认），支持优先使用系统 SSH 代理配置项及自动代理回退，长按 `1 秒` 或快速双击 `Shift`（密码，`Shift+1..9`）与 `Alt`（命令历史，`Alt+1..9`）即可呼出快捷子菜单，光标与密码/密码库输入框边框按键盘布局变色（英文绿色、其他语言橙色），分组标题内联 `+` 按钮快速新建连接，支持真实 SSH 连接测试与自动提示保存密码至密码库，紧凑状态栏内置全局 SSH 监控开关，支持 Smart Paste Guard、`PROD`/`STG`/`LAB` 环境隔离、正则输出高亮、`OSC 8`/`OSC 133`、内置 `ZMODEM`、`ssh-copy-id`、分阶段 `Run on N Hosts`、自动日志与 HTML/TXT 导出、独立分离窗口（`Tear-off`）、`Ctrl+K` 命令面板、完整 OpenSSH SFTP（`ssh -s sftp`）及 Windows / GNOME Wayland / X11 原生拖拽。
+- **SSH + SSH Explorer：** 低延迟高吞吐终端与侧边文件树共享单条 SSH 连接，交互式示意分屏布局（长按标签页或右键菜单提供 6 种布局、支持拖拽放入分屏区域、当前活动标签浅绿背景高亮、活跃分屏绿色边框及固定标签布局持久化），终端窗口右上边框直接展示 SSH 连接身份（分组、名称与 IP，支持主播模式遮蔽），加固 SSH `Ctrl+C` 与方向键输入可靠性（自动升级 `bash`、提示符重置 `DECCKM`、控制台事件防护），基于 PC/SC 的原生 PIV 智能卡 SSH 认证（支持槽位选择、独立 PIN 与触摸确认），支持优先使用系统 SSH 代理配置项及自动代理回退，长按 `1 秒` 或快速双击 `Shift`（密码，`Shift+1..9`）与 `Alt`（命令历史，`Alt+1..9`）即可呼出快捷子菜单，光标与密码/密码库输入框边框按键盘布局变色（英文绿色、其他语言橙色），分组标题内联 `+` 按钮快速新建连接，支持真实 SSH 连接测试与自动提示保存密码至密码库，紧凑状态栏内置全局 SSH 监控开关，支持 Smart Paste Guard、`PROD`/`STG`/`LAB` 环境隔离、正则输出高亮、`OSC 8`/`OSC 133`、内置 `ZMODEM`、`ssh-copy-id`、分阶段 `Run on N Hosts`、自动日志与 HTML/TXT 导出、独立分离窗口（`Tear-off`）、`Ctrl+K` 命令面板、完整 OpenSSH SFTP（`ssh -s sftp`）及 Windows / GNOME Wayland / X11 原生拖拽。
 - **RDP 与 VNC（Windows 与 Linux 全功能对等）：** RDP 实时连接日志终端（连接失败时可直接选中复制），TLS 1.2 兼容回退、真实连接测试与 RDP 卡片 Ping 可达性标记，故障诊断与确认无 NLA 重试，多显示器、剪贴板控制、驱动器与 USB 重定向、Entra ID、触控与相对鼠标、音频、智能卡认证、RD 网关、`.rdp` 导入导出及 VNC（RFB）剪贴板同步与全屏。
 - **双栏文件管理器：** 左右面板独立连接本地磁盘、SSH/SFTP、FTP/FTPS、SMB、NFS 或 S3，支持服务器间直传、双层进度条、递归搜索以及 Windows / GNOME Wayland / X11 原生拖拽。
 - **内置代码编辑器与错误日志：** `syntect`/`two-face` 语法高亮、正则浮动查找替换、JSON/XML 格式化、多阶段远程 `sudo`/`doas` 保存与 `0600 root` 读取，以及支持搜索与表头排序的错误日志表格（详情区支持持久化缩放与划选自动复制气泡提示）。
 - **网络拓扑、路由追踪与本地服务：** Windows 与 Linux 统一原生 3D 网络拓扑（防 VPN/透明代理拦截、按开放端口风险橙/红着色并显示主机名+IP）、5pt 红色地图路由追踪（Linux 原生 OpenStreetMap 视图）、多主机 Ping 监控与 RTT 图表/CSV 导出、端口扫描、网络唤醒、IPv6 及内置 SFTP/HTTP/TFTP/VNC/NFS 服务。
-- **原生安装程序、AI 对话连续性、密码库、企业策略与 6 种语言：** 提供 Windows 原生安装程序 `setup.exe` 与内置更新（Windows 安装程序/ZIP、Fedora RPM、`.deb`、AppImage），配备网页风格更新日志与完整 `UPDATE` 协议记录；AI 助手支持 64 KiB 完整回复、安全重试而不重复执行 SSH 命令、持久暂停状态栏、可编辑任务目标与并行标签历史持久化；集成“确认与记住的决定”中心、命名密码库凭据、`known_hosts` 管理器、只读企业策略模式、多格式会话导入与 `ssh_config`、`LowPower`/`Software`（Direct3D 12 WARP）/`HighPerformance` 图形模式及零空闲重绘极简界面；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–175% DPI 缩放。
+- **原生安装程序、AI 代理控制、密码库、企业策略与 6 种语言：** 提供带动态类星体侧边栏的 Windows 原生安装程序 `setup.exe` 与内置更新（Windows 安装程序/ZIP、Fedora RPM、`.deb`、AppImage），配备网页风格更新日志与完整 `UPDATE` 协议记录；在 **设置 → AI** 统一集成内置 SSH AI 助手（64 KiB 完整回复、经用户确认的 `ui_action` 与远程文件直接打开编辑、安全重试、可编辑任务目标）以及四级可选外部 AI 代理控制；集成“确认与记住的决定”中心、命名密码库凭据、`known_hosts` 管理器、只读企业策略模式、多格式会话导入与 `ssh_config`、`LowPower`/`Software`（Direct3D 12 WARP）/`HighPerformance` 图形模式及零空闲重绘极简界面；支持 English、Deutsch、Español、Français、简体中文、Русский 与 75%–175% DPI 缩放。
+
+## AI 代理界面控制与自动化文档（默认关闭）
+
+QUASAR Terminal 在 **设置 → AI** 中提供默认关闭（fail-closed）的四级外部 AI 代理控制：stdio MCP 服务器（`quasar-terminal mcp`，23 个工具与 4 个资源）、CLI（`quasar-terminal ctl`，14 个子命令）、基于 AccessKit 的原生无障碍树（Windows UIA / Linux AT-SPI2）以及自动遮蔽敏感字段的 Set-of-Mark 截图：
+- [llms.txt](../../llms.txt) — 面向 AI 代理的精简机器可读索引。
+- [AI-AGENT-GUIDE.md](../../AI-AGENT-GUIDE.md) — 快速上手手册、MCP 配置示例、最佳调用顺序与错误恢复表。
+- [docs/AI-AGENT-CONTROL.md](../../docs/AI-AGENT-CONTROL.md) — 完整技术参考（23 个 MCP 工具、4 个资源、14 条 `ctl` 命令、`automation_id`、`ui_action` 与企业策略）。
 
 ## 安装方式
 
@@ -61,7 +68,7 @@
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (`winget` — 自动检查与 CLA 已通过 [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404)，等待合并)：**
+- **Windows x64 (`winget` — 自动检查与 CLA 已通过 [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+Qzartec.QuasarTerminal)，等待合并)：**
   ```powershell
   winget install Qzartec.QuasarTerminal
   ```
@@ -78,18 +85,18 @@
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64（`.deb` 安装包）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
   ```
 - **Linux x86_64（Homebrew）：**
   ```bash

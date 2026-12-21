@@ -468,11 +468,12 @@ pub fn editor_save_badge(ui: &mut Ui, saving: bool, saved_at: Option<f64>) {
 #[cfg(any(test, feature = "test-support"))]
 pub fn notification_active(ctx: &egui::Context, text: &str) -> bool {
     let now = ctx.input(|input| input.time);
+    let viewport_id = ctx.viewport_id();
     ctx.data(|data| {
         data.get_temp::<Notifications>(egui::Id::new("app-notifications"))
             .is_some_and(|state| {
                 state.active.iter().any(|item| {
-                    item.viewport == ctx.viewport_id() && item.message == text && item.until > now
+                    item.viewport == viewport_id && item.message == text && item.until > now
                 })
             })
     })
@@ -490,7 +491,34 @@ pub fn field_label(ui: &mut Ui, text: impl Into<egui::WidgetText>) -> Response {
 pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &str) -> Response {
     let effective = enabled && ui.is_enabled();
     if effective {
-        return ui.checkbox(checked, label);
+        let mut response = ui.checkbox(checked, label);
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            None,
+            crate::ui_automation::UiRole::Checkbox,
+            label,
+            &response,
+            *checked,
+            Some(if *checked { "true" } else { "false" }),
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty()
+            && crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                true,
+            )
+        {
+            *checked = !*checked;
+            response.fake_primary_click = true;
+            response.mark_changed();
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+            });
+        }
+        return response;
     }
     ui.add_enabled_ui(false, |ui| {
         let spacing = ui.spacing();
@@ -513,14 +541,60 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &
         let text_pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, visuals.text_color());
         response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, false, *checked, label));
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            None,
+            crate::ui_automation::UiRole::Checkbox,
+            label,
+            &response,
+            *checked,
+            Some(if *checked { "true" } else { "false" }),
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty() {
+            let _ = crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                false,
+            );
+        }
         response
     }).inner
 }
 
 pub fn button_enabled(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetText>) -> Response {
     let effective = enabled && ui.is_enabled();
-    let button = egui::Button::new(label);
-    ui.add_enabled(effective, if effective { button } else { button.sense(Sense::hover()) })
+    let wt: egui::WidgetText = label.into();
+    let label_text = wt.text().to_owned();
+    let button = egui::Button::new(wt);
+    let mut response = ui.add_enabled(effective, if effective { button } else { button.sense(Sense::hover()) });
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        None,
+        crate::ui_automation::UiRole::Button,
+        &label_text,
+        &response,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    let invoked = !auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            effective,
+        );
+    if invoked && effective {
+        response.fake_primary_click = true;
+    }
+    if !effective || invoked {
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, &label_text));
+    }
+    response
 }
 
 pub fn selectable_value_enabled<Value: PartialEq>(
@@ -531,13 +605,47 @@ pub fn selectable_value_enabled<Value: PartialEq>(
     text: impl Into<egui::WidgetText>,
 ) -> Response {
     let effective = enabled && ui.is_enabled();
-    if effective {
-        return ui.selectable_value(current_value, selected_value, text);
-    }
+    let wt: egui::WidgetText = text.into();
+    let label_text = wt.text().to_owned();
     let selected = *current_value == selected_value;
+    if effective {
+        let mut response = ui.selectable_label(selected, wt);
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            None,
+            crate::ui_automation::UiRole::Radio,
+            &label_text,
+            &response,
+            selected,
+            None,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        let invoked = !auto_id.is_empty()
+            && crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                true,
+            );
+        if invoked {
+            response.fake_primary_click = true;
+        }
+        let mut new_selected = selected;
+        if response.clicked() && *current_value != selected_value {
+            *current_value = selected_value;
+            new_selected = true;
+            response.mark_changed();
+        }
+        if invoked {
+            response.widget_info(|| {
+                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, new_selected, &label_text)
+            });
+        }
+        return response;
+    }
     ui.add_enabled_ui(false, |ui| {
-        let galley = text
-            .into()
+        let galley = wt
             .into_galley(ui, None, ui.available_width().max(0.0), egui::TextStyle::Button);
         let padding = ui.spacing().button_padding;
         let size = (galley.size() + padding * 2.0).max(ui.spacing().interact_size);
@@ -556,6 +664,28 @@ pub fn selectable_value_enabled<Value: PartialEq>(
             rect.center().y - galley.size().y * 0.5,
         );
         ui.painter().galley(text_pos, galley, visuals.text_color());
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, false, selected, &label_text)
+        });
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            None,
+            crate::ui_automation::UiRole::Radio,
+            &label_text,
+            &response,
+            selected,
+            None,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty() {
+            let _ = crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                false,
+            );
+        }
         response
     })
     .inner
@@ -567,14 +697,80 @@ pub fn text_edit_enabled<'a>(
     edit: egui::TextEdit<'a>,
 ) -> Response {
     let effective = enabled && ui.is_enabled();
-    if effective {
-        pasteable_singleline(ui, edit)
+    let id = ui.next_auto_id();
+    let auto_id_key = egui::Id::new(("text-edit-auto-id", id));
+    let mut orig_events: Option<Vec<egui::Event>> = None;
+    if effective && (crate::ui_automation::is_collection_active(ui.ctx()) || cfg!(test)) {
+        if let Some(prev_auto_id) = ui.ctx().data(|d| d.get_temp::<String>(auto_id_key)) {
+            if !prev_auto_id.is_empty() {
+                if let Some(value) = crate::ui_automation::take_set_value_for(
+                    ui.ctx(),
+                    &prev_auto_id,
+                    crate::ui_automation::UiNodeSecurityClass::Public,
+                    true,
+                ) {
+                    let clean = sanitize_singleline_segment(&value, false);
+                    ui.memory_mut(|m| m.request_focus(id));
+                    orig_events = Some(ui.input_mut(|input| {
+                        let saved = std::mem::take(&mut input.events);
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::A,
+                            physical_key: Some(egui::Key::A),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::COMMAND,
+                        });
+                        input.events.push(egui::Event::Key {
+                            key: egui::Key::Backspace,
+                            physical_key: Some(egui::Key::Backspace),
+                            pressed: true,
+                            repeat: false,
+                            modifiers: egui::Modifiers::NONE,
+                        });
+                        if !clean.is_empty() {
+                            input.events.push(egui::Event::Text(clean));
+                        }
+                        saved
+                    }));
+                }
+            }
+        }
+    }
+    let mut response = if effective {
+        pasteable_singleline_with_id(ui, id, edit.desired_width(ui.available_width()))
     } else {
         ui.add_enabled(
             false,
-            edit.interactive(false).desired_width(ui.available_width()),
+            edit.id(id).interactive(false).desired_width(ui.available_width()),
         )
+    };
+    if let Some(saved) = orig_events {
+        ui.input_mut(|input| input.events = saved);
+        response.mark_changed();
     }
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        None,
+        crate::ui_automation::UiRole::TextInput,
+        "",
+        &response,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    if !auto_id.is_empty() {
+        ui.ctx().data_mut(|d| d.insert_temp(auto_id_key, auto_id.clone()));
+        if !effective {
+            let _ = crate::ui_automation::take_set_value_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                false,
+            );
+        }
+    }
+    response
 }
 
 pub fn clear_secret_text_edit_state(ctx: &egui::Context, id: egui::Id) {
@@ -1049,6 +1245,7 @@ pub struct SplitSnapSelection {
 }
 
 pub const SPLIT_TAB_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
+pub const ACTIVE_TAB_BG_COLOR: egui::Color32 = egui::Color32::from_rgb(24, 56, 34);
 
 const ACTIVE_SPLIT_SECTOR_RECTS_KEY: &str = "quasar-active-split-sector-rects";
 
@@ -1265,11 +1462,26 @@ pub fn is_english_keyboard_layout(_ctx: &egui::Context, _focused: bool) -> bool 
     }
 }
 
+#[allow(dead_code)]
+fn should_probe_x11_keyboard_layout(
+    wayland_display: Option<&std::ffi::OsStr>,
+    x11_display: Option<&std::ffi::OsStr>,
+    winit_backend: Option<&str>,
+) -> bool {
+    let has_display = x11_display.is_some_and(|v| !v.is_empty());
+    if !has_display {
+        return false;
+    }
+    let has_wayland = wayland_display.is_some_and(|v| !v.is_empty());
+    let forced_x11 = winit_backend.is_some_and(|v| v.eq_ignore_ascii_case("x11"));
+    !has_wayland || forced_x11
+}
+
 #[cfg(target_os = "linux")]
 mod linux_layout {
     use super::{
-        gsettings_source_is_english, parse_gsettings_input_sources, text_layout_hint,
-        xkb_layout_code_is_english,
+        gsettings_source_is_english, parse_gsettings_input_sources,
+        should_probe_x11_keyboard_layout, text_layout_hint, xkb_layout_code_is_english,
     };
     use eframe::egui;
     use std::process::Command;
@@ -1282,6 +1494,55 @@ mod linux_layout {
         last_trigger_ms: AtomicU64,
         epoch: Instant,
         wake: Arc<(Mutex<Option<egui::Context>>, Condvar)>,
+    }
+
+    #[repr(C)]
+    struct XkbStateRec {
+        group: u8,
+        _rest: [u8; 31],
+    }
+
+    type XInitThreads = unsafe extern "C" fn() -> std::ffi::c_int;
+    type XOpenDisplay = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void;
+    type XCloseDisplay = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
+    type XkbGetState = unsafe extern "C" fn(
+        *mut std::ffi::c_void,
+        std::ffi::c_uint,
+        *mut XkbStateRec,
+    ) -> std::ffi::c_int;
+
+    struct X11Api {
+        open: XOpenDisplay,
+        close: XCloseDisplay,
+        get_state: XkbGetState,
+    }
+
+    // Keep libX11 loaded for process lifetime instead of dlopen/dlclose on a worker thread.
+    fn x11_api() -> Option<&'static X11Api> {
+        static API: OnceLock<Option<X11Api>> = OnceLock::new();
+        API.get_or_init(|| unsafe {
+            let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
+            if x11.is_null() {
+                return None;
+            }
+            let init_sym = libc::dlsym(x11, b"XInitThreads\0".as_ptr().cast());
+            let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
+            let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
+            let state_sym = libc::dlsym(x11, b"XkbGetState\0".as_ptr().cast());
+            if open_sym.is_null() || close_sym.is_null() || state_sym.is_null() {
+                return None;
+            }
+            if !init_sym.is_null() {
+                let init_threads: XInitThreads = std::mem::transmute(init_sym);
+                let _ = init_threads();
+            }
+            Some(X11Api {
+                open: std::mem::transmute(open_sym),
+                close: std::mem::transmute(close_sym),
+                get_state: std::mem::transmute(state_sym),
+            })
+        })
+        .as_ref()
     }
 
     fn query_gnome_input_source_english() -> Option<bool> {
@@ -1314,48 +1575,30 @@ mod linux_layout {
     }
 
     fn query_x11_layout_english() -> Option<bool> {
-        if std::env::var_os("DISPLAY").is_none() {
+        let wayland = std::env::var_os("WAYLAND_DISPLAY");
+        let display = std::env::var_os("DISPLAY");
+        let backend = std::env::var("WINIT_UNIX_BACKEND").ok();
+        if !should_probe_x11_keyboard_layout(
+            wayland.as_deref(),
+            display.as_deref(),
+            backend.as_deref(),
+        ) {
             return None;
         }
-        #[repr(C)]
-        struct XkbStateRec {
-            group: u8,
-            _rest: [u8; 31],
-        }
-        type XOpenDisplay = unsafe extern "C" fn(*const std::ffi::c_char) -> *mut std::ffi::c_void;
-        type XCloseDisplay = unsafe extern "C" fn(*mut std::ffi::c_void) -> std::ffi::c_int;
-        type XkbGetState = unsafe extern "C" fn(
-            *mut std::ffi::c_void,
-            std::ffi::c_uint,
-            *mut XkbStateRec,
-        ) -> std::ffi::c_int;
-
+        let api = x11_api()?;
         let group = unsafe {
-            let x11 = libc::dlopen(b"libX11.so.6\0".as_ptr().cast(), libc::RTLD_LAZY);
-            if x11.is_null() {
-                return None;
-            }
-            let open_sym = libc::dlsym(x11, b"XOpenDisplay\0".as_ptr().cast());
-            let close_sym = libc::dlsym(x11, b"XCloseDisplay\0".as_ptr().cast());
-            let state_sym = libc::dlsym(x11, b"XkbGetState\0".as_ptr().cast());
             let mut result = None;
-            if !open_sym.is_null() && !close_sym.is_null() && !state_sym.is_null() {
-                let open: XOpenDisplay = std::mem::transmute(open_sym);
-                let close: XCloseDisplay = std::mem::transmute(close_sym);
-                let get_state: XkbGetState = std::mem::transmute(state_sym);
-                let dpy = open(std::ptr::null());
-                if !dpy.is_null() {
-                    let mut st = XkbStateRec {
-                        group: 0,
-                        _rest: [0; 31],
-                    };
-                    if get_state(dpy, 0x0100, &mut st) == 0 {
-                        result = Some(usize::from(st.group));
-                    }
-                    close(dpy);
+            let dpy = (api.open)(std::ptr::null());
+            if !dpy.is_null() {
+                let mut st = XkbStateRec {
+                    group: 0,
+                    _rest: [0; 31],
+                };
+                if (api.get_state)(dpy, 0x0100, &mut st) == 0 {
+                    result = Some(usize::from(st.group));
                 }
+                (api.close)(dpy);
             }
-            libc::dlclose(x11);
             result
         }?;
 
@@ -1570,6 +1813,45 @@ pub fn secret_field_border_color(layout_english: bool) -> egui::Color32 {
     cursor_color_for_layout(layout_english)
 }
 
+fn register_secret_input(
+    ctx: &egui::Context,
+    response: &Response,
+    i18n_key: &'static str,
+    enabled: bool,
+) {
+    let auto_id = crate::ui_automation::register_node(
+        ctx,
+        None,
+        Some(i18n_key),
+        crate::ui_automation::UiRole::SecretInput,
+        "",
+        response,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::MaskedSecret,
+    );
+    crate::ui_automation::register_secret_rect(
+        ctx,
+        response.rect,
+        crate::ui_automation::UiRole::SecretInput,
+        (!auto_id.is_empty()).then_some(auto_id.as_str()),
+    );
+    if !auto_id.is_empty() {
+        let _ = crate::ui_automation::take_invoke_for(
+            ctx,
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::MaskedSecret,
+            enabled,
+        );
+        let _ = crate::ui_automation::take_set_value_for(
+            ctx,
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::MaskedSecret,
+            enabled,
+        );
+    }
+}
+
 pub fn secret_text_edit_enabled(
     ui: &mut Ui,
     enabled: bool,
@@ -1643,6 +1925,7 @@ pub fn secret_text_edit_enabled(
             },
         );
         show_singleline_paste_picker(ui, id);
+        register_secret_input(ui.ctx(), &output.response, "secret.singleline", true);
         output.response
     } else {
         if text.is_empty() {
@@ -1653,11 +1936,13 @@ pub fn secret_text_edit_enabled(
             .password(true)
             .interactive(false)
             .desired_width(f32::INFINITY);
-        if let Some(size) = size {
+        let response = if let Some(size) = size {
             ui.add_enabled_ui(false, |ui| ui.add_sized(size, edit)).inner
         } else {
             ui.add_enabled(false, edit)
-        }
+        };
+        register_secret_input(ui.ctx(), &response, "secret.singleline", false);
+        response
     }
 }
 
@@ -1727,12 +2012,13 @@ pub fn secret_multiline_edit_enabled(
                 can_undo: false,
             },
         );
+        register_secret_input(ui.ctx(), &output.response, "secret.multiline", true);
         output.response
     } else {
         if text.is_empty() {
             clear_secret_text_edit_state(ui.ctx(), id);
         }
-        ui.add_enabled(
+        let response = ui.add_enabled(
             false,
             egui::TextEdit::multiline(text)
                 .id(id)
@@ -1740,7 +2026,9 @@ pub fn secret_multiline_edit_enabled(
                 .desired_rows(desired_rows)
                 .interactive(false)
                 .desired_width(f32::INFINITY),
-        )
+        );
+        register_secret_input(ui.ctx(), &response, "secret.multiline", false);
+        response
     }
 }
 
@@ -1921,8 +2209,10 @@ pub fn combo_box_enabled<R>(
     menu_contents: impl FnOnce(&mut Ui) -> R,
 ) -> Response {
     let effective = enabled && ui.is_enabled();
-    if effective {
-        let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(selected_text);
+    let wt: egui::WidgetText = selected_text.into();
+    let label_text = wt.text().to_owned();
+    let mut response = if effective {
+        let mut combo = egui::ComboBox::from_id_salt(id_salt).selected_text(wt);
         if let Some(w) = width {
             combo = combo.width(w);
         }
@@ -1932,11 +2222,10 @@ pub fn combo_box_enabled<R>(
         combo.show_ui(ui, menu_contents).response
     } else {
         ui.add_enabled_ui(false, |ui| {
-            let text = selected_text.into();
             let desired_w = width.unwrap_or_else(|| ui.spacing().combo_width);
             let icon_space = 18.0;
             let wrap_width = (desired_w - ui.spacing().button_padding.x * 2.0 - icon_space).max(24.0);
-            let galley = text.into_galley(ui, wrap.then_some(egui::TextWrapMode::Wrap), wrap_width, egui::TextStyle::Button);
+            let galley = wt.into_galley(ui, wrap.then_some(egui::TextWrapMode::Wrap), wrap_width, egui::TextStyle::Button);
             let height = (galley.size().y + ui.spacing().button_padding.y * 2.0).max(ui.spacing().interact_size.y);
             let actual_w = if width.is_some() {
                 desired_w
@@ -1961,10 +2250,39 @@ pub fn combo_box_enabled<R>(
                 ],
                 visuals.fg_stroke,
             ));
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, false, &label_text)
+            });
             response
         })
         .inner
+    };
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        None,
+        crate::ui_automation::UiRole::ComboBox,
+        &label_text,
+        &response,
+        false,
+        Some(&label_text),
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    if !auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            effective,
+        )
+        && effective
+    {
+        response.fake_primary_click = true;
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label_text)
+        });
     }
+    response
 }
 
 pub fn measure_caption_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
@@ -2883,6 +3201,86 @@ pub fn sliding_chevron(ui: &mut Ui, tip: &str, animate: bool) -> Response {
     pulsing_icon_button(ui, Icon::ChevronLeft, tip, false, true, animate)
 }
 
+fn split_layout_automation_key(layout: SplitLayout) -> &'static str {
+    match layout {
+        SplitLayout::Auto => "auto",
+        SplitLayout::SideBySide => "side_by_side",
+        SplitLayout::Stacked => "stacked",
+        SplitLayout::OnePlusTwo => "one_plus_two",
+        SplitLayout::TwoPlusOne => "two_plus_one",
+        SplitLayout::Grid2x2 => "grid_2x2",
+    }
+}
+
+fn icon_automation_key(icon: Icon) -> &'static str {
+    match icon {
+        Icon::Compare => "icon.compare",
+        Icon::Vault => "icon.vault",
+        Icon::NewConnection => "icon.new_connection",
+        Icon::DualPane => "icon.dual_pane",
+        Icon::SplitTerminals => "icon.split_terminals",
+        Icon::ResetSplit => "icon.reset_split",
+        Icon::Tools => "icon.tools",
+        Icon::Settings => "icon.settings",
+        Icon::Schedule => "icon.schedule",
+        Icon::Copy => "icon.copy",
+        Icon::Paste => "icon.paste",
+        Icon::Cut => "icon.cut",
+        Icon::Undo => "icon.undo",
+        Icon::Redo => "icon.redo",
+        Icon::ChevronLeft => "icon.chevron_left",
+        Icon::ChevronRight => "icon.chevron_right",
+        Icon::Record => "icon.record",
+        Icon::Stop => "icon.stop",
+        Icon::Play => "icon.play",
+        Icon::Search => "icon.search",
+        Icon::Tabs => "icon.tabs",
+        Icon::HistoryBubble => "icon.history_bubble",
+        Icon::Encoding => "icon.encoding",
+        Icon::Break => "icon.break",
+        Icon::Ai => "icon.ai",
+        Icon::Explorer => "icon.explorer",
+        Icon::Folder => "icon.folder",
+        Icon::Drive => "icon.drive",
+        Icon::File => "icon.file",
+        Icon::Log => "icon.log",
+        Icon::Macros => "icon.macros",
+        Icon::Snippets => "icon.snippets",
+        Icon::Connections => "icon.connections",
+        Icon::Up => "icon.up",
+        Icon::Down => "icon.down",
+        Icon::ArrowLeft => "icon.arrow_left",
+        Icon::ArrowRight => "icon.arrow_right",
+        Icon::SortAZ => "icon.sort_az",
+        Icon::SortZA => "icon.sort_za",
+        Icon::Eye => "icon.eye",
+        Icon::DocumentStart => "icon.document_start",
+        Icon::DocumentEnd => "icon.document_end",
+        Icon::Refresh => "icon.refresh",
+        Icon::NewFolder => "icon.new_folder",
+        Icon::Transfer => "icon.transfer",
+        Icon::Upload => "icon.upload",
+        Icon::Download => "icon.download",
+        Icon::Save => "icon.save",
+        Icon::Spreadsheet => "icon.spreadsheet",
+        Icon::Edit => "icon.edit",
+        Icon::Rename => "icon.rename",
+        Icon::Delete => "icon.delete",
+        Icon::Archive => "icon.archive",
+        Icon::Extract => "icon.extract",
+        Icon::Power => "icon.power",
+        Icon::SelectAll => "icon.select_all",
+        Icon::Permissions => "icon.permissions",
+        Icon::Plus => "icon.plus",
+        Icon::Minimize => "icon.minimize",
+        Icon::Maximize => "icon.maximize",
+        Icon::Restore => "icon.restore",
+        Icon::FitScreen => "icon.fit_screen",
+        Icon::Pin => "icon.pin",
+        Icon::Close => "icon.close",
+    }
+}
+
 pub fn sized_icon_button(
     ui: &mut Ui,
     icon: Icon,
@@ -2892,10 +3290,33 @@ pub fn sized_icon_button(
     size: f32,
     pulse: f32,
 ) -> Response {
+    sized_icon_button_inner(
+        ui,
+        icon,
+        tip,
+        selected,
+        enabled,
+        size,
+        pulse,
+        crate::ui_automation::UiRole::IconButton,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sized_icon_button_inner(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    selected: bool,
+    enabled: bool,
+    size: f32,
+    pulse: f32,
+    role: crate::ui_automation::UiRole,
+) -> Response {
     let effective = enabled && ui.is_enabled();
     ui.add_enabled(effective, |ui: &mut Ui| {
         let sense = if effective { Sense::click() } else { Sense::hover() };
-        let (rect, response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
+        let (rect, mut response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
         #[cfg(any(test, feature = "test-support"))]
         if matches!(icon, Icon::Stop) {
             let key = egui::Id::new(("qa-visible-stop-icons", ui.ctx().viewport_id()));
@@ -2938,6 +3359,31 @@ pub fn sized_icon_button(
             }
             paint_icon(ui, icon_rect, icon, stroke);
         }
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            Some(icon_automation_key(icon)),
+            role,
+            tip,
+            &response,
+            selected,
+            None,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty()
+            && crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                effective,
+            )
+            && effective
+        {
+            response.fake_primary_click = true;
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, effective, selected, tip)
+        });
         response.on_hover_text(tip)
     })
 }
@@ -2957,7 +3403,7 @@ pub fn labeled_icon_button(
         let gap = 6.;
         let width = (CONTROL + gap + galley.size().x).ceil();
         let sense = if effective { Sense::click() } else { Sense::hover() };
-        let (rect, response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), sense);
+        let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), sense);
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact(&response);
             let background = rect.shrink(1.5);
@@ -2978,6 +3424,31 @@ pub fn labeled_icon_button(
             );
             ui.painter().galley(text_pos, galley, visuals.fg_stroke.color);
         }
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            Some(icon_automation_key(icon)),
+            crate::ui_automation::UiRole::Button,
+            label,
+            &response,
+            false,
+            None,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty()
+            && crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                effective,
+            )
+            && effective
+        {
+            response.fake_primary_click = true;
+        }
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, label)
+        });
         response.on_hover_text(label)
     })
 }
@@ -3210,17 +3681,22 @@ pub fn upward_submenu_with_width(
         && ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Enter));
     let close_key = is_open && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
 
+    let scrolling = ui.input(|i| {
+        i.raw_scroll_delta.length_sq() > 0.0 || i.smooth_scroll_delta.length_sq() > 0.0
+    });
+    let hovered = response.hovered();
+    let clicked = response.clicked();
     let mut now_open = is_open;
     if let Some(popup_id) = popup {
-        if response.hovered() || response.clicked() || open_key {
+        if (hovered && !scrolling) || clicked || open_key {
             now_open = true;
             ui.ctx().data_mut(|data| {
                 let mut st = data.get_temp::<UpwardMenuState>(popup_id).unwrap_or_default();
                 st.active_submenu = Some(sub_id);
-                if response.hovered() {
+                if hovered {
                     st.hovered_submenu = Some(sub_id);
                 }
-                if response.clicked() || open_key {
+                if clicked || open_key {
                     st.opened_explicitly = true;
                 }
                 data.insert_temp(popup_id, st);
@@ -3247,9 +3723,12 @@ pub fn upward_submenu_with_width(
         } else {
             rect.right() + 6.0
         };
-        let open_right = parent_right + sub_width + 16.0 <= screen.max.x;
+        let right_avail = screen.max.x - parent_right - 4.0;
+        let left_avail = rect.left() - screen.min.x - 4.0;
+        let open_right =
+            parent_right + sub_width + 16.0 <= screen.max.x || right_avail >= left_avail;
         let x = if open_right {
-            parent_right - 2.0
+            (parent_right - 2.0).min((screen.max.x - sub_width - 4.0).max(screen.min.x + 4.0))
         } else {
             (rect.left() - sub_width - 18.0).max(screen.min.x + 4.0)
         };
@@ -3289,7 +3768,16 @@ pub fn upward_submenu_with_width(
 pub fn upward_icon_menu<R>(
     ui: &mut Ui, icon: Icon, tip: &str, contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
-    let response = icon_button(ui, icon, tip, false, true);
+    let response = sized_icon_button_inner(
+        ui,
+        icon,
+        tip,
+        false,
+        true,
+        CONTROL,
+        0.,
+        crate::ui_automation::UiRole::MenuButton,
+    );
     let popup = response.id.with("upward-menu");
     let mut state = ui
         .ctx()
@@ -3403,7 +3891,16 @@ pub fn sized_icon_menu<R>(
 ) -> egui::InnerResponse<Option<R>> {
     let bar_id = ui.id();
     let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
-    let response = sized_icon_button(ui, icon, tip, false, true, size, 0.);
+    let response = sized_icon_button_inner(
+        ui,
+        icon,
+        tip,
+        false,
+        true,
+        size,
+        0.,
+        crate::ui_automation::UiRole::MenuButton,
+    );
     let inner = bar_state
         .bar_menu(&response, |ui| {
             configure_singleline_menu(ui);
@@ -4977,7 +5474,7 @@ pub fn tab_strip_with_split(
                                             slot,
                                             sector_rect,
                                         ));
-                                        let resp = ui.interact(
+                                        let mut resp = ui.interact(
                                             sector_rect,
                                             ui.id().with(("split-snap-active-slot", slot)),
                                             Sense::click(),
@@ -5008,6 +5505,40 @@ pub fn tab_strip_with_split(
                                         let label_text = occupant.map(str::to_owned).unwrap_or_else(
                                             || crate::tr_format!("msg.353b5d239cf6637f", number = slot + 1),
                                         );
+                                        let sector_id = format!(
+                                            "tab_split.active.{}.slot.{}",
+                                            split_layout_automation_key(active_preview.layout),
+                                            slot
+                                        );
+                                        let auto_id = crate::ui_automation::register_node(
+                                            ui.ctx(),
+                                            Some(&sector_id),
+                                            Some("tab_split.sector"),
+                                            crate::ui_automation::UiRole::SplitSector,
+                                            &label_text,
+                                            &resp,
+                                            occupant.is_some(),
+                                            Some(split_layout_automation_key(active_preview.layout)),
+                                            crate::ui_automation::UiNodeSecurityClass::Public,
+                                        );
+                                        if !auto_id.is_empty()
+                                            && crate::ui_automation::take_invoke_for(
+                                                ui.ctx(),
+                                                &auto_id,
+                                                crate::ui_automation::UiNodeSecurityClass::Public,
+                                                true,
+                                            )
+                                        {
+                                            resp.fake_primary_click = true;
+                                        }
+                                        resp.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::Button,
+                                                true,
+                                                occupant.is_some(),
+                                                &label_text,
+                                            )
+                                        });
                                         let label_color = if hovered {
                                             ui.visuals().strong_text_color()
                                         } else if occupant.is_some() {
@@ -5090,7 +5621,7 @@ pub fn tab_strip_with_split(
                                                     #[cfg(any(test, feature = "test-support"))]
                                                     qa_sector_rects
                                                         .push((layout, ratio, slot, sector_rect));
-                                                    let resp = ui.interact(
+                                                    let mut resp = ui.interact(
                                                         sector_rect,
                                                         ui.id().with((
                                                             "split-snap-preset",
@@ -5099,6 +5630,44 @@ pub fn tab_strip_with_split(
                                                         )),
                                                         Sense::click(),
                                                     );
+                                                    let sector_label = crate::tr_format!(
+                                                        "msg.353b5d239cf6637f",
+                                                        number = slot + 1
+                                                    );
+                                                    let sector_id = format!(
+                                                        "tab_split.preset.{}.{}.slot.{}",
+                                                        preset_idx,
+                                                        split_layout_automation_key(layout),
+                                                        slot
+                                                    );
+                                                    let auto_id = crate::ui_automation::register_node(
+                                                        ui.ctx(),
+                                                        Some(&sector_id),
+                                                        Some("tab_split.sector"),
+                                                        crate::ui_automation::UiRole::SplitSector,
+                                                        &sector_label,
+                                                        &resp,
+                                                        false,
+                                                        Some(split_layout_automation_key(layout)),
+                                                        crate::ui_automation::UiNodeSecurityClass::Public,
+                                                    );
+                                                    if !auto_id.is_empty()
+                                                        && crate::ui_automation::take_invoke_for(
+                                                            ui.ctx(),
+                                                            &auto_id,
+                                                            crate::ui_automation::UiNodeSecurityClass::Public,
+                                                            true,
+                                                        )
+                                                    {
+                                                        resp.fake_primary_click = true;
+                                                    }
+                                                    resp.widget_info(|| {
+                                                        egui::WidgetInfo::labeled(
+                                                            egui::WidgetType::Button,
+                                                            true,
+                                                            &sector_label,
+                                                        )
+                                                    });
                                                     let hovered = resp.hovered()
                                                         || pointer_pos.is_some_and(|p| {
                                                             sector_rect.contains(p)
@@ -5243,14 +5812,41 @@ pub fn primary_action(ui: &mut Ui, label: &str) -> Response {
 pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     let effective = enabled && ui.is_enabled();
     let button = primary_button(ui, label);
-    ui.add_enabled(
+    let mut response = ui.add_enabled(
         effective,
         if effective {
             button
         } else {
             button.sense(Sense::hover())
         },
-    )
+    );
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        None,
+        crate::ui_automation::UiRole::Button,
+        label,
+        &response,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    let invoked = !auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            effective,
+        );
+    if invoked && effective {
+        response.fake_primary_click = true;
+    }
+    if !effective || invoked {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, label)
+        });
+    }
+    response
 }
 
 pub fn modal_enter_pressed(ui: &egui::Ui) -> bool {
@@ -5365,10 +5961,11 @@ fn action_wrap(ui: &Ui) -> bool {
     if ui.available_width() + 40. < ui.ctx().screen_rect().width() {
         return true;
     }
+    let viewport_id = ui.ctx().viewport_id();
     let maximum = ui.ctx().data(|data| {
         data.get_temp::<f32>(egui::Id::new((
             "dialog-max-inner-width",
-            ui.ctx().viewport_id(),
+            viewport_id,
         )))
     });
     maximum.is_none_or(|maximum| ui.ctx().screen_rect().width() >= maximum - 2.)
@@ -5752,14 +6349,39 @@ fn plaque_with_env(
         egui::pos2(close_rect.left() - 2.0, rect.bottom()),
     );
     let pin_resp = pin_rect.map(|r| {
-        ui.interact(r, ui.id().with("pin"), Sense::click())
-            .on_hover_text(crate::i18n::text(if pinned {
-                "msg.9fb423fbc9181142"
-            } else {
-                "msg.22d1d6cdd386d5ff"
-            }))
+        let mut pr = ui.interact(r, ui.id().with("pin"), Sense::click());
+        let pin_label = crate::i18n::text(if pinned {
+            "msg.9fb423fbc9181142"
+        } else {
+            "msg.22d1d6cdd386d5ff"
+        });
+        let auto_id = crate::ui_automation::register_node(
+            ui.ctx(),
+            None,
+            Some("tab.pin"),
+            crate::ui_automation::UiRole::TabPin,
+            pin_label,
+            &pr,
+            pinned,
+            None,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+        );
+        if !auto_id.is_empty()
+            && crate::ui_automation::take_invoke_for(
+                ui.ctx(),
+                &auto_id,
+                crate::ui_automation::UiNodeSecurityClass::Public,
+                true,
+            )
+        {
+            pr.fake_primary_click = true;
+        }
+        pr.widget_info(|| {
+            egui::WidgetInfo::selected(egui::WidgetType::Button, true, pinned, pin_label)
+        });
+        pr.on_hover_text(pin_label)
     });
-    let response = ui.interact(
+    let mut response = ui.interact(
         title_rect,
         ui.id().with("select"),
         if show_pin {
@@ -5768,18 +6390,79 @@ fn plaque_with_env(
             Sense::click()
         },
     );
-    let close = ui
-        .interact(
-            close_rect,
-            ui.id().with("close"),
-            if pinned { Sense::hover() } else { Sense::click() },
+    let tab_state = if ended {
+        "ended"
+    } else if pinned {
+        "pinned"
+    } else if in_split {
+        "split"
+    } else {
+        "open"
+    };
+    let tab_auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        Some("tab.select"),
+        crate::ui_automation::UiRole::Tab,
+        title,
+        &response,
+        selected,
+        Some(tab_state),
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    if !tab_auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &tab_auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            true,
         )
-        .on_hover_text(tip);
+    {
+        response.fake_primary_click = true;
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title)
+    });
+    let close_enabled = !pinned;
+    let mut close = if close_enabled {
+        ui.interact(close_rect, ui.id().with("close"), Sense::click())
+    } else {
+        ui.add_enabled_ui(false, |ui| {
+            ui.interact(close_rect, ui.id().with("close"), Sense::hover())
+        })
+        .inner
+    };
+    let close_auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        Some("tab.close"),
+        crate::ui_automation::UiRole::TabClose,
+        tip,
+        &close,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    if !close_auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &close_auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            close_enabled,
+        )
+        && close_enabled
+    {
+        close.fake_primary_click = true;
+    }
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, close_enabled, tip)
+    });
+    let close = close.on_hover_text(tip);
     let visuals = ui.style().interact_selectable(&response, selected);
     let ended_fill = egui::Color32::from_rgb(58, 60, 64);
     let ended_ink = egui::Color32::from_rgb(138, 142, 148);
     let pulse_green = reconnected && !selected && !ended;
-    let (fill, mut stroke, text_color) = if pulse_green {
+    let (mut fill, mut stroke, text_color) = if pulse_green {
         let reduced_motion = ui.style().animation_time <= 0.0;
         let phase = if reduced_motion {
             0.5
@@ -5821,6 +6504,9 @@ fn plaque_with_env(
     } else {
         (visuals.weak_bg_fill, visuals.bg_stroke, visuals.text_color())
     };
+    if selected && !pulse_green {
+        fill = ACTIVE_TAB_BG_COLOR;
+    }
     if in_split && !pulse_green {
         stroke = Stroke::new(
             if selected { 2.2_f32 } else { 1.8_f32 },
@@ -5903,10 +6589,36 @@ pub fn icon_label_elided(
     selected: bool,
     height: f32,
 ) -> (Response, bool) {
-    let (rect, response) = ui.allocate_exact_size(
+    let (rect, mut response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), height),
         Sense::click_and_drag(),
     );
+    let effective = ui.is_enabled();
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        Some(icon_automation_key(icon)),
+        crate::ui_automation::UiRole::ListItem,
+        text,
+        &response,
+        selected,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    if !auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            effective,
+        )
+        && effective
+    {
+        response.fake_primary_click = true;
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, effective, selected, text)
+    });
     let visuals = ui.style().interact_selectable(&response, selected);
     let painter = ui.painter_at(rect.shrink(0.5));
     if selected || response.hovered() {
@@ -6601,6 +7313,8 @@ impl ValueFilter {
             });
     }
 }
+
+
 
 
 

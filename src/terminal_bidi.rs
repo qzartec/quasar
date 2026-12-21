@@ -175,9 +175,11 @@ impl Row {
         let mut visual = vec![0; usize::from(cols)];
         for index in order {
             let (col, width, _) = cells[index];
-            for source in col..col + width {
-                visual[usize::from(source)] = logical.len() as u16;
-                logical.push(source);
+            for source in col..col.saturating_add(width) {
+                if let Some(slot) = visual.get_mut(usize::from(source)) {
+                    *slot = logical.len() as u16;
+                    logical.push(source);
+                }
             }
         }
         Some(Self {

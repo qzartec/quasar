@@ -1,3 +1,5 @@
+pub mod agent_protocol;
+pub mod agent_security;
 pub mod ai_security;
 pub mod bridges;
 pub mod connection_error_log;
@@ -17,6 +19,7 @@ pub mod remote_surface;
 pub mod saved_profile;
 pub mod shell_lexer;
 pub mod storage;
+pub mod ui_automation;
 pub mod ui_dialogs;
 pub mod ui_fonts;
 pub mod ui_widgets;

@@ -281,6 +281,7 @@ impl Manager {
             .owner_modal(!unlocked)
             .open(&mut open)
             .id(self.window_id())
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .resizable(true)
             .body_scroll(body_scroll)
             .close_on_escape(
@@ -779,6 +780,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.4c8e9dcca24f4cd5")
             .id(egui::Id::new("vault-merge-credentials"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .default_size(egui::vec2(460., 180.))
             .show(ctx, |ui| {
@@ -842,6 +844,7 @@ impl Manager {
         crate::ui_dialogs::Window::new(title)
             .id(egui::Id::new(dialog_id))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .collapsible(false)
             .resizable(true)
             .open(&mut open)
@@ -1355,6 +1358,7 @@ impl Manager {
         crate::ui_dialogs::Window::new(title)
             .id(egui::Id::new("vault-protect-confirmation"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .show(ctx, |ui| {
                 if let Some(key) = explanation {
@@ -1397,6 +1401,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.5ba8adb48b9cf474")
             .id(egui::Id::new("vault-forget-factor-cleanup"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .default_width(460.)
             .show(ctx, |ui| {
@@ -1428,6 +1433,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.e55c9c55a9967bfe")
             .id(egui::Id::new("vault-restore-backup"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .default_width(460.)
             .show(ctx, |ui| {
@@ -1469,6 +1475,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.2e8cfa0724082522")
             .id(egui::Id::new("vault-key-migration"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .default_width(480.)
             .show(ctx, |ui| {
@@ -1514,6 +1521,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.f3f2fac8748d70df")
             .id(egui::Id::new("vault-change-record-password"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.label(&label);
@@ -1813,6 +1821,7 @@ impl Manager {
         crate::ui_dialogs::Window::new("msg.5ee9ed6ac78faa73")
             .id(egui::Id::new("vault-delete-named-credential"))
             .modal(true)
+            .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .collapsible(false)
             .open(&mut open)
             .default_width(460.)

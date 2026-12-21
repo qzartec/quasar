@@ -31,6 +31,15 @@ const PROMPT_WAIT_HINT_AFTER: Duration = Duration::from_secs(15);
 const MAX_CONFIRMED_STEPS: usize = 16;
 const MAX_TASK_GOAL_CHARS: usize = 512;
 const READ_DEADLINE: Duration = Duration::from_secs(5);
+const I18N_AI_UI_ACTION_TITLE: &str = "msg.d3ba11a29a4d5e01";
+const I18N_AI_UI_ACTION_CANCEL: &str = "msg.7c47f7292ba4f2ae";
+const I18N_AI_UI_ACTION_EXECUTE: &str = "msg.92172e4c72e2b0fe";
+const I18N_AI_UI_ACTION_STATUS_CONFIRMED: &str = "msg.3807e9938d6f294b";
+const I18N_AI_UI_ACTION_STATUS_CANCELLED: &str = "msg.8a097230170f87a6";
+const I18N_AI_UI_ACTION_STATUS_CLEARED: &str = "msg.72a9286be6aeeacf";
+const I18N_AI_UI_ACTION_BLOCKED_PRIVACY: &str = "msg.a2dc6c4dbf52f202";
+const I18N_AI_UI_ACTION_INVALID: &str = "msg.1c580118db4ce705";
+const I18N_AI_UI_ACTION_STALE: &str = "msg.97825494a35a2b4b";
 fn bounded(text: &str, limit: usize) -> String {
     text.chars().take(limit).collect()
 }
@@ -1041,6 +1050,15 @@ struct Proposal {
     binding: String,
     row_index: Option<usize>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingUiActionProposal {
+    tab_id: u64,
+    epoch: u64,
+    provider_binding: String,
+    ssh_identity: String,
+    action: crate::ai_ui_actions::AiUiAction,
+    summary: String,
+}
 struct PendingExecution {
     proposal: Proposal,
     confirmed: bool,
@@ -1180,6 +1198,8 @@ pub struct Manager {
     automatic_consent: Option<(u64, bool, bool)>,
     proposals: VecDeque<Proposal>,
     pending_executions: Vec<PendingExecution>,
+    pending_ui_actions: Vec<PendingUiActionProposal>,
+    confirmed_ui_actions: VecDeque<quasar_base::bridges::ConfirmedAiUiAction>,
     next_epoch: u64,
     frame_number: u64,
     permissions: Permissions,
@@ -1246,6 +1266,8 @@ impl Default for Manager {
             automatic_consent: None,
             proposals: VecDeque::new(),
             pending_executions: Vec::new(),
+            pending_ui_actions: Vec::new(),
+            confirmed_ui_actions: VecDeque::new(),
             next_epoch: 1,
             frame_number: 0,
             permissions,
@@ -1305,7 +1327,175 @@ impl Manager {
         self.sync_terminal_checkbox();
         proposal
     }
+    pub fn take_confirmed_ui_actions(
+        &mut self,
+    ) -> Vec<quasar_base::bridges::ConfirmedAiUiAction> {
+        self.confirmed_ui_actions.drain(..).collect()
+    }
+
+    fn clear_pending_ui_actions_for_tab(&mut self, id: u64, record_in_chat: bool) {
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(self.pending_ui_actions.len());
+        for proposal in self.pending_ui_actions.drain(..) {
+            if proposal.tab_id == id {
+                removed.push(proposal);
+            } else {
+                kept.push(proposal);
+            }
+        }
+        self.pending_ui_actions = kept;
+        if record_in_chat {
+            if let Some(session) = self.sessions.get_mut(&id) {
+                for proposal in removed {
+                    session.note(
+                        ChatRole::Command,
+                        format!(
+                            "{} · {}",
+                            proposal.summary,
+                            crate::i18n::text(I18N_AI_UI_ACTION_STATUS_CLEARED)
+                        ),
+                    );
+                }
+            }
+        }
+    }
+
+    fn confirm_pending_ui_action(&mut self, id: u64, index: usize) -> bool {
+        if index >= self.pending_ui_actions.len() || self.pending_ui_actions[index].tab_id != id {
+            return false;
+        }
+        let proposal = self.pending_ui_actions.remove(index);
+        let current_binding = self.config.permission_binding().unwrap_or_default();
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return false;
+        };
+        if !session.enabled.load(Ordering::Acquire)
+            || session.epoch != proposal.epoch
+            || session.endpoint != proposal.ssh_identity
+            || proposal.provider_binding.is_empty()
+            || proposal.provider_binding != current_binding
+        {
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {}",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_STALE)
+                ),
+            );
+            session.error = SessionError::Phrase(I18N_AI_UI_ACTION_STALE);
+            return false;
+        }
+        if session.blocked || session.chat_only {
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {}",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_BLOCKED_PRIVACY)
+                ),
+            );
+            session.error = SessionError::Phrase(I18N_AI_UI_ACTION_BLOCKED_PRIVACY);
+            session.remember(event_message(
+                "ui_action_blocked",
+                serde_json::json!({ "reason": "privacy_hold" }),
+            ));
+            return false;
+        }
+        let policy = crate::enterprise_policy::current();
+        if let Err(reason) = crate::ai_ui_actions::validate_ai_ui_action(&proposal.action, &policy)
+        {
+            let detail = ai_security::redact_text(&reason);
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {} ({})",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_INVALID),
+                    detail
+                ),
+            );
+            session.error = SessionError::External(detail.clone());
+            session.remember(event_message(
+                "ui_action_rejected",
+                serde_json::json!({ "reason": "policy_validation", "detail": detail }),
+            ));
+            return false;
+        }
+        let Ok(action_json) = serde_json::to_string(&proposal.action) else {
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {}",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_INVALID)
+                ),
+            );
+            session.error = SessionError::Phrase(I18N_AI_UI_ACTION_INVALID);
+            return false;
+        };
+        if ai_security::redact_text(&action_json) != action_json {
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {}",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_INVALID)
+                ),
+            );
+            session.error = SessionError::Phrase(I18N_AI_UI_ACTION_INVALID);
+            session.remember(event_message(
+                "ui_action_rejected",
+                serde_json::json!({ "reason": "redaction_triggered" }),
+            ));
+            return false;
+        }
+        self.confirmed_ui_actions
+            .push_back(quasar_base::bridges::ConfirmedAiUiAction {
+                tab_id: proposal.tab_id,
+                action_json,
+                summary: proposal.summary.clone(),
+            });
+        session.note(
+            ChatRole::Command,
+            format!(
+                "{} · {}",
+                proposal.summary,
+                crate::i18n::text(I18N_AI_UI_ACTION_STATUS_CONFIRMED)
+            ),
+        );
+        session.record_step(StepKind::CommandConfirmed, &proposal.summary);
+        session.remember(event_message(
+            "ui_action_confirmed",
+            serde_json::json!({ "summary": proposal.summary }),
+        ));
+        true
+    }
+
+    fn cancel_pending_ui_action(&mut self, id: u64, index: usize) -> bool {
+        if index >= self.pending_ui_actions.len() || self.pending_ui_actions[index].tab_id != id {
+            return false;
+        }
+        let proposal = self.pending_ui_actions.remove(index);
+        if let Some(session) = self.sessions.get_mut(&id) {
+            session.note(
+                ChatRole::Command,
+                format!(
+                    "{} · {}",
+                    proposal.summary,
+                    crate::i18n::text(I18N_AI_UI_ACTION_STATUS_CANCELLED)
+                ),
+            );
+            session.remember(event_message(
+                "ui_action_cancelled",
+                serde_json::json!({ "summary": proposal.summary }),
+            ));
+        }
+        true
+    }
+
     fn cancel_chain(&mut self, id: u64) {
+        self.clear_pending_ui_actions_for_tab(id, true);
         self.pending_executions
             .retain(|pending| pending.proposal.id != id);
         if let Some(session) = self.sessions.get_mut(&id) {
@@ -1966,6 +2156,8 @@ impl Manager {
         self.send_grants.retain(|key| !key.contains(&needle));
     }
     pub fn disable(&mut self, id: u64) {
+        self.clear_pending_ui_actions_for_tab(id, true);
+        self.confirmed_ui_actions.retain(|a| a.tab_id != id);
         self.persist_session_chat(id);
         self.pending_executions
             .retain(|pending| pending.proposal.id != id);
@@ -2074,8 +2266,11 @@ impl Manager {
     fn disable_all(&mut self) {
         let ids: Vec<u64> = self.sessions.keys().copied().collect();
         for id in ids {
+            self.clear_pending_ui_actions_for_tab(id, true);
             self.persist_session_chat(id);
         }
+        self.pending_ui_actions.clear();
+        self.confirmed_ui_actions.clear();
         for session in self.sessions.values_mut() {
             session.cancel_attempts();
             session.request_authority.revoke();
@@ -2160,12 +2355,35 @@ impl Manager {
         let mut start_chat_only = false;
         let mut recover_terminal = false;
         let mut row_action = None;
+        let mut ui_action_decision: Option<(usize, bool)> = None;
         let mut cancel_chain = false;
         let Some(session) = self.sessions.get(&id) else {
             return;
         };
         let persisted_error = self.persisted_chats_error.clone();
         let remembered_terminal = self.remembered(&session.endpoint).terminal == Some(true);
+        let current_binding = self.config.permission_binding().unwrap_or_default();
+        let current_policy = crate::enterprise_policy::current();
+        let pending_ui_cards: Vec<(usize, String, bool)> = self
+            .pending_ui_actions
+            .iter()
+            .enumerate()
+            .filter(|(_, p)| p.tab_id == id && p.epoch == session.epoch)
+            .map(|(idx, p)| {
+                let privacy_ok = !session.blocked && !session.chat_only;
+                let policy_ok =
+                    crate::ai_ui_actions::validate_ai_ui_action(&p.action, &current_policy)
+                        .is_ok();
+                let binding_ok =
+                    !p.provider_binding.is_empty() && p.provider_binding == current_binding;
+                let enabled = session.enabled.load(Ordering::Acquire)
+                    && privacy_ok
+                    && policy_ok
+                    && binding_ok
+                    && p.ssh_identity == session.endpoint;
+                (idx, p.summary.clone(), enabled)
+            })
+            .collect();
         let automatic_rows: Vec<_> = self
             .proposals
             .iter()
@@ -2912,6 +3130,91 @@ impl Manager {
                                 }
                             });
                         }
+                        if !pending_ui_cards.is_empty() {
+                            ui.add_space(4.0);
+                            for (card_idx, card_summary, card_enabled) in &pending_ui_cards {
+                                egui::Frame::none()
+                                    .fill(egui::Color32::from_rgb(28, 42, 38))
+                                    .stroke(egui::Stroke::new(
+                                        1.2_f32,
+                                        egui::Color32::from_rgb(76, 168, 124),
+                                    ))
+                                    .rounding(8.0)
+                                    .inner_margin(8.0)
+                                    .show(ui, |ui| {
+                                        ui.set_max_width((width - 20.0).max(20.0));
+                                        ui.label(
+                                            egui::RichText::new(crate::i18n::text(
+                                                I18N_AI_UI_ACTION_TITLE,
+                                            ))
+                                            .small()
+                                            .strong(),
+                                        );
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(card_summary).monospace(),
+                                            )
+                                            .wrap()
+                                            .selectable(true),
+                                        );
+                                        if session.blocked || session.chat_only {
+                                            ui.colored_label(
+                                                egui::Color32::from_rgb(245, 200, 90),
+                                                egui::RichText::new(crate::i18n::text(
+                                                    I18N_AI_UI_ACTION_BLOCKED_PRIVACY,
+                                                ))
+                                                .small(),
+                                            );
+                                        }
+                                        ui.add_space(4.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let cancel_btn = crate::ui_widgets::button_enabled(
+                                                ui,
+                                                true,
+                                                crate::i18n::text(I18N_AI_UI_ACTION_CANCEL),
+                                            );
+                                            let execute_btn = crate::ui_widgets::primary_enabled(
+                                                ui,
+                                                crate::i18n::text(I18N_AI_UI_ACTION_EXECUTE),
+                                                *card_enabled,
+                                            );
+                                            #[cfg(any(test, feature = "test-support"))]
+                                            ui.ctx().data_mut(|d| {
+                                                d.insert_temp(
+                                                    egui::Id::new((
+                                                        "ai-ui-action-cancel",
+                                                        id,
+                                                        *card_idx,
+                                                    )),
+                                                    cancel_btn.rect,
+                                                );
+                                                d.insert_temp(
+                                                    egui::Id::new((
+                                                        "ai-ui-action-execute",
+                                                        id,
+                                                        *card_idx,
+                                                    )),
+                                                    execute_btn.rect,
+                                                );
+                                                d.insert_temp(
+                                                    egui::Id::new((
+                                                        "ai-ui-action-enabled",
+                                                        id,
+                                                        *card_idx,
+                                                    )),
+                                                    execute_btn.enabled(),
+                                                );
+                                            });
+                                            if cancel_btn.clicked() {
+                                                ui_action_decision = Some((*card_idx, false));
+                                            } else if execute_btn.clicked() {
+                                                ui_action_decision = Some((*card_idx, true));
+                                            }
+                                        });
+                                    });
+                                ui.add_space(4.0);
+                            }
+                        }
                         if !session.can_use_terminal() {
                             if session.chat_only {
                                 ui.label(crate::i18n::text("msg.d7e750e250181d1b"));
@@ -3471,7 +3774,17 @@ impl Manager {
             self.cancel_chain(id);
             return;
         }
+        if let Some((idx, execute)) = ui_action_decision {
+            if execute {
+                self.confirm_pending_ui_action(id, idx);
+            } else {
+                self.cancel_pending_ui_action(id, idx);
+            }
+            self.persist_session_chat(id);
+            return;
+        }
         if new_task {
+            self.clear_pending_ui_actions_for_tab(id, true);
             self.proposals.retain(|p| p.id != id);
             self.pending_executions.retain(|p| p.proposal.id != id);
             if let Some(session) = self.sessions.get_mut(&id) {
@@ -3769,6 +4082,10 @@ impl Manager {
             return;
         }
         self.proposals.retain(|proposal| proposal.id != id);
+        self.clear_pending_ui_actions_for_tab(id, true);
+        let Some(session) = self.sessions.get_mut(&id) else {
+            return;
+        };
         if session.job.is_some() || session.auto.is_some() {
             session.network_ticket = false;
             session.cancel_attempts();
@@ -4590,8 +4907,45 @@ impl Manager {
             .retain(|proposal| !interrupted.contains(&proposal.id));
         self.pending_executions
             .retain(|pending| !interrupted.contains(&pending.proposal.id));
+        for interrupted_id in &interrupted {
+            self.clear_pending_ui_actions_for_tab(*interrupted_id, true);
+        }
         self.sync_terminal_checkbox();
         let binding = self.config.permission_binding().unwrap_or_default();
+        let mut stale_ui_actions = Vec::new();
+        let mut kept_ui_actions = Vec::with_capacity(self.pending_ui_actions.len());
+        for proposal in self.pending_ui_actions.drain(..) {
+            let valid = self.sessions.get(&proposal.tab_id).is_some_and(|session| {
+                session.enabled.load(Ordering::Acquire)
+                    && session.epoch == proposal.epoch
+                    && session.endpoint == proposal.ssh_identity
+                    && !proposal.provider_binding.is_empty()
+                    && proposal.provider_binding == binding
+            });
+            if valid {
+                kept_ui_actions.push(proposal);
+            } else {
+                stale_ui_actions.push(proposal);
+            }
+        }
+        self.pending_ui_actions = kept_ui_actions;
+        for proposal in stale_ui_actions {
+            if let Some(session) = self.sessions.get_mut(&proposal.tab_id) {
+                session.note(
+                    ChatRole::Command,
+                    format!(
+                        "{} · {}",
+                        proposal.summary,
+                        crate::i18n::text(I18N_AI_UI_ACTION_STALE)
+                    ),
+                );
+            }
+        }
+        self.confirmed_ui_actions.retain(|action| {
+            self.sessions.get(&action.tab_id).is_some_and(|session| {
+                session.enabled.load(Ordering::Acquire) && !session.blocked && !session.chat_only
+            })
+        });
         for (id, epoch, result, usage) in routed {
             let Some(session) = self.sessions.get_mut(&id) else {
                 continue;
@@ -4959,6 +5313,130 @@ impl Manager {
                                     row_index: Some(index),
                                 });
                             }
+                        }
+                        Action::UiAction => {
+                            session.consecutive_reads = 0;
+                            let Some(action) = reply.ui_action.take() else {
+                                let reason = crate::i18n::text(I18N_AI_UI_ACTION_INVALID).to_owned();
+                                session.error = SessionError::Phrase(I18N_AI_UI_ACTION_INVALID);
+                                session.note(ChatRole::Command, &reason);
+                                session.remember(event_message(
+                                    "ui_action_rejected",
+                                    serde_json::json!({ "reason": "missing_ui_action" }),
+                                ));
+                                session.focus_chat_input = true;
+                                ctx.request_repaint();
+                                continue;
+                            };
+                            let policy = crate::enterprise_policy::current();
+                            if let Err(reason) =
+                                crate::ai_ui_actions::validate_ai_ui_action(&action, &policy)
+                            {
+                                let detail = ai_security::redact_text(&reason);
+                                session.error = SessionError::External(detail.clone());
+                                session.note(
+                                    ChatRole::Command,
+                                    format!(
+                                        "{} ({})",
+                                        crate::i18n::text(I18N_AI_UI_ACTION_INVALID),
+                                        detail
+                                    ),
+                                );
+                                session.remember(event_message(
+                                    "ui_action_rejected",
+                                    serde_json::json!({
+                                        "reason": "policy_validation",
+                                        "detail": detail,
+                                    }),
+                                ));
+                                session.focus_chat_input = true;
+                                ctx.request_repaint();
+                                continue;
+                            }
+                            let Ok(action_json) = serde_json::to_string(&action) else {
+                                session.error = SessionError::Phrase(I18N_AI_UI_ACTION_INVALID);
+                                session.note(
+                                    ChatRole::Command,
+                                    crate::i18n::text(I18N_AI_UI_ACTION_INVALID),
+                                );
+                                session.remember(event_message(
+                                    "ui_action_rejected",
+                                    serde_json::json!({ "reason": "serialization_failed" }),
+                                ));
+                                session.focus_chat_input = true;
+                                ctx.request_repaint();
+                                continue;
+                            };
+                            if ai_security::redact_text(&action_json) != action_json
+                                || known_key.as_ref().is_some_and(|key| {
+                                    !key.is_empty() && action_json.contains(key.as_str())
+                                })
+                            {
+                                session.error = SessionError::Phrase(I18N_AI_UI_ACTION_INVALID);
+                                session.note(
+                                    ChatRole::Command,
+                                    crate::i18n::text(I18N_AI_UI_ACTION_INVALID),
+                                );
+                                session.remember(event_message(
+                                    "ui_action_rejected",
+                                    serde_json::json!({ "reason": "redaction_triggered" }),
+                                ));
+                                session.focus_chat_input = true;
+                                ctx.request_repaint();
+                                continue;
+                            }
+                            let effective_binding = if session.provider_binding.is_empty() {
+                                binding.clone()
+                            } else {
+                                session.provider_binding.clone()
+                            };
+                            if effective_binding.is_empty() {
+                                session.error = SessionError::Phrase(I18N_AI_UI_ACTION_STALE);
+                                session.note(
+                                    ChatRole::Command,
+                                    crate::i18n::text(I18N_AI_UI_ACTION_STALE),
+                                );
+                                session.focus_chat_input = true;
+                                ctx.request_repaint();
+                                continue;
+                            }
+                            let summary_raw = crate::ai_ui_actions::describe_ai_ui_action(&action);
+                            let summary_redacted = ai_security::redact_text(&summary_raw);
+                            let summary_masked = mask_before_clip(
+                                &summary_redacted,
+                                known_key.as_deref().map(String::as_str),
+                                self.memory_key.as_ref().map(|(_, key)| key.as_str()),
+                                &self.key_draft,
+                            );
+                            let summary_all = mask_inventory(&summary_masked, &reply_inventory);
+                            let summary = bounded(&summary_all, 256);
+                            let cleared: Vec<PendingUiActionProposal> = self
+                                .pending_ui_actions
+                                .iter()
+                                .filter(|p| p.tab_id == id)
+                                .cloned()
+                                .collect();
+                            self.pending_ui_actions.retain(|p| p.tab_id != id);
+                            for prev in cleared {
+                                session.note(
+                                    ChatRole::Command,
+                                    format!(
+                                        "{} · {}",
+                                        prev.summary,
+                                        crate::i18n::text(I18N_AI_UI_ACTION_STATUS_CLEARED)
+                                    ),
+                                );
+                            }
+                            self.pending_ui_actions.push(PendingUiActionProposal {
+                                tab_id: id,
+                                epoch,
+                                provider_binding: effective_binding,
+                                ssh_identity: session.endpoint.clone(),
+                                action,
+                                summary,
+                            });
+                            session.focus_chat_input = true;
+                            ctx.request_repaint();
                         }
                     }
                 }

@@ -104,6 +104,11 @@ struct GlutinWindowContext {
 
     focused_viewport: Option<ViewportId>,
 
+    /// Reused to give every secondary viewport its own AccessKit adapter.
+    /// Upstream only attaches one to the root window.
+    #[cfg(feature = "accesskit")]
+    accesskit_proxy: EventLoopProxy<UserEvent>,
+
     #[cfg(all(target_os = "linux", feature = "wayland"))]
     wayland_dialogs: Option<wayland_dialog::Dialogs>,
 
@@ -160,6 +165,7 @@ impl<'app> GlowWinitApp<'app> {
         event_loop: &ActiveEventLoop,
         storage: Option<&dyn Storage>,
         native_options: &mut NativeOptions,
+        #[cfg(feature = "accesskit")] accesskit_proxy: EventLoopProxy<UserEvent>,
     ) -> Result<(GlutinWindowContext, egui_glow::Painter)> {
         crate::profile_function!();
 
@@ -174,7 +180,14 @@ impl<'app> GlowWinitApp<'app> {
         .with_visible(false); // Start hidden until we render the first frame to fix white flash on startup (https://github.com/emilk/egui/pull/3631)
 
         let mut glutin_window_context = unsafe {
-            GlutinWindowContext::new(egui_ctx, winit_window_builder, native_options, event_loop)?
+            GlutinWindowContext::new(
+                egui_ctx,
+                winit_window_builder,
+                native_options,
+                event_loop,
+                #[cfg(feature = "accesskit")]
+                accesskit_proxy,
+            )?
         };
 
         // Creates the window - must come before we create our glow context
@@ -231,6 +244,8 @@ impl<'app> GlowWinitApp<'app> {
             event_loop,
             storage.as_deref(),
             &mut self.native_options,
+            #[cfg(feature = "accesskit")]
+            self.repaint_proxy.lock().clone(),
         )?;
         let gl = painter.gl().clone();
 
@@ -276,20 +291,6 @@ impl<'app> GlowWinitApp<'app> {
                         })
                         .ok();
                 });
-        }
-
-        #[cfg(feature = "accesskit")]
-        {
-            let event_loop_proxy = self.repaint_proxy.lock().clone();
-            let viewport = glutin.viewports.get_mut(&ViewportId::ROOT).unwrap(); // we always have a root
-            if let Viewport {
-                window: Some(window),
-                egui_winit: Some(egui_winit),
-                ..
-            } = viewport
-            {
-                egui_winit.init_accesskit(window, event_loop_proxy);
-            }
         }
 
         if self
@@ -489,13 +490,39 @@ impl<'app> WinitApp for GlowWinitApp<'app> {
         if let Some(running) = &self.running {
             let mut glutin = running.glutin.borrow_mut();
             if let Some(viewport_id) = glutin.viewport_from_window.get(&event.window_id).copied() {
+                let repaint_window_id = {
+                    let mut current = viewport_id;
+                    for _ in 0..16 {
+                        let Some(viewport) = glutin.viewports.get(&current) else {
+                            break;
+                        };
+                        if current == ViewportId::ROOT || viewport.viewport_ui_cb.is_some() {
+                            break;
+                        }
+                        current = viewport.ids.parent;
+                    }
+                    glutin
+                        .window_from_viewport
+                        .get(&current)
+                        .copied()
+                        .unwrap_or(event.window_id)
+                };
                 if let Some(viewport) = glutin.viewports.get_mut(&viewport_id) {
                     if let Some(egui_winit) = &mut viewport.egui_winit {
-                        return Ok(winit_integration::on_accesskit_window_event(
+                        let result = winit_integration::on_accesskit_window_event(
                             egui_winit,
                             event.window_id,
                             &event.window_event,
-                        ));
+                        );
+                        return Ok(match result {
+                            EventResult::RepaintNow(_) => {
+                                EventResult::RepaintNow(repaint_window_id)
+                            }
+                            EventResult::RepaintNext(_) => {
+                                EventResult::RepaintNext(repaint_window_id)
+                            }
+                            other => other,
+                        });
                     }
                 }
             }
@@ -1214,6 +1241,7 @@ impl GlutinWindowContext {
         viewport_builder: ViewportBuilder,
         native_options: &NativeOptions,
         event_loop: &ActiveEventLoop,
+        #[cfg(feature = "accesskit")] accesskit_proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Self> {
         crate::profile_function!();
 
@@ -1386,6 +1414,8 @@ impl GlutinWindowContext {
             max_texture_side: None,
             window_from_viewport,
             focused_viewport: Some(ViewportId::ROOT),
+            #[cfg(feature = "accesskit")]
+            accesskit_proxy,
             #[cfg(all(target_os = "linux", feature = "wayland"))]
             wayland_dialogs: None,
             #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -1513,17 +1543,23 @@ impl GlutinWindowContext {
         let window = &window_arc;
         let viewport = self.viewports.get_mut(&viewport_id).expect("viewport doesn't exist");
 
-        viewport.egui_winit.get_or_insert_with(|| {
+        if viewport.egui_winit.is_none() {
             log::debug!("Initializing egui_winit for viewport {viewport_id:?}");
-            egui_winit::State::new(
+            #[allow(unused_mut)]
+            let mut egui_winit = egui_winit::State::new(
                 self.egui_ctx.clone(),
                 viewport_id,
                 event_loop,
                 Some(window.scale_factor() as f32),
                 event_loop.system_theme(),
                 self.max_texture_side,
-            )
-        });
+            );
+            // Every native tool window publishes its own AccessKit tree so
+            // assistive tools and UI automation can inspect secondary viewports.
+            #[cfg(feature = "accesskit")]
+            egui_winit.init_accesskit(window, self.accesskit_proxy.clone());
+            viewport.egui_winit = Some(egui_winit);
+        }
 
         if viewport.gl_surface.is_none() {
             log::debug!("Creating a gl_surface for viewport {viewport_id:?}");

@@ -2636,6 +2636,62 @@ fn render(
                     } else {
                         response
                     };
+                    let row_selected = index > 0 && view.selection.paths.contains(&entry.path);
+                    let row_enabled = connected;
+                    response.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::SelectableLabel,
+                            row_enabled,
+                            row_selected,
+                            &entry.name,
+                        )
+                    });
+                    let side_key = if sidebar {
+                        "explorer"
+                    } else if side == Side::Remote {
+                        "remote"
+                    } else {
+                        "local"
+                    };
+                    let row_auto_id = format!("files.{side_key}.row.{index}");
+                    let row_role = if entry.directory {
+                        crate::ui_automation::UiRole::TreeItem
+                    } else {
+                        crate::ui_automation::UiRole::ListItem
+                    };
+                    let row_reg_id = crate::ui_automation::register_node(
+                        ui.ctx(),
+                        Some(&row_auto_id),
+                        None,
+                        row_role,
+                        &entry.name,
+                        &response,
+                        row_selected,
+                        None,
+                        crate::ui_automation::UiNodeSecurityClass::Public,
+                    );
+                    if !row_reg_id.is_empty()
+                        && crate::ui_automation::take_invoke_for(
+                            ui.ctx(),
+                            &row_reg_id,
+                            crate::ui_automation::UiNodeSecurityClass::Public,
+                            row_enabled,
+                        )
+                    {
+                        if index == 0 {
+                            let destination = parent_clamped(side, root, mount_root.as_deref());
+                            if destination != root {
+                                events.push(Event::Navigate(destination));
+                            }
+                        } else {
+                            view.selection.select_one(&entry.path);
+                            if entry.directory {
+                                events.push(Event::Navigate(entry.path.clone()));
+                            } else if entry.regular {
+                                events.push(Event::Action(Action::Edit));
+                            }
+                        }
+                    }
                     if connected && index == 0 && response.clicked() {
                         let destination = parent(side, root);
                         if destination != root {
@@ -3028,7 +3084,124 @@ fn render(
     (events, requests, revealed)
 }
 
+fn sanitize_snapshot_path(raw: &str) -> String {
+    if let Some(scheme_end) = raw.find("://") {
+        let after_scheme = &raw[scheme_end + 3..];
+        let authority_end = after_scheme
+            .find(['/', '?', '#'])
+            .unwrap_or(after_scheme.len());
+        let authority = &after_scheme[..authority_end];
+        if let Some((userinfo, host)) = authority.rsplit_once('@') {
+            if let Some((user, _)) = userinfo.split_once(':') {
+                return format!(
+                    "{}{user}@{host}{}",
+                    &raw[..scheme_end + 3],
+                    &after_scheme[authority_end..]
+                );
+            }
+        }
+    }
+    raw.to_owned()
+}
+
 impl Manager {
+    pub fn export_panel_snapshot(
+        &self,
+        side: &str,
+        limit: usize,
+    ) -> crate::agent_protocol::FilesPanelSnapshot {
+        let normalized = side.trim().to_ascii_lowercase();
+        let parsed_side = match normalized.as_str() {
+            "local" | "left" => Some(Side::Local),
+            "remote" | "right" | "ssh" | "explorer" => Some(Side::Remote),
+            _ => None,
+        };
+        let Some(side_enum) = parsed_side else {
+            return crate::agent_protocol::FilesPanelSnapshot {
+                side: normalized,
+                path: String::new(),
+                active: false,
+                has_active_transfer: self.has_active_transfer(),
+                total_entries: 0,
+                truncated: false,
+                entries: Vec::new(),
+                selected_paths: Vec::new(),
+            };
+        };
+        let (side_name, raw_path, view, mut collected) = match side_enum {
+            Side::Local => {
+                let path = self.local_cwd.to_string_lossy().into_owned();
+                let collected: Vec<Entry> = if let Some(cached) = self.panels.local_tree.get(&path)
+                {
+                    cached.clone()
+                } else {
+                    self.local_entries
+                        .iter()
+                        .map(|entry| Entry {
+                            path: entry.path.to_string_lossy().into_owned(),
+                            name: entry.name.clone(),
+                            directory: entry.directory,
+                            regular: entry.regular,
+                            size: Some(entry.size),
+                            mode: None,
+                            modified: entry.modified,
+                        })
+                        .collect()
+                };
+                ("local", path, &self.panels.local, collected)
+            }
+            Side::Remote => {
+                let path = self.explorer_root.clone();
+                let collected: Vec<Entry> = if let Some(cached) = self.tree.get(&path) {
+                    cached.clone()
+                } else {
+                    self.remote_entries.clone()
+                };
+                (
+                    if normalized == "explorer" {
+                        "explorer"
+                    } else {
+                        "remote"
+                    },
+                    path,
+                    &self.panels.remote,
+                    collected,
+                )
+            }
+        };
+        collected.sort_by(|a, b| compare_entries(a, b, view.sort_column, view.sort_descending));
+        let total_entries = collected.len();
+        let truncated = limit < total_entries;
+        let entries = collected
+            .into_iter()
+            .take(limit)
+            .map(|entry| crate::agent_protocol::FileEntrySnapshot {
+                name: entry.name,
+                selected: view.selection.paths.contains(&entry.path),
+                path: sanitize_snapshot_path(&entry.path),
+                is_dir: entry.directory,
+                size: entry.size.unwrap_or(0),
+                modified_unix_secs: entry.modified,
+            })
+            .collect();
+        let selected_paths = view
+            .selection
+            .paths
+            .iter()
+            .map(|path| sanitize_snapshot_path(path))
+            .collect();
+        crate::agent_protocol::FilesPanelSnapshot {
+            side: side_name.to_owned(),
+            path: sanitize_snapshot_path(&raw_path),
+            active: self.panels.active == side_enum,
+            has_active_transfer: self.has_active_transfer(),
+            total_entries,
+            truncated,
+            entries,
+            selected_paths,
+        }
+    }
+
     fn panel_picker_valid(
         &self,
         ctx: &egui::Context,

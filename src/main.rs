@@ -1,10 +1,10 @@
 #![cfg_attr(all(windows, not(test)), windows_subsystem = "windows")]
 #[allow(unused_imports)]
 pub(crate) use quasar_base::{
-    ai_security, connection_error_log, connection_errors, dpapi, enterprise_policy, env_labels,
-    export_file, file_picker, file_picker_broker, i18n, i18n_format, paste_guard, remote_surface,
-    saved_profile_manager, shell_lexer, storage, tr_format, ui_dialogs, ui_fonts, ui_widgets,
-    window_icon, LINUX_APP_ID,
+    agent_protocol, agent_security, ai_security, connection_error_log, connection_errors, dpapi,
+    enterprise_policy, env_labels, export_file, file_picker, file_picker_broker, i18n, i18n_format,
+    paste_guard, remote_surface, saved_profile_manager, shell_lexer, storage, tr_format,
+    ui_automation, ui_dialogs, ui_fonts, ui_widgets, window_icon, LINUX_APP_ID,
 };
 #[allow(unused_imports)]
 pub(crate) use quasar_ai::{
@@ -12,7 +12,7 @@ pub(crate) use quasar_ai::{
     ai_command_validation, ai_connection_ui, ai_connections, ai_copilot, ai_credentials,
     ai_failure, ai_gitlab, ai_integrations, ai_legacy_migration, ai_legacy_migration_ui,
     ai_operations_ui, ai_protocols, ai_provider, ai_registry, ai_runtime, ai_task_budget,
-    ai_transport,
+    ai_transport, ai_ui_actions,
 };
 #[allow(unused_imports)]
 pub(crate) use quasar_rdp::{
@@ -30,8 +30,18 @@ pub(crate) use quasar_tools::app_update;
 pub(crate) use quasar_tools::{calculator, image_viewer, saved_snippets};
 
 
+mod agent_dispatch;
+mod agent_ipc;
+mod agent_mcp;
+mod agent_screenshot;
+mod agent_settings_ui;
 
 
+
+
+mod terminal_agent_view;
+#[cfg_attr(not(test), allow(dead_code))]
+mod ui_qa_agent_bridge;
 
 
 
@@ -658,6 +668,63 @@ fn ssh_uptime_label(seconds: u64) -> String {
     }
 }
 
+pub(crate) fn format_ssh_frame_header(group: &str, name: &str, ip: &str) -> Option<String> {
+    let mut parts: Vec<&str> = Vec::with_capacity(3);
+    for raw in [group, name, ip] {
+        let part = raw.trim();
+        if !part.is_empty() && !parts.contains(&part) {
+            parts.push(part);
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(", "))
+}
+
+pub(crate) fn paint_ssh_top_frame_header(ui: &mut egui::Ui, header: &str) {
+    let available_w = ui.available_width().max(1.0);
+    let font = egui::FontId::proportional(11.5);
+    let color = ui.visuals().weak_text_color();
+    let line_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    let row_h = (ui.fonts(|f| f.row_height(&font)) + 2.0).max(14.0);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(available_w, row_h), egui::Sense::hover());
+    let y = rect.center().y;
+    let right_pad = 10.0_f32;
+    let text_gap = 6.0_f32;
+    let max_text_w = (rect.width() - right_pad - text_gap * 2.0 - 16.0).max(0.0);
+    if max_text_w < 12.0 {
+        ui.painter().hline(rect.x_range(), y, line_stroke);
+        return;
+    }
+    let mut job = egui::text::LayoutJob::single_section(
+        header.to_owned(),
+        egui::TextFormat {
+            font_id: font,
+            color,
+            ..Default::default()
+        },
+    );
+    job.wrap = egui::text::TextWrapping {
+        max_width: max_text_w,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    let galley = ui.fonts(|f| f.layout_job(job));
+    let text_w = galley.size().x.min(max_text_w);
+    let text_right = rect.right() - right_pad;
+    let text_left = (text_right - text_w).max(rect.left() + text_gap);
+    let text_pos = egui::pos2(text_left, y - galley.size().y * 0.5);
+    let painter = ui.painter();
+    if text_left - text_gap > rect.left() {
+        painter.hline(rect.left()..=(text_left - text_gap), y, line_stroke);
+    }
+    if text_right + text_gap < rect.right() {
+        painter.hline((text_right + text_gap)..=rect.right(), y, line_stroke);
+    }
+    painter.galley(text_pos, galley, color);
+    response.on_hover_text(header);
+}
+
 pub(crate) struct SshStatusBarData<'a> {
     pub(crate) tab_id: u64,
     pub(crate) jump: &'a str,
@@ -934,6 +1001,27 @@ fn execute_ctl_command(command: runtime_ctl::CtlCommand) -> i32 {
     }
 }
 
+#[cfg(windows)]
+unsafe extern "system" fn ignore_console_ctrl_events(ctrl_type: u32) -> i32 {
+    const CTRL_C_EVENT: u32 = 0;
+    const CTRL_BREAK_EVENT: u32 = 1;
+    i32::from(matches!(ctrl_type, CTRL_C_EVENT | CTRL_BREAK_EVENT))
+}
+
+#[cfg(windows)]
+fn install_windows_console_ctrl_guard() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn SetConsoleCtrlHandler(
+            handler: Option<unsafe extern "system" fn(u32) -> i32>,
+            add: i32,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(ignore_console_ctrl_events), 1);
+    }
+}
+
 fn main() -> eframe::Result<()> {
     register_runtime_hooks();
     let policy = enterprise_policy::init();
@@ -1047,6 +1135,16 @@ fn main() -> eframe::Result<()> {
         Ok(temporary) => temporary,
         Err(error) => return storage_ui::recovery(error),
     };
+    if startup.mcp_guide {
+        use std::io::Write;
+        let exe = std::env::current_exe().ok();
+        let guide = agent_mcp::generate_ai_quickstart_guide(exe.as_deref());
+        let _ = write!(std::io::stdout().lock(), "{guide}");
+        std::process::exit(0);
+    }
+    if startup.mcp {
+        std::process::exit(agent_mcp::run_stdio_mcp_server(startup.mcp_ctl_dir));
+    }
     if let Some(ctl_command) = startup.ctl {
         std::process::exit(execute_ctl_command(ctl_command));
     }
@@ -1081,6 +1179,8 @@ fn main() -> eframe::Result<()> {
     let update_on_exit = app_update::InstallOnExit::default();
     #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
     let update_exit_ticket = update_on_exit.clone();
+    #[cfg(windows)]
+    install_windows_console_ctrl_guard();
     let result = eframe::run_native(
         "QUASAR",
         options,
@@ -1577,6 +1677,25 @@ struct App {
     cert_trust_ui: saved_connections::CertTrustUi,
     group_add_menu: Option<(String, egui::Rect)>,
     pending_paste_transform: paste_guard::PasteTransform,
+    agent_config: agent_security::AgentControlConfig,
+    agent_policy_cache: enterprise_policy::Policy,
+    agent_audit_log: agent_security::AgentAuditLog,
+    agent_rate_limiter: agent_security::TokenBucketRateLimiter,
+    agent_ipc_server: Option<agent_ipc::AgentIpcServer>,
+    agent_ipc_rx: Option<std::sync::mpsc::Receiver<agent_ipc::IncomingAgentCall>>,
+    agent_ipc_allowed_runtime: bool,
+    agent_screenshot: agent_screenshot::ScreenshotCoordinator,
+    agent_idle: agent_screenshot::IdleDetector,
+    agent_settings_window: agent_settings_ui::AgentSettingsWindow,
+    ai_agent_guide_window: agent_settings_ui::AiAgentGuideWindow,
+    agent_prompt_wait: terminal_agent_view::PromptWaitTracker,
+    agent_context_guards: std::collections::HashMap<u64, (ai_security::ContextGuard, bool)>,
+    agent_ctx: Option<egui::Context>,
+    agent_pending_screenshots: std::collections::HashMap<String, agent_ipc::IncomingAgentCall>,
+    agent_screenshot_audit_tx: std::sync::mpsc::Sender<(String, bool, String)>,
+    agent_screenshot_audit_rx: std::sync::mpsc::Receiver<(String, bool, String)>,
+    agent_pending_prompt_waits: std::collections::HashMap<String, agent_ipc::IncomingAgentCall>,
+    agent_pending_idle_waits: Vec<(agent_ipc::IncomingAgentCall, std::time::Instant, u64)>,
 }
 
 #[derive(Clone, Copy)]
@@ -2896,6 +3015,17 @@ impl App {
                     }
                 }
                 Setting::Agent => menu_item(ui, key, &mut self.ssh_agent.visible),
+                Setting::AgentControl => {
+                    let open = self.agent_settings_window.visible;
+                    if navigation_menu::window_item(ui, label, open, true).clicked() {
+                        if open {
+                            self.agent_settings_window.visible = false;
+                        } else {
+                            self.agent_settings_window.open(&self.agent_config);
+                        }
+                        ui.close_menu();
+                    }
+                }
                 Setting::Proxy => menu_item(ui, key, &mut self.network_proxy.open),
                 Setting::Tunnels => menu_item(ui, key, &mut self.tunnels.visible),
                 Setting::PortForwards => {
@@ -2922,6 +3052,20 @@ impl App {
                     } else if !policy.hide_disabled_ui {
                         ui_widgets::tree_menu_item(ui, label, false)
                             .on_disabled_hover_text(crate::i18n::text("msg.7f4038cdff214ba3"));
+                    }
+                }
+                Setting::AiAgentGuide => {
+                    let open = self.ai_agent_guide_window.visible;
+                    if navigation_menu::window_item(ui, label, open, true).clicked() {
+                        if open {
+                            self.ai_agent_guide_window.visible = false;
+                        } else {
+                            self.ai_agent_guide_window.open();
+                            ui_dialogs::Window::new(agent_settings_ui::I18N_AI_AGENT_GUIDE_TITLE)
+                                .id(egui::Id::new(agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
+                                .focus_existing(ui.ctx());
+                        }
+                        ui.close_menu();
                     }
                 }
                 Setting::Snippets => {
@@ -4325,7 +4469,1268 @@ impl App {
                 resp.tab_id = Some(target_id.to_string());
                 resp
             }
+            runtime_ctl::CtlCommand::WorkspaceSnapshot => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let snapshot = self.build_workspace_snapshot(Some(ctx));
+                let mut resp = runtime_ctl::CtlResponse::ok("");
+                resp.data = serde_json::to_value(&snapshot).ok();
+                resp
+            }
+            runtime_ctl::CtlCommand::ReadScreen { tab, max_chars } => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let Some(idx) = self.resolve_ctl_tab_index(&tab) else {
+                    return runtime_ctl::CtlResponse::err("", 1, "Target tab not found");
+                };
+                let tab_id = self.tabs[idx].id;
+                match self.read_terminal_screen_for_agent(tab_id, max_chars) {
+                    Ok(screen) => {
+                        let mut resp = runtime_ctl::CtlResponse::ok("");
+                        resp.tab_id = Some(tab_id.to_string());
+                        resp.data = serde_json::to_value(&screen).ok();
+                        resp
+                    }
+                    Err((_, msg)) => runtime_ctl::CtlResponse::err("", 1, msg),
+                }
+            }
+            runtime_ctl::CtlCommand::ListBlocks { tab, limit } => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let Some(idx) = self.resolve_ctl_tab_index(&tab) else {
+                    return runtime_ctl::CtlResponse::err("", 1, "Target tab not found");
+                };
+                let tab_id = self.tabs[idx].id;
+                match self.list_terminal_blocks_for_agent(tab_id, limit) {
+                    Ok(blocks) => {
+                        let mut resp = runtime_ctl::CtlResponse::ok("");
+                        resp.tab_id = Some(tab_id.to_string());
+                        resp.data = serde_json::to_value(&blocks).ok();
+                        resp
+                    }
+                    Err((_, msg)) => runtime_ctl::CtlResponse::err("", 1, msg),
+                }
+            }
+            runtime_ctl::CtlCommand::ListWindows => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let windows = ui_dialogs::active_windows_snapshot(ctx);
+                let mut resp = runtime_ctl::CtlResponse::ok("");
+                resp.data = serde_json::to_value(&windows).ok();
+                resp
+            }
+            runtime_ctl::CtlCommand::RunCommand { command_id } => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let Some(command) = command_palette::Command::from_stable_id(&command_id) else {
+                    return runtime_ctl::CtlResponse::err("", 1, "Command not found");
+                };
+                if command.safety() == command_palette::CommandSafety::SecuritySensitive {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        "Security-sensitive command is blocked.",
+                    );
+                }
+                if !command.allowed_by_policy(&policy) {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                self.run_command(ctx, command);
+                let mut resp = runtime_ctl::CtlResponse::ok("");
+                resp.data = Some(serde_json::json!({
+                    "command_id": command_id,
+                    "executed": true,
+                }));
+                resp
+            }
+            runtime_ctl::CtlCommand::UiTree { window } => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                if let Some(key) = window.as_deref() {
+                    match self.resolve_agent_window_security(Some(ctx), key) {
+                        None => return runtime_ctl::CtlResponse::err("", 1, "Window not found"),
+                        Some(
+                            ui_automation::WindowSecurityClass::SecretVault
+                            | ui_automation::WindowSecurityClass::AuthChallenge,
+                        ) => {
+                            return runtime_ctl::CtlResponse::err(
+                                "",
+                                runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                                "Secret window is blocked.",
+                            );
+                        }
+                        Some(_) => {}
+                    }
+                }
+                let nodes = self.filter_public_ui_tree_nodes(
+                    ctx,
+                    ui_automation::snapshot_nodes_for_viewport(ctx, window.as_deref()),
+                );
+                let tree = agent_protocol::UiTreeSnapshot::from_nodes(window, nodes);
+                let mut resp = runtime_ctl::CtlResponse::ok("");
+                resp.data = serde_json::to_value(&tree).ok();
+                resp
+            }
+            runtime_ctl::CtlCommand::ResetSplit => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                self.reset_split_layout();
+                let mut resp = runtime_ctl::CtlResponse::ok("");
+                resp.data = serde_json::to_value(self.build_split_snapshot()).ok();
+                resp
+            }
+            runtime_ctl::CtlCommand::SetSplitLayout { layout, tabs } => {
+                if policy.is_airgapped() || !policy.allow_agent_control {
+                    return runtime_ctl::CtlResponse::err(
+                        "",
+                        runtime_ctl::EXIT_CODE_POLICY_DISABLED,
+                        runtime_ctl::PolicyDisabledError.to_string(),
+                    );
+                }
+                let Some(parsed_layout) = parse_split_layout_str(&layout) else {
+                    return runtime_ctl::CtlResponse::err("", 1, "Invalid split layout");
+                };
+                let mut slot_ids = Vec::with_capacity(tabs.len());
+                for tab_ref in &tabs {
+                    let Some(idx) = self.resolve_ctl_tab_index(tab_ref) else {
+                        return runtime_ctl::CtlResponse::err("", 1, "Target tab not found");
+                    };
+                    slot_ids.push(Some(self.tabs[idx].id));
+                }
+                match self.apply_split_layout(parsed_layout, &slot_ids) {
+                    Ok(snapshot) => {
+                        let mut resp = runtime_ctl::CtlResponse::ok("");
+                        resp.data = serde_json::to_value(&snapshot).ok();
+                        resp
+                    }
+                    Err((_, msg)) => runtime_ctl::CtlResponse::err("", 1, msg),
+                }
+            }
         }
+    }
+
+    fn sync_agent_ipc_lifecycle(&mut self, ctx: &egui::Context) {
+        let policy = enterprise_policy::current();
+        self.agent_policy_cache = policy.clone();
+        let allowed =
+            agent_security::effective_agent_control_allowed(&policy, &self.agent_config);
+        #[cfg(not(test))]
+        if ui_automation::is_collection_active(ctx) != allowed {
+            ui_automation::set_collection_active(ctx, allowed);
+        }
+        
+        if allowed && self.agent_ipc_allowed_runtime {
+            if self.agent_ipc_server.is_none() {
+                match agent_ipc::AgentIpcServer::start() {
+                    Ok((server, rx)) => {
+                        self.agent_ipc_server = Some(server);
+                        self.agent_ipc_rx = Some(rx);
+                        let _ = self
+                            .agent_idle
+                            .begin_agent_session(self.appearance.reduced_motion());
+                    }
+                    Err(err) => {
+                        self.message_log.push(format!("{err:#}"));
+                    }
+                }
+            }
+        } else if self.agent_ipc_server.is_some()
+            || !self.agent_pending_screenshots.is_empty()
+            || !self.agent_pending_prompt_waits.is_empty()
+            || !self.agent_pending_idle_waits.is_empty()
+        {
+            if let Some(mut server) = self.agent_ipc_server.take() {
+                server.shutdown();
+            }
+            self.agent_ipc_rx = None;
+            let code = if !policy.local_cli_ctl
+                || !policy.allow_agent_control
+                || policy.is_airgapped()
+            {
+                agent_protocol::AgentErrorCode::DisabledByPolicy
+            } else {
+                agent_protocol::AgentErrorCode::DisabledByUser
+            };
+            self.deny_pending_agent_calls(code, code.as_str());
+            let _ = self.agent_idle.end_agent_session();
+        }
+    }
+
+    fn deny_pending_agent_calls(
+        &mut self,
+        code: agent_protocol::AgentErrorCode,
+        reason: &str,
+    ) {
+        for (req_id, call) in self.agent_pending_screenshots.drain() {
+            let _ = self.agent_screenshot.cancel_request(&req_id);
+            call.respond_error(code, reason);
+        }
+        for (req_id, call) in self.agent_pending_prompt_waits.drain() {
+            let _ = self.agent_prompt_wait.cancel_request(&req_id);
+            call.respond_error(code, reason);
+        }
+        for (call, _, _) in self.agent_pending_idle_waits.drain(..) {
+            call.respond_error(code, reason);
+        }
+    }
+
+    fn save_agent_config_async(&self, ctx: &egui::Context) {
+        let cfg_to_save = self.agent_config.normalized();
+        let err_tx = self.bg_save_error_tx.clone();
+        let ctx_wake = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("agent-config-save".into())
+            .spawn(move || {
+                if let Err(err) = cfg_to_save.save() {
+                    let _ = err_tx.send(err.to_string());
+                    ctx_wake.request_repaint();
+                }
+            });
+    }
+
+    fn revoke_and_disable_agent_control(&mut self, ctx: &egui::Context) {
+        if let Some(mut server) = self.agent_ipc_server.take() {
+            let _ = server.rotate_token();
+            server.shutdown();
+        }
+        self.agent_ipc_rx = None;
+        self.deny_pending_agent_calls(
+            agent_protocol::AgentErrorCode::Unauthorized,
+            "token_revoked",
+        );
+        self.agent_config.enabled = false;
+        self.agent_settings_window.sync_from(&self.agent_config);
+        self.agent_audit_log.record(
+            "revoke",
+            "revoke_token",
+            agent_security::AgentActionClass::MutateUi,
+            true,
+            "user_revoked",
+        );
+        let _ = self.agent_idle.end_agent_session();
+        #[cfg(not(test))]
+        ui_automation::set_collection_active(ctx, false);
+        self.save_agent_config_async(ctx);
+        ctx.request_repaint();
+    }
+
+    fn active_agent_clients(&self) -> usize {
+        let Some(server) = self
+            .agent_ipc_server
+            .as_ref()
+            .filter(|server| server.is_running())
+        else {
+            return 0;
+        };
+        let in_flight = self.agent_pending_screenshots.len()
+            + self.agent_pending_prompt_waits.len()
+            + self.agent_pending_idle_waits.len();
+        server.active_connections().max(in_flight)
+    }
+
+    fn filter_public_ui_tree_nodes(
+        &self,
+        ctx: &egui::Context,
+        nodes: Vec<ui_automation::UiNode>,
+    ) -> Vec<ui_automation::UiNode> {
+        nodes
+            .into_iter()
+            .filter(|node| {
+                if node.security_class == ui_automation::UiNodeSecurityClass::ForbiddenVault {
+                    return false;
+                }
+                !matches!(
+                    self.resolve_agent_window_security(Some(ctx), &node.viewport_key),
+                    Some(
+                        ui_automation::WindowSecurityClass::SecretVault
+                            | ui_automation::WindowSecurityClass::AuthChallenge
+                    )
+                )
+            })
+            .collect()
+    }
+
+    fn handle_agent_settings_action(
+        &mut self,
+        ctx: &egui::Context,
+        action: agent_settings_ui::AgentSettingsAction,
+    ) {
+        if let Some(new_config) = action.config_changed {
+            self.agent_config = new_config.normalized();
+            self.agent_rate_limiter
+                .set_rate(self.agent_config.effective_max_requests_per_sec());
+            self.save_agent_config_async(ctx);
+            self.sync_agent_ipc_lifecycle(ctx);
+        }
+        if action.rotate_token {
+            self.revoke_and_disable_agent_control(ctx);
+        }
+        if action.clear_audit_log {
+            self.agent_audit_log.clear();
+        }
+    }
+
+    fn check_async_agent_call_auth(
+        &mut self,
+        request_id: &str,
+        req: &agent_protocol::AgentRequest,
+        target_win_sec: ui_automation::WindowSecurityClass,
+    ) -> std::result::Result<(), (agent_protocol::AgentErrorCode, String)> {
+        let action_class = agent_dispatch::action_class_for_request(req);
+        let method = req.method_name();
+        if let Err(denial) = agent_security::authorize_agent_call(
+            &self.agent_policy_cache,
+            &self.agent_config,
+            action_class,
+            target_win_sec,
+            None,
+        ) {
+            let code = denial.code();
+            self.agent_audit_log
+                .record(request_id, method, action_class, false, code);
+            return Err((denial_to_agent_error(denial), code.to_owned()));
+        }
+        self.agent_rate_limiter
+            .set_rate(self.agent_config.effective_max_requests_per_sec());
+        if !self.agent_rate_limiter.try_acquire() {
+            let code = agent_security::AgentDenial::RateLimited.code();
+            self.agent_audit_log
+                .record(request_id, method, action_class, false, code);
+            return Err((
+                agent_protocol::AgentErrorCode::RateLimited,
+                code.to_owned(),
+            ));
+        }
+        if let Err(err) = req.validate() {
+            self.agent_audit_log
+                .record(request_id, method, action_class, false, "invalid_request");
+            return Err((
+                agent_protocol::AgentErrorCode::InvalidRequest,
+                err.to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    fn poll_agent_ipc(&mut self, ctx: &egui::Context) {
+        self.agent_context_guards
+            .retain(|id, _| self.tabs.iter().any(|tab| tab.id == *id));
+        self.sync_agent_ipc_lifecycle(ctx);
+        let mut incoming = Vec::new();
+        if let Some(rx) = self.agent_ipc_rx.as_ref() {
+            for _ in 0..32 {
+                match rx.try_recv() {
+                    Ok(call) => incoming.push(call),
+                    Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        self.agent_ipc_rx = None;
+                        break;
+                    }
+                }
+            }
+        }
+        for call in incoming {
+            match &call.request {
+                agent_protocol::AgentRequest::UiScreenshot {
+                    window_key,
+                    annotate,
+                } => {
+                    let window_key = window_key.clone();
+                    let annotate = *annotate;
+                    let target_sec = window_key
+                        .as_deref()
+                        .and_then(|key| self.resolve_agent_window_security(Some(ctx), key))
+                        .unwrap_or(ui_automation::WindowSecurityClass::Normal);
+                    if let Err((code, msg)) =
+                        self.check_async_agent_call_auth(&call.id, &call.request, target_sec)
+                    {
+                        call.respond_error(code, msg);
+                        continue;
+                    }
+                    if let Some(key) = window_key.as_deref() {
+                        if self.resolve_agent_window_security(Some(ctx), key).is_none() {
+                            self.agent_audit_log.record(
+                                &call.id,
+                                "ui_screenshot",
+                                agent_security::AgentActionClass::Screenshot,
+                                false,
+                                "not_found",
+                            );
+                            call.respond_error(
+                                agent_protocol::AgentErrorCode::NotFound,
+                                "window_not_found",
+                            );
+                            continue;
+                        }
+                    }
+                    let viewport_id = match window_key.as_deref() {
+                        None | Some("root") => egui::ViewportId::ROOT,
+                        Some(key) => {
+                            let resolved = ui_dialogs::viewport_id_for_window_key(ctx, key)
+                                .unwrap_or(egui::ViewportId::ROOT);
+                            if ctx.embed_viewports()
+                                || !ctx.input(|input| input.raw.viewports.contains_key(&resolved))
+                            {
+                                egui::ViewportId::ROOT
+                            } else {
+                                resolved
+                            }
+                        }
+                    };
+                    let vp_sec = ui_dialogs::window_security_for_viewport(ctx, viewport_id);
+                    let mut effective_sec = if matches!(
+                        vp_sec,
+                        ui_automation::WindowSecurityClass::SecretVault
+                            | ui_automation::WindowSecurityClass::AuthChallenge
+                    ) {
+                        vp_sec
+                    } else {
+                        target_sec
+                    };
+                    if effective_sec == ui_automation::WindowSecurityClass::Normal
+                        && viewport_id == egui::ViewportId::ROOT
+                        && ctx.embed_viewports()
+                        && ui_dialogs::active_windows_snapshot(ctx).iter().any(|w| {
+                            matches!(
+                                w.security_class,
+                                ui_automation::WindowSecurityClass::SecretVault
+                                    | ui_automation::WindowSecurityClass::AuthChallenge
+                            )
+                        })
+                    {
+                        effective_sec = ui_automation::WindowSecurityClass::SecretVault;
+                    }
+                    let secret_rects = ui_automation::secret_rects_for_viewport(ctx, viewport_id);
+                    let nodes = ui_automation::snapshot_nodes_for_viewport(
+                        ctx,
+                        window_key.as_deref(),
+                    );
+                    let ppp = ctx.input(|input| {
+                        input
+                            .raw
+                            .viewports
+                            .get(&viewport_id)
+                            .and_then(|info| info.native_pixels_per_point)
+                            .unwrap_or_else(|| ctx.pixels_per_point())
+                    });
+                    match self.agent_screenshot.request_screenshot(
+                        call.id.clone(),
+                        viewport_id,
+                        effective_sec,
+                        annotate,
+                        ppp,
+                        secret_rects,
+                        nodes,
+                    ) {
+                        Ok(cmd) => {
+                            let req_id = call.id.clone();
+                            self.agent_pending_screenshots.insert(req_id, call);
+                            ctx.send_viewport_cmd_to(viewport_id, cmd);
+                            ctx.request_repaint_of(viewport_id);
+                        }
+                        Err(code) => {
+                            self.agent_audit_log.record(
+                                &call.id,
+                                "ui_screenshot",
+                                agent_security::AgentActionClass::Screenshot,
+                                false,
+                                code.as_str(),
+                            );
+                            call.respond_error(code, code.as_str());
+                        }
+                    }
+                }
+                agent_protocol::AgentRequest::TerminalWaitPrompt {
+                    tab_id,
+                    since_prompt_rev,
+                    timeout_ms,
+                } => {
+                    let (tab_id, since_prompt_rev, timeout_ms) =
+                        (*tab_id, *since_prompt_rev, *timeout_ms);
+                    if let Err((code, msg)) = self.check_async_agent_call_auth(
+                        &call.id,
+                        &call.request,
+                        ui_automation::WindowSecurityClass::Normal,
+                    ) {
+                        call.respond_error(code, msg);
+                        continue;
+                    }
+                    let state = self.tab_prompt_state(tab_id);
+                    match self.agent_prompt_wait.wait_prompt(
+                        call.id.clone(),
+                        tab_id,
+                        since_prompt_rev,
+                        timeout_ms,
+                        state,
+                    ) {
+                        Ok(Some(outcome)) => {
+                            self.agent_audit_log.record(
+                                &call.id,
+                                "terminal_wait_prompt",
+                                agent_security::AgentActionClass::TerminalRead,
+                                true,
+                                "ok",
+                            );
+                            let resp = agent_protocol::AgentResponse::ok_json(&call.id, &outcome)
+                                .unwrap_or_else(|_| {
+                                    agent_protocol::AgentResponse::err(
+                                        &call.id,
+                                        agent_protocol::AgentErrorCode::Internal,
+                                        "serialization_error",
+                                    )
+                                });
+                            call.respond(resp);
+                        }
+                        Ok(None) => {
+                            let req_id = call.id.clone();
+                            self.agent_pending_prompt_waits.insert(req_id, call);
+                            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                        }
+                        Err(code) => {
+                            self.agent_audit_log.record(
+                                &call.id,
+                                "terminal_wait_prompt",
+                                agent_security::AgentActionClass::TerminalRead,
+                                false,
+                                code.as_str(),
+                            );
+                            call.respond_error(code, code.as_str());
+                        }
+                    }
+                }
+                agent_protocol::AgentRequest::UiWaitIdle { timeout_ms } => {
+                    let timeout_ms = *timeout_ms;
+                    if let Err((code, msg)) = self.check_async_agent_call_auth(
+                        &call.id,
+                        &call.request,
+                        ui_automation::WindowSecurityClass::Normal,
+                    ) {
+                        call.respond_error(code, msg);
+                        continue;
+                    }
+                    if self.agent_idle.is_idle() || timeout_ms == 0 {
+                        let result = self.agent_idle.wait_idle(timeout_ms);
+                        self.agent_audit_log.record(
+                            &call.id,
+                            "ui_wait_idle",
+                            agent_security::AgentActionClass::ReadOnly,
+                            true,
+                            "ok",
+                        );
+                        let resp = agent_protocol::AgentResponse::ok_json(&call.id, &result)
+                            .unwrap_or_else(|_| {
+                                agent_protocol::AgentResponse::err(
+                                    &call.id,
+                                    agent_protocol::AgentErrorCode::Internal,
+                                    "serialization_error",
+                                )
+                            });
+                        call.respond(resp);
+                    } else {
+                        let clamped = timeout_ms.min(agent_screenshot::DEFAULT_MAX_WAIT_IDLE_MS);
+                        if self.agent_pending_idle_waits.is_empty() {
+                            self.agent_idle.begin_wait(clamped);
+                        }
+                        self.agent_pending_idle_waits.push((
+                            call,
+                            std::time::Instant::now(),
+                            clamped,
+                        ));
+                        ctx.request_repaint();
+                    }
+                }
+                _ => {
+                    let req_id = call.id.clone();
+                    let request = call.request.clone();
+                    let response =
+                        agent_dispatch::dispatch_agent_request(self, request, &req_id);
+                    call.respond(response);
+                    ctx.request_repaint();
+                }
+            }
+        }
+        while let Ok((req_id, ok, code)) = self.agent_screenshot_audit_rx.try_recv() {
+            self.agent_audit_log.record(
+                &req_id,
+                "ui_screenshot",
+                agent_security::AgentActionClass::Screenshot,
+                ok,
+                &code,
+            );
+        }
+        if self.agent_screenshot.has_pending() {
+            let screenshot_events: Vec<(egui::ViewportId, std::sync::Arc<egui::ColorImage>)> =
+                ctx.input(|input| {
+                    input
+                        .events
+                        .iter()
+                        .filter_map(|event| match event {
+                            egui::Event::Screenshot { viewport_id, image } => {
+                                Some((*viewport_id, std::sync::Arc::clone(image)))
+                            }
+                            _ => None,
+                        })
+                        .collect()
+                });
+            for (viewport_id, image) in screenshot_events {
+                let mut current_sec = ui_dialogs::window_security_for_viewport(ctx, viewport_id);
+                if viewport_id == egui::ViewportId::ROOT
+                    && ctx.embed_viewports()
+                    && ui_dialogs::active_windows_snapshot(ctx).iter().any(|w| {
+                        matches!(
+                            w.security_class,
+                            ui_automation::WindowSecurityClass::SecretVault
+                                | ui_automation::WindowSecurityClass::AuthChallenge
+                        )
+                    })
+                {
+                    current_sec = ui_automation::WindowSecurityClass::SecretVault;
+                }
+                let extra_secrets = ui_automation::secret_rects_for_viewport(ctx, viewport_id);
+                if let Some(prepared) = self.agent_screenshot.take_pending_job(
+                    viewport_id,
+                    current_sec,
+                    &extra_secrets,
+                ) {
+                    match prepared {
+                        Err((req_id, code)) => {
+                            if let Some(call) = self.agent_pending_screenshots.remove(&req_id) {
+                                self.agent_audit_log.record(
+                                    &req_id,
+                                    "ui_screenshot",
+                                    agent_security::AgentActionClass::Screenshot,
+                                    false,
+                                    code.as_str(),
+                                );
+                                call.respond_error(code, code.as_str());
+                            }
+                        }
+                        Ok(job) => {
+                            if let Some(call) =
+                                self.agent_pending_screenshots.remove(&job.request_id)
+                            {
+                                let audit_tx = self.agent_screenshot_audit_tx.clone();
+                                let repaint_ctx = ctx.clone();
+                                let fallback_req_id = job.request_id.clone();
+                                let spawn_result = std::thread::Builder::new()
+                                    .name("agent-screenshot-encode".to_owned())
+                                    .spawn(move || {
+                                        let outcome = agent_screenshot::process_color_image(
+                                            &image,
+                                            job.pixels_per_point,
+                                            job.window_security,
+                                            &job.secret_rects,
+                                            &job.nodes,
+                                            job.annotate,
+                                        );
+                                        match outcome {
+                                            Ok(shot) => {
+                                                let resp = agent_protocol::AgentResponse::ok_json(
+                                                    &job.request_id,
+                                                    &shot,
+                                                )
+                                                .unwrap_or_else(|_| {
+                                                    agent_protocol::AgentResponse::err(
+                                                        &job.request_id,
+                                                        agent_protocol::AgentErrorCode::Internal,
+                                                        "serialization_error",
+                                                    )
+                                                });
+                                                let _ = audit_tx.send((
+                                                    job.request_id,
+                                                    true,
+                                                    "ok".to_owned(),
+                                                ));
+                                                call.respond(resp);
+                                            }
+                                            Err(code) => {
+                                                let _ = audit_tx.send((
+                                                    job.request_id,
+                                                    false,
+                                                    code.as_str().to_owned(),
+                                                ));
+                                                call.respond_error(code, code.as_str());
+                                            }
+                                        }
+                                        repaint_ctx.request_repaint();
+                                    });
+                                if spawn_result.is_err() {
+                                    self.agent_audit_log.record(
+                                        &fallback_req_id,
+                                        "ui_screenshot",
+                                        agent_security::AgentActionClass::Screenshot,
+                                        false,
+                                        "screenshot_worker_spawn_failed",
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            for (req_id, code) in self.agent_screenshot.take_timed_out(std::time::Instant::now()) {
+                if let Some(call) = self.agent_pending_screenshots.remove(&req_id) {
+                    self.agent_audit_log.record(
+                        &req_id,
+                        "ui_screenshot",
+                        agent_security::AgentActionClass::Screenshot,
+                        false,
+                        code.as_str(),
+                    );
+                    call.respond_error(code, code.as_str());
+                }
+            }
+        }
+        if !self.agent_pending_prompt_waits.is_empty() {
+            let states: Vec<terminal_agent_view::TabPromptState> = self
+                .tabs
+                .iter()
+                .map(|tab| terminal_agent_view::TabPromptState {
+                    tab_id: tab.id,
+                    prompt_revision: tab.prompt_revision(),
+                    ended: tab.ended,
+                    privacy_held: self
+                        .agent_context_guards
+                        .get(&tab.id)
+                        .is_some_and(|(_, held)| *held),
+                })
+                .collect();
+            for outcome in self.agent_prompt_wait.poll(&states) {
+                if let Some(call) = self.agent_pending_prompt_waits.remove(&outcome.request_id) {
+                    self.agent_audit_log.record(
+                        &outcome.request_id,
+                        "terminal_wait_prompt",
+                        agent_security::AgentActionClass::TerminalRead,
+                        true,
+                        "ok",
+                    );
+                    let resp = agent_protocol::AgentResponse::ok_json(
+                        &outcome.request_id,
+                        &outcome,
+                    )
+                    .unwrap_or_else(|_| {
+                        agent_protocol::AgentResponse::err(
+                            &outcome.request_id,
+                            agent_protocol::AgentErrorCode::Internal,
+                            "serialization_error",
+                        )
+                    });
+                    call.respond(resp);
+                }
+            }
+            if let Some(deadline) = self.agent_prompt_wait.next_deadline() {
+                let wait = deadline
+                    .saturating_duration_since(std::time::Instant::now())
+                    .min(std::time::Duration::from_millis(50));
+                ctx.request_repaint_after(wait);
+            }
+        }
+    }
+
+    fn finish_agent_frame_idle(&mut self, ctx: &egui::Context) {
+        if !ui_automation::is_collection_active(ctx) {
+            return;
+        }
+        let _ = ui_automation::drain_outcomes(ctx);
+        let nodes = ui_automation::snapshot_nodes_for_viewport(ctx, Some("root"));
+        let sig = agent_screenshot::IdleDetector::compute_layout_signature(
+            ctx.screen_rect(),
+            &nodes,
+        );
+        let pending_work =
+            self.agent_screenshot.has_pending() || !self.ssh_preflights.is_empty();
+        self.agent_idle.record_frame(sig, pending_work);
+        if !self.agent_pending_idle_waits.is_empty() {
+            let now = std::time::Instant::now();
+            let polled = self.agent_idle.poll_wait();
+            let settled = polled.as_ref().is_some_and(|r| r.settled) || self.agent_idle.is_idle();
+            let observed = polled.as_ref().map_or(
+                if settled {
+                    agent_screenshot::DEFAULT_WAIT_IDLE_SETTLE_FRAMES
+                } else {
+                    1
+                },
+                |r| r.frames_observed,
+            );
+            let mut remaining = Vec::new();
+            for (call, started, timeout_ms) in self.agent_pending_idle_waits.drain(..) {
+                let elapsed_ms = now.saturating_duration_since(started).as_millis() as u64;
+                if settled || elapsed_ms >= timeout_ms {
+                    let result = agent_protocol::WaitIdleResult {
+                        settled,
+                        frames_observed: observed,
+                        elapsed_ms,
+                    };
+                    self.agent_audit_log.record(
+                        &call.id,
+                        "ui_wait_idle",
+                        agent_security::AgentActionClass::ReadOnly,
+                        true,
+                        "ok",
+                    );
+                    let resp = agent_protocol::AgentResponse::ok_json(&call.id, &result)
+                        .unwrap_or_else(|_| {
+                            agent_protocol::AgentResponse::err(
+                                &call.id,
+                                agent_protocol::AgentErrorCode::Internal,
+                                "serialization_error",
+                            )
+                        });
+                    call.respond(resp);
+                } else {
+                    remaining.push((call, started, timeout_ms));
+                }
+            }
+            self.agent_pending_idle_waits = remaining;
+            if !self.agent_pending_idle_waits.is_empty() {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            }
+        }
+    }
+
+    fn drain_confirmed_ai_ui_actions(&mut self, ctx: &egui::Context) {
+        let confirmed = self.ai.take_confirmed_ui_actions();
+        if confirmed.is_empty() {
+            return;
+        }
+        let policy = enterprise_policy::current();
+        if !policy.allow_ai_assistant {
+            return;
+        }
+        for item in confirmed {
+            let Ok(action) =
+                serde_json::from_str::<ai_ui_actions::AiUiAction>(&item.action_json)
+            else {
+                continue;
+            };
+            if ai_ui_actions::validate_ai_ui_action(&action, &policy).is_err() {
+                continue;
+            }
+            match action {
+                ai_ui_actions::AiUiAction::OpenSshExplorer { path } => {
+                    if !policy.allow_sftp {
+                        continue;
+                    }
+                    let _ = self.focus_terminal_tab_by_id(ctx, item.tab_id);
+                    self.ssh_explorer_visible.insert(item.tab_id, true);
+                    if let Some(target_path) = path.as_deref() {
+                        if let Some(profile) = self
+                            .tabs
+                            .iter()
+                            .find(|tab| tab.id == item.tab_id)
+                            .and_then(Terminal::ssh_profile_for_navigation)
+                            .cloned()
+                        {
+                            self.files
+                                .follow_ssh_directory(Some((item.tab_id, &profile, target_path)));
+                        }
+                    }
+                }
+                ai_ui_actions::AiUiAction::OpenFileInEditor { remote_path } => {
+                    if !policy.allow_sftp {
+                        continue;
+                    }
+                    let _ = self.focus_terminal_tab_by_id(ctx, item.tab_id);
+                    self.ssh_explorer_visible.insert(item.tab_id, true);
+                    if let Some(profile) = self
+                        .tabs
+                        .iter()
+                        .find(|tab| tab.id == item.tab_id)
+                        .and_then(Terminal::ssh_profile_for_navigation)
+                        .cloned()
+                    {
+                        self.files.ensure_ssh(
+                            item.tab_id,
+                            &profile,
+                            &self.sessions,
+                            self.ssh_agent.socket(),
+                            true,
+                        );
+                    }
+                    if !self
+                        .files
+                        .open_remote_file_in_editor(item.tab_id, &remote_path)
+                    {
+                        self.open_file_manager(ctx);
+                    }
+                }
+                ai_ui_actions::AiUiAction::OpenTool { tool } => {
+                    if !tool.allowed_by_policy(&policy) {
+                        continue;
+                    }
+                    match tool {
+                        ai_ui_actions::SafeAiTool::Ping => {
+                            if !self.diagnostics.ping_visible {
+                                self.diagnostics.open_ping("");
+                            }
+                            ui_dialogs::Window::new("msg.906055e56391a936").focus_existing(ctx);
+                        }
+                        ai_ui_actions::SafeAiTool::Traceroute => {
+                            self.diagnostics.open_trace(false);
+                            network_diagnostics::Manager::focus_trace(ctx);
+                        }
+                        ai_ui_actions::SafeAiTool::PortForwards => {
+                            self.open_port_forwards_for_tab(ctx, Some(item.tab_id));
+                        }
+                        ai_ui_actions::SafeAiTool::HostTools => {
+                            self.open_host_tools_for_tab(ctx, Some(item.tab_id));
+                        }
+                        ai_ui_actions::SafeAiTool::Files => {
+                            self.open_file_manager(ctx);
+                        }
+                        ai_ui_actions::SafeAiTool::Snippets => {
+                            self.open_snippets_for_tab(ctx, Some(item.tab_id));
+                        }
+                        ai_ui_actions::SafeAiTool::NetworkDiagnostics => {
+                            open_window(
+                                ctx,
+                                &mut self.diagnostics.visible,
+                                ui_dialogs::Window::new("msg.ad8b443d19becb9a"),
+                            );
+                        }
+                    }
+                }
+                ai_ui_actions::AiUiAction::SetSplitLayout { layout } => {
+                    if let Some(parsed) = parse_split_layout_str(&layout) {
+                        let _ = self.apply_split_layout(parsed, &[]);
+                    }
+                }
+                ai_ui_actions::AiUiAction::ResetSplit => {
+                    self.reset_split_layout();
+                }
+                ai_ui_actions::AiUiAction::FocusTab { tab_id } => {
+                    let _ = self.focus_terminal_tab_by_id(ctx, tab_id);
+                }
+            }
+        }
+    }
+
+    fn build_tab_snapshot(&self, tab: &Terminal, active: bool) -> agent_protocol::TabSnapshot {
+        let title_raw = tab.tab_title();
+        let title = self
+            .streamer_mode
+            .mask_display(&ai_security::redact_text(&title_raw));
+        let cwd = tab
+            .shell_directory()
+            .and_then(|dir| dir.path())
+            .map(|p| self.streamer_mode.mask_display(&ai_security::redact_text(p)));
+        let kind = if tab.ssh_profile_for_navigation().is_some() {
+            "ssh"
+        } else {
+            "local"
+        };
+        let privacy_held = self
+            .agent_context_guards
+            .get(&tab.id)
+            .is_some_and(|(_, held)| *held);
+        agent_protocol::TabSnapshot {
+            tab_id: tab.id,
+            title,
+            kind: kind.to_owned(),
+            cwd,
+            active,
+            pinned: tab.pinned,
+            ended: tab.ended,
+            prompt_revision: tab.prompt_revision(),
+            screen_revision: tab.revision(),
+            privacy_held,
+        }
+    }
+
+    fn build_split_snapshot(&self) -> agent_protocol::SplitSnapshot {
+        if let Some(ms) = &self.multi_split {
+            let slot_tab_ids = if !ms.slot_tab_ids.is_empty() {
+                ms.slot_tab_ids.clone()
+            } else if !ms.tab_ids.is_empty() {
+                ms.tab_ids.iter().copied().map(Some).collect()
+            } else {
+                ms.tabs
+                    .iter()
+                    .map(|&idx| self.tabs.get(idx).map(|t| t.id))
+                    .collect()
+            };
+            agent_protocol::SplitSnapshot {
+                active: true,
+                layout: split_layout_name(ms.layout).to_owned(),
+                slot_tab_ids,
+                focused_slot: ms.active_pane,
+            }
+        } else if let Some([a, b]) = self.split_tabs {
+            agent_protocol::SplitSnapshot {
+                active: true,
+                layout: split_layout_name(self.split_layout).to_owned(),
+                slot_tab_ids: vec![Some(a), Some(b)],
+                focused_slot: None,
+            }
+        } else {
+            agent_protocol::SplitSnapshot {
+                active: false,
+                layout: split_layout_name(self.split_layout).to_owned(),
+                slot_tab_ids: Vec::new(),
+                focused_slot: None,
+            }
+        }
+    }
+
+    fn build_workspace_snapshot(
+        &self,
+        ctx: Option<&egui::Context>,
+    ) -> agent_protocol::WorkspaceSnapshot {
+        let active_tab_id = if self.active_rdp_tab.is_none() {
+            self.tabs.get(self.selected).map(|t| t.id)
+        } else {
+            None
+        };
+        let tabs = self
+            .tabs
+            .iter()
+            .enumerate()
+            .map(|(idx, tab)| {
+                let is_active = idx == self.selected && self.active_rdp_tab.is_none();
+                self.build_tab_snapshot(tab, is_active)
+            })
+            .collect();
+        let windows = ctx
+            .or(self.agent_ctx.as_ref())
+            .map_or_else(Vec::new, ui_dialogs::active_windows_snapshot);
+        agent_protocol::WorkspaceSnapshot {
+            protocol_version: agent_protocol::AGENT_PROTOCOL_VERSION,
+            app_version: env!("QUASAR_RELEASE_VERSION").to_owned(),
+            active_tab_id,
+            tabs,
+            split: self.build_split_snapshot(),
+            windows,
+            read_only_mode: self.agent_config.read_only_mode,
+        }
+    }
+
+    fn reset_split_layout(&mut self) {
+        self.multi_split = None;
+        self.split_tabs = None;
+        self.split_layout = SplitLayout::default();
+    }
+
+    fn apply_split_layout(
+        &mut self,
+        layout: SplitLayout,
+        slot_tab_ids: &[Option<u64>],
+    ) -> agent_dispatch::DispatchResult<agent_protocol::SplitSnapshot> {
+        let explicit_ids: Vec<u64> = slot_tab_ids.iter().filter_map(|id| *id).collect();
+        for &id in &explicit_ids {
+            if !self.tabs.iter().any(|tab| tab.id == id) {
+                return Err((
+                    agent_protocol::AgentErrorCode::NotFound,
+                    "tab_not_found".to_owned(),
+                ));
+            }
+        }
+        let target_ids: Vec<u64> = if !explicit_ids.is_empty() {
+            explicit_ids
+        } else if let Some(ms) = &self.multi_split {
+            if !ms.tab_ids.is_empty() {
+                ms.tab_ids.clone()
+            } else {
+                ms.tabs
+                    .iter()
+                    .filter_map(|&idx| self.tabs.get(idx).map(|t| t.id))
+                    .collect()
+            }
+        } else {
+            self.tabs
+                .iter()
+                .filter(|t| !self.detached_tabs.contains(&t.id))
+                .take(4)
+                .map(|t| t.id)
+                .collect()
+        };
+        if target_ids.is_empty() {
+            self.split_layout = layout;
+            return Ok(self.build_split_snapshot());
+        }
+        let mut ms = workspace_tabs::MultiSplit::with_tab_ids(target_ids.clone(), layout);
+        if slot_tab_ids.iter().any(Option::is_none) {
+            ms.slot_tab_ids = slot_tab_ids.to_vec();
+        }
+        self.split_layout = layout;
+        self.multi_split = Some(ms);
+        self.split_tabs = (target_ids.len() >= 2).then_some([target_ids[0], target_ids[1]]);
+        Ok(self.build_split_snapshot())
+    }
+
+    fn read_terminal_screen_for_agent(
+        &mut self,
+        tab_id: u64,
+        max_chars: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::TerminalScreenSnapshot> {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "terminal_not_found".to_owned(),
+            ));
+        };
+        let title = tab.tab_title().into_owned();
+        let cwd = tab.shell_directory().and_then(|d| d.path()).map(str::to_owned);
+        let prompt_revision = tab.prompt_revision();
+        let screen_revision = tab.revision();
+        let screen = tab.parser.screen();
+        let screen_text = screen.contents();
+        let cursor = screen.cursor_position();
+        let ended = tab.ended;
+        let limit = max_chars.unwrap_or(16_384).min(65_536);
+        let (guard, held) = self
+            .agent_context_guards
+            .entry(tab_id)
+            .or_insert_with(|| (ai_security::ContextGuard::default(), false));
+        let snapshot = terminal_agent_view::read_terminal_screen_redacted(
+            tab_id,
+            &title,
+            cwd.as_deref(),
+            prompt_revision,
+            screen_revision,
+            &screen_text,
+            cursor,
+            ended,
+            guard,
+            &self.streamer_mode,
+            limit,
+        );
+        *held = snapshot.privacy_held;
+        Ok(snapshot)
+    }
+
+    fn list_terminal_blocks_for_agent(
+        &mut self,
+        tab_id: u64,
+        limit: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<Vec<agent_protocol::CommandBlockSnapshot>> {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "terminal_not_found".to_owned(),
+            ));
+        };
+        let cap = limit.unwrap_or(64).min(256);
+        let (guard, held) = self
+            .agent_context_guards
+            .entry(tab_id)
+            .or_insert_with(|| (ai_security::ContextGuard::default(), false));
+        let tab = &self.tabs[tab_idx];
+        let blocks = terminal_agent_view::extract_redacted_command_blocks(
+            tab.parser.screen(),
+            tab.block_fold_state(),
+            guard,
+            &self.streamer_mode,
+            cap,
+        );
+        if blocks.iter().any(|b| b.privacy_held) {
+            *held = true;
+        }
+        Ok(blocks)
+    }
+
+    fn read_terminal_block_for_agent(
+        &mut self,
+        tab_id: u64,
+        block_index: usize,
+        max_chars: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::CommandBlockSnapshot> {
+        let Some(tab_idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "terminal_not_found".to_owned(),
+            ));
+        };
+        let cap = max_chars.unwrap_or(16_384).min(65_536);
+        let (guard, held) = self
+            .agent_context_guards
+            .entry(tab_id)
+            .or_insert_with(|| (ai_security::ContextGuard::default(), false));
+        let tab = &self.tabs[tab_idx];
+        match terminal_agent_view::read_command_block_redacted(
+            tab.parser.screen(),
+            tab.block_fold_state(),
+            block_index,
+            guard,
+            &self.streamer_mode,
+            cap,
+        ) {
+            Ok(block) => {
+                if block.privacy_held {
+                    *held = true;
+                }
+                Ok(block)
+            }
+            Err(code) => Err((code, code.as_str().to_owned())),
+        }
+    }
+
+    fn tab_prompt_state(&self, tab_id: u64) -> Option<terminal_agent_view::TabPromptState> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|tab| terminal_agent_view::TabPromptState {
+                tab_id: tab.id,
+                prompt_revision: tab.prompt_revision(),
+                ended: tab.ended,
+                privacy_held: self
+                    .agent_context_guards
+                    .get(&tab.id)
+                    .is_some_and(|(_, held)| *held),
+            })
+    }
+
+    fn resolve_agent_window_security(
+        &self,
+        ctx: Option<&egui::Context>,
+        window_key: &str,
+    ) -> Option<ui_automation::WindowSecurityClass> {
+        if window_key == "root" {
+            return Some(ui_automation::WindowSecurityClass::Normal);
+        }
+        let target_ctx = ctx.or(self.agent_ctx.as_ref())?;
+        ui_dialogs::active_windows_snapshot(target_ctx)
+            .into_iter()
+            .find(|w| w.window_key == window_key)
+            .map(|w| w.security_class)
     }
 
     fn poll_network_watch(&mut self, ctx: &egui::Context) {
@@ -7149,6 +8554,7 @@ impl App {
         let summon_hotkey: Option<tray::SummonHotkey> =
             storage::load("summon-hotkey.json").ok().flatten();
         let (bg_save_error_tx, bg_save_error_rx) = std::sync::mpsc::channel();
+        let (agent_screenshot_audit_tx, agent_screenshot_audit_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             file_picker_broker: Some(file_picker_broker::Broker::new(ctx)),
             ai: ai_assistant::Manager::default(),
@@ -7376,7 +8782,33 @@ impl App {
             cert_trust_ui: saved_connections::CertTrustUi::new(),
             group_add_menu: None,
             pending_paste_transform: paste_guard::PasteTransform::AsIs,
+            agent_config: agent_security::AgentControlConfig::load_or_default(),
+            agent_policy_cache: enterprise_policy::current(),
+            agent_audit_log: agent_security::AgentAuditLog::new(),
+            agent_rate_limiter: agent_security::TokenBucketRateLimiter::new(
+                agent_security::DEFAULT_MAX_REQUESTS_PER_SEC,
+            ),
+            agent_ipc_server: None,
+            agent_ipc_rx: None,
+            agent_ipc_allowed_runtime: enable_tray,
+            agent_screenshot: agent_screenshot::ScreenshotCoordinator::default(),
+            agent_idle: agent_screenshot::IdleDetector::default(),
+            agent_settings_window: agent_settings_ui::AgentSettingsWindow::new(),
+            ai_agent_guide_window: agent_settings_ui::AiAgentGuideWindow::new(),
+            agent_prompt_wait: terminal_agent_view::PromptWaitTracker::new(),
+            agent_context_guards: std::collections::HashMap::new(),
+            agent_ctx: Some(ctx.clone()),
+            agent_pending_screenshots: std::collections::HashMap::new(),
+            agent_screenshot_audit_tx,
+            agent_screenshot_audit_rx,
+            agent_pending_prompt_waits: std::collections::HashMap::new(),
+            agent_pending_idle_waits: Vec::new(),
         };
+        app.agent_rate_limiter
+            .set_rate(app.agent_config.effective_max_requests_per_sec());
+        if enable_tray {
+            app.sync_agent_ipc_lifecycle(ctx);
+        }
         app.sync_snippets_to_consumers();
         app.register_known_streamer_identities();
         app.files
@@ -10849,16 +12281,22 @@ impl App {
         let main_workspace_empty =
             self.attached_terminal_indices().is_empty() && self.attached_rdp_entries().is_empty();
         egui::TopBottomPanel::top("brand").show(ctx, |ui| {
-            if render_main_window_header_with_status(
+            let (open_palette, revoke_agent) = render_main_window_header_full(
                 ui,
                 compact,
                 main_workspace_empty && !self.appearance.minimalist_mode(),
-                self.appearance.reduced_motion(),
+                self.agent_idle
+                    .effective_reduced_motion(self.appearance.reduced_motion()),
                 !ui_dialogs::modal_is_open(ctx),
                 self.process_is_elevated,
                 self.streamer_mode.enabled,
-            ) {
+                self.active_agent_clients(),
+            );
+            if open_palette {
                 self.command_palette.open(ctx);
+            }
+            if revoke_agent {
+                self.revoke_and_disable_agent_control(ctx);
             }
         });
         if !self.appearance.minimalist_mode()
@@ -12887,7 +14325,22 @@ impl App {
                 }
             },
         );
-        ui.separator();
+        let ssh_frame_header = tab.ssh_profile_for_navigation().and_then(|profile| {
+            let resolved_ip = tab
+                .shell_directory()
+                .and_then(|d| d.metrics().ip.clone())
+                .filter(|ip| !ip.trim().is_empty())
+                .unwrap_or_else(|| profile.host.trim().to_owned());
+            let group = self.streamer_mode.mask_display(profile.group.trim());
+            let name = self.streamer_mode.mask_display(profile.name.trim());
+            let ip = self.streamer_mode.mask_display(resolved_ip.trim());
+            format_ssh_frame_header(&group, &name, &ip)
+        });
+        if let Some(header) = ssh_frame_header.as_deref() {
+            paint_ssh_top_frame_header(ui, header);
+        } else {
+            ui.separator();
+        }
         let _ = &open_search;
         let mut finished_asciicast: Option<asciicast::AsciicastRecorder> = None;
         let mut open_snippets_for_tab: Option<u64> = None;
@@ -14381,6 +15834,10 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(mut server) = self.agent_ipc_server.take() {
+            server.shutdown();
+        }
+        self.agent_ipc_rx = None;
         input_inject::release_all();
         if !std::thread::panicking() {
             self.save_pinned_tabs_on_exit();
@@ -14972,6 +16429,18 @@ impl App {
     }
 
     fn update_ui(&mut self, ctx: &egui::Context) {
+        self.agent_ctx = Some(ctx.clone());
+        let agent_policy_now = enterprise_policy::current();
+        self.agent_policy_cache = agent_policy_now.clone();
+        let agent_allowed_now =
+            agent_security::effective_agent_control_allowed(&agent_policy_now, &self.agent_config);
+        #[cfg(not(test))]
+        if ui_automation::is_collection_active(ctx) != agent_allowed_now {
+            ui_automation::set_collection_active(ctx, agent_allowed_now);
+        }
+        
+        ui_automation::begin_frame(ctx, "root", ui_automation::WindowSecurityClass::Normal);
+        let _ui_automation_frame = UiAutomationFrameGuard(ctx);
         egui_winit::set_rdp_keyboard_capture(ctx, None);
         egui_winit::set_remote_clipboard_capture(ctx, false);
         if ctx.viewport_id() == egui::ViewportId::ROOT && self.root_window_fit.settle(ctx) {
@@ -15456,6 +16925,7 @@ impl App {
         }
         self.x11_settings.poll();
         self.poll_runtime_ctl(ctx);
+        self.poll_agent_ipc(ctx);
         self.poll_network_watch(ctx);
         self.poll_async_background_tasks(ctx);
         self.sync_multi_split_and_zoom(ctx);
@@ -16234,6 +17704,7 @@ impl App {
         }
         if enterprise_policy::current().allow_ai_assistant {
             self.ai.sync(ctx, &mut self.tabs);
+            self.drain_confirmed_ai_ui_actions(ctx);
         }
         if self
             .ssh_agent_tab
@@ -18441,6 +19912,34 @@ impl App {
         if hide_to_tray && !self.confirm_application_exit && self.tray.is_some() {
             ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Visible(false));
         }
+        if self.ai_agent_guide_window.visible {
+            let exe_path = std::env::current_exe()
+                .unwrap_or_else(|_| std::path::PathBuf::from("quasar-terminal"));
+            let guide_action = self.ai_agent_guide_window.show(ctx, &exe_path);
+            if guide_action.open_agent_settings {
+                self.agent_settings_window.open(&self.agent_config);
+                ui_dialogs::Window::new(agent_settings_ui::I18N_AGENT_WINDOW_TITLE)
+                    .id(egui::Id::new(agent_settings_ui::AGENT_SETTINGS_WINDOW_KEY))
+                    .focus_existing(ctx);
+            }
+        }
+        if self.agent_settings_window.visible {
+            let exe_path = std::env::current_exe()
+                .unwrap_or_else(|_| std::path::PathBuf::from("quasar-terminal"));
+            let active_clients = self.active_agent_clients();
+            let policy = enterprise_policy::current();
+            let action = self.agent_settings_window.show(
+                ctx,
+                &policy,
+                &self.agent_config,
+                &self.agent_audit_log,
+                active_clients,
+                &exe_path,
+            );
+            self.handle_agent_settings_action(ctx, action);
+        }
+        drop(_ui_automation_frame);
+        self.finish_agent_frame_idle(ctx);
     }
 }
 
@@ -20553,6 +22052,7 @@ impl App {
                 .modal_min_width(360.0)
                 .collapsible(false)
                 .modal(true)
+                .security_class(ui_automation::WindowSecurityClass::AuthChallenge)
                 .resizable(false)
                 .show(ctx, |ui| {
                     let mut enter_pressed = false;
@@ -20729,6 +22229,7 @@ impl App {
                 .modal_min_width(340.0)
                 .collapsible(false)
                 .modal(true)
+                .security_class(ui_automation::WindowSecurityClass::AuthChallenge)
                 .resizable(false)
                 .show(ctx, |ui| {
                     ui.label(crate::tr_format!(
@@ -21013,6 +22514,635 @@ fn open_window(ctx: &egui::Context, visible: &mut bool, window: ui_dialogs::Wind
     window.focus_existing(ctx);
 }
 
+struct UiAutomationFrameGuard<'a>(&'a egui::Context);
+
+impl Drop for UiAutomationFrameGuard<'_> {
+    fn drop(&mut self) {
+        ui_automation::end_frame(self.0);
+    }
+}
+
+fn parse_split_layout_str(raw: &str) -> Option<SplitLayout> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "auto" => Some(SplitLayout::Auto),
+        "side_by_side" | "side-by-side" | "horizontal" | "right" => Some(SplitLayout::SideBySide),
+        "stacked" | "vertical" | "bottom" | "down" => Some(SplitLayout::Stacked),
+        "one_plus_two" | "one-plus-two" | "1+2" => Some(SplitLayout::OnePlusTwo),
+        "two_plus_one" | "two-plus-one" | "2+1" => Some(SplitLayout::TwoPlusOne),
+        "grid_2x2" | "grid-2x2" | "grid" | "2x2" => Some(SplitLayout::Grid2x2),
+        _ => None,
+    }
+}
+
+fn split_layout_name(layout: SplitLayout) -> &'static str {
+    match layout {
+        SplitLayout::Auto => "auto",
+        SplitLayout::SideBySide => "side_by_side",
+        SplitLayout::Stacked => "stacked",
+        SplitLayout::OnePlusTwo => "one_plus_two",
+        SplitLayout::TwoPlusOne => "two_plus_one",
+        SplitLayout::Grid2x2 => "grid_2x2",
+    }
+}
+
+fn denial_to_agent_error(
+    denial: agent_security::AgentDenial,
+) -> agent_protocol::AgentErrorCode {
+    match denial {
+        agent_security::AgentDenial::DisabledByPolicy => {
+            agent_protocol::AgentErrorCode::DisabledByPolicy
+        }
+        agent_security::AgentDenial::DisabledByUser
+        | agent_security::AgentDenial::TerminalReadDisabled
+        | agent_security::AgentDenial::TerminalInputDisabled
+        | agent_security::AgentDenial::UiInvokeDisabled
+        | agent_security::AgentDenial::ScreenshotsDisabled => {
+            agent_protocol::AgentErrorCode::DisabledByUser
+        }
+        agent_security::AgentDenial::ReadOnlyMode => agent_protocol::AgentErrorCode::ReadOnlyMode,
+        agent_security::AgentDenial::SecretWindowBlocked => {
+            agent_protocol::AgentErrorCode::SecretWindowBlocked
+        }
+        agent_security::AgentDenial::SecretControlBlocked => {
+            agent_protocol::AgentErrorCode::SecretControlBlocked
+        }
+        agent_security::AgentDenial::ProtectedModalBlocked => {
+            agent_protocol::AgentErrorCode::ProtectedModalBlocked
+        }
+        agent_security::AgentDenial::RateLimited => agent_protocol::AgentErrorCode::RateLimited,
+    }
+}
+
+impl agent_dispatch::AgentHost for App {
+    fn policy(&self) -> &enterprise_policy::Policy {
+        &self.agent_policy_cache
+    }
+
+    fn agent_config(&self) -> &agent_security::AgentControlConfig {
+        &self.agent_config
+    }
+
+    fn audit_log_mut(&mut self) -> &mut agent_security::AgentAuditLog {
+        &mut self.agent_audit_log
+    }
+
+    fn rate_limiter_mut(&mut self) -> &mut agent_security::TokenBucketRateLimiter {
+        &mut self.agent_rate_limiter
+    }
+
+    fn workspace_snapshot(&self) -> agent_protocol::WorkspaceSnapshot {
+        self.build_workspace_snapshot(None)
+    }
+
+    fn command_list(&self) -> Vec<agent_protocol::CommandDescriptor> {
+        command_palette::Command::all_descriptors(&self.agent_policy_cache)
+    }
+
+    fn run_command(&mut self, command_id: &str) -> agent_dispatch::DispatchResult<()> {
+        let Some(command) = command_palette::Command::from_stable_id(command_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "command_not_found".to_owned(),
+            ));
+        };
+        let Some(ctx) = self.agent_ctx.clone() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        App::run_command(self, &ctx, command);
+        Ok(())
+    }
+
+    fn tab_open(
+        &mut self,
+        cwd: Option<&str>,
+        ssh_profile: Option<&str>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::TabSnapshot> {
+        let spawned = if let Some(ssh_target) = ssh_profile {
+            if !self.agent_policy_cache.allow_ssh {
+                return Err((
+                    agent_protocol::AgentErrorCode::DisabledByPolicy,
+                    "ssh_disabled_by_policy".to_owned(),
+                ));
+            }
+            let needle = ssh_target.trim();
+            let Some(profile) = self
+                .sessions
+                .iter()
+                .find(|s| {
+                    s.name.eq_ignore_ascii_case(needle) || s.host.eq_ignore_ascii_case(needle)
+                })
+                .cloned()
+            else {
+                return Err((
+                    agent_protocol::AgentErrorCode::NotFound,
+                    "ssh_profile_not_found".to_owned(),
+                ));
+            };
+            self.ssh_terminal(profile)
+        } else {
+            let mut cmd = terminal::local_command();
+            let dir_result = if let Some(dir) = cwd.filter(|d| !d.trim().is_empty()) {
+                cmd.cwd(dir);
+                Ok(())
+            } else {
+                terminal::apply_local_home(&mut cmd, false)
+            };
+            dir_result.and_then(|()| {
+                let mut term = Terminal::spawn(
+                    crate::i18n::text("msg.25e6167fd50c87a3").into(),
+                    cmd,
+                )?;
+                term.mark_restorable_local();
+                Ok(term)
+            })
+        };
+        match spawned {
+            Ok(term) => {
+                self.push_terminal(term);
+                let idx = self.selected;
+                Ok(self.build_tab_snapshot(&self.tabs[idx], true))
+            }
+            Err(err) => Err((
+                agent_protocol::AgentErrorCode::Internal,
+                format!("{err:#}"),
+            )),
+        }
+    }
+
+    fn tab_focus(&mut self, tab_id: u64) -> agent_dispatch::DispatchResult<()> {
+        let Some(idx) = self.tabs.iter().position(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "tab_not_found".to_owned(),
+            ));
+        };
+        if let Some(ctx) = self.agent_ctx.clone() {
+            let _ = self.focus_terminal_tab_by_id(&ctx, tab_id);
+        } else {
+            self.selected = idx;
+            self.active_rdp_tab = None;
+        }
+        Ok(())
+    }
+
+    fn tab_close(&mut self, tab_id: u64) -> agent_dispatch::DispatchResult<()> {
+        let Some(tab) = self.tabs.iter().find(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "tab_not_found".to_owned(),
+            ));
+        };
+        if tab.pinned {
+            return Err((
+                agent_protocol::AgentErrorCode::ProtectedModalBlocked,
+                "tab_is_pinned".to_owned(),
+            ));
+        }
+        if self.tab_is_prod(tab) {
+            return Err((
+                agent_protocol::AgentErrorCode::AwaitingUserConfirmation,
+                "prod_tab_close_requires_confirmation".to_owned(),
+            ));
+        }
+        self.close_terminal_tab(tab_id);
+        Ok(())
+    }
+
+    fn tab_set_split(
+        &mut self,
+        layout: &str,
+        slot_tab_ids: &[Option<u64>],
+    ) -> agent_dispatch::DispatchResult<agent_protocol::SplitSnapshot> {
+        let Some(parsed) = parse_split_layout_str(layout) else {
+            return Err((
+                agent_protocol::AgentErrorCode::InvalidRequest,
+                "invalid_split_layout".to_owned(),
+            ));
+        };
+        self.apply_split_layout(parsed, slot_tab_ids)
+    }
+
+    fn tab_reset_split(
+        &mut self,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::SplitSnapshot> {
+        self.reset_split_layout();
+        Ok(self.build_split_snapshot())
+    }
+
+    fn terminal_read_screen(
+        &mut self,
+        tab_id: u64,
+        max_chars: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::TerminalScreenSnapshot> {
+        self.read_terminal_screen_for_agent(tab_id, max_chars)
+    }
+
+    fn terminal_list_blocks(
+        &mut self,
+        tab_id: u64,
+        limit: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<Vec<agent_protocol::CommandBlockSnapshot>> {
+        self.list_terminal_blocks_for_agent(tab_id, limit)
+    }
+
+    fn terminal_read_block(
+        &mut self,
+        tab_id: u64,
+        block_index: usize,
+        max_chars: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::CommandBlockSnapshot> {
+        self.read_terminal_block_for_agent(tab_id, block_index, max_chars)
+    }
+
+    fn terminal_is_prod(&self, tab_id: u64) -> Option<bool> {
+        self.tabs
+            .iter()
+            .find(|t| t.id == tab_id)
+            .map(|t| self.tab_is_prod(t))
+    }
+
+    fn queue_terminal_paste_confirmation(
+        &mut self,
+        tab_id: u64,
+        command: &str,
+        submit: bool,
+        analysis: &paste_guard::PasteAnalysis,
+        is_prod: bool,
+    ) -> agent_dispatch::DispatchResult<()> {
+        if !self.tabs.iter().any(|t| t.id == tab_id) {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "terminal_not_found".to_owned(),
+            ));
+        }
+        let owner_viewport = if self.detached_tabs.contains(&tab_id) {
+            ui_dialogs::Window::new_display("")
+                .id(egui::Id::new(("detached-terminal-window", tab_id)))
+                .viewport_id()
+        } else {
+            egui::ViewportId::ROOT
+        };
+        let mut text = command.to_owned();
+        if submit && !text.ends_with('\n') && !text.ends_with('\r') {
+            text.push('\n');
+        }
+        self.pending_paste = Some(paste_guard::PendingPaste {
+            text,
+            analysis: analysis.clone(),
+            is_prod,
+            broadcast: false,
+        });
+        self.pending_paste_target = Some(tab_id);
+        self.pending_paste_viewport = Some(owner_viewport);
+        if let Some(ctx) = &self.agent_ctx {
+            ctx.request_repaint();
+        }
+        Ok(())
+    }
+
+    fn terminal_write_direct(
+        &mut self,
+        tab_id: u64,
+        command: &str,
+        submit: bool,
+    ) -> agent_dispatch::DispatchResult<()> {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == tab_id) else {
+            return Err((
+                agent_protocol::AgentErrorCode::NotFound,
+                "terminal_not_found".to_owned(),
+            ));
+        };
+        if tab.ended {
+            return Err((
+                agent_protocol::AgentErrorCode::InvalidRequest,
+                "terminal_ended".to_owned(),
+            ));
+        }
+        tab.write(command.as_bytes()).map_err(|err| {
+            (
+                agent_protocol::AgentErrorCode::Internal,
+                format!("{err:#}"),
+            )
+        })?;
+        if submit {
+            tab.write(b"\r").map_err(|err| {
+                (
+                    agent_protocol::AgentErrorCode::Internal,
+                    format!("{err:#}"),
+                )
+            })?;
+        }
+        Ok(())
+    }
+
+    fn terminal_wait_prompt(
+        &mut self,
+        request_id: &str,
+        tab_id: u64,
+        since_prompt_rev: u64,
+        timeout_ms: u64,
+    ) -> agent_dispatch::DispatchResult<serde_json::Value> {
+        let state = self.tab_prompt_state(tab_id);
+        match self.agent_prompt_wait.wait_prompt(
+            request_id.to_owned(),
+            tab_id,
+            since_prompt_rev,
+            timeout_ms,
+            state,
+        ) {
+            Ok(Some(outcome)) => serde_json::to_value(&outcome).map_err(|_| {
+                (
+                    agent_protocol::AgentErrorCode::Internal,
+                    "serialization_error".to_owned(),
+                )
+            }),
+            Ok(None) => Ok(serde_json::json!({
+                "request_id": request_id,
+                "tab_id": tab_id,
+                "waiting": true,
+            })),
+            Err(code) => Err((code, code.as_str().to_owned())),
+        }
+    }
+
+    fn connections_list(
+        &self,
+        query: Option<&str>,
+        limit: Option<usize>,
+    ) -> Vec<agent_protocol::ConnectionSummary> {
+        let needle = query
+            .map(str::trim)
+            .filter(|q| !q.is_empty())
+            .map(str::to_lowercase);
+        let cap = limit.unwrap_or(200).min(500);
+        let mut results = Vec::new();
+        for (idx, session) in self.sessions.iter().enumerate() {
+            if results.len() >= cap {
+                break;
+            }
+            let name = self.streamer_mode.mask_display(&session.name);
+            let host = self.streamer_mode.mask_display(&session.host);
+            let group = (!session.group.trim().is_empty()).then(|| session.group.clone());
+            let env = (!session.environment.trim().is_empty())
+                .then(|| session.environment.clone());
+            if let Some(ref q) = needle {
+                let hay = format!(
+                    "{} {} {} ssh",
+                    session.name.to_lowercase(),
+                    session.host.to_lowercase(),
+                    session.group.to_lowercase()
+                );
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            results.push(agent_protocol::ConnectionSummary {
+                id: format!("ssh:{idx}"),
+                name,
+                host,
+                protocol: "ssh".to_owned(),
+                port: Some(session.port),
+                group,
+                environment: env,
+            });
+        }
+        for entry in self.other_saved_entries() {
+            if results.len() >= cap {
+                break;
+            }
+            if let Some(ref q) = needle {
+                let hay = format!(
+                    "{} {} {} {}",
+                    entry.name.to_lowercase(),
+                    entry.address.to_lowercase(),
+                    entry.group.to_lowercase(),
+                    entry.protocol.to_lowercase()
+                );
+                if !hay.contains(q) {
+                    continue;
+                }
+            }
+            results.push(agent_protocol::ConnectionSummary {
+                id: entry.welcome_key(),
+                name: self.streamer_mode.mask_display(&entry.name),
+                host: self.streamer_mode.mask_display(&entry.address),
+                protocol: entry.protocol,
+                port: None,
+                group: (!entry.group.trim().is_empty()).then_some(entry.group),
+                environment: (!entry.environment.trim().is_empty())
+                    .then_some(entry.environment),
+            });
+        }
+        results
+    }
+
+    fn files_list(
+        &self,
+        side: &str,
+        limit: Option<usize>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::FilesPanelSnapshot> {
+        let normalized = match side.trim().to_ascii_lowercase().as_str() {
+            "left" | "local" => "local",
+            "right" | "remote" => "remote",
+            "ssh" => "ssh",
+            "explorer" => "explorer",
+            _ => {
+                return Err((
+                    agent_protocol::AgentErrorCode::InvalidRequest,
+                    "invalid_files_side".to_owned(),
+                ));
+            }
+        };
+        let cap = limit.unwrap_or(200).min(1000);
+        Ok(self.files.export_panel_snapshot(normalized, cap))
+    }
+
+    fn window_list(&self) -> Vec<agent_protocol::WindowSnapshot> {
+        self.agent_ctx
+            .as_ref()
+            .map_or_else(Vec::new, ui_dialogs::active_windows_snapshot)
+    }
+
+    fn window_security_for_key(
+        &self,
+        window_key: &str,
+    ) -> Option<ui_automation::WindowSecurityClass> {
+        self.resolve_agent_window_security(None, window_key)
+    }
+
+    fn window_focus(&mut self, window_key: &str) -> agent_dispatch::DispatchResult<()> {
+        let Some(ctx) = self.agent_ctx.clone() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        if window_key == "root" {
+            ctx.send_viewport_cmd_to(
+                egui::ViewportId::ROOT,
+                egui::ViewportCommand::Minimized(false),
+            );
+            ctx.send_viewport_cmd_to(egui::ViewportId::ROOT, egui::ViewportCommand::Focus);
+            return Ok(());
+        }
+        if ui_dialogs::focus_window_by_key(&ctx, window_key) {
+            Ok(())
+        } else {
+            Err((
+                agent_protocol::AgentErrorCode::ProtectedModalBlocked,
+                "window_focus_blocked".to_owned(),
+            ))
+        }
+    }
+
+    fn window_close(&mut self, window_key: &str) -> agent_dispatch::DispatchResult<()> {
+        let Some(ctx) = self.agent_ctx.clone() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        ui_dialogs::close_window_by_key(&ctx, window_key).map_err(|reason| {
+            let code = match reason {
+                "secret_window_blocked" => agent_protocol::AgentErrorCode::SecretWindowBlocked,
+                "protected_modal_blocked" | "window_not_closable" => {
+                    agent_protocol::AgentErrorCode::ProtectedModalBlocked
+                }
+                "not_found" => agent_protocol::AgentErrorCode::NotFound,
+                _ => agent_protocol::AgentErrorCode::InvalidRequest,
+            };
+            (code, reason.to_owned())
+        })
+    }
+
+    fn ui_tree(
+        &self,
+        window_key: Option<&str>,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::UiTreeSnapshot> {
+        let Some(ctx) = self.agent_ctx.as_ref() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        let nodes = self.filter_public_ui_tree_nodes(
+            ctx,
+            ui_automation::snapshot_nodes_for_viewport(ctx, window_key),
+        );
+        Ok(agent_protocol::UiTreeSnapshot::from_nodes(
+            window_key.map(str::to_owned),
+            nodes,
+        ))
+    }
+
+    fn ui_node_security(
+        &self,
+        automation_id: &str,
+    ) -> Option<(
+        ui_automation::WindowSecurityClass,
+        ui_automation::UiNodeSecurityClass,
+    )> {
+        let ctx = self.agent_ctx.as_ref()?;
+        let node = ui_automation::snapshot_nodes_for_viewport(ctx, None)
+            .into_iter()
+            .find(|n| n.automation_id == automation_id)?;
+        let win_sec = self
+            .resolve_agent_window_security(Some(ctx), &node.viewport_key)
+            .unwrap_or(ui_automation::WindowSecurityClass::Normal);
+        Some((win_sec, node.security_class))
+    }
+
+    fn ui_enqueue_invoke(
+        &mut self,
+        request_id: &str,
+        automation_id: &str,
+    ) -> agent_dispatch::DispatchResult<()> {
+        let Some(ctx) = self.agent_ctx.as_ref() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        ui_automation::enqueue_action(
+            ctx,
+            ui_automation::PendingUiAction::Invoke {
+                request_id: request_id.to_owned(),
+                automation_id: automation_id.to_owned(),
+            },
+        )
+        .map_err(|err| (agent_protocol::AgentErrorCode::RateLimited, err))?;
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn ui_enqueue_set_value(
+        &mut self,
+        request_id: &str,
+        automation_id: &str,
+        value: &str,
+    ) -> agent_dispatch::DispatchResult<()> {
+        let Some(ctx) = self.agent_ctx.as_ref() else {
+            return Err((
+                agent_protocol::AgentErrorCode::Internal,
+                "ui_context_unavailable".to_owned(),
+            ));
+        };
+        ui_automation::enqueue_action(
+            ctx,
+            ui_automation::PendingUiAction::SetValue {
+                request_id: request_id.to_owned(),
+                automation_id: automation_id.to_owned(),
+                value: value.to_owned(),
+            },
+        )
+        .map_err(|err| (agent_protocol::AgentErrorCode::RateLimited, err))?;
+        ctx.request_repaint();
+        Ok(())
+    }
+
+    fn ui_screenshot(
+        &mut self,
+        _request_id: &str,
+        window_key: Option<&str>,
+        _annotate: bool,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::ScreenshotResponse> {
+        if let Some(key) = window_key {
+            match self.resolve_agent_window_security(None, key) {
+                None => {
+                    return Err((
+                        agent_protocol::AgentErrorCode::NotFound,
+                        "window_not_found".to_owned(),
+                    ));
+                }
+                Some(
+                    ui_automation::WindowSecurityClass::SecretVault
+                    | ui_automation::WindowSecurityClass::AuthChallenge,
+                ) => {
+                    return Err((
+                        agent_protocol::AgentErrorCode::SecretWindowBlocked,
+                        "secret_window_blocked".to_owned(),
+                    ));
+                }
+                Some(_) => {}
+            }
+        }
+        Err((
+            agent_protocol::AgentErrorCode::Timeout,
+            "screenshot_requires_async_event".to_owned(),
+        ))
+    }
+
+    fn ui_wait_idle(
+        &mut self,
+        timeout_ms: u64,
+    ) -> agent_dispatch::DispatchResult<agent_protocol::WaitIdleResult> {
+        Ok(self.agent_idle.wait_idle(timeout_ms))
+    }
+}
+
 fn menu_item(ui: &mut egui::Ui, title: &str, visible: &mut bool) {
     menu_window(ui, crate::i18n::text(title), visible, ui_dialogs::Window::new(title));
 }
@@ -21041,9 +23171,34 @@ fn render_main_window_header_with_status(
     elevated: bool,
     streamer_active: bool,
 ) -> bool {
+    render_main_window_header_full(
+        ui,
+        compact,
+        welcome,
+        reduced,
+        enabled,
+        elevated,
+        streamer_active,
+        0,
+    )
+    .0
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_main_window_header_full(
+    ui: &mut egui::Ui,
+    compact: bool,
+    welcome: bool,
+    reduced: bool,
+    enabled: bool,
+    elevated: bool,
+    streamer_active: bool,
+    active_agent_clients: usize,
+) -> (bool, bool) {
     use egui::ViewportCommand;
     use ui_widgets::Icon;
     let mut open_palette = false;
+    let mut revoke_agent = false;
     let (maximized, fullscreen) = ui.input(|input| {
         let viewport = input.viewport();
         (viewport.maximized == Some(true), viewport.fullscreen == Some(true))
@@ -21146,6 +23301,9 @@ fn render_main_window_header_with_status(
                 .response
                 .on_hover_text(i18n::text("msg.940f64d84ef4c68b"));
         }
+        if agent_settings_ui::render_active_agent_badge(ui, active_agent_clients) {
+            revoke_agent = true;
+        }
         
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut caption_right = ui.max_rect().right();
@@ -21196,7 +23354,7 @@ fn render_main_window_header_with_status(
             }
         });
     });
-    open_palette
+    (open_palette, revoke_agent)
 }
 
 fn find_third_party_notices() -> Option<std::path::PathBuf> {

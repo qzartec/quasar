@@ -9,6 +9,13 @@ pub fn ssh_permission_identity_parts(
     Some(format!("{user}@{host}:{port}\u{1f}{fingerprint:x}"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConfirmedAiUiAction {
+    pub tab_id: u64,
+    pub action_json: String,
+    pub summary: String,
+}
+
 pub trait AiTerminal {
     fn tab_id(&self) -> u64;
     fn is_ended(&self) -> bool;

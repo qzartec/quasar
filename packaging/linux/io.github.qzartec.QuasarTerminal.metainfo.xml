@@ -4,7 +4,7 @@
   <metadata_license>CC0-1.0</metadata_license>
   <project_license>Apache-2.0</project_license>
   <name>QUASAR Terminal</name>
-  <summary>Native Rust SSH/SFTP, RDP, VNC client, file manager, code editor, and network tools</summary>
+  <summary>Native Rust SSH/SFTP, RDP, VNC client, file manager, code editor, network tools, and opt-in MCP</summary>
   <developer id="io.github.qzartec">
     <name>Andrey Filatov, Egor Filatov</name>
   </developer>
@@ -15,12 +15,12 @@
       administration in a single native executable.
     </p>
     <ul>
-      <li>Low-latency SSH terminal emulator with integrated SFTP Explorer (libssh2 and full OpenSSH SFTP), adaptive VPN-bypass routing, 1-second hold or fast double-tap Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), keyboard-layout cursor and password border indicators, Smart Paste Guard, PROD/STG/LAB barriers, output highlighting, OSC 8/OSC 133, built-in ZMODEM, ssh-copy-id, staged Run on N Hosts, Tear-off windows, and Ctrl+K Command Palette</li>
+      <li>Low-latency SSH terminal emulator with integrated SFTP Explorer (libssh2 and full OpenSSH SFTP), interactive schematic split layouts with drag-and-drop and pinned-tab persistence, light-green active tab highlight, SSH top-right frame identity (group, name, IP), hardened Ctrl+C and arrow-key handling, adaptive VPN-bypass routing, 1-second hold or fast double-tap Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), keyboard-layout cursor and password border indicators, Smart Paste Guard, PROD/STG/LAB barriers, output highlighting, OSC 8/OSC 133, built-in ZMODEM, ssh-copy-id, staged Run on N Hosts, Tear-off windows, and Ctrl+K Command Palette</li>
       <li>Native RDP (IronRDP with live selectable connection log terminal, TLS 1.2 compatibility fallback, real connection tests, ping markers, USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
       <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and virtualized S3 with interactive conflict cards and native Wayland/GNOME and X11 Drag and Drop</li>
       <li>Syntax-highlighted code editor with floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
       <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
-      <li>Named Vault credentials and known_hosts manager, read-only Enterprise Policy mode, Confirmations &amp; Remembered Decisions center, optional opt-in AI terminal assistant (disabled by default), Minimalist zero-repaint mode, and locale-independent in-app updates with a web-style What's New modal</li>
+      <li>Unified Settings AI submenu with an optional SSH AI assistant (disabled by default, confirmed ui_action &amp; direct remote file open) and opt-in four-level External AI Agent Control (stdio MCP server, ctl CLI, AT-SPI2/AccessKit accessibility tree, and Set-of-Mark redacted screenshots), plus Named Vault credentials, known_hosts manager, read-only Enterprise Policy mode, Minimalist zero-repaint mode, and locale-independent in-app updates</li>
     </ul>
   </description>
   <launchable type="desktop-id">io.github.qzartec.QuasarTerminal.desktop</launchable>
@@ -51,6 +51,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.42.0" date="2026-12-22">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.42.0-1.fc45</url>
+      <description>
+        <p>Introduces opt-in four-level AI agent UI control over local MCP, CLI, AccessKit, and redacted Set-of-Mark screenshots, adds a unified Settings AI submenu with a self-contained guide, refines active-tab and SSH frame visuals, and fixes Settings submenu freezes, multibyte Ctrl shortcut crashes, and SSH Ctrl+C and arrow-key reliability.</p>
+      </description>
+    </release>
     <release version="6.41.0" date="2026-12-20">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.41.0-1.fc45</url>
       <description>

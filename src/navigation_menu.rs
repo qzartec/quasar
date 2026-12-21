@@ -10,6 +10,7 @@ pub(crate) enum Setting {
     KnownHosts,
     TrustedCerts,
     Agent,
+    AgentControl,
     Proxy,
     Tunnels,
     PortForwards,
@@ -17,6 +18,7 @@ pub(crate) enum Setting {
     Links,
     X11,
     Ai,
+    AiAgentGuide,
     Snippets,
     OutputTriggers,
     HostTools,
@@ -42,6 +44,7 @@ impl Setting {
             Self::KnownHosts => "msg.45c0ac83a98580ef",
             Self::TrustedCerts => "msg.ee2abb32ad93511d",
             Self::Agent => "msg.ec942199fad7c98b",
+            Self::AgentControl => "msg.ed8c635a86333bcb",
             Self::Proxy => "msg.a68ee4167406a050",
             Self::Tunnels => "msg.234f173aaf851294",
             Self::PortForwards => "msg.427e975b33b4fa2d",
@@ -49,6 +52,7 @@ impl Setting {
             Self::Links => "msg.d991069b647d1402",
             Self::X11 => "msg.48a0421893e031cb",
             Self::Ai => "msg.7ca420dc40caac69",
+            Self::AiAgentGuide => "msg.e7abf3667a1a6782",
             Self::Snippets => "msg.1f438e719794e7a8",
             Self::OutputTriggers => "msg.2e969c21c966bf28",
             Self::HostTools => "msg.773a69332e58c610",
@@ -67,6 +71,10 @@ impl Setting {
 }
 
 pub(crate) const SETTINGS_GROUPS: &[(&str, &[Setting])] = &[
+    (
+        "msg.fc063eb6eb515902",
+        &[Setting::Ai, Setting::AgentControl, Setting::AiAgentGuide],
+    ),
     (
         "msg.1a1b799f46dc31e1",
         &[
@@ -119,11 +127,11 @@ pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Se
         (i18n::text(Language.key()), ""),
         (i18n::text(Appearance.key()), ""),
         (i18n::text(RememberedDecisions.key()), ""),
-        (i18n::text(Ai.key()), ""),
         (i18n::text(SETTINGS_GROUPS[0].0), ""),
         (i18n::text(SETTINGS_GROUPS[1].0), ""),
         (i18n::text(SETTINGS_GROUPS[2].0), ""),
         (i18n::text(SETTINGS_GROUPS[3].0), ""),
+        (i18n::text(SETTINGS_GROUPS[4].0), ""),
         (i18n::text(CheckUpdates.key()), ""),
     ];
     let width = ui_widgets::measure_menu_width(ui, &top_labels, 56.0, 240.0, max_width);
@@ -139,7 +147,6 @@ pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Se
             ui.separator();
             draw(ui, Appearance);
             draw(ui, RememberedDecisions);
-            draw(ui, Ai);
             ui.separator();
             for &(heading, items) in SETTINGS_GROUPS {
                 let sub_labels: Vec<(&str, &str)> = items

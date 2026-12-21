@@ -396,7 +396,7 @@ function Assert-ReleasePath([string]$path) {
         }
     }
     if ($path -ceq $newExe -or $path -cin @('manifest.json','README.txt','LICENSE.txt','NOTICE','RELEASE-NOTES.md',
-        'THIRD-PARTY-NOTICES.txt','sbom.cdx.json','codebase.ico') -or
+        'AI-AGENT-GUIDE.md','llms.txt','THIRD-PARTY-NOTICES.txt','sbom.cdx.json','codebase.ico') -or
         $path -match '^[^/]+\.dll$') {
         return
     }

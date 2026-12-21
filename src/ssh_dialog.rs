@@ -34,6 +34,11 @@ pub(crate) fn smartcard_touch_window_title() -> &'static str {
 
 pub(crate) fn smartcard_touch_card(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, text: &str) -> bool {
     let mut cancel = false;
+    crate::ui_automation::begin_frame(
+        ui.ctx(),
+        "ssh.smartcard_touch",
+        crate::ui_automation::WindowSecurityClass::AuthChallenge,
+    );
     let response = egui::Frame::none()
         .fill(TOUCH_FILL)
         .stroke(egui::Stroke::new(1.5_f32, TOUCH_ACCENT))
@@ -61,6 +66,13 @@ pub(crate) fn smartcard_touch_card(ui: &mut egui::Ui, id_salt: impl std::hash::H
             });
         })
         .response;
+    crate::ui_automation::register_secret_rect(
+        ui.ctx(),
+        response.rect,
+        crate::ui_automation::UiRole::Modal,
+        Some("ssh.smartcard_touch"),
+    );
+    crate::ui_automation::end_frame(ui.ctx());
     
     #[cfg(not(test))]
     let _ = (response, id_salt);
@@ -244,6 +256,11 @@ impl Dialog {
         let mut status = None;
         let mut trust = None;
         if let Some(key) = &mut self.key {
+            crate::ui_automation::begin_frame(
+                ui.ctx(),
+                "ssh.host_key_trust",
+                crate::ui_automation::WindowSecurityClass::ProtectedConfirm,
+            );
             ui.strong(crate::i18n::phrase(
                 "msg.92001f08c506aac7",
                 &[("host", key.host.clone())],
@@ -329,6 +346,7 @@ impl Dialog {
             {
                 trust = Some(Trust::Reject);
             }
+            crate::ui_automation::end_frame(ui.ctx());
         }
         if let Some(trust) = trust {
             status = Some(if matches!(&trust, Trust::Reject) {
@@ -351,88 +369,110 @@ impl Dialog {
         }
         let mut submit = None;
         if let Some(auth) = &mut self.authentication {
-            ui.strong(format!(
-                "{} · {}",
-                crate::i18n::text(auth_title_key(auth.source)),
-                auth.host
-            ));
-            if !auth.username.is_empty() {
-                ui.label(&auth.username);
-            }
-            if !auth.instructions.is_empty() {
-                ui.label(&auth.instructions);
-            }
-            let mut enter = false;
-            let mut next_focus: Option<usize> = None;
-            let count = auth.prompts.len();
-            egui::ScrollArea::vertical()
-                .max_height(220.0)
-                .show(ui, |ui| {
-                    for (index, (prompt, answer)) in
-                        auth.prompts.iter().zip(&mut auth.responses).enumerate()
-                    {
-                        if crate::ssh_totp::is_otp_prompt(&prompt.text) {
-                            ui.small(crate::i18n::text("msg.085c7501b3806d97"));
-                        }
-                        let field = ui
-                            .horizontal(|ui| {
-                                crate::ui_widgets::field_label(ui, &prompt.text);
-                                if prompt.echo {
-                                    crate::ui_widgets::pasteable_singleline(
-                                        ui,
-                                        egui::TextEdit::singleline(&mut **answer).char_limit(4096),
-                                    )
-                                } else {
-                                    crate::ui_widgets::secret_text_edit_enabled(
-                                        ui,
-                                        ui.is_enabled(),
-                                        ui.make_persistent_id(("ssh-auth-prompt", index)),
-                                        None,
-                                        &mut **answer,
-                                    )
-                                }
-                            })
-                            .inner;
-                        if (auth.focus && index == 0) || next_focus == Some(index) {
-                            field.request_focus();
-                        }
-                        if field.lost_focus()
-                            && ui.input(|input| input.key_pressed(egui::Key::Enter))
-                        {
-                            if index + 1 < count {
-                                next_focus = Some(index + 1);
-                            } else {
-                                enter = true;
-                            }
-                        }
+            crate::ui_automation::begin_frame(
+                ui.ctx(),
+                "ssh.auth_challenge",
+                crate::ui_automation::WindowSecurityClass::AuthChallenge,
+            );
+            let auth_rect = ui
+                .vertical(|ui| {
+                    ui.strong(format!(
+                        "{} · {}",
+                        crate::i18n::text(auth_title_key(auth.source)),
+                        auth.host
+                    ));
+                    if !auth.username.is_empty() {
+                        ui.label(&auth.username);
                     }
-                });
-            if count == 0
-                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
-            {
-                enter = true;
-            }
-            auth.focus = false;
-            crate::ui_widgets::dialog_actions(ui, |ui| {
-                let cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
+                    if !auth.instructions.is_empty() {
+                        ui.label(&auth.instructions);
+                    }
+                    let mut enter = false;
+                    let mut next_focus: Option<usize> = None;
+                    let count = auth.prompts.len();
+                    egui::ScrollArea::vertical()
+                        .max_height(220.0)
+                        .show(ui, |ui| {
+                            for (index, (prompt, answer)) in
+                                auth.prompts.iter().zip(&mut auth.responses).enumerate()
+                            {
+                                if crate::ssh_totp::is_otp_prompt(&prompt.text) {
+                                    ui.small(crate::i18n::text("msg.085c7501b3806d97"));
+                                }
+                                let field = ui
+                                    .horizontal(|ui| {
+                                        crate::ui_widgets::field_label(ui, &prompt.text);
+                                        if prompt.echo {
+                                            crate::ui_widgets::pasteable_singleline(
+                                                ui,
+                                                egui::TextEdit::singleline(&mut **answer)
+                                                    .char_limit(4096),
+                                            )
+                                        } else {
+                                            crate::ui_widgets::secret_text_edit_enabled(
+                                                ui,
+                                                ui.is_enabled(),
+                                                ui.make_persistent_id(("ssh-auth-prompt", index)),
+                                                None,
+                                                &mut **answer,
+                                            )
+                                        }
+                                    })
+                                    .inner;
+                                if (auth.focus && index == 0) || next_focus == Some(index) {
+                                    field.request_focus();
+                                }
+                                if field.lost_focus()
+                                    && ui.input(|input| input.key_pressed(egui::Key::Enter))
+                                {
+                                    if index + 1 < count {
+                                        next_focus = Some(index + 1);
+                                    } else {
+                                        enter = true;
+                                    }
+                                }
+                            }
+                        });
+                    if count == 0
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Enter)
+                        })
+                    {
+                        enter = true;
+                    }
+                    auth.focus = false;
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        let cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
 
-                let proceed = crate::ui_widgets::primary_action(
-                    ui,
-                    crate::i18n::text("msg.a42aee58d60a7d2a"),
-                );
+                        let proceed = crate::ui_widgets::primary_action(
+                            ui,
+                            crate::i18n::text("msg.a42aee58d60a7d2a"),
+                        );
 
-                if proceed.clicked() || enter {
-                    submit = Some(true);
-                }
-                if cancel.clicked() {
-                    submit = Some(false);
-                }
-            });
-            if submit.is_none()
-                && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
-            {
-                submit = Some(false);
-            }
+                        if proceed.clicked() || enter {
+                            submit = Some(true);
+                        }
+                        if cancel.clicked() {
+                            submit = Some(false);
+                        }
+                    });
+                    if submit.is_none()
+                        && ui.input_mut(|input| {
+                            input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                        })
+                    {
+                        submit = Some(false);
+                    }
+                })
+                .response
+                .rect;
+            crate::ui_automation::register_secret_rect(
+                ui.ctx(),
+                auth_rect,
+                crate::ui_automation::UiRole::Modal,
+                Some("ssh.auth_challenge"),
+            );
+            crate::ui_automation::end_frame(ui.ctx());
         }
         if let Some(submit) = submit {
             if let Some(auth) = self.authentication.take() {

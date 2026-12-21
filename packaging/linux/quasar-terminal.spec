@@ -38,8 +38,10 @@ Requires:       gtk3
 Requires:       webkit2gtk4.1
 
 %description
-QUASAR Terminal combines SSH/SFTP, RDP, VNC, file management, code editing,
-tunnels, and network utilities in a single native Rust workspace.
+QUASAR Terminal combines SSH/SFTP, RDP, VNC, interactive split layouts,
+dual-pane file management, code editing, tunnels, network utilities, and
+opt-in four-level AI agent control (MCP/CLI/AT-SPI2) in a single native
+Rust workspace.
 
 %prep
 %setup -q
@@ -55,6 +57,8 @@ install -Dm0644 packaging/linux/quasar-terminal.desktop %{buildroot}%{_datadir}/
 install -Dm0644 assets/codebase-256.png %{buildroot}%{_datadir}/icons/hicolor/256x256/apps/codebase.png
 install -Dm0644 packaging/README.md %{buildroot}%{_docdir}/%{name}/README.md
 install -Dm0644 packaging/RELEASE-NOTES.md %{buildroot}%{_docdir}/%{name}/RELEASE-NOTES.md
+install -Dm0644 AI-AGENT-GUIDE.md %{buildroot}%{_docdir}/%{name}/AI-AGENT-GUIDE.md
+install -Dm0644 llms.txt %{buildroot}%{_docdir}/%{name}/llms.txt
 install -Dm0644 LICENSE %{buildroot}%{_licensedir}/%{name}/LICENSE
 install -Dm0644 LICENSE.txt %{buildroot}%{_licensedir}/%{name}/LICENSE.txt
 install -Dm0644 NOTICE %{buildroot}%{_licensedir}/%{name}/NOTICE

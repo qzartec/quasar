@@ -142,11 +142,12 @@ impl SetupLayout {
 #[cfg(windows)]
 mod win32 {
     use super::{LayoutRect, SetupLayout, LOGICAL_H, LOGICAL_W, MAX_SCALE, MIN_SCALE};
-    use crate::artwork::render_hero_bgra;
+    use crate::artwork::HeroAnimator;
     use crate::i18n::Strings;
     use crate::installer::{run_install, InstallConfig, ProgressEvent};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex};
+    use std::time::Instant;
     use windows_sys::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows_sys::Win32::Graphics::Gdi::{
         BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
@@ -168,17 +169,18 @@ mod win32 {
         BROWSEINFOW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
-        GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW,
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect,
+        GetMessageW, GetWindowLongPtrW, GetWindowTextLengthW, GetWindowTextW, KillTimer,
         LoadCursorW, LoadImageW, MessageBoxW, MoveWindow, PostMessageW, PostQuitMessage,
-        RegisterClassW, SendMessageW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow,
-        SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK, BS_AUTOCHECKBOX,
-        BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, DI_NORMAL, ES_AUTOHSCROLL, GWLP_USERDATA,
-        HICON, IDC_ARROW, IMAGE_ICON, MB_ICONERROR, MB_ICONINFORMATION, MB_ICONQUESTION, MB_OK,
-        MB_YESNO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOW, WM_APP,
-        WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT, WM_CTLCOLORSTATIC, WM_DESTROY,
-        WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT, WM_SETFONT, WNDCLASSW, WS_BORDER,
-        WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
+        RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
+        ShowWindow, SystemParametersInfoW, TranslateMessage, BM_GETCHECK, BM_SETCHECK,
+        BS_AUTOCHECKBOX, BS_DEFPUSHBUTTON, BS_OWNERDRAW, BS_PUSHBUTTON, ES_AUTOHSCROLL,
+        GWLP_USERDATA, HICON, IDC_ARROW, IMAGE_ICON, MB_ICONERROR, MB_ICONINFORMATION,
+        MB_ICONQUESTION, MB_OK, MB_YESNO, MSG, SPI_GETWORKAREA, SWP_NOACTIVATE, SWP_NOZORDER,
+        SW_HIDE, SW_SHOW, WM_APP, WM_CLOSE, WM_COMMAND, WM_CTLCOLORBTN, WM_CTLCOLOREDIT,
+        WM_CTLCOLORSTATIC, WM_DESTROY, WM_DPICHANGED, WM_DRAWITEM, WM_ERASEBKGND, WM_PAINT,
+        WM_SETFONT, WM_TIMER, WNDCLASSW, WS_BORDER, WS_CAPTION, WS_CHILD, WS_MINIMIZEBOX,
+        WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
     };
 
     const ID_DIR_EDIT: usize = 101;
@@ -189,6 +191,8 @@ mod win32 {
     const ID_INSTALL_BTN: usize = 106;
     const ID_CANCEL_BTN: usize = 107;
     const ID_CLOSE_BTN: usize = 108;
+    const ID_HERO_TIMER: usize = 1;
+    const HERO_FRAME_MS: u32 = 33;
 
     const WM_APP_PROGRESS: u32 = WM_APP + 1;
     const WM_APP_DONE: u32 = WM_APP + 2;
@@ -278,7 +282,7 @@ mod win32 {
     struct HeroCache {
         width: usize,
         height: usize,
-        pixels: Vec<u8>,
+        animator: HeroAnimator,
     }
 
     struct AppState {
@@ -290,11 +294,12 @@ mod win32 {
         layout: SetupLayout,
         fixed_scale: Option<f32>,
         hwnd: HWND,
-        icon: HICON,
         br_main: HBRUSH,
         br_input: HBRUSH,
         fonts: Fonts,
         hero: HeroCache,
+        anim_start: Instant,
+        hero_time_secs: f32,
         edit_dir: HWND,
         btn_browse: HWND,
         chk_start_menu: HWND,
@@ -317,7 +322,7 @@ mod win32 {
             let w = self.layout.hero_w.max(1) as usize;
             let h = self.layout.client_h.max(1) as usize;
             if self.hero.width != w || self.hero.height != h {
-                self.hero.pixels = render_hero_bgra(w, h);
+                self.hero.animator = HeroAnimator::new(w, h);
                 self.hero.width = w;
                 self.hero.height = h;
             }
@@ -523,7 +528,13 @@ mod win32 {
 
     fn paint_scene(state: &mut AppState, hdc: HDC, client: RECT) {
         state.ensure_hero_bitmap();
-        // SAFETY: Filling main background and blitting pre-rendered BGRA hero artwork.
+        let boost = if state.phase == Phase::Installing {
+            1.25
+        } else {
+            1.0
+        };
+        let hero_pixels = state.hero.animator.render_frame(state.hero_time_secs, boost);
+        // SAFETY: Filling main background and blitting animated BGRA hero artwork.
         unsafe {
             FillRect(hdc, &client, state.br_main);
 
@@ -553,7 +564,7 @@ mod win32 {
                 0,
                 0,
                 state.hero.height as u32,
-                state.hero.pixels.as_ptr().cast(),
+                hero_pixels.as_ptr().cast(),
                 &bmi,
                 DIB_RGB_COLORS,
             );
@@ -589,23 +600,6 @@ mod win32 {
                 COL_ACCENT,
                 DT_CENTER | DT_SINGLELINE | DT_VCENTER,
             );
-
-            if !state.icon.is_null() {
-                let ico_sz = state.px(36.0);
-                let ico_x = (hw - ico_sz) / 2;
-                let ico_y = ((ch as f32) * 0.44).round() as i32 - ico_sz / 2;
-                DrawIconEx(
-                    hdc,
-                    ico_x,
-                    ico_y,
-                    state.icon,
-                    ico_sz,
-                    ico_sz,
-                    0,
-                    std::ptr::null_mut(),
-                    DI_NORMAL,
-                );
-            }
 
             let pill_w = (hw - state.px(44.0)).max(state.px(90.0));
             let pill_h = state.px(24.0);
@@ -1052,7 +1046,21 @@ mod win32 {
                 0
             }
             WM_DESTROY => {
+                KillTimer(hwnd, ID_HERO_TIMER);
                 PostQuitMessage(0);
+                0
+            }
+            WM_TIMER => {
+                if wparam == ID_HERO_TIMER {
+                    state.hero_time_secs = state.anim_start.elapsed().as_secs_f32();
+                    let hero_rect = RECT {
+                        left: 0,
+                        top: 0,
+                        right: state.layout.hero_w.max(1),
+                        bottom: state.layout.client_h.max(1),
+                    };
+                    InvalidateRect(hwnd, &hero_rect, 0);
+                }
                 0
             }
             WM_DPICHANGED => {
@@ -1456,15 +1464,16 @@ mod win32 {
             layout,
             fixed_scale: scale_override,
             hwnd,
-            icon,
             br_main,
             br_input,
             fonts,
             hero: HeroCache {
                 width: hero_w,
                 height: hero_h,
-                pixels: render_hero_bgra(hero_w, hero_h),
+                animator: HeroAnimator::new(hero_w, hero_h),
             },
+            anim_start: Instant::now(),
+            hero_time_secs: 0.0,
             edit_dir,
             btn_browse,
             chk_start_menu,
@@ -1488,7 +1497,10 @@ mod win32 {
 
         let state_ptr: *mut AppState = &mut *boxed;
         // SAFETY: Storing Box pointer in GWLP_USERDATA for lifetime of message loop.
-        unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize) };
+        unsafe {
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, state_ptr as isize);
+            SetTimer(hwnd, ID_HERO_TIMER, HERO_FRAME_MS, None);
+        }
 
         if is_update {
             boxed.start_install();

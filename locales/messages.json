@@ -14215,6 +14215,14 @@
     "Occurrences : {}{suffix}",
     "匹配项：{}{suffix}"
   ],
+  "АГЕНТ: {count}": [
+    "AGENT: {count}",
+    "АГЕНТ: {count}",
+    "AGENT: {count}",
+    "AGENTE: {count}",
+    "AGENT : {count}",
+    "代理：{count}"
+  ],
   "АДРЕС_СЕРВЕРА": [
     "SERVER_ADDRESS",
     "АДРЕС_СЕРВЕРА",
@@ -14630,6 +14638,22 @@
     "Activar perfil externo verificado",
     "Activer le profil externe vérifié",
     "启用已验证的外部配置"
+  ],
+  "Активно (подключений: {count})": [
+    "Active ({count} connected)",
+    "Активно (подключений: {count})",
+    "Aktiv ({count} verbunden)",
+    "Activo (conexiones: {count})",
+    "Actif (connexions : {count})",
+    "运行中（连接数：{count}）"
+  ],
+  "Активно внешнее управление. Нажмите, чтобы отозвать токен и отключить агентов.": [
+    "External control is active. Click to revoke the token and disconnect agents.",
+    "Активно внешнее управление. Нажмите, чтобы отозвать токен и отключить агентов.",
+    "Externe Steuerung ist aktiv. Klicken Sie, um das Token zu widerrufen und Agenten zu trennen.",
+    "El control externo está activo. Haga clic para revocar el token y desconectar los agentes.",
+    "Le contrôle externe est actif. Cliquez pour révoquer le jeton et déconnecter les agents.",
+    "外部控制已激活。点击以撤销令牌并断开所有代理。"
   ],
   "Активные ограничения": [
     "Active restrictions",
@@ -16127,6 +16151,14 @@
     "Saisie RDP via Slow-Path. Le serveur n’a pas annoncé Fast-Path.",
     "通过 Slow-Path 发送 RDP 输入。服务器未声明支持 Fast-Path。"
   ],
+  "Ввод в терминал": [
+    "Terminal input",
+    "Ввод в терминал",
+    "Terminaleingabe",
+    "Entrada en terminal",
+    "Saisie terminal",
+    "终端输入"
+  ],
   "Ввод в терминал заблокирован до устранения ошибки журнала": [
     "Terminal input is locked until the log error is resolved",
     "Ввод в терминал заблокирован до устранения ошибки журнала",
@@ -16142,6 +16174,14 @@
     "Entrada inaccesible en sesión destino",
     "Saisie dans la session cible indisp.",
     "无法向目标会话输入"
+  ],
+  "Ввод команд в терминал": [
+    "Terminal command input",
+    "Ввод команд в терминал",
+    "Befehlseingabe im Terminal",
+    "Entrada de comandos en el terminal",
+    "Saisie de commandes dans le terminal",
+    "终端命令输入"
   ],
   "Ввод не является текстом UTF-8": [
     "Input is not valid UTF-8 text",
@@ -16470,6 +16510,14 @@
     "Activado",
     "Activé",
     "已启用"
+  ],
+  "Включено (нет подключений)": [
+    "Enabled (no connections)",
+    "Включено (нет подключений)",
+    "Aktiviert (keine Verbindungen)",
+    "Activado (sin conexiones)",
+    "Activé (aucune connexion)",
+    "已启用（无连接）"
   ],
   "Включить": [
     "Enable",
@@ -18679,6 +18727,14 @@
     "Exécuter dans cette session",
     "在此会话中执行"
   ],
+  "Выполнить действие": [
+    "Execute action",
+    "Выполнить действие",
+    "Aktion ausführen",
+    "Ejecutar acción",
+    "Exécuter l’action",
+    "执行操作"
+  ],
   "Выполнить команду ИИ?": [
     "Run the AI command?",
     "Выполнить команду ИИ?",
@@ -19254,6 +19310,14 @@
     "Acción bloqueada por la política de la organización",
     "Action bloquée par la politique de l'organisation",
     "该操作已被组织策略阻止"
+  ],
+  "Действие интерфейса заблокировано из-за режима защиты приватности терминала.": [
+    "UI action is blocked due to terminal privacy protection mode.",
+    "Действие интерфейса заблокировано из-за режима защиты приватности терминала.",
+    "Die UI-Aktion ist wegen des Terminal-Datenschutzmodus gesperrt.",
+    "La acción de interfaz está bloqueada por el modo de protección de privacidad del terminal.",
+    "L’action d’interface est bloquée en raison du mode de protection de la confidentialité du terminal.",
+    "由于终端隐私保护模式，该界面操作已被阻止。"
   ],
   "Действие недоступно": [
     "Action unavailable",
@@ -20487,6 +20551,14 @@
     "Accès refusé sur le serveur SFTP",
     "SFTP 服务器拒绝访问"
   ],
+  "Доступ и разрешения": [
+    "Access and permissions",
+    "Доступ и разрешения",
+    "Zugriff und Berechtigungen",
+    "Acceso y permisos",
+    "Accès et autorisations",
+    "访问与权限"
+  ],
   "Доступ к ресурсу SMB/NFS отклонён. Проверьте имя пользователя, пароль, домен и права доступа.": [
     "Access to the SMB/NFS share was denied. Check username, password, domain, and permissions.",
     "Доступ к ресурсу SMB/NFS отклонён. Проверьте имя пользователя, пароль, домен и права доступа.",
@@ -20783,6 +20855,14 @@
     "Journal SSH et demandes d’auth.",
     "SSH 日志和认证提示"
   ],
+  "Журнал действий агентов": [
+    "Agent activity log",
+    "Журнал действий агентов",
+    "Agenten-Aktivitätsprotokoll",
+    "Registro de actividad de agentes",
+    "Journal d’activité des agents",
+    "代理操作日志"
+  ],
   "Журнал остановлен: запись на диск не успевает за выводом. Файл может быть неполным.": [
     "Logging stopped: disk writing cannot keep up with output. The file may be incomplete.",
     "Запись журнала остановлена: запись на диск не успевает за выводом. Файл может быть неполным.",
@@ -20855,6 +20935,14 @@
     "Bloqué (AuthFailed)",
     "已锁定 (AuthFailed)"
   ],
+  "Заблокировано политикой организации": [
+    "Blocked by organization policy",
+    "Заблокировано политикой организации",
+    "Durch Organisationsrichtlinie gesperrt",
+    "Bloqueado por la directiva de la organización",
+    "Bloqué par la stratégie de l’organisation",
+    "已被组织策略阻止"
+  ],
   "Заблокировано политикой организации: {reason}": [
     "Locked by organization policy: {reason}",
     "Заблокировано политикой организации: {reason}",
@@ -20862,6 +20950,22 @@
     "Bloqueado por directiva de la organización: {reason}",
     "Verrouillé par la stratégie d'organisation : {reason}",
     "已被组织策略锁定：{reason}"
+  ],
+  "Заблокировано политикой организации: изолированный режим": [
+    "Blocked by organization policy: air-gapped mode",
+    "Заблокировано политикой организации: изолированный режим",
+    "Durch Organisationsrichtlinie gesperrt: isolierter Modus",
+    "Bloqueado por la directiva de la organización: modo aislado",
+    "Bloqué par la stratégie de l’organisation : mode isolé",
+    "已被组织策略阻止：隔离模式"
+  ],
+  "Заблокировано политикой организации: локальное управление отключено": [
+    "Blocked by organization policy: local control is disabled",
+    "Заблокировано политикой организации: локальное управление отключено",
+    "Durch Organisationsrichtlinie gesperrt: lokale Steuerung deaktiviert",
+    "Bloqueado por la directiva de la organización: control local deshabilitado",
+    "Bloqué par la stratégie de l’organisation : contrôle local désactivé",
+    "已被组织策略阻止：本地控制已禁用"
   ],
   "Заблокировать хранилище": [
     "Lock password vault",
@@ -21719,6 +21823,22 @@
     "Enreg. le terminal",
     "录制终端"
   ],
+  "Записей пока нет": [
+    "No entries yet",
+    "Записей пока нет",
+    "Noch keine Einträge",
+    "Aún no hay entradas",
+    "Aucune entrée pour le moment",
+    "暂无记录"
+  ],
+  "Записей: {count}": [
+    "Entries: {count}",
+    "Записей: {count}",
+    "Einträge: {count}",
+    "Entradas: {count}",
+    "Entrées : {count}",
+    "记录数：{count}"
+  ],
   "Записи и защита": [
     "Entries & protection",
     "Записи и защита",
@@ -21959,6 +22079,14 @@
     "Empêcher le passage à l’écran alternatif",
     "禁止切换到备用屏幕"
   ],
+  "Запрещает нажатия и ввод команд до явного отключения": [
+    "Blocks clicks and command input until explicitly disabled",
+    "Запрещает нажатия и ввод команд до явного отключения",
+    "Verhindert Klicks und Befehlseingaben bis zur ausdrücklichen Deaktivierung",
+    "Bloquea clics y entrada de comandos hasta desactivarse explícitamente",
+    "Interdit les clics et la saisie de commandes jusqu’à désactivation explicite",
+    "在明确关闭之前禁止点击和命令输入"
+  ],
   "Запрещено": [
     "Denied",
     "Запрещено",
@@ -21974,6 +22102,14 @@
     "Bloqueado por política",
     "Bloqué par la politique",
     "已被策略阻止"
+  ],
+  "Запрещённые секреты": [
+    "Forbidden secrets",
+    "Запрещённые секреты",
+    "Gesperrte Geheimnisse",
+    "Secretos prohibidos",
+    "Secrets interdits",
+    "禁止访问的凭据"
   ],
   "Запрос": [
     "Request",
@@ -22655,6 +22791,14 @@
     "Émetteur du certificat : {issuer}",
     "证书颁发者：{issuer}"
   ],
+  "Изменение интерфейса": [
+    "UI mutation",
+    "Изменение интерфейса",
+    "UI-Änderung",
+    "Modificación de interfaz",
+    "Modification d’interface",
+    "界面变更"
+  ],
   "Изменение на сервере": [
     "Remote change",
     "Изменение на сервере",
@@ -22750,6 +22894,14 @@
     "Editar perfil",
     "Modifier le profil",
     "编辑配置"
+  ],
+  "Изменить раскладку разделения": [
+    "Change split layout",
+    "Изменить раскладку разделения",
+    "Split-Layout ändern",
+    "Cambiar disposición dividida",
+    "Modifier la disposition divisée",
+    "更改分屏布局"
   ],
   "Изменить туннель": [
     "Edit tunnel",
@@ -23438,6 +23590,22 @@
     "Indicador de error de comandos (OSC 133)",
     "Indicateur d'erreur de commande (OSC 133)",
     "命令错误指示器 (OSC 133)"
+  ],
+  "Инструкция для ИИ-агента скопирована в буфер обмена.": [
+    "AI agent guide copied to clipboard.",
+    "Инструкция для ИИ-агента скопирована в буфер обмена.",
+    "KI-Agenten-Anleitung in die Zwischenablage kopiert.",
+    "Guía para agentes de IA copiada al portapapeles.",
+    "Guide pour agent IA copié dans le presse-papiers.",
+    "AI 代理指南已复制到剪贴板。"
+  ],
+  "Инструкция для ИИ-агентов": [
+    "AI Agent Guide",
+    "Инструкция для ИИ-агентов",
+    "Anleitung für KI-Agenten",
+    "Guía para agentes de IA",
+    "Guide pour agents IA",
+    "AI 代理指南"
   ],
   "Инструменты": [
     "Tools",
@@ -24175,6 +24343,14 @@
     "Budget de jetons de la tâche épuisé ({committed}/{budget}).",
     "任务令牌预算已用尽（{committed}/{budget}）。"
   ],
+  "Итог": [
+    "Result",
+    "Итог",
+    "Ergebnis",
+    "Resultado",
+    "Résultat",
+    "结果"
+  ],
   "Итоги выполнения": [
     "Execution summary",
     "Итоги выполнения",
@@ -24454,6 +24630,14 @@
     "Tecla",
     "Touche",
     "按键"
+  ],
+  "Класс": [
+    "Class",
+    "Класс",
+    "Klasse",
+    "Clase",
+    "Classe",
+    "类别"
   ],
   "Клиент AWS S3 завершился.": [
     "The AWS S3 client stopped.",
@@ -25231,6 +25415,14 @@
     "Commentaire de la clé publique",
     "公钥注释"
   ],
+  "Компактное руководство по быстрому порядку вызовов MCP/CLI и правилам безопасности.": [
+    "Compact guide to the fastest MCP/CLI call order and security rules.",
+    "Компактное руководство по быстрому порядку вызовов MCP/CLI и правилам безопасности.",
+    "Kompakte Anleitung zur schnellsten MCP/CLI-Aufrufreihenfolge und den Sicherheitsregeln.",
+    "Guía compacta sobre el orden más rápido de llamadas MCP/CLI y las reglas de seguridad.",
+    "Guide compact sur l’ordre d’appel MCP/CLI le plus rapide et les règles de sécurité.",
+    "关于高效 MCP/CLI 调用顺序和安全规则的简明指南。"
+  ],
   "Композиция рабочего стола": [
     "Desktop composition",
     "Композиция рабочего стола",
@@ -25390,6 +25582,22 @@
     "La suma de comprobación SHA-256 no coincide tras la transferencia",
     "La somme de contrôle SHA-256 ne correspond pas après le transfert",
     "传输后 SHA-256 校验和不匹配"
+  ],
+  "Конфигурация MCP скопирована в буфер обмена": [
+    "MCP configuration copied to clipboard",
+    "Конфигурация MCP скопирована в буфер обмена",
+    "MCP-Konfiguration in die Zwischenablage kopiert",
+    "Configuración MCP copiada al portapapeles",
+    "Configuration MCP copiée dans le presse-papiers",
+    "MCP 配置已复制到剪贴板"
+  ],
+  "Конфигурация MCP-клиента": [
+    "MCP client configuration",
+    "Конфигурация MCP-клиента",
+    "MCP-Client-Konfiguration",
+    "Configuración del cliente MCP",
+    "Configuration du client MCP",
+    "MCP 客户端配置"
   ],
   "Конфликт файла": [
     "File conflict",
@@ -25567,6 +25775,22 @@
     "Copier l’image",
     "复制图像"
   ],
+  "Копировать инструкцию": [
+    "Copy guide",
+    "Копировать инструкцию",
+    "Anleitung kopieren",
+    "Copiar guía",
+    "Copier le guide",
+    "复制指南"
+  ],
+  "Копировать инструкцию для ИИ": [
+    "Copy AI guide",
+    "Копировать инструкцию для ИИ",
+    "KI-Anleitung kopieren",
+    "Copiar guía de IA",
+    "Copier le guide IA",
+    "复制 AI 指南"
+  ],
   "Копировать как команду ssh": [
     "Copy as ssh command",
     "Копировать как команду ssh",
@@ -25598,6 +25822,14 @@
     "Copiar comando",
     "Copier la commande",
     "复制命令"
+  ],
+  "Копировать конфиг MCP": [
+    "Copy MCP config",
+    "Копировать конфиг MCP",
+    "MCP-Konfig. kopieren",
+    "Copiar config. MCP",
+    "Copier la config. MCP",
+    "复制 MCP 配置"
   ],
   "Копировать при выделении": [
     "Copy on select",
@@ -25767,6 +25999,14 @@
     "La couleur rouge est réservée exclusivement aux étiquettes PROD et de production",
     "红色仅保留给 PROD 及生产环境标签使用"
   ],
+  "Краткая инструкция для ИИ-агента": [
+    "AI agent quickstart guide",
+    "Краткая инструкция для ИИ-агента",
+    "Kurzanleitung für KI-Agenten",
+    "Guía rápida para agentes de IA",
+    "Guide rapide pour agent IA",
+    "AI 代理快速指南"
+  ],
   "Кратко опишите цель задачи…": [
     "Briefly describe the task goal…",
     "Кратко опишите цель задачи…",
@@ -25806,6 +26046,14 @@
     "Panel izquierdo: {path}",
     "Volet gauche : {path}",
     "左侧窗格：{path}"
+  ],
+  "Лимит запросов в секунду": [
+    "Requests per second limit",
+    "Лимит запросов в секунду",
+    "Anfragelimit pro Sekunde",
+    "Límite de solicitudes por segundo",
+    "Limite de requêtes par seconde",
+    "每秒请求数限制"
   ],
   "Лимит ответа": [
     "Response limit",
@@ -26918,6 +27166,14 @@
     "Ya existe un conjunto llamado «{name}» (coincidencia sin distinguir mayúsculas: «{existing}»). ¿Reemplazarlo?",
     "Un ensemble nommé « {name} » existe déjà (correspondance insensible à la casse : « {existing} »). Le remplacer ?",
     "名为“{name}”的工作区集合已存在（忽略大小写匹配：“{existing}”）。是否替换？"
+  ],
+  "Навигация": [
+    "Navigation",
+    "Навигация",
+    "Navigation",
+    "Navegación",
+    "Navigation",
+    "导航"
   ],
   "Нагрузка {load}": [
     "Load {load}",
@@ -33351,6 +33607,14 @@
     "OK",
     "确定"
   ],
+  "ОТКЛОНЕНО": [
+    "DENIED",
+    "ОТКЛОНЕНО",
+    "ABGELEHNT",
+    "DENEGADO",
+    "REFUSÉ",
+    "已拒绝"
+  ],
   "Облако": [
     "Cloud",
     "Облако",
@@ -34438,6 +34702,14 @@
     "Entorno",
     "Environnement",
     "环境"
+  ],
+  "Опасные команды и [PROD]-сессии требуют ручного подтверждения": [
+    "Dangerous commands and [PROD] sessions require manual confirmation",
+    "Опасные команды и [PROD]-сессии требуют ручного подтверждения",
+    "Gefährliche Befehle und [PROD]-Sitzungen erfordern eine manuelle Bestätigung",
+    "Los comandos peligrosos y las sesiones [PROD] requieren confirmación manual",
+    "Les commandes dangereuses et les sessions [PROD] exigent une confirmation manuelle",
+    "危险命令和 [PROD] 会话需要手动确认"
   ],
   "Операторы": [
     "Operators",
@@ -35687,6 +35959,14 @@
     "Ouvrir l’image",
     "打开图像"
   ],
+  "Открыть инструмент": [
+    "Open tool",
+    "Открыть инструмент",
+    "Werkzeug öffnen",
+    "Abrir herramienta",
+    "Ouvrir l’outil",
+    "打开工具"
+  ],
   "Открыть карту в окне": [
     "Open map window",
     "Открыть карту в окне",
@@ -35718,6 +35998,14 @@
     "Abrir configuración",
     "Ouvrir les paramètres",
     "打开设置"
+  ],
+  "Открыть настройки агентов": [
+    "Open agent settings",
+    "Открыть настройки агентов",
+    "Agenteneinstellungen öffnen",
+    "Abrir ajustes de agentes",
+    "Ouvrir les paramètres des agents",
+    "打开代理设置"
   ],
   "Открыть обычную интерактивную оболочку": [
     "Open a plain interactive shell",
@@ -35767,6 +36055,22 @@
     "Ouvrir les applications par défaut de Windows",
     "打开 Windows 默认应用设置"
   ],
+  "Открыть проводник SSH": [
+    "Open SSH Explorer",
+    "Открыть проводник SSH",
+    "SSH Explorer öffnen",
+    "Abrir Explorador SSH",
+    "Ouvrir l’Explorateur SSH",
+    "打开 SSH 资源管理器"
+  ],
+  "Открыть проводник SSH в каталоге": [
+    "Open SSH Explorer in directory",
+    "Открыть проводник SSH в каталоге",
+    "SSH Explorer im Verzeichnis öffnen",
+    "Abrir Explorador SSH en el directorio",
+    "Ouvrir l’Explorateur SSH dans le répertoire",
+    "在目录中打开 SSH 资源管理器"
+  ],
   "Открыть путь": [
     "Open path",
     "Открыть путь",
@@ -35814,6 +36118,14 @@
     "Abrir terminal aquí",
     "Ouvrir un terminal ici",
     "在此处打开终端"
+  ],
+  "Открыть удалённый файл в редакторе": [
+    "Open remote file in editor",
+    "Открыть удалённый файл в редакторе",
+    "Entfernte Datei im Editor öffnen",
+    "Abrir archivo remoto en el editor",
+    "Ouvrir le fichier distant dans l’éditeur",
+    "在编辑器中打开远程文件"
   ],
   "Открыть файл .cast": [
     "Open .cast file",
@@ -36118,6 +36430,14 @@
     "Revocar las decisiones guardadas de IA y terminal para todas las conexiones",
     "Révoquer les décisions IA et terminal sauvées pour toutes les connexions",
     "撤销所有连接已保存的 AI 和终端决定"
+  ],
+  "Отозвать токен и отключить": [
+    "Revoke token and disconnect",
+    "Отозвать токен и отключить",
+    "Token widerrufen und trennen",
+    "Revocar token y desconectar",
+    "Révoquer le jeton et déconnecter",
+    "撤销令牌并断开连接"
   ],
   "Отпечаток SHA-256": [
     "SHA-256 fingerprint",
@@ -36606,6 +36926,14 @@
     "¿Borrar el campo seleccionado de esta entrada?",
     "Effacer le champ sélectionné dans cette entrée ?",
     "清除此条目中的所选字段？"
+  ],
+  "Очистить журнал": [
+    "Clear log",
+    "Очистить журнал",
+    "Protokoll leeren",
+    "Borrar registro",
+    "Effacer le journal",
+    "清空日志"
   ],
   "Очистить журнал ошибок": [
     "Clear error log",
@@ -37679,6 +38007,14 @@
     "Les transferts de fichiers par SFTP sont interdits par la stratégie d’entreprise",
     "企业策略已禁止通过 SFTP 传输文件"
   ],
+  "Передаёт очищенный вывод экрана и блоков команд": [
+    "Shares sanitized screen output and command blocks",
+    "Передаёт очищенный вывод экрана и блоков команд",
+    "Überträgt bereinigte Bildschirmausgaben und Befehlsblöcke",
+    "Comparte la salida depurada de la pantalla y los bloques de comandos",
+    "Transmet la sortie d’écran assainie et les blocs de commandes",
+    "传输经脱敏处理的屏幕输出和命令块"
+  ],
   "Перезагрузить": [
     "Reload",
     "Перезагрузить",
@@ -37838,6 +38174,14 @@
     "Cambiar",
     "Basculer",
     "切换"
+  ],
+  "Переключиться на вкладку": [
+    "Switch to tab",
+    "Переключиться на вкладку",
+    "Zu Tab wechseln",
+    "Cambiar a la pestaña",
+    "Basculer vers l’onglet",
+    "切换到标签页"
   ],
   "Переместить": [
     "Move",
@@ -38302,6 +38646,14 @@
     "Estándar CLI",
     "Défaut CLI",
     "CLI 默认值"
+  ],
+  "По умолчанию выключено; включает локальный защищённый канал MCP": [
+    "Off by default; enables the local secured MCP channel",
+    "По умолчанию выключено; включает локальный защищённый канал MCP",
+    "Standardmäßig aus; aktiviert den lokalen geschützten MCP-Kanal",
+    "Desactivado por defecto; habilita el canal MCP local seguro",
+    "Désactivé par défaut ; active le canal MCP local sécurisé",
+    "默认关闭；启用本地安全 MCP 通道"
   ],
   "По умолчанию параметры не отправляются. Доступность определяется выбранной моделью и маршрутом.": [
     "Parameters are not sent by default. Availability depends on the selected model and route.",
@@ -39831,6 +40183,14 @@
     "Affichage des 5000 premières entrées du répertoire ; les autres sont masquées.",
     "仅显示前 5000 个目录项；其余项已隐藏。"
   ],
+  "Показать": [
+    "Show",
+    "Показать",
+    "Anzeigen",
+    "Mostrar",
+    "Afficher",
+    "显示"
+  ],
   "Показать два терминала": [
     "Show two terminals",
     "Показать два терминала",
@@ -40943,6 +41303,30 @@
     "Proposer de redémarrer après la fermeture",
     "退出后提示重新启动"
   ],
+  "Предложенное действие интерфейса": [
+    "Proposed UI action",
+    "Предложенное действие интерфейса",
+    "Vorgeschlagene UI-Aktion",
+    "Acción de interfaz propuesta",
+    "Action d’interface proposée",
+    "建议的界面操作"
+  ],
+  "Предложенное действие интерфейса отклонено проверкой безопасности.": [
+    "Proposed UI action was rejected by security validation.",
+    "Предложенное действие интерфейса отклонено проверкой безопасности.",
+    "Die vorgeschlagene UI-Aktion wurde von der Sicherheitsprüfung abgelehnt.",
+    "La acción de interfaz propuesta fue rechazada por la comprobación de seguridad.",
+    "L’action d’interface proposée a été rejetée par la vérification de sécurité.",
+    "建议的界面操作未通过安全验证，已被拒绝。"
+  ],
+  "Предложенное действие интерфейса устарело и было отменено.": [
+    "Proposed UI action expired and was cancelled.",
+    "Предложенное действие интерфейса устарело и было отменено.",
+    "Die vorgeschlagene UI-Aktion ist abgelaufen und wurde abgebrochen.",
+    "La acción de interfaz propuesta expiró y fue cancelada.",
+    "L’action d’interface proposée a expiré et a été annulée.",
+    "建议的界面操作已过期并被取消。"
+  ],
   "Предпросмотр": [
     "Preview",
     "Предпросмотр",
@@ -41358,6 +41742,14 @@
     "Aceptar una vez",
     "Accepter une fois",
     "仅接受一次"
+  ],
+  "Причина": [
+    "Reason",
+    "Причина",
+    "Grund",
+    "Motivo",
+    "Motif",
+    "原因"
   ],
   "Пробовать ключи из SSH-агента (OpenSSH Agent, Pageant и др.) до файла ключа и пароля. При отказе выполняется обычный вход по профилю.": [
     "Try keys from the system SSH agent before the key file and password. Falls back to normal profile authentication if unavailable.",
@@ -42695,6 +43087,14 @@
     "Chemin : {}",
     "路径：{}"
   ],
+  "РАЗРЕШЕНО": [
+    "ALLOWED",
+    "РАЗРЕШЕНО",
+    "ERLAUBT",
+    "PERMITIDO",
+    "AUTORISÉ",
+    "已允许"
+  ],
   "Рабочая папка": [
     "Working directory",
     "Рабочая папка",
@@ -43103,6 +43503,14 @@
     "Autorise WebAuthn pour cette session. Le certificat du serveur doit être approuvé.",
     "允许在此会话中使用 WebAuthn。服务器证书必须受信任。"
   ],
+  "Разрешает нажимать обычные кнопки и менять фокус (секреты и подтверждения защищены)": [
+    "Allows clicking standard buttons and changing focus (secrets and confirmations stay protected)",
+    "Разрешает нажимать обычные кнопки и менять фокус (секреты и подтверждения защищены)",
+    "Erlaubt das Klicken normaler Schaltflächen und Fokuswechsel (Geheimnisse und Bestätigungen bleiben geschützt)",
+    "Permite pulsar botones comunes y cambiar el foco (secretos y confirmaciones protegidos)",
+    "Autorise le clic sur les boutons courants et le changement de focus (secrets et confirmations protégés)",
+    "允许点击常规按钮和切换焦点（敏感凭据与确认操作受保护）"
+  ],
   "Разрешаю автоматическую диагностику только в этой SSH-вкладке": [
     "Allow automatic diagnostics only in this SSH tab",
     "Разрешаю автоматическую диагностику только в этой SSH-вкладке",
@@ -43262,6 +43670,14 @@
     "Permitir compresión JPEG Tight con pérdida de calidad",
     "Autoriser JPEG Tight avec perte de qualité",
     "允许使用有损 Tight JPEG 压缩"
+  ],
+  "Разрешить внешнее управление": [
+    "Allow external control",
+    "Разрешить внешнее управление",
+    "Externe Steuerung zulassen",
+    "Permitir control externo",
+    "Autoriser le contrôle externe",
+    "允许外部控制"
   ],
   "Разрешить диагностику": [
     "Allow diagnostics",
@@ -43879,6 +44295,14 @@
     "Mode lecture seule : l'enregistrement de fichiers texte via FTP n'est pas pris en charge.",
     "只读模式：不支持通过 FTP 保存文本文件。"
   ],
+  "Режим только чтения": [
+    "Read-only mode",
+    "Режим только чтения",
+    "Nur-Lesen-Modus",
+    "Modo de solo lectura",
+    "Mode lecture seule",
+    "只读模式"
+  ],
   "Режим шлюза": [
     "Gateway mode",
     "Режим шлюза",
@@ -44214,6 +44638,14 @@
     "Quitar vínculo",
     "Supprimer l'association",
     "清除绑定"
+  ],
+  "Сбросить разделение панелей": [
+    "Reset split panes",
+    "Сбросить разделение панелей",
+    "Panel-Teilung zurücksetzen",
+    "Restablecer paneles divididos",
+    "Réinitialiser la division des panneaux",
+    "重置分屏面板"
   ],
   "Сбросить разрешения": [
     "Reset permissions",
@@ -45975,6 +46407,14 @@
     "Débit en bauds",
     "波特率"
   ],
+  "Скрывает пароли и отклоняет окна хранилища и авторизации": [
+    "Redacts passwords and rejects vault and authentication windows",
+    "Скрывает пароли и отклоняет окна хранилища и авторизации",
+    "Verbirgt Passwörter und lehnt Tresor- und Anmeldefenster ab",
+    "Oculta contraseñas y rechaza ventanas de almacén y autenticación",
+    "Masque les mots de passe et rejette les fenêtres de coffre-fort et d’authentification",
+    "隐藏密码并拒绝捕获密码库和认证窗口"
+  ],
   "Скрытые, кодированные и непрозрачные сценарии AI запрещены": [
     "Hidden, encoded and opaque scripts are not allowed for AI",
     "Скрытые, кодированные и непрозрачные сценарии AI запрещены",
@@ -46751,6 +47191,14 @@
     "Enregistrez d’abord la macro en cours",
     "请先保存当前宏"
   ],
+  "Снимки экрана": [
+    "Screenshots",
+    "Снимки экрана",
+    "Bildschirmfotos",
+    "Capturas de pantalla",
+    "Captures d’écran",
+    "屏幕截图"
+  ],
   "Снимок терминала QUASAR": [
     "QUASAR Terminal Snapshot",
     "Снимок терминала QUASAR",
@@ -46758,6 +47206,14 @@
     "Captura de terminal QUASAR",
     "Capture du terminal QUASAR",
     "QUASAR 终端快照"
+  ],
+  "Снимок экрана": [
+    "Screenshot",
+    "Снимок экрана",
+    "Bildschirmfoto",
+    "Captura de pantalla",
+    "Capture d’écran",
+    "屏幕截图"
   ],
   "Сниппет": [
     "Snippet",
@@ -51303,6 +51759,14 @@
     "Réduire l’indentation (Maj+Tab)",
     "减少缩进 (Shift+Tab)"
   ],
+  "Управление внешними агентами": [
+    "External Agent Control",
+    "Управление внешними агентами",
+    "Externe Agentensteuerung",
+    "Control de agentes externos",
+    "Contrôle par agents externes",
+    "外部代理控制"
+  ],
   "Управление защитой хранилища": [
     "Manage vault protection",
     "Управление защитой хранилища",
@@ -51310,6 +51774,14 @@
     "Administrar la protección de la bóveda",
     "Gérer la protection du coffre",
     "管理密码库保护"
+  ],
+  "Управление интерфейсом внешними агентами": [
+    "External Agent UI Control",
+    "Управление интерфейсом внешними агентами",
+    "UI-Steuerung durch externe Agenten",
+    "Control de interfaz por agentes externos",
+    "Contrôle d’interface par agents externes",
+    "外部代理界面控制"
   ],
   "Управление линиями недоступно для этой оболочки": [
     "Line control is unavailable for this shell",
@@ -51342,6 +51814,14 @@
     "Control de flujo",
     "Contrôle de flux",
     "流量控制"
+  ],
+  "Управление элементами интерфейса": [
+    "UI element control",
+    "Управление элементами интерфейса",
+    "Steuerung von UI-Elementen",
+    "Control de elementos de interfaz",
+    "Contrôle des éléments d’interface",
+    "界面元素控制"
   ],
   "Управляемый X-сервер {name}": [
     "Managed X server {name}",
@@ -52399,6 +52879,14 @@
     "Mettre en forme JSON / XML (Ctrl+Maj+F)",
     "格式化 JSON / XML (Ctrl+Shift+F)"
   ],
+  "Фрагмент JSON": [
+    "JSON snippet",
+    "Фрагмент JSON",
+    "JSON-Auszug",
+    "Fragmento JSON",
+    "Extrait JSON",
+    "JSON 片段"
+  ],
   "Фрагмент вставлен в черновик. Проверьте текст перед отправкой.": [
     "Fragment inserted into draft. Review the text before sending.",
     "Фрагмент вставлен в черновик. Проверьте текст перед отправкой.",
@@ -52911,6 +53399,14 @@
     "Nombre > 128 bits",
     "数字超过 128 位"
   ],
+  "Чтение": [
+    "Read",
+    "Чтение",
+    "Lesen",
+    "Lectura",
+    "Lecture",
+    "读取"
+  ],
   "Чтение выполняется только на чтение; пароли сторонних клиентов не читаются и не импортируются.": [
     "Read-only import; third-party client passwords are never read or imported.",
     "Чтение выполняется только на чтение; пароли сторонних клиентов не читаются и не импортируются.",
@@ -52966,6 +53462,14 @@
     "Lectura de lista detenida",
     "Lecture de la liste interr.",
     "列表读取已中断"
+  ],
+  "Чтение терминала": [
+    "Terminal reading",
+    "Чтение терминала",
+    "Terminal-Lesen",
+    "Lectura del terminal",
+    "Lecture du terminal",
+    "终端读取"
   ],
   "Чтение терминала приостановлено": [
     "Terminal reading paused",
@@ -53807,6 +54311,14 @@
     "à",
     "至"
   ],
+  "запр./с": [
+    "req/s",
+    "запр./с",
+    "Anfr./s",
+    "sol./s",
+    "req/s",
+    "次/秒"
+  ],
   "значение содержит управляющие символы": [
     "value contains control characters",
     "значение содержит управляющие символы",
@@ -53943,6 +54455,14 @@
     "annulée",
     "已取消"
   ],
+  "отменено": [
+    "cancelled",
+    "отменено",
+    "abgebrochen",
+    "cancelado",
+    "annulé",
+    "已取消"
+  ],
   "отправлена": [
     "sent",
     "отправлена",
@@ -53967,6 +54487,14 @@
     "mot de passe retiré de l'URI",
     "已从 URI 移除密码"
   ],
+  "подтверждено": [
+    "confirmed",
+    "подтверждено",
+    "bestätigt",
+    "confirmado",
+    "confirmé",
+    "已确认"
+  ],
   "получен prompt": [
     "prompt received",
     "получен prompt",
@@ -53982,6 +54510,14 @@
     "escritorio",
     "bureau",
     "桌面"
+  ],
+  "сброшено": [
+    "cleared",
+    "сброшено",
+    "zurückgesetzt",
+    "descartado",
+    "effacé",
+    "已清除"
   ],
   "— · {kbps} КБ/с": [
     "— · {kbps} KB/s",

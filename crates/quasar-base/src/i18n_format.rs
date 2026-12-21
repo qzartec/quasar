@@ -1510,6 +1510,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("匹配项：{}{suffix}" $(, $($args)*)?),
         }
     };
+    ("АГЕНТ: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.e394eafb534d5070" $(, $($args)*)?)
+    };
+    ("msg.e394eafb534d5070" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("AGENT: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("АГЕНТ: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("AGENT: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("AGENTE: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("AGENT : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("代理：{count}" $(, $($args)*)?),
+        }
+    };
     ("Агент Qzartec Terminal завершился: {status}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.3be3f5ef714f3eb5" $(, $($args)*)?)
     };
@@ -1547,6 +1560,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Cuenta: {} · {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Compte : {} · {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("账户：{} · {}" $(, $($args)*)?),
+        }
+    };
+    ("Активно (подключений: {count})" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.f423397f2151bd12" $(, $($args)*)?)
+    };
+    ("msg.f423397f2151bd12" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Active ({count} connected)" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Активно (подключений: {count})" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Aktiv ({count} verbunden)" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Activo (conexiones: {count})" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Actif (connexions : {count})" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("运行中（连接数：{count}）" $(, $($args)*)?),
         }
     };
     ("Активных сборщиков мониторинга: {count}" $(, $($args:tt)*)?) => {
@@ -2821,6 +2847,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Reemplazados {total}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("{total} remplacés" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("已替换 {total}" $(, $($args)*)?),
+        }
+    };
+    ("Записей: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.495a5a6a70cf186d" $(, $($args)*)?)
+    };
+    ("msg.495a5a6a70cf186d" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Entries: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Записей: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Einträge: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Entradas: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Entrées : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("记录数：{count}" $(, $($args)*)?),
         }
     };
     ("Запись Asciicast сохранена: {path}" $(, $($args:tt)*)?) => {

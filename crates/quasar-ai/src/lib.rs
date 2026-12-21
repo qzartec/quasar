@@ -22,6 +22,7 @@ pub mod ai_registry;
 pub mod ai_runtime;
 pub mod ai_task_budget;
 pub mod ai_transport;
+pub mod ai_ui_actions;
 
 pub(crate) use quasar_base::{
     ai_security, dpapi, enterprise_policy, export_file, file_picker, file_picker_broker, i18n,

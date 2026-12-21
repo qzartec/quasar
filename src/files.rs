@@ -1768,6 +1768,88 @@ impl Manager {
             || self.local_editor.has_unsaved_work()
     }
 
+    fn restore_parked_workspace(&mut self, tab: u64) -> bool {
+        let Some(saved) = self.parked.remove(&tab) else {
+            return false;
+        };
+        self.connection = Some(saved.connection);
+        self.transport_endpoint = saved.transport_endpoint;
+        self.credential_scope = Some(vault::profile_key(&saved.profile));
+        self.active_profile = Some(saved.profile);
+        self.connected = saved.connected;
+        self.compatibility = saved.compatibility;
+        self.file_protocol = saved.file_protocol;
+        self.follow_terminal = saved.follow_terminal;
+        self.connecting = saved.connecting;
+        self.remote_cwd = saved.cwd;
+        self.explorer_root = saved.explorer_root;
+        self.terminal_path = saved.terminal_path;
+        self.reveal_path = saved.reveal_path;
+        self.panels.remote = saved.panel_view;
+        self.panels.created_remote = saved.created_remote;
+        self.panels.dialog = saved.panel_dialog;
+        self.panels.dialog_owner = saved.panel_dialog_owner;
+        self.panels.search = saved.panel_search;
+        for item in saved.parked_conflicts {
+            self.conflict_queue.push_back(item);
+        }
+        self.pending_conflict_dispatches
+            .extend(saved.parked_conflict_dispatches);
+        self.jobs.extend(saved.jobs);
+        self.pending_failures.extend(saved.pending_failures);
+        self.remote_edit = self.remote_cwd.clone();
+        self.remote_entries = saved.entries;
+        self.latest_list = saved.latest_list;
+        self.challenge = saved.challenge;
+        self.authentication = saved.authentication;
+        self.smartcard_touch = saved.smartcard_touch;
+        self.tree = saved.tree;
+        self.tree_loading = saved.tree_loading;
+        self.tree_requests = saved.tree_requests;
+        self.status = saved.status;
+        self.error = saved.error;
+        self.saved_credentials = saved.saved_credentials;
+        self.credential_profile = saved.credential_profile;
+        self.active_used_named_credential = saved.used_named_credential;
+        self.is_openssh_sftp = saved.is_openssh_sftp;
+        true
+    }
+
+    pub fn open_remote_file_in_editor(&mut self, tab_id: u64, remote_path: &str) -> bool {
+        let path = remote_path.trim();
+        if path.is_empty()
+            || path.ends_with('/')
+            || path.contains('\0')
+            || path.chars().any(char::is_control)
+            || path.split(['/', '\\']).any(|segment| segment.trim() == "..")
+        {
+            return false;
+        }
+        if self.active_terminal != Some(tab_id) {
+            if !self.parked.contains_key(&tab_id) {
+                return false;
+            }
+            self.park_workspace();
+            self.active_terminal = Some(tab_id);
+            if !self.restore_parked_workspace(tab_id) {
+                return false;
+            }
+        }
+        if !self.connected || self.connection.is_none() {
+            return false;
+        }
+        let parent = remote_parent(path);
+        self.explorer_root = parent.clone();
+        self.panels.remote.address = parent.clone();
+        self.reveal_path = Some(parent.clone());
+        if self.remote_cwd != parent {
+            self.remote_list(parent);
+        }
+        let before_opening = self.editor.opening;
+        self.file_action(path.to_owned(), 0);
+        self.editor.opening.is_some() && self.editor.opening != before_opening
+    }
+
     pub fn ensure_ssh(
         &mut self,
         tab: u64,
@@ -1790,48 +1872,7 @@ impl Manager {
             }
             self.park_workspace();
             self.active_terminal = Some(tab);
-            if let Some(saved) = self.parked.remove(&tab) {
-                self.connection = Some(saved.connection);
-                self.transport_endpoint = saved.transport_endpoint;
-                self.credential_scope = Some(vault::profile_key(&saved.profile));
-                self.active_profile = Some(saved.profile);
-                self.connected = saved.connected;
-                self.compatibility = saved.compatibility;
-                self.file_protocol = saved.file_protocol;
-                self.follow_terminal = saved.follow_terminal;
-                self.connecting = saved.connecting;
-                self.remote_cwd = saved.cwd;
-                self.explorer_root = saved.explorer_root;
-                self.terminal_path = saved.terminal_path;
-                self.reveal_path = saved.reveal_path;
-                self.panels.remote = saved.panel_view;
-                self.panels.created_remote = saved.created_remote;
-                self.panels.dialog = saved.panel_dialog;
-                self.panels.dialog_owner = saved.panel_dialog_owner;
-                self.panels.search = saved.panel_search;
-                for item in saved.parked_conflicts {
-                    self.conflict_queue.push_back(item);
-                }
-                self.pending_conflict_dispatches
-                    .extend(saved.parked_conflict_dispatches);
-                self.jobs.extend(saved.jobs);
-                self.pending_failures.extend(saved.pending_failures);
-                self.remote_edit = self.remote_cwd.clone();
-                self.remote_entries = saved.entries;
-                self.latest_list = saved.latest_list;
-                self.challenge = saved.challenge;
-                self.authentication = saved.authentication;
-                self.smartcard_touch = saved.smartcard_touch;
-                self.tree = saved.tree;
-                self.tree_loading = saved.tree_loading;
-                self.tree_requests = saved.tree_requests;
-                self.status = saved.status;
-                self.error = saved.error;
-                self.saved_credentials = saved.saved_credentials;
-                self.credential_profile = saved.credential_profile;
-                self.active_used_named_credential = saved.used_named_credential;
-                self.is_openssh_sftp = saved.is_openssh_sftp;
-            } else {
+            if !self.restore_parked_workspace(tab) {
                 self.status = FileStatus::Phrase("msg.6f75f67d1a4cc4cb");
             }
             return;
@@ -5735,6 +5776,7 @@ impl Manager {
             crate::ui_dialogs::Window::new("msg.d8f6f8f02a55145d")
                 .open(&mut dialog_open)
                 .id(egui::Id::new(("workspace-ssh-auth", self.ui_namespace, self.active_terminal)))
+                .security_class(crate::ui_automation::WindowSecurityClass::AuthChallenge)
                 .collapsible(false)
                 .owner_modal(true)
                 .resizable(true)
@@ -6311,7 +6353,13 @@ impl Manager {
         let mut update_identity = false;
         let mut enter = false;
         let mut button_denied: Option<vault::NamedCredentialDeny> = None;
-        ui.group(|ui| {
+        crate::ui_automation::begin_frame(
+            ui.ctx(),
+            "sftp.auth_challenge",
+            crate::ui_automation::WindowSecurityClass::AuthChallenge,
+        );
+        let auth_rect = ui
+            .group(|ui| {
             let title = crate::i18n::text(crate::ssh_dialog::auth_title_key(authentication.source));
             ui.strong(format!("{title} · {}", authentication.host));
             if authentication.source == sftp::AuthSource::Password {
@@ -6520,7 +6568,16 @@ impl Manager {
                     }
                 });
             }
-        });
+        })
+            .response
+            .rect;
+        crate::ui_automation::register_secret_rect(
+            ui.ctx(),
+            auth_rect,
+            crate::ui_automation::UiRole::Modal,
+            Some("sftp.auth_challenge"),
+        );
+        crate::ui_automation::end_frame(ui.ctx());
         if submitted.is_none()
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape))
         {

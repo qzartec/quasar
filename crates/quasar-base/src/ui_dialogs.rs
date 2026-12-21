@@ -1,4 +1,5 @@
 use eframe::egui::{self, Context, Id, InnerResponse, Ui, Vec2, ViewportId};
+use crate::ui_automation::WindowSecurityClass;
 
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SavedPlacement {
@@ -1078,6 +1079,8 @@ struct WindowInstance {
     title: String,
     modal: bool,
     closable: bool,
+    security_class: WindowSecurityClass,
+    automation_key: String,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1392,6 +1395,145 @@ fn focus_tool_viewport(ctx: &Context, viewport: ViewportId) {
 
 pub fn focus_existing_dialog(ctx: &Context, id: Id) {
     focus_tool_viewport(ctx, ViewportId::from_hash_of(("codebase-dialog", id)));
+}
+
+fn default_automation_key(id: Id) -> String {
+    format!("window.{:016x}", id.value())
+}
+
+fn current_window_instances(ctx: &Context) -> Vec<WindowInstance> {
+    ctx.data(|data| {
+        let next = data
+            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .unwrap_or_default();
+        if !next.is_empty() {
+            next
+        } else {
+            data.get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-previous"))
+                .unwrap_or_default()
+        }
+    })
+}
+
+pub fn active_windows_snapshot(ctx: &Context) -> Vec<crate::agent_protocol::WindowSnapshot> {
+    let windows = current_window_instances(ctx);
+    let focused_flags: Vec<bool> = ctx.input(|input| {
+        windows
+            .iter()
+            .map(|window| {
+                input
+                    .raw
+                    .viewports
+                    .get(&window.id)
+                    .and_then(|info| info.focused)
+                    .unwrap_or(false)
+            })
+            .collect()
+    });
+    windows
+        .into_iter()
+        .zip(focused_flags)
+        .map(|(window, focused)| crate::agent_protocol::WindowSnapshot {
+            window_key: window.automation_key,
+            title: window.title,
+            modal: window.modal,
+            closable: window.closable,
+            security_class: window.security_class,
+            focused,
+        })
+        .collect()
+}
+
+pub fn viewport_id_for_window_key(ctx: &Context, key: &str) -> Option<ViewportId> {
+    if key == "root" {
+        return Some(ViewportId::ROOT);
+    }
+    if key.is_empty() {
+        return None;
+    }
+    current_window_instances(ctx)
+        .into_iter()
+        .find(|window| window.automation_key == key)
+        .map(|window| window.id)
+}
+
+pub fn focus_window_by_key(ctx: &Context, key: &str) -> bool {
+    if key.is_empty() {
+        return false;
+    }
+    let Some(window) = current_window_instances(ctx)
+        .into_iter()
+        .find(|window| window.automation_key == key)
+    else {
+        return false;
+    };
+    if modal_blocks_viewport(ctx, window.id) {
+        return false;
+    }
+    if !ctx.input(|input| input.raw.viewports.contains_key(&window.id)) {
+        return false;
+    }
+    ctx.send_viewport_cmd_to(window.id, egui::ViewportCommand::Minimized(false));
+    ctx.send_viewport_cmd_to(window.id, egui::ViewportCommand::Focus);
+    true
+}
+
+pub fn close_window_by_key(ctx: &Context, key: &str) -> Result<(), &'static str> {
+    if key.is_empty() {
+        return Err("invalid_window_key");
+    }
+    let Some(window) = current_window_instances(ctx)
+        .into_iter()
+        .find(|window| window.automation_key == key)
+    else {
+        return Err("not_found");
+    };
+    match window.security_class {
+        WindowSecurityClass::SecretVault | WindowSecurityClass::AuthChallenge => {
+            return Err("secret_window_blocked");
+        }
+        WindowSecurityClass::ProtectedConfirm => {
+            return Err("protected_modal_blocked");
+        }
+        WindowSecurityClass::Normal => {}
+    }
+    if window.modal || modal_blocks_viewport(ctx, window.id) {
+        return Err("protected_modal_blocked");
+    }
+    if !window.closable {
+        return Err("window_not_closable");
+    }
+    ctx.send_viewport_cmd_to(window.id, egui::ViewportCommand::Close);
+    Ok(())
+}
+
+pub fn window_security_for_viewport(ctx: &Context, vp: ViewportId) -> WindowSecurityClass {
+    if vp == ViewportId::ROOT {
+        return WindowSecurityClass::Normal;
+    }
+    ctx.data(|data| {
+        if let Some(class) =
+            data.get_temp::<WindowSecurityClass>(Id::new(("native-dialog-security-class", vp)))
+        {
+            return class;
+        }
+        for list_key in ["logical-windows-next", "logical-windows-previous"] {
+            if let Some(window) = data
+                .get_temp::<Vec<WindowInstance>>(Id::new(list_key))
+                .and_then(|windows| windows.into_iter().find(|window| window.id == vp))
+            {
+                return window.security_class;
+            }
+        }
+        if data
+            .get_temp::<bool>(Id::new(("native-dialog-modal", vp)))
+            .unwrap_or(false)
+        {
+            WindowSecurityClass::ProtectedConfirm
+        } else {
+            WindowSecurityClass::Normal
+        }
+    })
 }
 
 fn restore_modeless_owner_before_close(ctx: &Context, viewport: ViewportId) {
@@ -1876,6 +2018,8 @@ pub struct Window<'a> {
     confirmation: bool,
     owner: Option<ViewportId>,
     modal_min_width: f32,
+    security_class: WindowSecurityClass,
+    automation_key: String,
 }
 fn native_scroll_body<R>(
     ui: &mut Ui,
@@ -1930,6 +2074,8 @@ impl<'a> Window<'a> {
             confirmation: false,
             owner: None,
             modal_min_width: MODAL_MIN_WIDTH,
+            security_class: WindowSecurityClass::Normal,
+            automation_key: default_automation_key(id),
         }
     }
     #[allow(dead_code)]
@@ -1959,7 +2105,25 @@ impl<'a> Window<'a> {
         self
     }
     pub fn id(mut self, id: Id) -> Self {
+        let old_default = default_automation_key(self.id);
         self.id = id;
+        if self.automation_key == old_default {
+            self.automation_key = default_automation_key(id);
+        }
+        self
+    }
+    pub fn security_class(mut self, class: WindowSecurityClass) -> Self {
+        self.security_class = class;
+        self
+    }
+    pub fn automation_key(mut self, key: impl Into<String>) -> Self {
+        let key = key.into();
+        let trimmed = key.trim();
+        self.automation_key = if trimmed.is_empty() {
+            default_automation_key(self.id)
+        } else {
+            trimmed.to_owned()
+        };
         self
     }
     pub fn display_name(mut self, name: &str) -> Self {
@@ -2011,6 +2175,13 @@ impl<'a> Window<'a> {
     pub fn modal(mut self, enabled: bool) -> Self {
         self.modal = enabled;
         self.confirmation = enabled;
+        if enabled {
+            if self.security_class == WindowSecurityClass::Normal {
+                self.security_class = WindowSecurityClass::ProtectedConfirm;
+            }
+        } else if self.security_class == WindowSecurityClass::ProtectedConfirm {
+            self.security_class = WindowSecurityClass::Normal;
+        }
         self
     }
     pub fn owner_modal(mut self, enabled: bool) -> Self {
@@ -2064,7 +2235,11 @@ impl<'a> Window<'a> {
     ) -> Option<InnerResponse<Option<R>>> {
         let mut open = self.open.as_deref().copied().unwrap_or(true);
         if !open {
-            clear_initial_focus_cycle(ctx, self.viewport_id(), self.id);
+            let vp = self.viewport_id();
+            clear_initial_focus_cycle(ctx, vp, self.id);
+            ctx.data_mut(|data| {
+                data.remove::<WindowSecurityClass>(Id::new(("native-dialog-security-class", vp)));
+            });
             self.cancel_deferred_fullscreen_close(ctx);
             return None;
         }
@@ -2108,6 +2283,8 @@ impl<'a> Window<'a> {
                     title: self.title.clone(),
                     modal: self.modal,
                     closable: self.open.is_some(),
+                    security_class: self.security_class,
+                    automation_key: self.automation_key.clone(),
                 });
             }
             data.insert_temp(Id::new("logical-windows-next"), windows);
@@ -2289,8 +2466,12 @@ impl<'a> Window<'a> {
             #[cfg(any(test, feature = "test-support"))]
             qa_native_trace(&self.title, "contents taken");
             let modal_key = Id::new(("native-dialog-modal", ctx.viewport_id()));
+            let security_key = Id::new(("native-dialog-security-class", viewport));
             if class == egui::ViewportClass::Embedded {
-                ctx.data_mut(|data| data.insert_temp(modal_key, false));
+                ctx.data_mut(|data| {
+                    data.insert_temp(modal_key, false);
+                    data.insert_temp(security_key, self.security_class);
+                });
                 let embedded_enabled = self.enabled && !external_blocked;
                 if !self.modal && embedded_enabled {
                     detect_tool_command_palette_shortcut(ctx);
@@ -2332,11 +2513,13 @@ impl<'a> Window<'a> {
                     .vscroll(self.body_scroll)
                     .resizable(self.resizable)
                     .enabled(embedded_enabled);
+                crate::ui_automation::begin_frame(ctx, &self.automation_key, self.security_class);
                 result = if self.open.is_some() {
                     window.open(&mut open).show(ctx, contents)
                 } else {
                     window.show(ctx, contents)
                 };
+                crate::ui_automation::end_frame(ctx);
                 ctx.data_mut(|data| {
                     if let Some(prev) = prev_active {
                         data.insert_temp(active_key, prev);
@@ -2448,7 +2631,10 @@ impl<'a> Window<'a> {
                     input.modifiers = Default::default();
                 });
             }
-            ctx.data_mut(|data| data.insert_temp(modal_key, self.modal));
+            ctx.data_mut(|data| {
+                data.insert_temp(modal_key, self.modal);
+                data.insert_temp(security_key, self.security_class);
+            });
             #[cfg(any(test, feature = "test-support"))]
             ctx.data_mut(|data| {
                 data.insert_temp(
@@ -2517,6 +2703,7 @@ impl<'a> Window<'a> {
                 data.insert_temp(Id::new(("dialog-footer-seen", viewport)), false);
                 data.remove::<egui::Rect>(Id::new(("dialog-footer-rect", viewport)));
             });
+            crate::ui_automation::begin_frame(ctx, &self.automation_key, self.security_class);
             if let Some(footer_height) = footer_reserved {
                 let clamped = footer_height
                     .max(crate::ui_widgets::CONTROL)
@@ -2582,6 +2769,7 @@ impl<'a> Window<'a> {
                     })
                     .inner
                 });
+            crate::ui_automation::end_frame(ctx);
             let footer_seen = ctx.data(|data| {
                 data.get_temp::<bool>(Id::new(("dialog-footer-seen", viewport)))
                     .unwrap_or(false)
@@ -2658,6 +2846,12 @@ impl<'a> Window<'a> {
         if !open {
             clear_initial_focus_cycle(ctx, viewport, self.id);
             close_owner(ctx, viewport);
+            ctx.data_mut(|data| {
+                data.remove::<WindowSecurityClass>(Id::new((
+                    "native-dialog-security-class",
+                    viewport,
+                )));
+            });
         }
         if !open && !self.modal {
             restore_modeless_owner_before_close(ctx, viewport);

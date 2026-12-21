@@ -73,6 +73,8 @@ pub struct Policy {
     pub allow_connection_export: bool,
     #[serde(default = "default_true")]
     pub local_cli_ctl: bool,
+    #[serde(default = "default_true")]
+    pub allow_agent_control: bool,
 }
 
 impl Default for Policy {
@@ -113,6 +115,7 @@ impl Policy {
             allow_password_saving: true,
             allow_connection_export: true,
             local_cli_ctl: true,
+            allow_agent_control: true,
         }
     }
 
@@ -149,6 +152,7 @@ impl Policy {
                 allow_password_saving: true,
                 allow_connection_export: true,
                 local_cli_ctl: true,
+                allow_agent_control: false,
             },
             Preset::Airgapped => Self {
                 managed: true,
@@ -180,6 +184,7 @@ impl Policy {
                 allow_password_saving: true,
                 allow_connection_export: false,
                 local_cli_ctl: true,
+                allow_agent_control: false,
             },
         }
     }
@@ -254,7 +259,7 @@ impl Policy {
 
     pub fn active_restriction_keys(&self) -> Vec<&'static str> {
         let mut keys = Vec::new();
-        let checks: [(&'static str, bool); 24] = [
+        let checks: [(&'static str, bool); 25] = [
             ("ssh", self.allow_ssh),
             ("sftp", self.allow_sftp),
             ("scp", self.allow_scp),
@@ -279,6 +284,7 @@ impl Policy {
             ("password_saving", self.allow_password_saving),
             ("connection_export", self.allow_connection_export),
             ("local_cli_ctl", self.local_cli_ctl),
+            ("agent_control", self.allow_agent_control),
         ];
         for (key, allowed) in checks {
             if !allowed {
@@ -292,11 +298,12 @@ impl Policy {
     pub fn summary(&self) -> String {
         let restrictions = self.active_restriction_keys();
         format!(
-            "managed={} preset={} allow_winrm={} local_cli_ctl={} restricted=[{}]",
+            "managed={} preset={} allow_winrm={} local_cli_ctl={} allow_agent_control={} restricted=[{}]",
             self.managed,
             self.preset.as_str(),
             self.allow_winrm,
             self.local_cli_ctl,
+            self.allow_agent_control,
             restrictions.join(",")
         )
     }
@@ -327,6 +334,7 @@ struct RawTools {
     local_servers: Option<bool>,
     embedded_browser: Option<bool>,
     local_cli_ctl: Option<bool>,
+    agent_control: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -376,6 +384,7 @@ struct RawPolicyFile {
     allow_connection_export: Option<bool>,
     allow_local_cli_ctl: Option<bool>,
     local_cli_ctl: Option<bool>,
+    allow_agent_control: Option<bool>,
     protocols: Option<RawProtocols>,
     tools: Option<RawTools>,
     network: Option<RawNetwork>,
@@ -467,6 +476,9 @@ fn parse_policy_json(json: &str, source: &str) -> Policy {
         }
         if let Some(v) = t.local_cli_ctl {
             policy.local_cli_ctl = v;
+        }
+        if let Some(v) = t.agent_control {
+            policy.allow_agent_control = v;
         }
     }
 
@@ -565,6 +577,9 @@ fn parse_policy_json(json: &str, source: &str) -> Policy {
     }
     if let Some(v) = raw.local_cli_ctl {
         policy.local_cli_ctl = v;
+    }
+    if let Some(v) = raw.allow_agent_control {
+        policy.allow_agent_control = v;
     }
 
     policy
@@ -913,6 +928,7 @@ mod win_policy {
         apply_dword!("AllowConnectionExport", allow_connection_export);
         apply_dword!("AllowLocalCliCtl", local_cli_ctl);
         apply_dword!("LocalCliCtl", local_cli_ctl);
+        apply_dword!("AllowAgentControl", allow_agent_control);
 
         if any_value {
             Some(policy)

@@ -310,10 +310,11 @@ impl View {
         {
             use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetFocus};
             use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+            let viewport_id = ctx.viewport_id();
             if let Some(window) = ctx.data(|data| {
                 data.get_temp::<isize>(egui::Id::new((
                     "qzartec-native-viewport-hwnd",
-                    ctx.viewport_id(),
+                    viewport_id,
                 )))
             }) {
                 unsafe {

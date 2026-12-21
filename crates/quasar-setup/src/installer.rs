@@ -145,6 +145,8 @@ pub fn validate_release_path(path: &str) -> Result<(), String> {
                 | "license.txt"
                 | "notice"
                 | "release-notes.md"
+                | "ai-agent-guide.md"
+                | "llms.txt"
                 | "third-party-notices.txt"
                 | "sbom.cdx.json"
                 | "codebase.ico"

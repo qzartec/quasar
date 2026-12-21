@@ -47,12 +47,19 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
 
 ## Hauptfunktionen
 
-- **SSH + SSH Explorer:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung, interaktive schematische Split-Layouts (6 Layouts per Langdruck oder Kontextmenü, Drag & Drop in Sektoren, grüne Hervorhebung aktiver Split-Tabs und Speicherung angehefteter Split-Layouts), native PIV-Smartcard-SSH-Anmeldung über PC/SC (Slot-Auswahl, isolierte PIN und Berührungsbestätigung), Profiloption „SSH-Agent zuerst verwenden“ mit automatischem System-Agent-Fallback, Schnell-Untermenüs durch 1-Sekunden-Halten oder schnelles Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`), Tastaturlayout-Anzeige am Cursor und an Passwort-/Vault-Feldern (Grün für Englisch, Orange für andere Layouts), schnelles Hinzufügen pro Gruppe per `+`-Taste, echte SSH-Verbindungstests mit Vault-Speicherabfrage, globaler SSH-Monitoring-Schalter in der kompakten Statusleiste, Smart Paste Guard, `PROD`/`STG`/`LAB`-Umgebungsmarkierungen, Ausgabehervorhebung, `OSC 8`/`OSC 133`, integriertes `ZMODEM`, `ssh-copy-id`, gestuftes `Run on N Hosts`, Auto-Logging & HTML/TXT-Export, abdockbare Fenster (`Tear-off`), Befehlspalette `Ctrl+K`, vollständiges OpenSSH-SFTP (`ssh -s sftp`) und natives Drag & Drop (Windows, GNOME/Wayland, X11).
+- **SSH + SSH Explorer:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung, interaktive schematische Split-Layouts (6 Layouts per Langdruck oder Kontextmenü, Drag & Drop in Sektoren, hellgrüner Hintergrund des aktiven Tabs, grüne Hervorhebung aktiver Split-Tabs und Speicherung angehefteter Split-Layouts), SSH-Verbindungskopf (Gruppe, Name, IP mit Streamer-Mode-Maskierung) oben rechts am Terminalrahmen, gehärtete `Ctrl+C`- und Pfeiltasten-Verarbeitung (`bash`-Upgrade, `DECCKM`-Reset, Konsolenschutz), native PIV-Smartcard-SSH-Anmeldung über PC/SC (Slot-Auswahl, isolierte PIN und Berührungsbestätigung), Profiloption „SSH-Agent zuerst verwenden“ mit automatischem System-Agent-Fallback, Schnell-Untermenüs durch 1-Sekunden-Halten oder schnelles Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`), Tastaturlayout-Anzeige am Cursor und an Passwort-/Vault-Feldern (Grün für Englisch, Orange für andere Layouts), schnelles Hinzufügen pro Gruppe per `+`-Taste, echte SSH-Verbindungstests mit Vault-Speicherabfrage, globaler SSH-Monitoring-Schalter in der kompakten Statusleiste, Smart Paste Guard, `PROD`/`STG`/`LAB`-Umgebungsmarkierungen, Ausgabehervorhebung, `OSC 8`/`OSC 133`, integriertes `ZMODEM`, `ssh-copy-id`, gestuftes `Run on N Hosts`, Auto-Logging & HTML/TXT-Export, abdockbare Fenster (`Tear-off`), Befehlspalette `Ctrl+K`, vollständiges OpenSSH-SFTP (`ssh -s sftp`) und natives Drag & Drop (Windows, GNOME/Wayland, X11).
 - **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal (markier- und kopierbar bei Fehlern), TLS-1.2-Kompatibilitäts-Fallback, echte Verbindungstests & Ping-Erreichbarkeitsanzeigen auf RDP-Karten, Fehlerdiagnose & bestätigter NLA-Neustart, Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit Zwischenablagesynchronisierung und Vollbild.
 - **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
 - **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
 - **Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Orange/Rot) und Name+IP-Beschriftung, Traceroute-Karte (5 pt rote Linie, nativ unter Linux), Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export, Port-Scanner, Wake-on-LAN, IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
-- **In-App-Updates, KI-Kontinuität, Vault, Richtlinien & 6 Oberflächensprachen:** Nativer Windows-Installer `setup.exe` und In-App-Updates (Windows-Installer/ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; vollständige KI-Antworten bis 64 KiB, sicherer Fragen-Wiederholungslauf ohne doppelte SSH-Befehle, dauerhafte Statusleiste, bearbeitbares Aufgabenziel und parallele Tab-Historie; Zentrale „Bestätigungen & gemerkte Entscheidungen“, benannte Vault-Zugangsdaten, `known_hosts`-Manager, schreibgeschützter Enterprise-Policy-Modus, Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–175 %).
+- **In-App-Updates, KI-Steuerung, Vault, Richtlinien & 6 Oberflächensprachen:** Nativer Windows-Installer `setup.exe` mit animierter Seitenleiste und In-App-Updates (Windows-Installer/ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; einheitliches Untermenü **Einstellungen → KI** für den optionalen SSH-KI-Assistenten (Antworten bis 64 KiB, bestätigte `ui_action`-Aktionen inkl. direktem Öffnen entfernter Dateien im Editor, sicherer Wiederholungslauf, bearbeitbares Aufgabenziel) sowie vierstufige Opt-in-Steuerung für externe KI-Agenten; Zentrale „Bestätigungen & gemerkte Entscheidungen“, benannte Vault-Zugangsdaten, `known_hosts`-Manager, schreibgeschützter Enterprise-Policy-Modus, Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–175 %).
+
+## KI-Agenten-Steuerung & Automatisierung (Opt-in)
+
+QUASAR Terminal bietet eine standardmäßig deaktivierte (fail-closed) vierstufige Steuerung für KI-Agenten über **Einstellungen → KI**: lokaler stdio-MCP-Server (`quasar-terminal mcp`, 23 Werkzeuge & 4 Ressourcen), CLI (`quasar-terminal ctl`, 14 Unterbefehle), native Barrierefreiheitsbäume via AccessKit (Windows UIA / Linux AT-SPI2) und geschwärzte Set-of-Mark-Screenshots:
+- [llms.txt](../../llms.txt) — kompakter maschinenlesbarer Index für KI-Agenten.
+- [AI-AGENT-GUIDE.md](../../AI-AGENT-GUIDE.md) — Schnellstart-Leitfaden, MCP-Konfiguration, optimale Aufrufreihenfolge und Fehlerbehandlung.
+- [docs/AI-AGENT-CONTROL.md](../../docs/AI-AGENT-CONTROL.md) — vollständige technische Referenz (23 MCP-Werkzeuge, 4 Ressourcen, 14 `ctl`-Befehle, `automation_id`, `ui_action` und Richtlinien).
 
 ## Installation
 
@@ -61,7 +68,7 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
   scoop bucket add qzartec https://github.com/qzartec/scoop-bucket
   scoop install qzartec/quasar-terminal
   ```
-- **Windows x64 (`winget` — Prüfungen & CLA bestanden in [microsoft/winget-pkgs#498404](https://github.com/microsoft/winget-pkgs/pull/498404), wartet auf Merge):**
+- **Windows x64 (`winget` — Prüfungen & CLA bestanden in [microsoft/winget-pkgs](https://github.com/microsoft/winget-pkgs/pulls?q=is%3Apr+Qzartec.QuasarTerminal), wartet auf Merge):**
   ```powershell
   winget install Qzartec.QuasarTerminal
   ```
@@ -78,18 +85,18 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
   ```
 - **Fedora Linux x86_64 (Direktes RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal-6.41.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb`-Paket):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/quasar-terminal_6.41.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.41.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
   ```
 - **Linux x86_64 (Universelles AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.41.0-1.fc45/QUASAR-Terminal-6.41.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.41.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.41.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

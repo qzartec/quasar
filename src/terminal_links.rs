@@ -510,9 +510,12 @@ pub fn plain_urls_in_text(line: &str) -> Vec<(usize, usize, String)> {
     let mut idx = 0usize;
     while idx < bytes.len() {
         let rest = &line[idx..];
-        let lower_prefix = if rest.len() >= 8 && rest[..8].eq_ignore_ascii_case("https://") {
+        let rest_bytes = rest.as_bytes();
+        let lower_prefix = if rest_bytes.len() >= 8
+            && rest_bytes[..8].eq_ignore_ascii_case(b"https://")
+        {
             Some(8)
-        } else if rest.len() >= 7 && rest[..7].eq_ignore_ascii_case("http://") {
+        } else if rest_bytes.len() >= 7 && rest_bytes[..7].eq_ignore_ascii_case(b"http://") {
             Some(7)
         } else {
             None

@@ -2376,7 +2376,13 @@ impl Terminal {
             self.log.feed_bytes(bytes);
         }
         if let Some(directory) = &mut self.ssh_directory {
+            let prev_prompt = directory.prompt_revision();
             directory.feed(bytes);
+            if directory.prompt_revision() != prev_prompt
+                && !self.parser.screen().alternate_screen()
+            {
+                self.parser.screen_mut().clear_application_cursor();
+            }
         }
         if !self.inline_images.is_enabled()
             || (!self.kitty_apc_active && find_subslice(bytes, b"\x1b_G").is_none())

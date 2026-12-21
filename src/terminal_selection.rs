@@ -195,7 +195,9 @@ impl HistorySelection {
             let view_start = start.min(live);
             let end = last.min(view_start + rows - 1);
             screen.set_scrollback(live - view_start);
-            let selection = self.project(screen, view_start, start, end).unwrap();
+            let Some(selection) = self.project(screen, view_start, start, end) else {
+                break;
+            };
             let bidi = (self.rectangular && bidi_enabled)
                 .then(|| crate::terminal_bidi::Layout::new(screen, rows as u16, cols));
             result.push_str(&selection.text(screen, cols, bidi.as_ref()));
@@ -257,16 +259,27 @@ impl Selection {
         columns: u16,
         bidi: Option<&crate::terminal_bidi::Layout>,
     ) -> String {
+        if columns == 0 {
+            return String::new();
+        }
+        let max_col = columns - 1;
         let (mut first, mut last) = self.bounds();
+        first.1 = first.1.min(max_col);
+        last.1 = last.1.min(max_col);
         if !self.rectangular {
             first.1 = glyph_start(screen, first.0, first.1);
             if screen
                 .cell(last.0, last.1)
                 .is_some_and(vt100::Cell::is_wide)
             {
-                last.1 += 1;
+                last.1 = last.1.saturating_add(1).min(max_col);
             }
-            return screen.contents_between(first.0, first.1, last.0, (last.1 + 1).min(columns));
+            return screen.contents_between(
+                first.0,
+                first.1,
+                last.0,
+                last.1.saturating_add(1).min(columns),
+            );
         }
         let mut text = String::new();
         for row in first.0..=last.0 {

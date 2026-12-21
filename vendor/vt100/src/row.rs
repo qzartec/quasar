@@ -845,13 +845,14 @@ impl Row {
             // we limit the number of cols to a u16 (see Size)
             let col: u16 = col.try_into().unwrap();
             if cell.has_contents() {
-                for _ in 0..(col - prev_col) {
+                let gap = col.saturating_sub(prev_col);
+                for _ in 0..gap {
                     contents.push(' ');
                 }
-                prev_col += col - prev_col;
+                prev_col = prev_col.saturating_add(gap);
 
                 contents.push_str(cell.contents());
-                prev_col += if cell.is_wide() { 2 } else { 1 };
+                prev_col = prev_col.saturating_add(if cell.is_wide() { 2 } else { 1 });
             }
         }
         if prev_col == start && wrapping {
