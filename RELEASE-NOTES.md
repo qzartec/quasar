@@ -1,5 +1,160 @@
 # QUASAR Terminal — Release Notes
 
+## 6.42.0.1
+
+Introduces opt-in four-level AI agent UI control over local MCP, CLI, AccessKit, and redacted Set-of-Mark screenshots, adds a unified Settings AI submenu with a self-contained guide, refines active-tab and SSH frame visuals, and fixes Settings submenu freezes, multibyte Ctrl shortcut crashes, and SSH Ctrl+C and arrow-key reliability.
+
+### New Features
+- **Four-Level AI Agent Control (MCP, CLI & IPC)**: Adds opt-in, fail-closed external agent control via `quasar-terminal mcp` (stdio JSON-RPC 2.0 server with 23 tools and 4 resources) and `quasar-terminal ctl` (14 subcommands) over owner-only local authenticated IPC with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
+- **Native Accessibility & Redacted Set-of-Mark Screenshots**: Publishes locale-independent `automation_id` controls via AccessKit to Windows UI Automation across all 6 interface languages, supports `OSC 133` command block inspection and prompt-wait synchronization, and provides on-demand `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC canvases while opaquely redacting secret fields.
+- **Built-in AI UI Actions & Direct Remote File Open**: Allows the optional SSH AI Assistant to propose policy-validated UI actions — including opening a remote file directly into the built-in editor (read/open only, manual save), opening SSH Explorer at a path, managing split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit user confirmation.
+- **Unified Settings AI Submenu & Self-Contained Guide**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under **Settings -> AI**, with a complete in-app guide (`settings.ai_agent_guide`), `quasar-terminal mcp --guide`, `quasar://guide/quickstart`, and bundled `AI-AGENT-GUIDE.md` & `llms.txt` documentation verified across the standalone installer and in-app updater.
+
+### Interface
+- **Light-Green Active Tab & SSH Frame Identity**: Applies a subtle light-green fill across the entire active workspace tab while preserving split, activity, and environment borders, and displays the SSH connection's group, name, and IP address on the top-right terminal frame border (with streamer-mode masking and clean truncation on narrow split panes).
+- **Dynamic Installer Sidebar & Denser Quasar Jets**: Replaces the static Windows installer sidebar artwork with a real-time animated quasar and digital-rain scene, and adds denser, balanced polar jet streams with layered additive beams to both the welcome screen quasar and the installer sidebar.
+
+### Security
+- **Strict Vault, Auth & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode by default, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+
+### Bug Fixes
+- **Settings Submenu Click Freeze**: Fixes an indefinite UI freeze when clicking second-block Settings submenu headers (**Security and access**, **Network and protocols**, **Terminal tools**, **Data and diagnostics**, and **AI**) caused by re-entering `egui::Context` locks inside a `data_mut` closure, and removes nested viewport-ID read locks inside `Context::data` closures.
+- **Terminal Ctrl Shortcut Crash on Multibyte UTF-8 Rows**: Fixes a UTF-8 character-boundary crash in plain-text URL detection (`plain_urls_in_text`) triggered when holding `Ctrl` (for example during `Ctrl+X` or `Ctrl+Q` in local or remote editors) while hovering over terminal lines containing multibyte characters.
+- **SSH Ctrl+C Stability & Arrow-Key Reliability**: Hardens terminal selection and `vt100` / BiDi cell bounds against resize-induced crashes on `Ctrl+C`, installs a Windows console control guard (`SetConsoleCtrlHandler`) so console control events never terminate the GUI window, upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available, clears stale application-cursor (`DECCKM`) mode on prompt return, and resets stuck keyboard modifiers on window focus loss so arrow keys do not print literal escape sequences.
+- **Accessibility Focus Hardening**: Sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
+- Synchronized with Fedora `6.42.0-1.fc45` from the same source tree.
+
+## 6.42.0-1.fc45
+
+Brings opt-in four-level AI agent UI control over local MCP, CLI, AT-SPI2, and redacted Set-of-Mark screenshots to Fedora 45 (GNOME/Wayland), adds a unified Settings AI submenu with a self-contained guide, refines active-tab and SSH frame visuals, and fixes Settings submenu freezes, multibyte Ctrl shortcut crashes, SSH Ctrl+C and arrow-key reliability, and Wayland layout-probe stability.
+
+### New Features
+- **Four-Level AI Agent Control (MCP, CLI & IPC)**: Adds opt-in, fail-closed external agent control via `quasar-terminal mcp` (stdio JSON-RPC 2.0 server with 23 tools and 4 resources) and `quasar-terminal ctl` (14 subcommands) over an owner-only Unix domain socket (`SO_PEERCRED`) with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
+- **Native Accessibility & Redacted Set-of-Mark Screenshots**: Publishes locale-independent `automation_id` controls via AccessKit to Linux AT-SPI2 across all 6 interface languages, supports `OSC 133` command block inspection and prompt-wait synchronization, and provides on-demand `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC canvases while opaquely redacting secret fields.
+- **Built-in AI UI Actions & Direct Remote File Open**: Allows the optional SSH AI Assistant to propose policy-validated UI actions — including opening a remote file directly into the built-in editor (read/open only, manual save), opening SSH Explorer at a path, managing split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit user confirmation.
+- **Unified Settings AI Submenu & Self-Contained Guide**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under **Settings -> AI**, installs `AI-AGENT-GUIDE.md` and `llms.txt` under `%{_docdir}/quasar-terminal/`, and exposes `quasar-terminal mcp --guide` and `quasar://guide/quickstart`.
+
+### Interface
+- **Light-Green Active Tab & SSH Frame Identity**: Applies a subtle light-green fill across the entire active workspace tab while preserving split, activity, and environment borders, and displays the SSH connection's group, name, and IP address on the top-right terminal frame border (with streamer-mode masking and clean truncation on narrow split panes).
+- **Denser Quasar Polar Jet Streams**: Increases polar jet particle density, balances both poles evenly, tightens the jet cone, and adds layered additive amber/white-gold jet beams on the welcome screen quasar.
+
+### Security
+- **Strict Vault, Auth & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode by default, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+
+### Bug Fixes
+- **Settings Submenu Click Freeze**: Fixes an indefinite UI freeze when clicking second-block Settings submenu headers (**Security and access**, **Network and protocols**, **Terminal tools**, **Data and diagnostics**, and **AI**) caused by re-entering `egui::Context` locks inside a `data_mut` closure, and removes nested viewport-ID read locks inside `Context::data` closures.
+- **Terminal Ctrl Shortcut Crash on Multibyte UTF-8 Rows**: Fixes a UTF-8 character-boundary crash in plain-text URL detection (`plain_urls_in_text`) triggered when holding `Ctrl` (for example during `Ctrl+X` or `Ctrl+Q` in local or remote editors) while hovering over terminal lines containing multibyte characters.
+- **SSH Ctrl+C Stability & Arrow-Key Reliability**: Hardens terminal selection and `vt100` / BiDi cell bounds against resize-induced crashes on `Ctrl+C`, upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available, clears stale application-cursor (`DECCKM`) mode on prompt return, and resets stuck keyboard modifiers on window focus loss so arrow keys do not print literal escape sequences.
+- **Wayland Layout Probe & Accessibility Focus Hardening**: Skips background X11 keyboard-layout probing in Wayland sessions unless X11 is explicitly requested, initializes `libX11` thread safety once on X11 sessions, and sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
+- Synchronized with Windows `6.42.0.1` from the same source tree.
+
+## 6.41.1.6
+
+Local Windows x64 stability update fixing an indefinite UI freeze when clicking Settings submenu headers, fixing a UTF-8 crash triggered when holding Ctrl over multibyte terminal output, and hardening Wayland keyboard-layout probing and accessibility focus updates.
+
+### Bug Fixes
+- **Settings Submenu Click Freeze**: Fixes a UI-thread self-deadlock when clicking second-block Settings submenu headers (such as **Security and access**, **Network and protocols**, **Terminal tools**, **Data and diagnostics**, and **AI**) caused by re-entering `egui::Context` locks inside a `data_mut` closure, and removes nested viewport-ID read locks inside `Context::data` closures.
+- **Terminal Ctrl Shortcut Crash on Multibyte UTF-8 Rows**: Fixes a UTF-8 character-boundary panic in plain-text URL detection (`plain_urls_in_text`) triggered when holding `Ctrl` (for example during `Ctrl+X` or `Ctrl+Q` in local or remote sessions) while the pointer hovers over a terminal row containing multibyte UTF-8 characters.
+- **Wayland Layout Probe & Accessibility Focus Hardening**: Skips background X11 keyboard-layout probing in Wayland sessions unless X11 is explicitly requested, loads `libX11` once with thread initialization on X11 sessions, and sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
+
+## 6.41.1.5
+
+Local Windows x64 stability update hardening SSH Ctrl+C handling against unexpected crashes or console exits and fixing arrow-key escape sequences printed as literal characters in SSH prompts.
+
+### Bug Fixes
+- **SSH Ctrl+C Stability & Console Exit Guard**: Hardens terminal selection extraction and `vt100` / BiDi cell bounds against panics or column underflows when pressing Ctrl+C after terminal resizes, and installs a Windows console control handler (`SetConsoleCtrlHandler`) so `CTRL_C_EVENT` / `CTRL_BREAK_EVENT` never terminates the GUI window.
+- **SSH Arrow-Key Input Reliability**: Upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available on the host, clears stale application-cursor (`DECCKM`) mode when returning to the primary shell prompt (`OSC 133;A` / prompt hook), and resets stuck keyboard modifiers on window focus loss so plain arrow keys do not print literal escape sequences into the command line.
+
+## 6.41.1.4
+
+Local Windows x64 update refining active tab highlighting, unifying AI settings under a dedicated **AI** submenu with a self-contained path-free AI guide, and showing the connection group, name, and IP on the top-right SSH window frame.
+
+### Interface
+- **Light-Green Active Tab Background**: Applies a subtle light-green background fill across the entire active workspace tab while preserving split, activity, and environment borders.
+- **Unified Settings -> AI Submenu**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under a dedicated **AI** submenu in Settings.
+- **Self-Contained Path-Free AI Agent Guide**: Expands the in-app AI Agent Guide (`settings.ai_agent_guide`), `quasar-terminal mcp --guide`, and `quasar://guide/quickstart` into a complete technical reference without hardcoded installation or file paths.
+- **SSH Top-Right Frame Identity**: Displays the SSH connection's group, name, and IP address on the top-right frame border above the terminal canvas (with streamer-mode masking and clean truncation on narrow split panes).
+
+## 6.41.1-4.fc45
+
+Local Fedora 45 x86_64 (GNOME/Wayland) RPM build of `6.41.1` synchronized with Windows `6.41.1.4`, refining active tab highlighting, unifying AI settings under a dedicated **AI** submenu with a self-contained path-free AI guide, and displaying the connection group, name, and IP on the top-right SSH window frame.
+
+### Interface & Packaging
+- **Light-Green Active Tab Background**: Applies a subtle light-green background fill across the entire active workspace tab while preserving split, activity, and environment borders.
+- **Unified Settings -> AI Submenu**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under a dedicated **AI** submenu in Settings.
+- **Self-Contained Path-Free AI Agent Guide**: Expands the in-app AI Agent Guide (`settings.ai_agent_guide`), `quasar-terminal mcp --guide`, and `quasar://guide/quickstart` into a complete technical reference without hardcoded installation or file paths.
+- **SSH Top-Right Frame Identity**: Displays the SSH connection's group, name, and IP address on the top-right frame border above the terminal canvas (with streamer-mode masking and clean truncation on narrow split panes).
+- **Byte-Identical Source Parity & GNOME Wayland QA**: Built from the exact same frozen source tree as Windows `6.41.1.4` and verified on live GNOME/Wayland.
+
+## 6.41.1.3
+
+Full verified build of `6.41.1` with four-level AI UI control (MCP/CLI/IPC, AccessKit/UI Automation, Set-of-Mark redacted screenshots, built-in AI `ui_action` with direct remote file open), top-level Settings AI Agent Guide (`setting_ai_agent_guide`), inline SFTP auth protection, bundled `AI-AGENT-GUIDE.md` & `llms.txt` validated across the standalone installer and in-app updater, and dynamic quasar/installer sidebar visuals.
+
+### Bug Fixes & Packaging
+- **Installer & Auto-Updater Documentation Allowlist**: Added `AI-AGENT-GUIDE.md` and `llms.txt` to the strict package-path allowlists of both the standalone Windows installer (`quasar-setup`) and in-app updater (`app_update.ps1`), verified end-to-end with silent installation and full offline AI coverage evidence (`11,696` routes).
+- Synchronized with Fedora `6.41.1-3.fc45` from the same frozen source tree.
+
+## 6.41.1-3.fc45
+
+Full verified Fedora 45 x86_64 (GNOME/Wayland) RPM build of `6.41.1` synchronized with Windows `6.41.1.3`, featuring four-level AI UI control (MCP/CLI/Unix-socket IPC, AccessKit/AT-SPI2, Set-of-Mark redacted screenshots, built-in AI `ui_action` with direct remote file open), top-level Settings AI Agent Guide (`setting_ai_agent_guide`), inline SFTP auth protection, bundled `AI-AGENT-GUIDE.md` & `llms.txt`, and denser welcome-screen quasar polar jet streams.
+
+### Verification & Packaging
+- **Byte-Identical Source Parity & GNOME Wayland QA**: Built from the exact same frozen source snapshot as Windows `6.41.1.3`, with `AI-AGENT-GUIDE.md` and `llms.txt` installed under `%{_docdir}/quasar-terminal/` and verified on live GNOME/Wayland.
+
+## 6.41.1.2
+
+Full verified build of `6.41.1` with offline AI coverage evidence, four-level AI UI control (MCP/CLI/IPC, AccessKit/UI Automation, Set-of-Mark redacted screenshots, built-in AI `ui_action` with direct remote file open), inline SFTP auth protection, bundled `AI-AGENT-GUIDE.md`, and dynamic quasar/installer sidebar visuals.
+
+### Verification & Packaging
+- **Full Offline Verification Evidence**: Built with complete offline AI catalog coverage evidence (`11,696` routes), full `ui_dialogs` / `app_update` / negative verifier checks, and verified standalone installer + portable archive.
+- **Top-Level Settings AI Agent Guide & Published Agent Docs**: Adds a dedicated top-level **AI Agent Guide** menu item (`setting_ai_agent_guide`, `SafeRead`) in Settings opening a full scrollable guide window (`settings.ai_agent_guide`) with direct AccessKit/`ui_tree` content exposure, plus bundled `AI-AGENT-GUIDE.md`, `llms.txt`, and `docs/AI-AGENT-CONTROL.md` alongside `quasar-terminal mcp --guide` and `quasar://guide/quickstart`.
+- Synchronized with Fedora `6.41.1-2.fc45` from the same frozen source tree.
+
+## 6.41.1-2.fc45
+
+Full verified Fedora 45 x86_64 (GNOME/Wayland) RPM build of `6.41.1` with four-level AI UI control (MCP/CLI/Unix-socket IPC, AccessKit/AT-SPI2, Set-of-Mark redacted screenshots, built-in AI `ui_action` with direct remote file open), inline SFTP auth protection, top-level Settings AI Agent Guide window, bundled `AI-AGENT-GUIDE.md` and `llms.txt`, and denser welcome-screen quasar polar jet streams.
+
+### Verification & Packaging
+- **Top-Level Settings AI Agent Guide & Bundled Docs**: Adds the top-level **AI Agent Guide** menu item (`setting_ai_agent_guide`, `SafeRead`) and installs `AI-AGENT-GUIDE.md` and `llms.txt` under `%{_docdir}/quasar-terminal/` alongside `quasar-terminal mcp --guide` and `quasar://guide/quickstart`.
+- **Byte-Identical Source Parity & GNOME Wayland QA**: Built from the same frozen source snapshot as Windows `6.41.1.2` and verified on live GNOME/Wayland.
+
+## 6.41.1.1
+
+Introduces four-level AI UI control over local authenticated IPC, standard Model Context Protocol (MCP) and CLI entrypoints, native accessibility trees via AccessKit and platform UI Automation, Set-of-Mark redacted screenshots, built-in AI Assistant UI actions with direct remote file opening, an embedded AI Agent Quickstart Guide, and updated animated quasar visuals.
+
+### Interface
+- **Dynamic Quasar & Matrix Windows Installer Sidebar**: Replaces the static Windows installer sidebar artwork with a real-time animated scene combining the main application's orange-gold glyph quasar and emerald Matrix digital rain, and removes the center application icon overlay.
+- **Denser Quasar Polar Jet Streams**: Increases polar jet particle density, balances both poles evenly, tightens the jet cone, and adds layered additive amber/white-gold jet beams on both the main welcome screen quasar and the Windows installer sidebar.
+
+### New Features
+- **Four-Level AI UI Control Architecture**: Adds structured workspace and terminal control (Level 1), native accessibility tree exposure via AccessKit and UI Automation (Level 2), Set-of-Mark redacted visual inspection for graphical canvases (Level 3), and built-in AI Assistant UI action proposals with explicit user confirmation (Level 4).
+- **Local MCP Server, CLI & Authenticated IPC**: Adds `quasar-terminal mcp` (stdio JSON-RPC 2.0 server exposing 23 tools and structured resources) and `quasar-terminal ctl` over a local owner-only authenticated IPC transport with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
+- **Native Accessibility & Set-of-Mark Redacted Screenshots**: Publishes locale-independent automation IDs across all 6 interface languages, supports OSC 133 command block inspection and prompt-wait synchronization, and provides `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC and visual verification while redacting secret controls and excluding sensitive windows.
+- **Built-in AI `ui_action` & Direct Remote File Open**: Allows the built-in SSH AI Assistant to propose safe, policy-validated UI actions — including opening a remote file directly in the built-in editor (read/open only, manual save), opening the SSH file explorer at a path, adjusting split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit confirmation.
+- **AI Agent Quickstart Guide**: Bundles `AI-AGENT-GUIDE.md` in release packages and exposes it via `quasar-terminal mcp --guide` and the `quasar://guide/quickstart` MCP resource.
+
+### Security
+- **Strict Secret & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode when enabled, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+- Synchronized with Fedora `6.41.1-1.fc45` from the same source tree.
+
+## 6.41.1-1.fc45
+
+Brings four-level AI UI control over local authenticated Unix-socket IPC, standard Model Context Protocol (MCP) and CLI entrypoints, native accessibility trees via AccessKit and AT-SPI2, Set-of-Mark redacted screenshots, built-in AI Assistant UI actions with direct remote file opening, the bundled AI Agent Quickstart Guide, and denser welcome-screen quasar polar jet streams to Fedora 45 x86_64 (GNOME/Wayland).
+
+### Interface
+- **Denser Quasar Polar Jet Streams**: Increases polar jet particle density, balances both poles evenly, tightens the jet cone, and adds layered additive amber/white-gold jet beams on the main welcome screen quasar.
+
+### New Features
+- **Four-Level AI UI Control Architecture**: Adds structured workspace and terminal control (Level 1), native accessibility tree exposure via AccessKit and AT-SPI2 (Level 2), Set-of-Mark redacted visual inspection for graphical canvases (Level 3), and built-in AI Assistant UI action proposals with explicit user confirmation (Level 4).
+- **Local MCP Server, CLI & Authenticated IPC**: Adds `quasar-terminal mcp` (stdio JSON-RPC 2.0 server exposing 23 tools and structured resources) and `quasar-terminal ctl` over an owner-only Unix domain socket (`SO_PEERCRED`) with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
+- **Native Accessibility & Set-of-Mark Redacted Screenshots**: Publishes locale-independent automation IDs across all 6 interface languages, supports OSC 133 command block inspection and prompt-wait synchronization, and provides `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC and visual verification while redacting secret controls and excluding sensitive windows.
+- **Built-in AI `ui_action` & Direct Remote File Open**: Allows the built-in SSH AI Assistant to propose safe, policy-validated UI actions — including opening a remote file directly in the built-in editor (read/open only, manual save), opening the SSH file explorer at a path, adjusting split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit confirmation.
+- **AI Agent Quickstart Guide**: Installs `AI-AGENT-GUIDE.md` under `%{_docdir}/quasar-terminal/AI-AGENT-GUIDE.md` and exposes it via `quasar-terminal mcp --guide` and the `quasar://guide/quickstart` MCP resource.
+
+### Security
+- **Strict Secret & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode when enabled, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+- Synchronized with Windows `6.41.1.1` from the same source tree.
+
 ## 6.41.0.1
 
 Introduces interactive schematic split layouts with drag-and-drop and pinned-tab persistence, adds native PIV smart card SSH authentication over PC/SC with touch confirmation, adds an SSH agent priority option with automatic system agent fallback, unifies neutral terminology across all six languages, and includes seven stability fixes.
