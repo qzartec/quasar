@@ -289,6 +289,7 @@ impl Editor {
     
     
     
+    
     pub(crate) fn window_id(&self) -> egui::Id {
         egui::Id::new(("local-file-editor", self.id_salt))
     }

@@ -4,7 +4,7 @@
 
 # QUASAR Terminal
 
-**Schneller, nativer Rust-Arbeitsbereich für SSH/SFTP, RDP, VNC, Dateiverwaltung, Code-Bearbeitung und Netzwerkdiagnose.**
+**Schneller, nativer Rust-Arbeitsbereich für SSH/SFTP, RDP, VNC, interaktive Split-Layouts, Dateiverwaltung, Code-Bearbeitung, 3D-Netzwerkdiagnose und optionale MCP-KI-Steuerung.**
 
 Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-Laufzeit, kein Konto, keine Paywall, keine Telemetrie.
 
@@ -12,7 +12,7 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
 
 <br />
 
-<img src="../../docs/images/quasar-demo.gif" alt="QUASAR Terminal Demo" width="900" />
+<img src="../../docs/images/quasar-demo.gif" alt="QUASAR Terminal v6.42 Demo" width="900" />
 
 </div>
 
@@ -21,38 +21,47 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
 ## Screenshots
 
 <p align="center">
-  <img src="../../docs/images/01-workspace-map.png" alt="QUASAR Terminal Arbeitsbereich und Serverkarte" width="860" /><br />
-  <sub><b>Arbeitsbereich &amp; Serverkarte</b> — gespeicherte Verbindungen mit interaktiver Topologie.</sub>
+  <img src="../../docs/images/01-workspace-map.png" alt="QUASAR Terminal Arbeitsbereich und animierte Serverkarte" width="860" /><br />
+  <sub><b>Arbeitsbereich &amp; Serverkarte</b> — gespeicherte Verbindungen nach Gruppen mit Schnell-Erstellung und animierter Quasar-Topologie.</sub>
 </p>
 
 <table>
   <tr>
-    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH-Terminal, SFTP Explorer und KI-Assistent" /><br /><sub><b>SSH-Terminal + SFTP Explorer + KI-Assistent</b></sub></td>
-    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Zweifenster-Dateimanager" /><br /><sub><b>Zweifenster-Dateimanager</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/06-split-layouts.png" alt="Interaktive schematische Split-Layouts und SSH-Rahmenköpfe" /><br /><sub><b>Interaktive Split-Layouts &amp; SSH-Rahmenköpfe</b> — 6 Layouts, grüne Split-Umrandung, Reset Split und Gruppe/Name/IP.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/02-ssh-explorer-ai.png" alt="SSH-Terminal, SFTP Explorer und optionaler KI-Assistent" /><br /><sub><b>SSH-Terminal + SFTP Explorer + KI-Assistent</b> — hellgrüner aktiver Tab, Verzeichnissynchronisierung und Befehlsbestätigung.</sub></td>
   </tr>
   <tr>
-    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Code-Editor mit Suchen und Ersetzen" /><br /><sub><b>Code-Editor &amp; Suchen/Ersetzen</b></sub></td>
-    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Multi-Host-Ping-Monitor" /><br /><sub><b>Multi-Host-Ping-Monitor &amp; RTT-Diagramme</b></sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/03-file-manager.png" alt="Zweifenster-Dateimanager" /><br /><sub><b>Zweifenster-Dateimanager</b> — Lokal, SFTP, SCP, FTP/FTPS, SMB, NFS und S3 mit nativem Drag &amp; Drop.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/04-code-editor.png" alt="Code-Editor mit Syntaxhervorhebung, Markdown/JSON/Diff und Regex-Suche" /><br /><sub><b>Code-Editor &amp; Regex-Suchen/Ersetzen</b> — Syntaxhervorhebung, Markdown-Vorschau, JSON-Baum, Diff und <code>sudo</code>/<code>doas</code>-Speicherung.</sub></td>
+  </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/07-network-topology-3d.png" alt="Einheitliche native 3D-Netzwerktopologie mit Host-Inspektor" /><br /><sub><b>Native 3D-Netzwerktopologie</b> — Multi-Subnetz-3D-Graph, Port-Farbcodierung, Host-Inspektor und XLSX-Export.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Multi-Host-Ping-Monitor mit RTT-Diagrammen" /><br /><sub><b>Multi-Host-Ping-Monitor &amp; RTT-Diagramme</b> — parallele Latenzüberwachung, Paketverlust und CSV-Export.</sub></td>
   </tr>
 </table>
+
+<p align="center">
+  <img src="../../docs/images/08-ai-agent-control.png" alt="Optionale Steuerung externer KI-Agenten über MCP, CLI und AccessKit" width="860" /><br />
+  <sub><b>Steuerung externer KI-Agenten (Opt-in)</b> — standardmäßig deaktiviert, Nur-Lese-Start, Schwärzung von Geheimnissen und Audit-Protokoll.</sub>
+</p>
 
 ---
 
 ## Warum QUASAR Terminal?
 
 - **Native Rust-Leistung:** Sofortiger Start, ereignisgesteuertes UI-Aufwachen und nahezu 0 % CPU/GPU-Last im Leerlauf.
-- **Alles in einem Fenster:** SSH/SFTP/SCP, RDP (IronRDP), VNC, FTP/FTPS, SMB/NFS, S3, lokale Terminals, serielle Schnittstellen, Tunnel, Makros und Netzwerkdiagnose.
+- **Alles in einem Fenster:** SSH/SFTP/SCP, RDP (IronRDP), VNC, FTP/FTPS, SMB/NFS, S3, lokale Terminals, serielle Schnittstellen, Tunnel, Snippets, Makros und Netzwerkdiagnose.
 - **100 % kostenlos für Privat- und Unternehmensnutzung:** Apache-2.0-Lizenz, unbegrenzte Sitzungen, kein Cloud-Zwang, keine Telemetrie.
-- **Sicherheit ab Werk:** Verschlüsselter Passwort-Tresor mit OS-Integration (Windows DPAPI / Credential Manager, Linux Secret Service). Der optionale KI-Assistent ist standardmäßig deaktiviert und erfordert eine ausdrückliche Zustimmung pro SSH-Sitzung.
+- **Sicherheit ab Werk:** Verschlüsselter Passwort-Tresor mit OS-Integration (Windows DPAPI / Credential Manager, Linux Secret Service), Enterprise Policy (Windows ADMX/GPO & Linux JSON), Streamer Mode sowie standardmäßig vollständig deaktivierte KI- und Agentenfunktionen.
 
 ## Hauptfunktionen
 
-- **SSH + SSH Explorer:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung, interaktive schematische Split-Layouts (6 Layouts per Langdruck oder Kontextmenü, Drag & Drop in Sektoren, hellgrüner Hintergrund des aktiven Tabs, grüne Hervorhebung aktiver Split-Tabs und Speicherung angehefteter Split-Layouts), SSH-Verbindungskopf (Gruppe, Name, IP mit Streamer-Mode-Maskierung) oben rechts am Terminalrahmen, gehärtete `Ctrl+C`- und Pfeiltasten-Verarbeitung (`bash`-Upgrade, `DECCKM`-Reset, Konsolenschutz), native PIV-Smartcard-SSH-Anmeldung über PC/SC (Slot-Auswahl, isolierte PIN und Berührungsbestätigung), Profiloption „SSH-Agent zuerst verwenden“ mit automatischem System-Agent-Fallback, Schnell-Untermenüs durch 1-Sekunden-Halten oder schnelles Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`), Tastaturlayout-Anzeige am Cursor und an Passwort-/Vault-Feldern (Grün für Englisch, Orange für andere Layouts), schnelles Hinzufügen pro Gruppe per `+`-Taste, echte SSH-Verbindungstests mit Vault-Speicherabfrage, globaler SSH-Monitoring-Schalter in der kompakten Statusleiste, Smart Paste Guard, `PROD`/`STG`/`LAB`-Umgebungsmarkierungen, Ausgabehervorhebung, `OSC 8`/`OSC 133`, integriertes `ZMODEM`, `ssh-copy-id`, gestuftes `Run on N Hosts`, Auto-Logging & HTML/TXT-Export, abdockbare Fenster (`Tear-off`), Befehlspalette `Ctrl+K`, vollständiges OpenSSH-SFTP (`ssh -s sftp`) und natives Drag & Drop (Windows, GNOME/Wayland, X11).
-- **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal (markier- und kopierbar bei Fehlern), TLS-1.2-Kompatibilitäts-Fallback, echte Verbindungstests & Ping-Erreichbarkeitsanzeigen auf RDP-Karten, Fehlerdiagnose & bestätigter NLA-Neustart, Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit Zwischenablagesynchronisierung und Vollbild.
-- **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, FTP/FTPS, SMB, NFS, S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
-- **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
-- **Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Orange/Rot) und Name+IP-Beschriftung, Traceroute-Karte (5 pt rote Linie, nativ unter Linux), Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export, Port-Scanner, Wake-on-LAN, IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
-- **In-App-Updates, KI-Steuerung, Vault, Richtlinien & 6 Oberflächensprachen:** Nativer Windows-Installer `setup.exe` mit animierter Seitenleiste und In-App-Updates (Windows-Installer/ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; einheitliches Untermenü **Einstellungen → KI** für den optionalen SSH-KI-Assistenten (Antworten bis 64 KiB, bestätigte `ui_action`-Aktionen inkl. direktem Öffnen entfernter Dateien im Editor, sicherer Wiederholungslauf, bearbeitbares Aufgabenziel) sowie vierstufige Opt-in-Steuerung für externe KI-Agenten; Zentrale „Bestätigungen & gemerkte Entscheidungen“, benannte Vault-Zugangsdaten, `known_hosts`-Manager, schreibgeschützter Enterprise-Policy-Modus, Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); English, Deutsch, Español, Français, 简体中文, Русский (DPI-Skalierung 75–175 %).
+- **SSH + SSH Explorer + Splits:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung; interaktive schematische Split-Layouts (6 Layouts per Langdruck oder Kontextmenü, Drag & Drop in Sektoren, hellgrüner Hintergrund des aktiven Tabs, grüne Split-Umrandung, Reset Split und Persistenz angehefteter Tabs); SSH-Verbindungskopf (Gruppe, Name, IP mit Streamer-Mode-Maskierung) oben rechts am Rahmen; gehärtete `Ctrl+C`- und Pfeiltasten-Verarbeitung (`bash`-Upgrade, `DECCKM`-Reset, Konsolenschutz); native PIV-Smartcard-SSH-Anmeldung über PC/SC (Slot-Auswahl, isolierte PIN, Berührungsbestätigung); Profiloption „SSH-Agent zuerst verwenden“ mit automatischem Fallback; adaptive VPN-Bypass-Routen; Schnell-Untermenüs per 1-Sekunden-Halten oder Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`); Tastaturlayout-Anzeige an Cursor und Passwort-/Vault-Feldern; schnelles Hinzufügen pro Gruppe per `+`; echte SSH-Verbindungstests; globaler Monitoring-Schalter; Smart Paste Guard; `PROD`/`STG`/`LAB`-Markierungen; Regex-Ausgabehervorhebung; `OSC 8`/`OSC 133`; integriertes `ZMODEM`; `ssh-copy-id`; `Run on N Hosts`; Auto-Logging & HTML/TXT-Export; `Tear-off`-Fenster; Befehlspalette `Ctrl+K`; vollständiges OpenSSH-SFTP (`ssh -s sftp`) und Konfliktkarten.
+- **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal (markier- und kopierbar bei Fehlern), TLS-1.2-Kompatibilitäts-Fallback, echte Verbindungstests & Ping-Marker auf RDP-Karten, Fehlerdiagnose & bestätigter NLA-Neustart, Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit Zwischenablagesynchronisierung und Vollbild.
+- **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, virtualisiertes S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche, Archivfunktionen und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
+- **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), **Markdown-Vorschau**, **JSON-Baum**, **Diff-Ansicht**, Großdatei-Logviewer, Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
+- **3D-Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Grün/Orange/Rot), Name+IP-Beschriftung, Host-Inspektor und XLSX-Export; Traceroute-Karte (5 pt rote Linie, nativ unter Linux); Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export; Port-Scanner; Wake-on-LAN; IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
+- **Installer, Updates, KI-Steuerung, Vault, Richtlinien & 6 Sprachen:** Nativer Windows-Installer `setup.exe` mit in Echtzeit animierter Quasar-Seitenleiste und In-App-Updates (Windows-Installer/ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; einheitliches Untermenü **Einstellungen → KI** für den optionalen SSH-KI-Assistenten (Antworten bis 64 KiB, bestätigte `ui_action`-Aktionen inkl. direktem Öffnen entfernter Dateien im Editor, sicherer Wiederholungslauf, bearbeitbares Aufgabenziel) sowie vierstufige Opt-in-Steuerung für externe KI-Agenten; Zentrale „Bestätigungen & gemerkte Entscheidungen“, automatische Vault-Backups & benannte Zugangsdaten, `known_hosts`-Manager, Enterprise-Policy-Modus (ADMX/GPO & Linux JSON), Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); 6 Sprachen und DPI-Skalierung 75–175 %.
 
 ## KI-Agenten-Steuerung & Automatisierung (Opt-in)
 
@@ -76,7 +85,7 @@ QUASAR Terminal bietet eine standardmäßig deaktivierte (fail-closed) vierstufi
   ```powershell
   choco install quasar-terminal
   ```
-- **Windows x64 (Nativer Installer — empfohlen):** Laden Sie `QUASAR-<Version>-win64-setup.exe` unter [GitHub Releases](https://github.com/qzartec/quasar/releases) herunter und starten Sie den Installer (Startmenü-/Desktop-Verknüpfungen, Registrierung unter „Installierte Apps“ mit `uninstall.exe` ohne Löschung von Profil/Vault, SHA-256-Prüfung, nahtlose In-App-Updates, `--silent`).
+- **Windows x64 (Nativer Installer — empfohlen):** Laden Sie `QUASAR-<Version>-win64-setup.exe` unter [GitHub Releases](https://github.com/qzartec/quasar/releases) herunter und starten Sie den Installer (animierte Quasar-Seitenleiste, Startmenü-/Desktop-Verknüpfungen, Registrierung unter „Installierte Apps“ mit `uninstall.exe` ohne Löschung von Profil/Vault, SHA-256-Prüfung, nahtlose In-App-Updates, `--silent`).
 - **Windows x64 (Portable ZIP):** Laden Sie `QUASAR-<Version>-win64.zip` unter [GitHub Releases](https://github.com/qzartec/quasar/releases) herunter, entpacken Sie das Archiv und starten Sie `QUASAR.exe`.
 - **Fedora Linux x86_64 ([COPR](https://copr.fedorainfracloud.org/coprs/qzartec/quasar-terminal/) — empfohlen, Fedora 43–45, automatische `dnf`-Updates):**
   ```bash

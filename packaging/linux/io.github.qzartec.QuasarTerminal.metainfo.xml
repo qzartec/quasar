@@ -18,8 +18,8 @@
       <li>Low-latency SSH terminal emulator with integrated SFTP Explorer (libssh2 and full OpenSSH SFTP), interactive schematic split layouts with drag-and-drop and pinned-tab persistence, light-green active tab highlight, SSH top-right frame identity (group, name, IP), hardened Ctrl+C and arrow-key handling, adaptive VPN-bypass routing, 1-second hold or fast double-tap Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), keyboard-layout cursor and password border indicators, Smart Paste Guard, PROD/STG/LAB barriers, output highlighting, OSC 8/OSC 133, built-in ZMODEM, ssh-copy-id, staged Run on N Hosts, Tear-off windows, and Ctrl+K Command Palette</li>
       <li>Native RDP (IronRDP with live selectable connection log terminal, TLS 1.2 compatibility fallback, real connection tests, ping markers, USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
       <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and virtualized S3 with interactive conflict cards and native Wayland/GNOME and X11 Drag and Drop</li>
-      <li>Syntax-highlighted code editor with floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
-      <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
+      <li>Syntax-highlighted code editor with Markdown preview, JSON tree, Diff view, floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
+      <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring and host inspector, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
       <li>Unified Settings AI submenu with an optional SSH AI assistant (disabled by default, confirmed ui_action &amp; direct remote file open) and opt-in four-level External AI Agent Control (stdio MCP server, ctl CLI, AT-SPI2/AccessKit accessibility tree, and Set-of-Mark redacted screenshots), plus Named Vault credentials, known_hosts manager, read-only Enterprise Policy mode, Minimalist zero-repaint mode, and locale-independent in-app updates</li>
     </ul>
   </description>
@@ -29,11 +29,15 @@
   <url type="vcs-browser">https://github.com/qzartec/quasar</url>
   <screenshots>
     <screenshot type="default">
-      <caption>Workspace and interactive server map</caption>
+      <caption>Workspace and interactive quasar server map</caption>
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/01-workspace-map.png</image>
     </screenshot>
     <screenshot>
-      <caption>SSH terminal with SFTP Explorer and opt-in AI assistant</caption>
+      <caption>Interactive multi-pane schematic split layouts and SSH frame identity badges</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/06-split-layouts.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>SSH terminal with SFTP Explorer and opt-in AI assistant command confirmation</caption>
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/02-ssh-explorer-ai.png</image>
     </screenshot>
     <screenshot>
@@ -41,12 +45,20 @@
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/03-file-manager.png</image>
     </screenshot>
     <screenshot>
-      <caption>Code editor with syntax highlighting and floating Find and Replace</caption>
+      <caption>Code editor with syntax highlighting, Markdown/JSON/Diff modes, and floating regex Find and Replace</caption>
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/04-code-editor.png</image>
     </screenshot>
     <screenshot>
-      <caption>Multi-host Ping monitor with RTT charts</caption>
+      <caption>Unified native 3D Network Topology with open-port severity coloring and host inspector</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/07-network-topology-3d.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Multi-host Ping monitor with live RTT charts</caption>
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/05-network-ping.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Opt-in External AI Agent Control with MCP, CLI, AccessKit, and audit logging</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/08-ai-agent-control.png</image>
     </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />

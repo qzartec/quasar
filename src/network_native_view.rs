@@ -161,6 +161,7 @@ fn project_3d(
 }
 
 impl NativeTopologyView {
+    
     pub(crate) fn reset_camera(&mut self) {
         self.rotation = 0.45;
         self.tilt = 0.35;

@@ -216,6 +216,7 @@ impl TextTools {
     
     
     
+    
     pub fn reset(&mut self) {
         if let Some((_, _, _, cancel, _)) = &self.parsing {
             cancel.0.store(true, Ordering::Relaxed);
