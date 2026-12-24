@@ -236,7 +236,7 @@ pub fn ssh_fields(ui: &mut eframe::egui::Ui, profile: &mut crate::session::Sessi
                 .response
                 .on_hover_text(text("msg.d83f9917feb5e403"));
         });
-        let confirm_legacy_id = egui::Id::new("ssh-confirm-legacy-algorithms");
+        let confirm_legacy_id = egui::Id::unique("ssh-confirm-legacy-algorithms");
         let mut legacy_checked = options.allow_legacy_algorithms;
         if ui
             .checkbox(&mut legacy_checked, text("msg.709abb2868437438"))

@@ -660,7 +660,7 @@ impl Log {
         };
         broker.activate_owner(owner);
         let request = crate::file_picker::Request {
-            id: egui::Id::new(("terminal-log-picker", terminal_id)),
+            id: egui::Id::unique(("terminal-log-picker", terminal_id)),
             owner: viewport,
             title: Some("msg.7796ad0ff1881c61"),
             mode: crate::file_picker::Mode::SaveFile,
@@ -890,14 +890,14 @@ impl Log {
         let Some(failure) = self.failure.clone() else {
             return;
         };
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(egui::Color32::from_rgb(56, 20, 22))
             .stroke(egui::Stroke::new(
                 1.0_f32,
                 egui::Color32::from_rgb(220, 72, 72),
             ))
-            .inner_margin(egui::Margin::symmetric(10.0_f32, 5.0_f32))
-            .rounding(egui::Rounding::same(4.0_f32))
+            .inner_margin(egui::Margin::symmetric(10, 5))
+            .corner_radius(egui::CornerRadius::same(4))
             .show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     ui.colored_label(
@@ -948,7 +948,7 @@ impl Log {
                 .clicked()
             {
                 self.start(ui, broker, terminal_id);
-                ui.close_menu();
+                ui.close();
                 return;
             }
             ui.add_enabled_ui(!ended, |ui| {

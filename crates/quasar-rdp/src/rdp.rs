@@ -389,6 +389,7 @@ struct Client {
     transport_ending: bool,
     status: RdpStatus,
     connect_log: Vec<String>,
+    pending_lifecycle_logs: Vec<String>,
     connect_log_surface_ready: bool,
     error: String,
     failure_kind: Option<crate::rdp_transport::RdpFailureKind>,
@@ -652,6 +653,7 @@ impl Client {
             transport_ending: false,
             status: RdpStatus::Phrase("msg.0417fd2655173fd0"),
             connect_log: Vec::new(),
+            pending_lifecycle_logs: Vec::new(),
             connect_log_surface_ready: false,
             error: String::new(),
             failure_kind: None,
@@ -782,6 +784,19 @@ impl Client {
             self.webauthn_grant = false;
         }
         self.usb_grant = false;
+        let mode = if self.profile.gateway_mode != GatewayMode::Disabled {
+            if self.profile.nla {
+                "NLA + RD Gateway"
+            } else {
+                "TLS + RD Gateway"
+            }
+        } else if self.profile.nla {
+            "NLA/TLS"
+        } else {
+            "TLS (no NLA)"
+        };
+        self.pending_lifecycle_logs
+            .push(format!("Connecting RDP to {} ({mode})", self.endpoint));
         self.attach_connection(connection);
         Ok(())
     }
@@ -1079,6 +1094,8 @@ impl Client {
                     self.connected = true;
                     self.status = RdpStatus::Phrase("msg.cd60d66801d950c8");
                     self.push_connect_log("RDP handshake and authentication succeeded.");
+                    self.pending_lifecycle_logs
+                        .push(format!("Connected RDP to {}", self.endpoint));
                     if !closed && !failed {
                         self.error.clear();
                     }
@@ -1227,10 +1244,15 @@ impl Client {
                     }
                 }
                 RdpOutputEvent::Terminated(reason) => {
+                    let was_connected = self.connected;
                     self.worker_reported_end = true;
                     closed = true;
                     self.connected = false;
                     self.status = RdpStatus::Phrase("msg.91b05bfe7df01653");
+                    if was_connected {
+                        self.pending_lifecycle_logs
+                            .push(format!("Disconnected RDP from {}", self.endpoint));
+                    }
                     if !failed && !self.close_requested {
                         match reason {
                             Err(error) => {
@@ -2540,7 +2562,7 @@ impl Client {
         dimensions: (u16, u16),
         view_only: bool,
     ) {
-        let ctx = ui.ctx();
+        let ctx = &ui.ctx().clone();
         let escape_released_focus = self.focused
             && response.lost_focus()
             && ctx.memory(|memory| memory.focused().is_none())
@@ -2792,7 +2814,7 @@ impl Client {
             };
             let mut open = true;
             crate::ui_dialogs::Window::new_display(format!("{title} · RemoteApp"))
-                .id(egui::Id::new(("rdp-remoteapp", self.id, id)))
+                .id(egui::Id::unique(("rdp-remoteapp", self.id, id)))
                 .default_size([
                     size.0 as f32 / ctx.pixels_per_point(),
                     size.1 as f32 / ctx.pixels_per_point(),
@@ -2959,14 +2981,14 @@ impl Client {
         let mut cancel = false;
         let mut submit = false;
         let mut vault_requested = false;
-        let gw_pin_id = egui::Id::new(("rdp-cred-gw-pin", self.id));
-        let main_secret_id = egui::Id::new(("rdp-cred-secret", self.id));
-        let gw_pass_id = egui::Id::new(("rdp-cred-gw-pass", self.id));
+        let gw_pin_id = egui::Id::unique(("rdp-cred-gw-pin", self.id));
+        let main_secret_id = egui::Id::unique(("rdp-cred-secret", self.id));
+        let gw_pass_id = egui::Id::unique(("rdp-cred-gw-pass", self.id));
         let can_load_vault = self.profile.uses_vault_password();
         let vault_on_main = can_load_vault && self.profile.vmconnect.is_none() && !self.profile.smartcard_login;
         let vault_on_gateway = can_load_vault && !vault_on_main;
         crate::ui_dialogs::Window::new(Manager::WINDOW_TITLE)
-            .id(egui::Id::new(("rdp-credentials-modal", self.id)))
+            .id(egui::Id::unique(("rdp-credentials-modal", self.id)))
             .modal(true)
             .default_size([480., 230.])
             .open(&mut open)
@@ -3243,7 +3265,7 @@ impl Client {
             if self.details_open {
                 let mut open = true;
                 crate::ui_dialogs::Window::new("msg.bd38d43cf415886c")
-                    .id(egui::Id::new(("rdp-session-information", self.id)))
+                    .id(egui::Id::unique(("rdp-session-information", self.id)))
                     .open(&mut open)
                     .show(ui.ctx(), |ui| self.show_details(ui, view_only));
                 if !open {
@@ -3277,11 +3299,11 @@ impl Client {
     fn show_connect_log_terminal(&mut self, ui: &mut egui::Ui) {
         let log_text = self.connect_log_text();
         let min_size = ui.available_size().max(egui::vec2(320.0, 220.0));
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(egui::Color32::from_rgb(13, 17, 23))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(48, 54, 61)))
-            .rounding(egui::Rounding::same(4.0))
-            .inner_margin(egui::Margin::same(8.0))
+            .corner_radius(egui::CornerRadius::same(4))
+            .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_min_size(egui::vec2(
                     (min_size.x - 16.0).max(280.0),
@@ -3315,17 +3337,17 @@ impl Client {
                     .show(ui, |ui| {
                         let mut view = log_text.as_str();
                         let output = egui::TextEdit::multiline(&mut view)
-                            .id(egui::Id::new(("rdp-connect-log-editor", self.id)))
+                            .id(egui::Id::unique(("rdp-connect-log-editor", self.id)))
                             .font(egui::TextStyle::Monospace)
                             .text_color(egui::Color32::from_rgb(218, 226, 236))
-                            .frame(false)
+                            .frame(egui::Frame::NONE)
                             .desired_width(f32::INFINITY)
                             .desired_rows(12)
                             .show(ui);
                         let selected_text = output.cursor_range.and_then(|range| {
                             let [a, b] = range.sorted_cursors();
-                            let start = a.ccursor.index;
-                            let end = b.ccursor.index;
+                            let start = a.index.0;
+                            let end = b.index.0;
                             if start == end {
                                 None
                             } else {
@@ -3353,11 +3375,11 @@ impl Client {
                                 .unwrap_or_else(|| log_text.clone());
                             if ui.button(crate::i18n::text("msg.1ecddf40bfeb28ab")).clicked() {
                                 crate::ui_widgets::copy_text_with_toast(ui.ctx(), copy_target);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui.button(crate::i18n::text("msg.4e694d56d7757868")).clicked() {
                                 crate::ui_widgets::copy_text_with_toast(ui.ctx(), log_text.clone());
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });
@@ -3573,7 +3595,7 @@ impl Client {
                 let mut cancel = false;
                 let mut confirm = false;
                 crate::ui_dialogs::Window::new("msg.98070e7a01a89c0b")
-                    .id(egui::Id::new(("rdp-retry-without-nla", self.id)))
+                    .id(egui::Id::unique(("rdp-retry-without-nla", self.id)))
                     .owner(ui.ctx().viewport_id())
                     .owner_modal(true)
                     .default_width(470.0)
@@ -3702,7 +3724,10 @@ impl Client {
             let scale = 1. / ui.ctx().pixels_per_point();
             egui::ScrollArea::both()
                 .id_salt(("rdp-screen", self.id))
-                .drag_to_scroll(false)
+                .scroll_source(
+                    egui::scroll_area::ScrollSource::SCROLL_BAR
+                        | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+                )
                 .auto_shrink([false, false])
                 .show(ui, |ui| self.surface.show_scaled(ui, scale))
                 .inner
@@ -3833,11 +3858,11 @@ impl DesktopView {
 
     fn toolbar(&mut self, ui: &mut egui::Ui, client: u64, can_send_keys: bool, can_disconnect: bool) -> ToolbarResult {
         use crate::ui_widgets::{icon_button, Icon};
-        let ctx = ui.ctx();
+        let ctx = &ui.ctx().clone();
         let screen = ui.clip_rect();
         let top = screen.top();
         let (time, pointer) = ctx.input(|input| (input.time, input.pointer.hover_pos()));
-        let id = egui::Id::new(("rdp-desktop-toolbar", client));
+        let id = egui::Id::unique(("rdp-desktop-toolbar", client));
         let limit = ((screen.width() - 64.) / 2.).max(0.);
         let offset = self.toolbar_offset.clamp(-limit, limit);
         let center = screen.center().x + offset;
@@ -4662,9 +4687,12 @@ impl Manager {
         }
         for client in self
             .clients
-            .iter()
-            .chain(self.closing_clients.iter().map(|(client, _)| client))
+            .iter_mut()
+            .chain(self.closing_clients.iter_mut().map(|(client, _)| client))
         {
+            for entry in client.pending_lifecycle_logs.drain(..) {
+                journal.record_raw(Protocol::Rdp, &client.name, &client.endpoint, &entry);
+            }
             if client.connection.is_none() && client.error.is_empty() {
                 continue;
             }
@@ -4775,7 +4803,7 @@ impl Manager {
 
     pub fn exit_detached_fullscreen(&mut self, ctx: &egui::Context, client_id: u64) {
         let detached_vp = crate::ui_dialogs::Window::new_display("")
-            .id(egui::Id::new(("detached-rdp-window", client_id)))
+            .id(egui::Id::unique(("detached-rdp-window", client_id)))
             .viewport_id();
         #[cfg(windows)]
         if let Some(hwnd) = crate::ui_dialogs::viewport_native_window(ctx, detached_vp) {
@@ -4857,7 +4885,7 @@ impl Manager {
             let active_present = active_rdp_tab == Some(client.id) && !root_minimized;
             let detached_present = detached_rdp_tabs.contains_rdp(client.id) && {
                 let detached_vp = crate::ui_dialogs::Window::new_display("")
-                    .id(egui::Id::new(("detached-rdp-window", client.id)))
+                    .id(egui::Id::unique(("detached-rdp-window", client.id)))
                     .viewport_id();
                 ctx.input(|i| {
                     i.raw
@@ -4976,7 +5004,7 @@ impl Manager {
         } else {
             Self::SETTINGS_WINDOW_ID
         };
-        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(id));
+        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::unique(id));
     }
 
     pub fn open_new_connection_form(&mut self, ctx: &egui::Context) {
@@ -5064,11 +5092,35 @@ impl Manager {
     }
 
     fn draft_password_id() -> egui::Id {
-        egui::Id::new("rdp-draft-password")
+        egui::Id::unique("rdp-draft-password")
+    }
+
+    fn settings_draft_password_id() -> egui::Id {
+        egui::Id::unique("rdp-settings-draft-password")
+    }
+
+    fn draft_password_id_for(ui: &egui::Ui) -> egui::Id {
+        if ui.layer_id().id == egui::Id::unique(Self::SETTINGS_WINDOW_ID) {
+            Self::settings_draft_password_id()
+        } else {
+            Self::draft_password_id()
+        }
     }
 
     fn draft_gateway_password_id() -> egui::Id {
-        egui::Id::new("rdp-draft-gateway-password")
+        egui::Id::unique("rdp-draft-gateway-password")
+    }
+
+    fn settings_draft_gateway_password_id() -> egui::Id {
+        egui::Id::unique("rdp-settings-draft-gateway-password")
+    }
+
+    fn draft_gateway_password_id_for(ui: &egui::Ui) -> egui::Id {
+        if ui.layer_id().id == egui::Id::unique(Self::SETTINGS_WINDOW_ID) {
+            Self::settings_draft_gateway_password_id()
+        } else {
+            Self::draft_gateway_password_id()
+        }
     }
 
     fn flush_secret_editor_clear(&mut self, ctx: &egui::Context) {
@@ -5076,7 +5128,15 @@ impl Manager {
             crate::ui_widgets::clear_secret_text_edit_state(ctx, Self::draft_password_id());
             crate::ui_widgets::clear_secret_text_edit_state(
                 ctx,
+                Self::settings_draft_password_id(),
+            );
+            crate::ui_widgets::clear_secret_text_edit_state(
+                ctx,
                 Self::draft_gateway_password_id(),
+            );
+            crate::ui_widgets::clear_secret_text_edit_state(
+                ctx,
+                Self::settings_draft_gateway_password_id(),
             );
         }
     }
@@ -5482,7 +5542,7 @@ impl Manager {
         let mut cancel = false;
         let mut confirm = false;
         crate::ui_dialogs::Window::new("msg.98070e7a01a89c0b")
-            .id(egui::Id::new("rdp-confirm-disable-nla"))
+            .id(egui::Id::unique("rdp-confirm-disable-nla"))
             .owner(owner)
             .owner_modal(true)
             .default_width(470.)
@@ -5674,7 +5734,7 @@ impl Manager {
                             if crate::ui_widgets::secret_text_edit_enabled(
                                 ui,
                                 password_editable,
-                                Self::draft_password_id(),
+                                Self::draft_password_id_for(ui),
                                 Some(egui::vec2(field_width, 28.)),
                                 &mut self.credentials.password,
                             )
@@ -6110,6 +6170,10 @@ impl Manager {
                             crate::ui_widgets::clear_secret_text_edit_state(
                                 ui.ctx(),
                                 Self::draft_password_id(),
+                            );
+                            crate::ui_widgets::clear_secret_text_edit_state(
+                                ui.ctx(),
+                                Self::settings_draft_password_id(),
                             );
                             self.draft.nla = true;
                         }
@@ -6672,7 +6736,7 @@ impl Manager {
                         if crate::ui_widgets::secret_text_edit_enabled(
                             ui,
                             gw_enabled,
-                            Self::draft_gateway_password_id(),
+                            Self::draft_gateway_password_id_for(ui),
                             None,
                             &mut self.credentials.gateway_password,
                         )
@@ -6703,7 +6767,7 @@ impl Manager {
         fn menu_action(ui: &mut egui::Ui, label: &str, enabled: bool) -> egui::Response {
             let response = crate::ui_widgets::button_enabled(ui, enabled, label);
             if response.clicked() {
-                ui.memory_mut(|memory| memory.close_popup());
+                ui.close();
             }
             response
         }
@@ -6812,9 +6876,6 @@ impl Manager {
             }
             let more = ui.button(text("msg.2071fb9905043171"));
             let popup = more.id.with("rdp-connection-actions");
-            if more.clicked() {
-                ui.memory_mut(|memory| memory.toggle_popup(popup));
-            }
             let options = |ui: &mut egui::Ui| {
                 let device_ready = connect_ready && password_enabled;
                 #[cfg(windows)]
@@ -6890,21 +6951,18 @@ impl Manager {
                 }
                 save_passwords = menu_action(ui, text("msg.529c389d33d2febf"), can_save_passwords).clicked();
             };
-            egui::popup_above_or_below_widget(
-                ui,
-                popup,
-                &more,
-                egui::AboveOrBelow::Above,
-                egui::PopupCloseBehavior::CloseOnClickOutside,
-                |ui| {
-                    let screen = ui.ctx().screen_rect();
+            egui::Popup::from_toggle_button_response(&more)
+                .id(popup)
+                .align(egui::RectAlign::TOP_START)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
+                    let screen = ui.ctx().content_rect();
                     ui.set_width((screen.width() - 20.).clamp(1., 270.));
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     egui::ScrollArea::vertical()
                         .max_height((screen.height() - 24.).max(1.))
                         .show(ui, options);
-                },
-            );
+                });
             if ui_widgets::profile_save_button_with_hover(
                 ui,
                 self.profiles.get(self.profile).is_some(),
@@ -7524,7 +7582,7 @@ impl Manager {
             if client.detached_view.mode != DesktopMode::Windowed {
                 if client.connected && client.surface.ready() && client.certificate.is_none() {
                     let mut view = std::mem::take(&mut client.detached_view);
-                    let screen = ui.ctx().screen_rect();
+                    let screen = ui.ctx().content_rect();
                     let mut desktop = ui.new_child(
                         egui::UiBuilder::new()
                             .id_salt(("rdp-detached-fullscreen", client_id))
@@ -7573,10 +7631,11 @@ impl Manager {
 
     pub fn show_fullscreen_tab(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         active: Option<u64>,
         mut hotkeys: impl FnMut(&egui::Context, u64),
     ) -> bool {
+        let ctx = &ui.ctx().clone();
         let Some(id) = self.fullscreen_tab else {
             return false;
         };
@@ -7601,8 +7660,8 @@ impl Manager {
             hotkeys(ctx, id);
         }
         let close = egui::CentralPanel::default()
-            .frame(egui::Frame::none().fill(egui::Color32::BLACK))
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE.fill(egui::Color32::BLACK))
+            .show(ui, |ui| {
                 client.fullscreen_desktop(ui, &mut self.desktop_view, self.view_only, self.auto_resize)
             })
             .inner;
@@ -8113,14 +8172,14 @@ impl Manager {
             let mut settings_open = true;
             if self.workspace_snapshot.is_blocked() {
                 crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
-                    .id(egui::Id::new(Self::RECOVERY_WINDOW_ID))
+                    .id(egui::Id::unique(Self::RECOVERY_WINDOW_ID))
                     .owner_modal(true)
                     .default_size([520., 220.])
                     .open(&mut settings_open)
                     .show(ctx, |ui| self.show_workspace_recovery(ui));
             } else {
                 crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
-                    .id(egui::Id::new(Self::SETTINGS_WINDOW_ID))
+                    .id(egui::Id::unique(Self::SETTINGS_WINDOW_ID))
                     .owner_modal(true)
                     .body_scroll(false)
                     .default_size([1050., 710.])
@@ -8145,7 +8204,7 @@ impl Manager {
                 ) {
                     broker.activate_owner(owner);
                     let request = crate::file_picker::Request {
-                        id: egui::Id::new("rdp-profile-file-picker"),
+                        id: egui::Id::unique("rdp-profile-file-picker"),
                         owner: viewport,
                         title: None,
                         mode: if export {
@@ -8197,7 +8256,7 @@ impl Manager {
                         .unwrap_or_default()
                 };
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("rdp-folder-picker"),
+                    id: egui::Id::unique("rdp-folder-picker"),
                     owner: viewport,
                     title: None,
                     mode: crate::file_picker::Mode::Folder,
@@ -8342,7 +8401,7 @@ impl Manager {
         if self.settings_visible && !self.workspace_snapshot.is_blocked() {
             let mut settings_open = true;
             crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
-                .id(egui::Id::new(Self::SETTINGS_WINDOW_ID))
+                .id(egui::Id::unique(Self::SETTINGS_WINDOW_ID))
                 .default_size([1050., 710.])
                 .open(&mut settings_open)
                 .show(ctx, |ui| self.connection_settings(ui, vault));
@@ -8354,6 +8413,7 @@ impl Manager {
         }
         let mut open = true;
         let window = crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
+            .independent(true)
             .open(&mut open)
             .restore_fullscreen_before_close()
             .close_on_escape(false)
@@ -8402,7 +8462,7 @@ impl Manager {
                     .get_mut(self.selected)
                     .filter(|client| client.connected && client.surface.ready())
                 {
-                    let screen = ui.ctx().screen_rect();
+                    let screen = ui.ctx().content_rect();
                     let mut desktop = ui.new_child(
                         egui::UiBuilder::new()
                             .id_salt("rdp-fullscreen-desktop")
@@ -8573,7 +8633,7 @@ impl Manager {
                 ) {
                     broker.activate_owner(owner);
                     let request = crate::file_picker::Request {
-                        id: egui::Id::new("rdp-profile-file-picker"),
+                        id: egui::Id::unique("rdp-profile-file-picker"),
                         owner: viewport,
                         title: None,
                         mode: if export {
@@ -8642,7 +8702,7 @@ impl Manager {
                         .unwrap_or_default()
                 };
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("rdp-folder-picker"),
+                    id: egui::Id::unique("rdp-folder-picker"),
                     owner: viewport,
                     title: None,
                     mode: crate::file_picker::Mode::Folder,

@@ -1535,7 +1535,7 @@ impl Manager {
         let mut cancel = false;
         let mut escape = false;
         crate::ui_dialogs::Window::new("msg.60797fce4fdf5824")
-            .id(egui::Id::new("macro-prod-run-confirm"))
+            .id(egui::Id::unique("macro-prod-run-confirm"))
             .collapsible(false)
             .modal(true)
             .resizable(false)
@@ -1553,14 +1553,14 @@ impl Manager {
                     });
                 });
                 escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(86, 18, 18))
                     .stroke(egui::Stroke::new(
                         1.5_f32,
                         egui::Color32::from_rgb(220, 68, 68),
                     ))
-                    .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
-                    .rounding(egui::Rounding::same(4.0_f32))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .corner_radius(egui::CornerRadius::same(4))
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(

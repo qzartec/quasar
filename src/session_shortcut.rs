@@ -100,7 +100,7 @@ impl Manager {
                     })
                     .unwrap_or_default();
                 let request = crate::file_picker::Request {
-                    id: eframe::egui::Id::new("shortcut-file-picker"),
+                    id: eframe::egui::Id::unique("shortcut-file-picker"),
                     owner: viewport,
                     title: Some("msg.e962be13882893f6"),
                     mode: crate::file_picker::Mode::SaveFile,
@@ -161,7 +161,7 @@ impl Manager {
             let mut open = true;
             let mut decision = None;
             crate::ui_dialogs::Window::new("msg.10e7b7e29071d1b3")
-                .id(eframe::egui::Id::new("shortcut-overwrite-confirmation"))
+                .id(eframe::egui::Id::unique("shortcut-overwrite-confirmation"))
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)

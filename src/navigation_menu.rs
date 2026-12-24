@@ -121,7 +121,7 @@ pub(crate) const SETTINGS_GROUPS: &[(&str, &[Setting])] = &[
 
 pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Setting)) {
     use Setting::*;
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let max_width = (screen.width() - 24.).max(200.);
     let top_labels = [
         (i18n::text(Language.key()), ""),
@@ -136,10 +136,16 @@ pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Se
     ];
     let width = ui_widgets::measure_menu_width(ui, &top_labels, 56.0, 240.0, max_width);
     ui.set_width(width);
-    egui::ScrollArea::vertical()
+    let max_height = (screen.height() - 68.).max(64.);
+    let content_h_id = ui.make_persistent_id("rail-settings-groups-content-h");
+    let prev_content_h = ui.ctx().data(|d| d.get_temp::<f32>(content_h_id)).unwrap_or(0.0);
+    if prev_content_h > 0.0 {
+        ui.set_min_height((prev_content_h.ceil() + 1.0).min(max_height));
+    }
+    let scroll = egui::ScrollArea::vertical()
         .id_salt("rail-settings-groups")
         .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-        .max_height((screen.height() - 68.).max(64.))
+        .max_height(max_height)
         .auto_shrink([true, true])
         .show(ui, |ui| {
             ui.set_width(width);
@@ -169,7 +175,12 @@ pub(crate) fn settings(ui: &mut egui::Ui, mut draw: impl FnMut(&mut egui::Ui, Se
             }
             ui.separator();
             draw(ui, CheckUpdates);
+            ui.add_space(1.0);
         });
+    if (scroll.content_size.y - prev_content_h).abs() > 0.5 {
+        ui.ctx().data_mut(|d| d.insert_temp(content_h_id, scroll.content_size.y));
+        ui.ctx().request_repaint();
+    }
 }
 
 pub(crate) fn window_item(
@@ -236,7 +247,7 @@ pub(crate) fn toggle_window_with_shortcut(
             *open = true;
             target.focus_existing(ui.ctx());
         }
-        ui.close_menu();
+        ui.close();
     }
     response
 }

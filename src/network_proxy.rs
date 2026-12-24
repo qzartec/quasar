@@ -291,7 +291,7 @@ impl Manager {
                                                         crate::ui_widgets::secret_text_edit_enabled(
                                                             ui,
                                                             r.enabled,
-                                                            egui::Id::new((
+                                                            egui::Id::unique((
                                                                 "network-proxy-password",
                                                                 i,
                                                             )),
@@ -468,7 +468,7 @@ impl Manager {
             for i in 0..2 {
                 crate::ui_widgets::clear_secret_text_edit_state(
                     ctx,
-                    egui::Id::new(("network-proxy-password", i)),
+                    egui::Id::unique(("network-proxy-password", i)),
                 );
             }
             self.passwords = Default::default();

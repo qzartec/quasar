@@ -102,7 +102,7 @@ pub fn draw_cursor_with_options(
     if use_smooth {
         let key = options
             .smooth_id
-            .unwrap_or_else(|| egui::Id::new("quasar_smooth_cursor"));
+            .unwrap_or_else(|| egui::Id::unique("quasar_smooth_cursor"));
         let target = rect.min;
         let previous: Option<(egui::Pos2, f64)> =
             painter.ctx().data_mut(|data| data.get_temp(key));
@@ -177,7 +177,7 @@ pub fn draw_cursor_with_options(
     }
     if !options.focused {
         let width = if options.ssh { 1.5_f32 } else { 1.0_f32 };
-        painter.rect_stroke(rect, 0.0_f32, Stroke::new(width, accent));
+        painter.rect_stroke(rect, 0.0_f32, Stroke::new(width, accent), egui::StrokeKind::Inside);
         return;
     }
 
@@ -185,7 +185,7 @@ pub fn draw_cursor_with_options(
         match options.style {
             Default | BlinkBlock | SteadyBlock => {
                 painter.rect_filled(rect, 0.0_f32, accent.gamma_multiply(0.76_f32));
-                painter.rect_stroke(rect, 0.0_f32, Stroke::new(2.0_f32, accent));
+                painter.rect_stroke(rect, 0.0_f32, Stroke::new(2.0_f32, accent), egui::StrokeKind::Inside);
             }
             BlinkUnderline | SteadyUnderline => {
                 let h = 4.0_f32.min(rect.height());
@@ -202,7 +202,7 @@ pub fn draw_cursor_with_options(
     }
 
     if options.style == Default {
-        painter.rect_stroke(rect, 0.0_f32, Stroke::new(1.0_f32, accent));
+        painter.rect_stroke(rect, 0.0_f32, Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
         return;
     }
 
@@ -217,7 +217,7 @@ pub fn draw_cursor_with_options(
         }
         BlinkBlock | SteadyBlock => {
             painter.rect_filled(rect, 0.0_f32, accent.gamma_multiply(0.38_f32));
-            painter.rect_stroke(rect, 0.0_f32, Stroke::new(1.0_f32, accent));
+            painter.rect_stroke(rect, 0.0_f32, Stroke::new(1.0_f32, accent), egui::StrokeKind::Inside);
         }
         Default => {}
     }
@@ -378,7 +378,7 @@ pub fn hit_test_fold_target(hits: &PaintHitResult, pos: egui::Pos2) -> Option<us
 }
 
 pub fn inline_image_texture_key(id: u64) -> egui::Id {
-    egui::Id::new(("quasar_inline_image_tex", id))
+    egui::Id::unique(("quasar_inline_image_tex", id))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -973,7 +973,7 @@ pub fn draw_with_extras_and_folding(
         text_painter.add(egui::Shape::mesh(decorations));
     }
     for (stroke_rect, rounding, stroke) in post_strokes {
-        painter.rect_stroke(stroke_rect, rounding, stroke);
+        painter.rect_stroke(stroke_rect, rounding, stroke, egui::StrokeKind::Inside);
     }
     for (row, start_col, end_col, underline_y, use_row_bidi, hovered) in post_links {
         paint_link_span_underline(
@@ -1088,7 +1088,7 @@ pub fn draw_with_extras_and_folding(
                     accent.gamma_multiply(0.32)
                 };
                 painter.rect_filled(pill_rect, 3.0_f32, fill);
-                painter.rect_stroke(pill_rect, 3.0_f32, Stroke::new(1.0_f32, stroke_color));
+                painter.rect_stroke(pill_rect, 3.0_f32, Stroke::new(1.0_f32, stroke_color), egui::StrokeKind::Inside);
                 let text_y = pill_rect.top() + (pill_rect.height() - galley.size().y).max(0.0) * 0.5;
                 painter
                     .with_clip_rect(pill_rect.shrink2(vec2(2.0, 0.0)))
@@ -1124,8 +1124,7 @@ pub fn draw_with_extras_and_folding(
                     painter.rect_stroke(
                         cm_rect,
                         0.0_f32,
-                        Stroke::new(1.5_f32, Color32::from_rgb(255, 196, 72)),
-                    );
+                        Stroke::new(1.5_f32, Color32::from_rgb(255, 196, 72)), egui::StrokeKind::Inside,);
                 }
             }
         }
@@ -1307,8 +1306,7 @@ pub fn draw_link_preview(painter: &egui::Painter, rect: Rect, font: &FontId, uri
     painter.rect_stroke(
         badge_rect,
         4.0_f32,
-        Stroke::new(1.0_f32, Color32::from_rgb(64, 130, 88)),
-    );
+        Stroke::new(1.0_f32, Color32::from_rgb(64, 130, 88)), egui::StrokeKind::Inside,);
     let clipped = painter.with_clip_rect(badge_rect.shrink2(vec2(pad.x * 0.5, 0.0)));
     clipped.galley(badge_rect.min + pad, galley, text_color);
 }

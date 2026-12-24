@@ -145,11 +145,11 @@ fn danger_color(rating: u8) -> egui::Color32 {
         egui::Color32::from_rgb(255, ((1. - t) * 420.) as u8, 0)
     }
 }
-fn button_width(ui: &egui::Ui, text: &str) -> f32 {
-    let text = ui.fonts(|fonts| {
+fn action_button_width(ui: &egui::Ui, text: &str) -> f32 {
+    let text = ui.fonts_mut(|fonts| {
         fonts.layout_no_wrap(
             text.into(),
-            egui::TextStyle::Button.resolve(ui.style()),
+            egui::TextStyle::Monospace.resolve(ui.style()),
             ui.visuals().text_color(),
         )
     });
@@ -959,7 +959,7 @@ impl Session {
     }
 
     fn usage_footer(&self, ui: &mut egui::Ui) -> egui::Response {
-        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
             let summary = self.usage.display();
             let response =
                 ui.add(egui::Label::new(egui::RichText::new(&summary).small()).truncate());
@@ -1304,7 +1304,7 @@ impl Manager {
     }
 
     pub fn panel_has_focus(&self, ctx: &egui::Context, id: u64) -> bool {
-        ctx.memory(|memory| memory.has_focus(egui::Id::new(("ai-chat-input", id))))
+        ctx.memory(|memory| memory.has_focus(egui::Id::unique(("ai-chat-input", id))))
     }
 
     fn sync_terminal_checkbox(&mut self) {
@@ -1829,9 +1829,22 @@ impl Manager {
         if remembered.terminal == Some(false) {
             return Decision::Reject(crate::i18n::text("msg.1e798017bce4c744").into());
         }
-        let independent = ai_security::classify_command(&proposal.command, automatic);
+        let script_override = ai_security::is_script_policy_rejection(&proposal.command);
+        let independent = if script_override {
+            let checked = ai_security::classify_command_allowing_scripts(&proposal.command, false, true);
+            if matches!(checked, Decision::Reject(_)) {
+                checked
+            } else {
+                Decision::Confirm
+            }
+        } else {
+            ai_security::classify_command(&proposal.command, automatic)
+        };
         if matches!(independent, Decision::Reject(_)) {
             return independent;
+        }
+        if script_override {
+            return Decision::Confirm;
         }
         if self.config.needs_confirmation(proposal.danger_rating) {
             return Decision::Confirm;
@@ -2417,16 +2430,21 @@ impl Manager {
                 egui::FontId::proportional((base * 1.25).min(48.0)),
             );
         }
-        egui::Frame::none()
+        let outer_compact = panel_width < 420. || ui.available_height() < 260.;
+        egui::Frame::NONE
             .fill(ui.visuals().faint_bg_color)
-            .inner_margin(6.)
+            .inner_margin(if outer_compact { 3 } else { 6 })
             .show(ui, |ui| {
-                let content_width = (panel_width - 12.)
+                let outer_pad = if outer_compact { 6. } else { 12. };
+                let content_width = (panel_width - outer_pad)
                     .max(1.)
                     .min(ui.available_width())
                     .min((ui.clip_rect().right() - ui.cursor().left()).max(1.));
                 ui.set_max_width(content_width);
                 let compact = content_width < 420. || ui.available_height() < 260.;
+                if compact {
+                    ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+                }
                 ui.horizontal(|ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let close_h = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
@@ -2441,12 +2459,15 @@ impl Manager {
                         );
                         #[cfg(any(test, feature = "test-support"))]
                         ui.ctx().data_mut(|data| {
-                            data.insert_temp(egui::Id::new(("ai-off-button", id)), stop_button.rect)
+                            data.insert_temp(egui::Id::unique(("ai-off-button", id)), stop_button.rect)
                         });
                         if stop_button.clicked() {
                             stop = true;
                         }
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            if compact {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                            }
                             ui.horizontal_wrapped(|ui| {
                                 ui.strong(crate::i18n::text("msg.fc063eb6eb515902"));
                                 if ui
@@ -2485,7 +2506,7 @@ impl Manager {
                                     if ui
                                         .add_enabled(
                                             session.can_use_terminal(),
-                                            egui::SelectableLabel::new(
+                                            egui::Button::selectable(
                                                 session.automatic,
                                                 crate::i18n::text("msg.03f490b568c6a018"),
                                             ),
@@ -2515,7 +2536,7 @@ impl Manager {
                     ).on_hover_text(warning);
                     #[cfg(any(test, feature = "test-support"))]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new(("ai-draft-length-warning", id)), _response.rect);
+                        data.insert_temp(egui::Id::unique(("ai-draft-length-warning", id)), _response.rect);
                     });
                 }
                 let centered_error = {
@@ -2533,8 +2554,12 @@ impl Manager {
                 let footer_height = ui.text_style_height(&egui::TextStyle::Small);
                 let body_height = ui.text_style_height(&egui::TextStyle::Body);
                 let status_reserve = ui.spacing().interact_size.y.max(footer_height) + 4.;
-                let composer_action_width = (body_height + 14.).max(28.);
-                let composer_reserve = composer_action_width + 32. + status_reserve;
+                let composer_action_width = if compact {
+                    body_height.max(22.)
+                } else {
+                    (body_height + 14.).max(28.)
+                };
+                let composer_reserve = composer_action_width + 38. + status_reserve;
                 let spacing = ui.spacing().item_spacing.y * 4.;
                 let history_height =
                     (ui.available_height() - composer_reserve - footer_height - spacing).max(0.);
@@ -2668,9 +2693,9 @@ impl Manager {
                                 egui::Layout::left_to_right(egui::Align::TOP)
                             };
                             ui.with_layout(layout, |ui| {
-                                egui::Frame::none()
-                                    .rounding(8.)
-                                    .inner_margin(8.)
+                                egui::Frame::NONE
+                                    .corner_radius(8)
+                                    .inner_margin(8)
                                     .fill(if user {
                                         egui::Color32::from_rgb(30, 65, 45)
                                     } else {
@@ -2765,7 +2790,7 @@ impl Manager {
                                                             ui.ctx(),
                                                             line.text.clone(),
                                                         );
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                     if !line.text.is_empty()
                                                         && line.role != ChatRole::Command
@@ -2779,7 +2804,7 @@ impl Manager {
                                                             &ai_security::redact_text(&line.text),
                                                             CHAT_LIMIT,
                                                         ));
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                 });
                                             },
@@ -2810,7 +2835,7 @@ impl Manager {
                                 .min((ui.clip_rect().right() - ui.cursor().left()).max(1.));
                             let gap = 6.;
                             let minimum_command_width = ui
-                                .fonts(|f| {
+                                .fonts_mut(|f| {
                                     f.layout_no_wrap(
                                         "pwd [1/10]".into(),
                                         egui::TextStyle::Monospace.resolve(ui.style()),
@@ -2821,25 +2846,31 @@ impl Manager {
                                 .x;
                             let compact_table = table_width < 420.
                                 || table_width
-                                    - button_width(ui, crate::i18n::text("msg.7c47f7292ba4f2ae"))
-                                    - button_width(ui, crate::i18n::text("msg.d0c0ee65c67e6737"))
+                                    - action_button_width(ui, crate::i18n::text("msg.7c47f7292ba4f2ae"))
+                                    - action_button_width(ui, crate::i18n::text("msg.d0c0ee65c67e6737"))
                                     - 2. * gap
                                     < minimum_command_width;
                             let cancel_width = if compact_table {
                                 ui.text_style_height(&egui::TextStyle::Monospace).max(18.)
                             } else {
-                                button_width(ui, crate::i18n::text("msg.7c47f7292ba4f2ae"))
+                                action_button_width(ui, crate::i18n::text("msg.7c47f7292ba4f2ae"))
                             };
                             let agree_label = if compact_table {
                                 "✓"
                             } else {
                                 crate::i18n::text("msg.d0c0ee65c67e6737")
                             };
-                            let command_width = (table_width
-                                - cancel_width
-                                - button_width(ui, agree_label)
-                                - 2. * gap)
-                                .max(1.);
+                            let agree_width = if compact_table {
+                                action_button_width(ui, "✓")
+                            } else {
+                                action_button_width(ui, crate::i18n::text("msg.d0c0ee65c67e6737"))
+                                    .max(action_button_width(
+                                        ui,
+                                        crate::i18n::text("msg.241ed4211aa18e99"),
+                                    ))
+                            };
+                            let command_width =
+                                (table_width - cancel_width - agree_width - 2. * gap).max(1.);
                             let action_height =
                                 ui.text_style_height(&egui::TextStyle::Monospace);
                             ui.vertical(|ui| {
@@ -2882,9 +2913,10 @@ impl Manager {
                                                 );
                                                 ui.painter().rect(
                                                     rect,
-                                                    3.0,
+                                                    3,
                                                     orange_fill,
                                                     egui::Stroke::new(1.0_f32, orange_stroke),
+                                                    egui::StrokeKind::Inside,
                                                 );
                                                 crate::ui_widgets::paint_icon(
                                                     ui,
@@ -2896,27 +2928,41 @@ impl Manager {
                                                     "msg.d54d7eb94bdc8ae4",
                                                 ))
                                             } else {
-                                                ui.add_enabled(
-                                                    cancel_enabled,
-                                                    egui::Button::new(
-                                                        egui::RichText::new(crate::i18n::text(
-                                                            "msg.7c47f7292ba4f2ae",
-                                                        ))
-                                                        .color(cancel_fg),
+                                                ui.scope(|ui| {
+                                                    let mono = egui::TextStyle::Monospace
+                                                        .resolve(ui.style());
+                                                    ui.style_mut()
+                                                        .text_styles
+                                                        .insert(egui::TextStyle::Body, mono);
+                                                    let border =
+                                                        egui::Stroke::new(1.0_f32, orange_stroke);
+                                                    let w = &mut ui.visuals_mut().widgets;
+                                                    w.noninteractive.bg_stroke = border;
+                                                    w.inactive.bg_stroke = border;
+                                                    w.hovered.bg_stroke = border;
+                                                    w.active.bg_stroke = border;
+                                                    ui.add_enabled(
+                                                        cancel_enabled,
+                                                        egui::Button::new(
+                                                            egui::RichText::new(crate::i18n::text(
+                                                                "msg.7c47f7292ba4f2ae",
+                                                            ))
+                                                            .color(cancel_fg),
+                                                        )
+                                                        .fill(orange_fill)
+                                                        .small()
+                                                        .min_size(egui::vec2(0., action_height)),
                                                     )
-                                                    .fill(orange_fill)
-                                                    .stroke(egui::Stroke::new(1.0_f32, orange_stroke))
-                                                    .small()
-                                                    .min_size(egui::vec2(0., action_height)),
-                                                )
-                                                .on_hover_text(crate::i18n::text(
-                                                    "msg.d54d7eb94bdc8ae4",
-                                                ))
+                                                    .on_hover_text(crate::i18n::text(
+                                                        "msg.d54d7eb94bdc8ae4",
+                                                    ))
+                                                })
+                                                .inner
                                             }
                                         });
                                         #[cfg(any(test, feature = "test-support"))]
                                         ui.ctx().data_mut(|d| {
-                                            let key = egui::Id::new(("ai-row-cancel", id, index));
+                                            let key = egui::Id::unique(("ai-row-cancel", id, index));
                                             if let Some(cancel) = &cancel {
                                                 d.insert_temp(key, cancel.rect);
                                             } else {
@@ -2974,7 +3020,7 @@ impl Manager {
                                                         command_width
                                                     })
                                                     .min(
-                                                        ui.fonts(|f| {
+                                                        ui.fonts_mut(|f| {
                                                             f.layout_no_wrap(
                                                                 display.clone(),
                                                                 egui::TextStyle::Monospace
@@ -3011,33 +3057,82 @@ impl Manager {
                                                     ui.ctx(),
                                                     row_command.clone(),
                                                 );
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                         });
                                         #[cfg(any(test, feature = "test-support"))]
                                         ui.ctx().data_mut(|d| {
                                             d.insert_temp(
-                                                egui::Id::new(("ai-row-command", id, index)),
+                                                egui::Id::unique(("ai-row-command", id, index)),
                                                 command_label.rect,
                                             )
                                         });
-                                        let agree = (!automatic).then(|| {
-                                            ui.add_enabled(
-                                                ready && first == Some(index),
-                                                crate::ui_widgets::primary_button(ui, agree_label)
+                                        let is_script_override =
+                                            ai_security::is_script_policy_rejection(&row.command);
+                                        let row_agree_label = if compact_table {
+                                            "✓"
+                                        } else if is_script_override {
+                                            crate::i18n::text("msg.241ed4211aa18e99")
+                                        } else {
+                                            agree_label
+                                        };
+                                        let row_agree_tooltip = if is_script_override {
+                                            crate::i18n::text("msg.2cae1c17063c767a")
+                                        } else {
+                                            crate::i18n::text("msg.44718d60798194fc")
+                                        };
+                                        let agree = (!automatic || is_script_override).then(|| {
+                                            ui.scope(|ui| {
+                                                let mono = egui::TextStyle::Monospace
+                                                    .resolve(ui.style());
+                                                ui.style_mut()
+                                                    .text_styles
+                                                    .insert(egui::TextStyle::Body, mono);
+                                                let fill = if is_script_override {
+                                                    egui::Color32::from_rgb(214, 152, 28)
+                                                } else {
+                                                    ui.visuals().selection.stroke.color
+                                                };
+                                                let border = if is_script_override {
+                                                    egui::Stroke::new(
+                                                        1.0_f32,
+                                                        egui::Color32::from_rgb(245, 196, 78),
+                                                    )
+                                                } else {
+                                                    egui::Stroke::new(
+                                                        1.0_f32,
+                                                        egui::Color32::from_rgb(36, 98, 54),
+                                                    )
+                                                };
+                                                let w = &mut ui.visuals_mut().widgets;
+                                                w.noninteractive.bg_stroke = border;
+                                                w.inactive.bg_stroke = border;
+                                                w.hovered.bg_stroke = border;
+                                                w.active.bg_stroke = border;
+                                                ui.add_enabled(
+                                                    ready && first == Some(index),
+                                                    egui::Button::new(
+                                                        egui::RichText::new(
+                                                            row_agree_label.to_owned(),
+                                                        )
+                                                        .color(egui::Color32::from_rgb(
+                                                            12, 20, 12,
+                                                        )),
+                                                    )
+                                                    .fill(fill)
                                                     .small()
                                                     .min_size(egui::vec2(0., action_height)),
-                                            )
-                                            .on_hover_text(crate::i18n::text(
-                                                "msg.44718d60798194fc",
-                                            ))
+                                                )
+                                                .on_hover_text(row_agree_tooltip)
+                                            })
+                                            .inner
                                         });
                                         #[cfg(any(test, feature = "test-support"))]
                                         ui.ctx().data_mut(|d| {
                                             let agree_key =
-                                                egui::Id::new(("ai-row-agree", id, index));
+                                                egui::Id::unique(("ai-row-agree", id, index));
                                             let enabled_key =
-                                                egui::Id::new(("ai-row-enabled", id, index));
+                                                egui::Id::unique(("ai-row-enabled", id, index));
                                             if let Some(agree) = &agree {
                                                 d.insert_temp(agree_key, agree.rect);
                                                 d.insert_temp(enabled_key, agree.enabled());
@@ -3046,7 +3141,7 @@ impl Manager {
                                                 d.remove::<bool>(enabled_key);
                                             }
                                             d.insert_temp(
-                                                egui::Id::new(("ai-row-clip", id, index)),
+                                                egui::Id::unique(("ai-row-clip", id, index)),
                                                 ui.clip_rect(),
                                             );
                                         });
@@ -3112,11 +3207,12 @@ impl Manager {
                                         ui.painter().set(bg_idx, egui::Shape::mesh(mesh));
                                         ui.painter().rect_stroke(
                                             bg_rect,
-                                            4.0,
+                                            4,
                                             egui::Stroke::new(
                                                 1.2_f32,
                                                 egui::Color32::from_rgb(245, 158, 66),
                                             ),
+                                            egui::StrokeKind::Inside,
                                         );
                                         ui.ctx().request_repaint_after(Duration::from_millis(33));
                                     }
@@ -3133,14 +3229,14 @@ impl Manager {
                         if !pending_ui_cards.is_empty() {
                             ui.add_space(4.0);
                             for (card_idx, card_summary, card_enabled) in &pending_ui_cards {
-                                egui::Frame::none()
+                                egui::Frame::NONE
                                     .fill(egui::Color32::from_rgb(28, 42, 38))
                                     .stroke(egui::Stroke::new(
                                         1.2_f32,
                                         egui::Color32::from_rgb(76, 168, 124),
                                     ))
-                                    .rounding(8.0)
-                                    .inner_margin(8.0)
+                                    .corner_radius(8)
+                                    .inner_margin(8)
                                     .show(ui, |ui| {
                                         ui.set_max_width((width - 20.0).max(20.0));
                                         ui.label(
@@ -3181,7 +3277,7 @@ impl Manager {
                                             #[cfg(any(test, feature = "test-support"))]
                                             ui.ctx().data_mut(|d| {
                                                 d.insert_temp(
-                                                    egui::Id::new((
+                                                    egui::Id::unique((
                                                         "ai-ui-action-cancel",
                                                         id,
                                                         *card_idx,
@@ -3189,7 +3285,7 @@ impl Manager {
                                                     cancel_btn.rect,
                                                 );
                                                 d.insert_temp(
-                                                    egui::Id::new((
+                                                    egui::Id::unique((
                                                         "ai-ui-action-execute",
                                                         id,
                                                         *card_idx,
@@ -3197,7 +3293,7 @@ impl Manager {
                                                     execute_btn.rect,
                                                 );
                                                 d.insert_temp(
-                                                    egui::Id::new((
+                                                    egui::Id::unique((
                                                         "ai-ui-action-enabled",
                                                         id,
                                                         *card_idx,
@@ -3230,14 +3326,14 @@ impl Manager {
                                     let button = ui.small_button(crate::i18n::text("msg.c4736fb592a41068"));
                                     #[cfg(any(test, feature = "test-support"))]
                                     ui.ctx().data_mut(|data| {
-                                        data.insert_temp(egui::Id::new(("ai-chat-only-button", id)), button.rect)
+                                        data.insert_temp(egui::Id::unique(("ai-chat-only-button", id)), button.rect)
                                     });
                                     start_chat_only = button.clicked();
                                 }
                                 let button = ui.small_button(crate::i18n::text("msg.fa5182ea2feb24e6"));
                                 #[cfg(any(test, feature = "test-support"))]
                                 ui.ctx().data_mut(|data| {
-                                    data.insert_temp(egui::Id::new(("ai-terminal-recovery-button", id)), button.rect)
+                                    data.insert_temp(egui::Id::unique(("ai-terminal-recovery-button", id)), button.rect)
                                 });
                                 recover_terminal = button.clicked();
                             });
@@ -3245,14 +3341,14 @@ impl Manager {
                         if !centered_error.is_empty() {
                             ui.add_space(6.0);
                             ui.vertical_centered(|ui| {
-                                egui::Frame::none()
+                                egui::Frame::NONE
                                     .fill(egui::Color32::from_rgb(56, 20, 22))
                                     .stroke(egui::Stroke::new(
                                         1.5_f32,
                                         egui::Color32::from_rgb(220, 86, 86),
                                     ))
-                                    .rounding(10.0)
-                                    .inner_margin(egui::Margin::symmetric(14.0, 8.0))
+                                    .corner_radius(10)
+                                    .inner_margin(egui::Margin::symmetric(14, 8))
                                     .show(ui, |ui| {
                                         ui.set_max_width((width * 0.85).max(80.0));
                                         ui.add(
@@ -3271,7 +3367,7 @@ impl Manager {
                             let button = ui.small_button(crate::i18n::text("msg.06bcb0290877ed20"));
                             #[cfg(any(test, feature = "test-support"))]
                             ui.ctx().data_mut(|data| {
-                                data.insert_temp(egui::Id::new(("ai-reformat-button", id)), button.rect);
+                                data.insert_temp(egui::Id::unique(("ai-reformat-button", id)), button.rect);
                             });
                             reformat = button.clicked();
                         }
@@ -3328,7 +3424,7 @@ impl Manager {
                                     #[cfg(any(test, feature = "test-support"))]
                                     ui.ctx().data_mut(|data| {
                                         data.insert_temp(
-                                            egui::Id::new(("ai-retry-button", id)),
+                                            egui::Id::unique(("ai-retry-button", id)),
                                             retry_btn.rect,
                                         );
                                     });
@@ -3524,7 +3620,7 @@ impl Manager {
                 #[cfg(any(test, feature = "test-support"))]
                 ui.ctx().data_mut(|data| {
                     data.insert_temp(
-                        egui::Id::new(("ai-status-bar", id)),
+                        egui::Id::unique(("ai-status-bar", id)),
                         status_resp.response.rect,
                     );
                 });
@@ -3534,12 +3630,16 @@ impl Manager {
                     && session.waiting.is_none()
                     && !session.awaiting_network
                     && !session.rows.iter().any(|r| r.state == RowState::Sent);
-                let composer_v_margin = if compact { 4. } else { 8. };
-                let composer_frame = egui::Frame::none()
+                let composer_v_margin: i8 = if compact { 2 } else { 6 };
+                let composer_stroke = if compact { 1.5_f32 } else { 3.0_f32 };
+                let composer_frame = egui::Frame::NONE
                     .fill(egui::Color32::BLACK)
-                    .stroke(egui::Stroke::new(3.0_f32, egui::Color32::from_rgb(214, 102, 18)))
-                    .rounding(12.0)
-                    .inner_margin(egui::Margin::symmetric(10., composer_v_margin))
+                    .stroke(egui::Stroke::new(
+                        composer_stroke,
+                        egui::Color32::from_rgb(214, 102, 18),
+                    ))
+                    .corner_radius(12)
+                    .inner_margin(egui::Margin::symmetric(10, composer_v_margin))
                     .show(ui, |ui| {
                         ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
                         ui.visuals_mut().text_cursor.stroke.color = egui::Color32::WHITE;
@@ -3547,13 +3647,14 @@ impl Manager {
                             egui::Color32::from_rgba_unmultiplied(214, 102, 18, 120);
                         ui.visuals_mut().selection.stroke =
                             egui::Stroke::new(1_f32, egui::Color32::WHITE);
+                        ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let input_id = egui::Id::new(("ai-chat-input", id));
+                            let input_id = egui::Id::unique(("ai-chat-input", id));
                             let focused = ui.memory(|memory| memory.has_focus(input_id));
                             let submitted_input = focused && consume_plain_key(ui, egui::Key::Enter);
                             let cursor_index = egui::TextEdit::load_state(ui.ctx(), input_id)
                                 .and_then(|state| state.cursor.char_range())
-                                .map(|range| range.primary.index);
+                                .map(|range| range.primary.index.0);
                             let (on_first_line, on_last_line) =
                                 draft_cursor_line_bounds(&session.draft, cursor_index);
                             let older = focused
@@ -3591,23 +3692,22 @@ impl Manager {
                             } else {
                                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 130)
                             };
-                            let stop_button = ui.add_enabled(
-                                can_stop_ai,
-                                egui::Button::new(
-                                    egui::RichText::new(crate::i18n::text(
-                                        "msg.3396400da0c46e24",
-                                    ))
+                            let mut stop_btn = egui::Button::new(
+                                egui::RichText::new(crate::i18n::text("msg.3396400da0c46e24"))
                                     .strong()
                                     .color(stop_fg),
-                                )
-                                .fill(stop_fill)
-                                .stroke(egui::Stroke::new(1.5_f32, stop_stroke))
-                                .min_size(egui::vec2(0.0, composer_action_width)),
-                            );
+                            )
+                            .fill(stop_fill)
+                            .stroke(egui::Stroke::new(1.5_f32, stop_stroke))
+                            .min_size(egui::vec2(0.0, composer_action_width));
+                            if compact {
+                                stop_btn = stop_btn.small();
+                            }
+                            let stop_button = ui.add_enabled(can_stop_ai, stop_btn);
                             #[cfg(any(test, feature = "test-support"))]
                             ui.ctx().data_mut(|data| {
                                 data.insert_temp(
-                                    egui::Id::new(("ai-stop-button", id)),
+                                    egui::Id::unique(("ai-stop-button", id)),
                                     stop_button.rect,
                                 );
                             });
@@ -3634,34 +3734,33 @@ impl Manager {
                             } else {
                                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 160)
                             };
+                            let mut send_btn = egui::Button::new(
+                                egui::RichText::new(crate::i18n::text("msg.ceb68a9287da00d8"))
+                                    .strong()
+                                    .color(send_fg),
+                            )
+                            .fill(send_fill)
+                            .stroke(egui::Stroke::new(1.5_f32, send_stroke))
+                            .min_size(egui::vec2(0.0, composer_action_width));
+                            if compact {
+                                send_btn = send_btn.small();
+                            }
                             let send_button = ui
-                                .add_enabled(
-                                    can_send,
-                                    egui::Button::new(
-                                        egui::RichText::new(crate::i18n::text(
-                                            "msg.ceb68a9287da00d8",
-                                        ))
-                                        .strong()
-                                        .color(send_fg),
-                                    )
-                                    .fill(send_fill)
-                                    .stroke(egui::Stroke::new(1.5_f32, send_stroke))
-                                    .min_size(egui::vec2(0.0, composer_action_width)),
-                                )
+                                .add_enabled(can_send, send_btn)
                                 .on_hover_text(crate::i18n::text("msg.38d1268bfc5033a3"));
                             #[cfg(any(test, feature = "test-support"))]
                             ui.ctx().data_mut(|data| {
                                 data.insert_temp(
-                                    egui::Id::new(("ai-send-button", id)),
+                                    egui::Id::unique(("ai-send-button", id)),
                                     send_button.rect,
                                 );
                                 data.insert_temp(
-                                    egui::Id::new(("ai-send-clip", id)),
+                                    egui::Id::unique(("ai-send-clip", id)),
                                     ui.clip_rect(),
                                 );
                             });
 
-                            let input_margin = egui::Margin::symmetric(4., 2.);
+                            let input_margin = egui::Margin::symmetric(4, 2);
                             let row_height = ui.text_style_height(&egui::TextStyle::Body);
                             let input_width = (ui.available_width() - input_margin.sum().x).max(24.);
                             let response = ui
@@ -3681,7 +3780,7 @@ impl Manager {
                                                     .desired_rows(1)
                                                     .desired_width(input_width)
                                                     .margin(input_margin)
-                                                    .frame(false)
+                                                    .frame(egui::Frame::NONE)
                                                     .return_key(Some(
                                                         egui::KeyboardShortcut::new(
                                                             egui::Modifiers::SHIFT,
@@ -3714,6 +3813,7 @@ impl Manager {
                             if send {
                                 response.request_focus();
                             }
+                        });
                         });
                     });
                 if idle_for_glint {
@@ -3765,8 +3865,8 @@ impl Manager {
                 let _footer = session.usage_footer(ui);
                 #[cfg(any(test, feature = "test-support"))]
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("ai-usage-footer", id)), _footer.rect);
-                    data.insert_temp(egui::Id::new(("ai-usage-footer-clip", id)), ui.clip_rect());
+                    data.insert_temp(egui::Id::unique(("ai-usage-footer", id)), _footer.rect);
+                    data.insert_temp(egui::Id::unique(("ai-usage-footer-clip", id)), ui.clip_rect());
                 });
             });
         });
@@ -5264,7 +5364,11 @@ impl Manager {
                                     } else if let Decision::Reject(reason) =
                                         ai_security::classify_command(&c.command, false)
                                     {
-                                        Some(reason)
+                                        if ai_security::is_script_policy_rejection(&c.command) {
+                                            None
+                                        } else {
+                                            Some(reason)
+                                        }
                                     } else {
                                         None
                                     }
@@ -6070,7 +6174,7 @@ impl Manager {
         let mut reset_permissions = false;
         let mut selective_reset: Option<(String, AiPermissionKind)> = None;
         crate::ui_dialogs::Window::new("msg.de885e7fab91760a")
-            .id(egui::Id::new("ai-settings"))
+            .id(egui::Id::unique("ai-settings"))
             .open(&mut open)
             .default_size([1440., 660.])
             .show(ctx, |ui| {
@@ -6096,7 +6200,7 @@ impl Manager {
                         ui.label(crate::i18n::text("msg.63409f80c19b8a79"));
                         if this.draft.selected_connection.is_none() {
                             let previous = this.draft.provider;
-                            let label_width = ui.fonts(|fonts| {
+                            let label_width = ui.fonts_mut(|fonts| {
                                 fonts
                                     .layout_no_wrap(
                                         crate::i18n::text("msg.1ae20e42eb874d28").into(),
@@ -6303,7 +6407,7 @@ impl Manager {
                                     crate::ui_widgets::secret_text_edit_enabled(
                                         ui,
                                         true,
-                                        egui::Id::new("ai-legacy-api-key"),
+                                        egui::Id::unique("ai-legacy-api-key"),
                                         Some(egui::vec2(
                                             field_width,
                                             ui.spacing().interact_size.y,
@@ -6833,7 +6937,7 @@ impl Manager {
             let reformat = session.reformat_consent();
             let chat_only = session.chat_only;
             crate::ui_dialogs::Window::new("msg.3e1d74e06ea0db5c")
-                .id(egui::Id::new("ai-session-consent"))
+                .id(egui::Id::unique("ai-session-consent"))
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)
@@ -6966,7 +7070,7 @@ impl Manager {
             let mut allow = false;
             let mut refuse = false;
             crate::ui_dialogs::Window::new("msg.61f38c40342d79b3")
-                .id(egui::Id::new("ai-auto-consent"))
+                .id(egui::Id::unique("ai-auto-consent"))
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)
@@ -7044,7 +7148,7 @@ impl Manager {
             let mut allow = false;
             let mut refuse = false;
             crate::ui_dialogs::Window::new("msg.f115f3ccd4c22580")
-                .id(egui::Id::new("ai-command-consent"))
+                .id(egui::Id::unique("ai-command-consent"))
                 .open(&mut open)
                 .modal(true)
                 .collapsible(false)

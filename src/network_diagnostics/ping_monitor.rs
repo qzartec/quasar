@@ -1312,7 +1312,7 @@ impl Monitor {
         let mut confirm = false;
         let mut cancel = false;
         crate::ui_dialogs::Window::new("msg.be99b13612015a48")
-            .id(egui::Id::new("ping-delete-target-confirm"))
+            .id(egui::Id::unique("ping-delete-target-confirm"))
             .modal(true)
             .collapsible(false)
             .resizable(false)
@@ -1522,7 +1522,7 @@ impl Monitor {
             .or_else(|| directories::BaseDirs::new().map(|dirs| dirs.home_dir().to_path_buf()))
             .unwrap_or_default();
         let request = crate::file_picker::Request {
-            id: egui::Id::new("ping-monitor-file-picker"),
+            id: egui::Id::unique("ping-monitor-file-picker"),
             owner: viewport,
             title: Some(if export { KEY_EXPORT } else { KEY_IMPORT }),
             mode: if export {
@@ -1741,7 +1741,7 @@ impl Monitor {
         }
         if self.editing.is_none()
             && self.focused.is_some_and(|index| {
-                ui.memory(|memory| memory.has_focus(egui::Id::new(("ping-row-select", index))))
+                ui.memory(|memory| memory.has_focus(egui::Id::unique(("ping-row-select", index))))
             })
         {
             let (key, modifiers) = ui.input(|input| {
@@ -1771,7 +1771,7 @@ impl Monitor {
                     self.focused = Some(next);
                 }
                 ui.memory_mut(|memory| {
-                    memory.request_focus(egui::Id::new(("ping-row-select", next)))
+                    memory.request_focus(egui::Id::unique(("ping-row-select", next)))
                 });
                 self.scroll_to_focus = true;
                 ui.ctx().request_repaint();
@@ -1867,8 +1867,8 @@ impl Monitor {
                 for index in 0..self.targets.len() {
                     let focused_row = self.focused == Some(index);
                     let target = &mut self.targets[index];
-                    let mut frame = egui::Frame::none()
-                        .inner_margin(egui::Margin::symmetric(4., 2.))
+                    let mut frame = egui::Frame::NONE
+                        .inner_margin(egui::Margin::symmetric(4, 2))
                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                         .fill(if index % 2 == 0 {
                             ui.visuals().faint_bg_color
@@ -1896,7 +1896,7 @@ impl Monitor {
                                         crate::ui_dialogs::suppress_escape_close(ui.ctx());
                                         let edit = crate::ui_widgets::pasteable_singleline_with_id(
                                             ui,
-                                            egui::Id::new(("ping-edit", index)),
+                                            egui::Id::unique(("ping-edit", index)),
                                             egui::TextEdit::singleline(&mut buffer)
                                                 .desired_width(width)
                                                 .min_size(egui::vec2(
@@ -1988,7 +1988,7 @@ impl Monitor {
                         );
                         let response = ui.interact(
                             hit,
-                            egui::Id::new(("ping-row-select", index)),
+                            egui::Id::unique(("ping-row-select", index)),
                             egui::Sense::click_and_drag(),
                         );
                         let (pressed, down, point, modifiers) = ui.input(|input| {
@@ -2047,7 +2047,7 @@ impl Monitor {
                                     ui.ctx(),
                                     row_target_value.clone(),
                                 );
-                                ui.close_menu();
+                                ui.close();
                             }
                             ui.separator();
                             if ui
@@ -2058,7 +2058,7 @@ impl Monitor {
                                 .clicked()
                             {
                                 begin_edit = Some(index);
-                                ui.close_menu();
+                                ui.close();
                             }
                             if ui
                                 .add(
@@ -2068,15 +2068,14 @@ impl Monitor {
                                 .clicked()
                             {
                                 remove = Some(index);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                         if focused_row {
                             ui.painter().rect_stroke(
                                 row.response.rect.shrink(1.0_f32),
                                 0.0_f32,
-                                egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color),
-                            );
+                                egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color), egui::StrokeKind::Inside,);
                         }
                     }
                     
@@ -2099,14 +2098,14 @@ impl Monitor {
                 self.editing = Some(index);
                 self.edit_text = self.targets[index].target.clone();
                 self.error.clear();
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::new(("ping-edit", index))));
+                ui.memory_mut(|memory| memory.request_focus(egui::Id::unique(("ping-edit", index))));
             } else if self.editing == Some(index) {
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::new(("ping-edit", index))));
+                ui.memory_mut(|memory| memory.request_focus(egui::Id::unique(("ping-edit", index))));
             }
         } else if let Some(index) = commit {
             self.commit_edit(index);
             if self.editing == Some(index) {
-                ui.memory_mut(|memory| memory.request_focus(egui::Id::new(("ping-edit", index))));
+                ui.memory_mut(|memory| memory.request_focus(egui::Id::unique(("ping-edit", index))));
             }
         }
         if let Some(index) = remove {
@@ -2149,9 +2148,9 @@ impl Monitor {
         self.refresh_view();
         let footer = footer_text(&self.view);
         let compact = ui.available_width() < 360.;
-        egui::TopBottomPanel::bottom(ui.id().with("ping-footer"))
-            .frame(egui::Frame::none().inner_margin(egui::Margin::symmetric(0., 4.)))
-            .show_inside(ui, |ui| {
+        egui::Panel::bottom(ui.scope_id().with("ping-footer"))
+            .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(0, 4)))
+            .show(ui, |ui| {
                 ui.separator();
                 if compact {
                     egui::ScrollArea::horizontal()
@@ -2167,8 +2166,8 @@ impl Monitor {
                 }
             });
         egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show_inside(ui, |ui| {
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
                 let log = &self.view.log;
                 if log.is_empty() {
                     ui.add(
@@ -2188,7 +2187,7 @@ impl Monitor {
                     let strong_color = ui.visuals().strong_text_color();
                     let stripe_color = ui.visuals().faint_bg_color;
                     let time_header = crate::i18n::text("msg.e08bc1c8b18c165b");
-                    let sample_w = ui.fonts(|f| {
+                    let sample_w = ui.ctx().fonts_mut(|f| {
                         f.layout_no_wrap(
                             "2026-12-10 00:00:00 +00:00".to_owned(),
                             font_id.clone(),
@@ -2357,7 +2356,7 @@ impl Monitor {
         let anchor = if running { now } else { last };
         let mut window = self.view.chart_minutes;
         if response.hovered() {
-            let scroll = ui.input(|input| input.raw_scroll_delta);
+            let scroll = ui.input(|input| input.smooth_scroll_delta);
             window = zoom_minutes(window, scroll.y);
         }
         let maximum = ((anchor - first) / MINUTE - (window - 1)).max(0);
@@ -2368,7 +2367,7 @@ impl Monitor {
             0.
         };
         let scroll = if response.hovered() {
-            ui.input(|input| input.raw_scroll_delta.x)
+            ui.input(|input| input.smooth_scroll_delta.x)
         } else {
             0.
         };
@@ -2412,14 +2411,13 @@ impl Monitor {
             let painter = ui.painter_at(rect);
             painter.rect_filled(
                 rect,
-                egui::Rounding::same(6.),
+                egui::CornerRadius::same(6),
                 ui.visuals().extreme_bg_color,
             );
             painter.rect_stroke(
                 rect.shrink(0.5),
-                egui::Rounding::same(6.),
-                egui::Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color),
-            );
+                egui::CornerRadius::same(6),
+                egui::Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside,);
             for tick in 0..=divisions {
                 let value = top * tick as f32 / divisions as f32;
                 let y = plot.bottom() - value.min(top) / top * plot.height();

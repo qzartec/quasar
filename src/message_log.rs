@@ -36,7 +36,7 @@ impl MessageLog {
     }
     pub fn notify(&mut self, ctx: &egui::Context) {
         for message in self.pending.drain(..) {
-            let source = egui::Id::new("message-log-event");
+            let source = egui::Id::unique("message-log-event");
             crate::ui_widgets::notify(ctx, source, "");
             crate::ui_widgets::notify(ctx, source, &message);
         }
@@ -91,7 +91,7 @@ impl MessageLog {
                         .clicked()
                     {
                         ui.ctx().copy_text(line.clone());
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -157,7 +157,7 @@ impl MessageLog {
                                         ui.ctx(),
                                         line.clone(),
                                     );
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
                             if row.clicked() {

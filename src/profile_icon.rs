@@ -54,8 +54,7 @@ impl ProfileIcon {
                     painter.rect_stroke(
                         Rect::from_min_size(point(5.5, y), vec2(13.0, 5.0)),
                         1.5,
-                        stroke,
-                    );
+                        stroke, egui::StrokeKind::Inside,);
                     painter.circle_filled(point(8.0, y + 2.5), 0.8, color);
                     line(point(13.0, y + 2.5), point(16.0, y + 2.5));
                 }

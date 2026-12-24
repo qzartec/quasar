@@ -372,7 +372,7 @@ impl Group {
         }
         let viewport = ui.ctx().viewport_id();
         let terminal_captured = ui.ctx().data(|data| {
-            data.get_temp::<bool>(egui::Id::new((
+            data.get_temp::<bool>(egui::Id::unique((
                 "codebase-terminal-keyboard-capture",
                 viewport,
             )))
@@ -404,7 +404,7 @@ impl Group {
                             ..
                         } => {
                             if *open && !searching {
-                                let id = egui::Id::new(("saved-group", key));
+                                let id = egui::Id::unique(("saved-group", key));
                                 let mut state =
                                     egui::collapsing_header::CollapsingState::load_with_default_open(
                                         ui.ctx(),
@@ -445,7 +445,7 @@ impl Group {
                     } = &rows[cur]
                     {
                         if !*open && !searching {
-                            let id = egui::Id::new(("saved-group", key));
+                            let id = egui::Id::unique(("saved-group", key));
                             let mut state =
                                 egui::collapsing_header::CollapsingState::load_with_default_open(
                                     ui.ctx(),
@@ -486,7 +486,7 @@ impl Group {
                     crate::ui_widgets::ListKeyAction::Activate(idx) => match &rows[idx] {
                         VisibleRow::Group { key, open, .. } => {
                             if !searching {
-                                let id = egui::Id::new(("saved-group", key));
+                                let id = egui::Id::unique(("saved-group", key));
                                 let mut state =
                                     egui::collapsing_header::CollapsingState::load_with_default_open(
                                         ui.ctx(),
@@ -607,7 +607,7 @@ impl Group {
             } else {
                 group.name.clone()
             };
-            let id = egui::Id::new(("saved-group", &group.key));
+            let id = egui::Id::unique(("saved-group", &group.key));
             let open = searching
                 || egui::collapsing_header::CollapsingState::load_with_default_open(
                     ui.ctx(),
@@ -659,7 +659,7 @@ impl Group {
             } else {
                 &group.name
             };
-            let id = egui::Id::new(("saved-group", &group.key));
+            let id = egui::Id::unique(("saved-group", &group.key));
             let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(
                 ui.ctx(),
                 id,
@@ -684,8 +684,7 @@ impl Group {
                         ui.painter().rect_stroke(
                             response.rect.expand(2.0),
                             3.0,
-                            ui.visuals().selection.stroke,
-                        );
+                            ui.visuals().selection.stroke, egui::StrokeKind::Inside,);
                     }
                     if !searching {
                         drag_row(
@@ -759,14 +758,14 @@ impl Group {
                             .clicked()
                         {
                             actions.open_group_wave = Some(group.key.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         if ui
                             .button(crate::i18n::text("msg.d10f4ca2ba19b4f2"))
                             .clicked()
                         {
                             actions.open_group_wave = Some(group.key.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         ui.separator();
                         let policy = crate::enterprise_policy::current();
@@ -778,7 +777,7 @@ impl Group {
                             .clicked()
                         {
                             actions.run_on_hosts_group = Some(group.key.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                     });
                     response
@@ -798,20 +797,20 @@ impl Group {
                                     keyboard_target_bookmark == Some(bookmark.key.as_str());
                                 ui.ctx().data_mut(|data| {
                                     data.insert_temp(
-                                        egui::Id::new("connection-tree-selection-has-ssh"),
+                                        egui::Id::unique("connection-tree-selection-has-ssh"),
                                         is_selected && tree_has_ssh,
                                     );
                                     data.insert_temp(
-                                        egui::Id::new("connection-tree-keyboard-target"),
+                                        egui::Id::unique("connection-tree-keyboard-target"),
                                         is_keyboard_target,
                                     );
                                 });
                                 let response = card(ui, bookmark.entry, is_selected);
                                 ui.ctx().data_mut(|data| {
-                                    data.remove_temp::<bool>(egui::Id::new(
+                                    data.remove_temp::<bool>(egui::Id::unique(
                                         "connection-tree-selection-has-ssh",
                                     ));
-                                    data.remove_temp::<bool>(egui::Id::new(
+                                    data.remove_temp::<bool>(egui::Id::unique(
                                         "connection-tree-keyboard-target",
                                     ));
                                 });
@@ -934,7 +933,7 @@ fn drag_row(
     if let Some(source) = response.dnd_hover_payload::<Drag>() {
         if source.as_ref() != &row && source.siblings(&row) {
             ui.painter()
-                .rect_stroke(response.rect, 3.0_f32, ui.visuals().selection.stroke);
+                .rect_stroke(response.rect, 3.0_f32, ui.visuals().selection.stroke, egui::StrokeKind::Inside);
         }
     }
     if let Some(source) = response.dnd_release_payload::<Drag>() {

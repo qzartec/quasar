@@ -155,12 +155,12 @@ struct VaultRecordsUiState {
 }
 
 fn vault_records_ui_state_id() -> egui::Id {
-    egui::Id::new("vault-records-ui-state")
+    egui::Id::unique("vault-records-ui-state")
 }
 
 impl Manager {
     pub(crate) fn window_id(&self) -> egui::Id {
-        egui::Id::new(if self.is_unlocked() {
+        egui::Id::unique(if self.is_unlocked() {
             "vault-window-unlocked"
         } else {
             "vault-window-locked"
@@ -262,9 +262,9 @@ impl Manager {
             && ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         let window = crate::ui_dialogs::Window::new("msg.860617d56d94edd8");
         let width = if unlocked { 960. } else { 520. };
-        let available_height = ctx.screen_rect().height();
+        let available_height = ctx.content_rect().height();
         let measured_height = ctx
-            .data(|data| data.get_temp::<f32>(egui::Id::new("vault-content-height")))
+            .data(|data| data.get_temp::<f32>(egui::Id::unique("vault-content-height")))
             .unwrap_or(0.0);
         let content_overflows = unlocked && measured_height > (available_height - 56.0).max(0.0);
         let body_scroll =
@@ -288,7 +288,7 @@ impl Manager {
                 self.record_edit.is_none()
                     && !self.record_save_confirm
                     && !ctx.memory(|memory| {
-                        memory.has_focus(egui::Id::new("vault-record-search-input"))
+                        memory.has_focus(egui::Id::unique("vault-record-search-input"))
                     }),
             )
             .show(ctx, |ui| {
@@ -429,7 +429,7 @@ impl Manager {
                             }
                             let locked_caption_width =
                                 crate::ui_widgets::measure_caption_width(ui, &caption_labels);
-                            let password_id = egui::Id::new("vault-master-password-input");
+                            let password_id = egui::Id::unique("vault-master-password-input");
                             let password_focused = ui.memory(|memory| memory.has_focus(password_id));
                             let enter_pressed = ui.input(|input| input.key_pressed(egui::Key::Enter))
                                 || crate::ui_widgets::modal_enter_pressed(ui);
@@ -483,7 +483,7 @@ impl Manager {
                                             crate::ui_widgets::secret_text_edit_enabled(
                                                 ui,
                                                 ui.is_enabled(),
-                                                egui::Id::new("vault-master-confirmation-input"),
+                                                egui::Id::unique("vault-master-confirmation-input"),
                                                 None,
                                                 &mut self.confirmation,
                                             ),
@@ -572,7 +572,7 @@ impl Manager {
                                         crate::ui_widgets::secret_text_edit_enabled(
                                             ui,
                                             ui.is_enabled(),
-                                            egui::Id::new("vault-smartcard-pin-input"),
+                                            egui::Id::unique("vault-smartcard-pin-input"),
                                             None,
                                             &mut *self.smartcard_pin,
                                         );
@@ -661,7 +661,7 @@ impl Manager {
                 let content_height = ui.min_rect().height();
                 let next_overflows = unlocked && content_height > (available_height - 56.0).max(0.0);
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new("vault-content-height"), content_height);
+                    data.insert_temp(egui::Id::unique("vault-content-height"), content_height);
                 });
                 if next_overflows != content_overflows {
                     ui.ctx().request_repaint();
@@ -674,7 +674,7 @@ impl Manager {
             if !self.state.unlocked && self.has_pending_writes() {
                 crate::ui_widgets::notify(
                     ctx,
-                    egui::Id::new("vault-pending-save-cancelled"),
+                    egui::Id::unique("vault-pending-save-cancelled"),
                     crate::i18n::text("msg.3ffacd251fce75e2"),
                 );
             }
@@ -706,7 +706,7 @@ impl Manager {
                     String::new()
                 };
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("vault-factor-file-picker"),
+                    id: egui::Id::unique("vault-factor-file-picker"),
                     owner: viewport,
                     title: Some(if save_mode {
                         "msg.c55183cb0aa97161"
@@ -778,7 +778,7 @@ impl Manager {
         let mut cancel = false;
         let mut confirm = false;
         crate::ui_dialogs::Window::new("msg.4c8e9dcca24f4cd5")
-            .id(egui::Id::new("vault-merge-credentials"))
+            .id(egui::Id::unique("vault-merge-credentials"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -842,7 +842,7 @@ impl Manager {
             ("msg.5ee9ed6ac78faa73", "msg.5f3a315499cbb8cf")
         };
         crate::ui_dialogs::Window::new(title)
-            .id(egui::Id::new(dialog_id))
+            .id(egui::Id::unique(dialog_id))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .collapsible(false)
@@ -1064,7 +1064,7 @@ impl Manager {
                 crate::ui_widgets::secret_text_edit_enabled(
                     ui,
                     ui.is_enabled(),
-                    egui::Id::new("vault-remember-master-input"),
+                    egui::Id::unique("vault-remember-master-input"),
                     Some(egui::vec2(width, ui.spacing().interact_size.y)),
                     &mut **password,
                 )
@@ -1356,7 +1356,7 @@ impl Manager {
         let mut confirm = false;
         let mut cancel = false;
         crate::ui_dialogs::Window::new(title)
-            .id(egui::Id::new("vault-protect-confirmation"))
+            .id(egui::Id::unique("vault-protect-confirmation"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -1399,7 +1399,7 @@ impl Manager {
         let mut confirm = false;
         let mut cancel = false;
         crate::ui_dialogs::Window::new("msg.5ba8adb48b9cf474")
-            .id(egui::Id::new("vault-forget-factor-cleanup"))
+            .id(egui::Id::unique("vault-forget-factor-cleanup"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -1431,7 +1431,7 @@ impl Manager {
         let mut confirm = false;
         let mut cancel = false;
         crate::ui_dialogs::Window::new("msg.e55c9c55a9967bfe")
-            .id(egui::Id::new("vault-restore-backup"))
+            .id(egui::Id::unique("vault-restore-backup"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -1473,7 +1473,7 @@ impl Manager {
             "msg.758cc605c3217be5"
         };
         crate::ui_dialogs::Window::new("msg.2e8cfa0724082522")
-            .id(egui::Id::new("vault-key-migration"))
+            .id(egui::Id::unique("vault-key-migration"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -1519,7 +1519,7 @@ impl Manager {
         let mut save = false;
         let mut cancel = false;
         crate::ui_dialogs::Window::new("msg.f3f2fac8748d70df")
-            .id(egui::Id::new("vault-change-record-password"))
+            .id(egui::Id::unique("vault-change-record-password"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .open(&mut open)
@@ -1627,7 +1627,7 @@ impl Manager {
             let mut resp = crate::ui_widgets::secret_text_edit_enabled(
                 ui,
                 ui.is_enabled(),
-                egui::Id::new("vault-named-draft-password"),
+                egui::Id::unique("vault-named-draft-password"),
                 None,
                 &mut *self.named_draft_password,
             );
@@ -1640,7 +1640,7 @@ impl Manager {
             crate::ui_widgets::secret_text_edit_enabled(
                 ui,
                 ui.is_enabled(),
-                egui::Id::new("vault-named-draft-passphrase"),
+                egui::Id::unique("vault-named-draft-passphrase"),
                 None,
                 &mut *self.named_draft_passphrase,
             );
@@ -1819,7 +1819,7 @@ impl Manager {
         let mut cancel = false;
         let mut confirm = false;
         crate::ui_dialogs::Window::new("msg.5ee9ed6ac78faa73")
-            .id(egui::Id::new("vault-delete-named-credential"))
+            .id(egui::Id::unique("vault-delete-named-credential"))
             .modal(true)
             .security_class(quasar_base::ui_automation::WindowSecurityClass::SecretVault)
             .collapsible(false)
@@ -1871,7 +1871,7 @@ impl Manager {
             "msg.4739c6f85bf25a0d",
             &[("count", all_standard_entries.len().to_string())],
         ));
-        let search_id = egui::Id::new("vault-record-search-input");
+        let search_id = egui::Id::unique("vault-record-search-input");
         let search_hint = crate::ui_widgets::tooltip_with_shortcut(
             crate::i18n::text("msg.be6156b8e4de367a"),
             "Ctrl+F",
@@ -1984,7 +1984,7 @@ impl Manager {
                         ));
                         ui.ctx().data_mut(|data| {
                             data.insert_temp(
-                                egui::Id::new(("vault-record-edit-focus", &selected.key)),
+                                egui::Id::unique(("vault-record-edit-focus", &selected.key)),
                                 true,
                             );
                         });
@@ -2045,7 +2045,7 @@ impl Manager {
                                         )
                                         .on_hover_text(hint);
                                         
-                                        let focus_id = egui::Id::new(("vault-record-edit-focus", &key));
+                                        let focus_id = egui::Id::unique(("vault-record-edit-focus", &key));
                                         if ui
                                             .ctx()
                                             .data_mut(|data| data.remove_temp::<bool>(focus_id))
@@ -2109,8 +2109,7 @@ impl Manager {
                                         ui.painter().rect_stroke(
                                             name.rect,
                                             3.0,
-                                            ui.visuals().selection.stroke,
-                                        );
+                                            ui.visuals().selection.stroke, egui::StrokeKind::Inside,);
                                     }
                                     if name.clicked() || name.secondary_clicked() {
                                         ui_state.selected_record = Some(key.clone());
@@ -2148,7 +2147,7 @@ impl Manager {
                                                         )) {
                                                             self.copy_pending = Some(key.clone());
                                                         }
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                 }
                                             });
@@ -2163,7 +2162,7 @@ impl Manager {
                                             if self.submit(Command::CopyPassword(key.clone(), default_field)) {
                                                 self.copy_pending = Some(key.clone());
                                             }
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if fields.len() > 1 {
@@ -2185,11 +2184,11 @@ impl Manager {
                                                         ));
                                                         ui.ctx().data_mut(|data| {
                                                             data.insert_temp(
-                                                                egui::Id::new(("vault-record-edit-focus", &key)),
+                                                                egui::Id::unique(("vault-record-edit-focus", &key)),
                                                                 true,
                                                             )
                                                         });
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                 }
                                             });
@@ -2209,11 +2208,11 @@ impl Manager {
                                             ));
                                             ui.ctx().data_mut(|data| {
                                                 data.insert_temp(
-                                                    egui::Id::new(("vault-record-edit-focus", &key)),
+                                                    egui::Id::unique(("vault-record-edit-focus", &key)),
                                                     true,
                                                 )
                                             });
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         ui.menu_button(crate::i18n::text("msg.bf8154ff44d0fc4f"), |ui| {
@@ -2221,7 +2220,7 @@ impl Manager {
                                             for field in &fields {
                                                 if ui.add_enabled(self.available(), egui::Button::new(field.label(&key))).clicked() {
                                                     self.delete = Some(DeleteRequest::Field(key.clone(), *field));
-                                                    ui.close_menu();
+                                                    ui.close();
                                                 }
                                             }
                                         });
@@ -2234,7 +2233,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             self.delete = Some(DeleteRequest::Credential(key.clone()));
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     });
                                     
@@ -2248,18 +2247,17 @@ impl Manager {
                                     let copy_popup_id = ui.make_persistent_id(("vault-copy-field", &key));
                                     if copy_btn.clicked() {
                                         if fields.len() > 1 {
-                                            ui.memory_mut(|m| m.toggle_popup(copy_popup_id));
+                                            egui::Popup::toggle_id(ui.ctx(), copy_popup_id);
                                         } else if self.submit(Command::CopyPassword(key.clone(), default_field)) {
                                             self.copy_pending = Some(key.clone());
                                         }
                                     }
                                     if fields.len() > 1 {
-                                        egui::popup_below_widget(
-                                            ui,
-                                            copy_popup_id,
-                                            &copy_btn,
-                                            egui::PopupCloseBehavior::CloseOnClick,
-                                            |ui| {
+                                        egui::Popup::from_response(&copy_btn)
+                                            .id(copy_popup_id)
+                                            .open_memory(None)
+                                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                            .show(|ui| {
                                                 ui.set_min_width(140.0);
                                                 for field in &fields {
                                                     if ui
@@ -2275,11 +2273,10 @@ impl Manager {
                                                         )) {
                                                             self.copy_pending = Some(key.clone());
                                                         }
-                                                        ui.memory_mut(|m| m.close_popup());
+                                                        egui::Popup::close_all(ui.ctx());
                                                     }
                                                 }
-                                            },
-                                        );
+                                            });
                                     }
                                     let edit_btn = icon_button(
                                         ui,
@@ -2291,7 +2288,7 @@ impl Manager {
                                     let edit_popup_id = ui.make_persistent_id(("vault-edit-field", &key));
                                     if edit_btn.clicked() {
                                         if fields.len() > 1 {
-                                            ui.memory_mut(|m| m.toggle_popup(edit_popup_id));
+                                            egui::Popup::toggle_id(ui.ctx(), edit_popup_id);
                                         } else {
                                             self.record_edit = Some((
                                                 key.clone(),
@@ -2301,19 +2298,18 @@ impl Manager {
                                             ));
                                             ui.ctx().data_mut(|data| {
                                                 data.insert_temp(
-                                                    egui::Id::new(("vault-record-edit-focus", &key)),
+                                                    egui::Id::unique(("vault-record-edit-focus", &key)),
                                                     true,
                                                 )
                                             });
                                         }
                                     }
                                     if fields.len() > 1 {
-                                        egui::popup_below_widget(
-                                            ui,
-                                            edit_popup_id,
-                                            &edit_btn,
-                                            egui::PopupCloseBehavior::CloseOnClick,
-                                            |ui| {
+                                        egui::Popup::from_response(&edit_btn)
+                                            .id(edit_popup_id)
+                                            .open_memory(None)
+                                            .close_behavior(egui::PopupCloseBehavior::CloseOnClick)
+                                            .show(|ui| {
                                                 ui.set_min_width(140.0);
                                                 for field in &fields {
                                                     if ui
@@ -2331,15 +2327,14 @@ impl Manager {
                                                         ));
                                                         ui.ctx().data_mut(|data| {
                                                             data.insert_temp(
-                                                                egui::Id::new(("vault-record-edit-focus", &key)),
+                                                                egui::Id::unique(("vault-record-edit-focus", &key)),
                                                                 true,
                                                             )
                                                         });
-                                                        ui.memory_mut(|m| m.close_popup());
+                                                        egui::Popup::close_all(ui.ctx());
                                                     }
                                                 }
-                                            },
-                                        );
+                                            });
                                     }
                                     let delete = icon_button(
                                         ui,

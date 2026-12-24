@@ -27,7 +27,7 @@ impl ExportTask {
         broker.activate_owner(owner);
         let extension = if xlsx { "xlsx" } else { "csv" };
         let request = crate::file_picker::Request {
-            id: egui::Id::new(("network-export", name)),
+            id: egui::Id::unique(("network-export", name)),
             owner: viewport,
             title: None,
             mode: crate::file_picker::Mode::SaveFile,

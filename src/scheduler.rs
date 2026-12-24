@@ -408,8 +408,9 @@ impl Manager {
         let mut request_reload = false;
         let mut request_save_shortcut = false;
         let dirty = self.draft != self.saved;
-        let save_confirm_id = egui::Id::new("scheduler-save-confirm");
+        let save_confirm_id = egui::Id::unique("scheduler-save-confirm");
         crate::ui_dialogs::Window::new("msg.0fa1b7cf60e1047d")
+            .independent(true)
             .open(&mut visible)
             .default_size([700.0, 430.0])
             .show(ctx, |ui| {
@@ -543,7 +544,7 @@ impl Manager {
             let mut discard_and_proceed = false;
             let mut cancel = false;
             crate::ui_dialogs::Window::new("msg.01860c0dd0ce24cd")
-                .id(egui::Id::new("scheduler-unsaved-changes"))
+                .id(egui::Id::unique("scheduler-unsaved-changes"))
                 .open(&mut dialog_open)
                 .collapsible(false)
                 .modal(true)

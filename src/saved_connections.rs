@@ -279,14 +279,14 @@ impl Card {
                     
                     if response.clicked() {
                         action = Some(item);
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             }
         });
         let keyboard_target = self.response.has_focus()
             || self.response.ctx.data(|data| {
-                data.get_temp::<bool>(egui::Id::new("connection-tree-keyboard-target"))
+                data.get_temp::<bool>(egui::Id::unique("connection-tree-keyboard-target"))
                     .unwrap_or(false)
             });
         let text_edit_focused = self
@@ -376,18 +376,18 @@ pub(crate) fn card_with_env_and_policy(
 
     let selection_has_ssh = ui
         .ctx()
-        .data(|data| data.get_temp::<bool>(egui::Id::new("connection-tree-selection-has-ssh")))
+        .data(|data| data.get_temp::<bool>(egui::Id::unique("connection-tree-selection-has-ssh")))
         .unwrap_or(false);
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 54.0_f32), egui::Sense::hover());
-    let id = ui.id().with("saved-connection-card");
+    let id = ui.scope_id().with("saved-connection-card");
     let response = ui.interact(rect, id, egui::Sense::click_and_drag());
     if response.clicked() || response.secondary_clicked() {
         response.request_focus();
     }
     response.widget_info(|| {
         egui::WidgetInfo::selected(
-            egui::WidgetType::SelectableLabel,
+            egui::Role::Button,
             policy_allowed,
             selected,
             name,
@@ -419,7 +419,7 @@ pub(crate) fn card_with_env_and_policy(
         )
     };
     ui.painter()
-        .rect(rect.shrink(1.0_f32), 5.0_f32, fill, stroke);
+        .rect(rect.shrink(1.0_f32), 5.0_f32, fill, stroke, egui::StrokeKind::Inside);
 
     let remove_rect = egui::Rect::from_min_size(
         egui::pos2(
@@ -499,7 +499,7 @@ pub(crate) fn card_with_env_and_policy(
             egui::Sense::hover()
         };
         let button = ui.interact(rect, id, sense);
-        button.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+        button.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
         let mut fg = ui.style().interact(&button).fg_stroke;
         if !enabled {
             fg.color = fg.color.gamma_multiply(0.35);

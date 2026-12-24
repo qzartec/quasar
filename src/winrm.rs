@@ -116,7 +116,7 @@ impl Dialog {
         let mut cancel = false;
         let mut launch = None;
         crate::ui_dialogs::Window::new_display("WinRM")
-            .id(egui::Id::new("winrm-connect"))
+            .id(egui::Id::unique("winrm-connect"))
             .open(&mut open)
             .default_width(430.)
             .show(ctx, |ui| {

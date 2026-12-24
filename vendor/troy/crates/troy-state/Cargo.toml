@@ -1,0 +1,10 @@
+[package]
+name = "troy-state"
+edition = "2021"
+version = "0.7.0"
+license = "Apache-2.0"
+
+[dependencies]
+troy-model = { path = "../troy-model" }
+troy-sunburst = { path = "../troy-sunburst" }
+troy-platform = { path = "../troy-platform" }

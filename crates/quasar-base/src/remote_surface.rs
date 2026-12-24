@@ -83,12 +83,12 @@ impl Surface {
                 for row in y..y + th {
                     pixels.extend((x..x + tw).map(|column| pixel(column, row)));
                 }
-                images.push((x, y, egui::ColorImage { size: [tw, th], pixels }));
+                images.push((x, y, egui::ColorImage::new([tw, th], pixels)));
             }
         }
 
         for (index, (x, y, image)) in images.into_iter().enumerate() {
-            let [width, height] = image.size;
+            let [width, height] = image.resolution();
             if let Some(tile) = self.tiles.get_mut(index) {
                 tile.texture.set(image, TextureOptions::LINEAR);
                 tile.x = x;
@@ -180,10 +180,7 @@ impl Surface {
                     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
                 }));
             }
-            let image = egui::ColorImage {
-                size: [x1 - x0, y1 - y0],
-                pixels,
-            };
+            let image = egui::ColorImage::new([x1 - x0, y1 - y0], pixels);
             updates.push((index, [x0 - tile.x, y0 - tile.y], image));
         }
         for (index, origin, image) in updates {

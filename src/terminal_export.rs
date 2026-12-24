@@ -603,7 +603,7 @@ pub(crate) fn file_picker_request(
         ),
     };
     crate::file_picker::Request {
-        id: egui::Id::new((id_tag, terminal_id)),
+        id: egui::Id::unique((id_tag, terminal_id)),
         owner,
         title: None,
         mode: crate::file_picker::Mode::SaveFile,

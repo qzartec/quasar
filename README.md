@@ -4,7 +4,7 @@
 
 # QUASAR Terminal
 
-**Free, open-source native Rust SSH/SFTP, RDP, and VNC client with interactive split layouts, a dual-pane file manager, code editor, 3D network diagnostics, and opt-in MCP AI agent control for Windows and Linux.**
+**Free, open-source native Rust SSH/SFTP, RDP, and VNC client with interactive split layouts, a dual-pane file manager, built-in Troy Disk Auditor, code editor, 3D network diagnostics, and opt-in MCP AI agent control for Windows and Linux.**
 
 Built for speed and transparency — no browser runtime, no account, no subscription, and no telemetry.
 
@@ -32,7 +32,7 @@ Built for speed and transparency — no browser runtime, no account, no subscrip
 
 **QUASAR Terminal** is a lightweight, cross-platform remote-access workspace written in native Rust (`egui`) for system administrators, DevOps engineers, and developers on **Windows x64** and **Linux x86_64** (including native **Wayland** and **X11**).
 
-It brings together a low-latency SSH terminal emulator, interactive schematic split layouts, integrated SFTP Explorer, RDP and VNC remote desktop clients, a cross-protocol dual-pane file manager (Local Disk, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, S3), a syntax-highlighted code editor with Markdown/JSON/Diff modes, local servers, native 3D network topology, IPv6-ready diagnostics, an optional SSH AI assistant, and fail-closed four-level AI agent control (MCP, CLI, AccessKit, Set-of-Mark) in a single native executable.
+It brings together a low-latency SSH terminal emulator, interactive schematic split layouts, integrated SFTP Explorer, RDP and VNC remote desktop clients, a cross-protocol dual-pane file manager (Local Disk, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, S3), the built-in **Troy Disk Auditor** sunburst storage analyzer and cross-protocol backup/cleanup engine, a syntax-highlighted code editor with Markdown/JSON/Diff modes, local servers, native 3D network topology, IPv6-ready diagnostics, an optional SSH AI assistant, and fail-closed four-level AI agent control (MCP, CLI, AccessKit, Set-of-Mark) in a single native executable.
 
 - **Native Rust performance:** instant startup, event-driven UI wakeup, and near-zero CPU/GPU load while idle.
 - **Free for personal and commercial use:** licensed under **Apache-2.0** with unlimited saved sessions, no cloud lock-in, and zero telemetry.
@@ -93,7 +93,8 @@ It brings together a low-latency SSH terminal emulator, interactive schematic sp
 |---|---|
 | **SSH & Terminal Workspace** | • **Engines & Auth:** `libssh2` + full OpenSSH SFTP (`ssh -s sftp`) & KEX diagnostics; **native PIV smart card SSH over PC/SC** (RSA-2048/3072/4096, ECDSA P-256/P-384, Ed25519, slot selection, Vault-isolated PIN, post-`PK_OK` touch confirmation); **`Prefer SSH agent first`** profile option with automatic system agent fallback; Jump Hosts, SOCKS5/HTTP proxies, and **adaptive VPN-bypass routing**.<br>• **Multi-Pane & Visual Identity:** **Interactive schematic split layouts** (6 presets via tab long-press or context menu, sector drag-and-drop, bright green split outline, Reset Split button, pinned-tab layout persistence), **light-green active tab fill**, **SSH top-right frame identity** (`group, name, IP` with Streamer Mode masking), and **Tear-off session windows**.<br>• **Productivity & Safety:** Low-latency batched rendering with interactive SSH input priority; **hardened SSH `Ctrl+C` & arrow-key handling** (`bash` bootstrap upgrade, `DECCKM` reset, console control guard); **1-second hold or fast double-tap `Shift`/`Alt` quick submenus** (**Passwords** `Shift+1`–`9` & **Command History** `Alt+1`–`9`); **keyboard-layout color indicator** on terminal cursor & password/Vault borders (green = English, orange = other); inline per-group **`+`** creation; real authenticated SSH tests; global toggleable SSH monitoring; **Smart Paste Guard**; **`PROD`/`STG`/`LAB`** environment barriers; regex **Output Highlighting**; **`OSC 8`** links & **`OSC 133`** shell blocks; built-in **`ZMODEM`** (`sz`/`rz`); **`ssh-copy-id`**; staged **`Run on N Hosts`**; auto-logging & HTML/TXT export; **`Ctrl+K` Command Palette**; Local Shell (PowerShell, cmd, WSL, bash/zsh), Telnet, and Serial/COM. |
 | **Remote Desktop** | • **RDP (IronRDP on Windows & Linux):** Live selectable connection log terminal, **TLS 1.2 compatibility fallback**, real authenticated connection tests & reachability ping markers, confirmed NLA-free retry & failure diagnostics, multi-monitor, clipboard control, drive & USB redirection, Entra ID / AAD, Touch & Relative Mouse, audio, smart-card logon, RD Gateway, and `.rdp` import/export.<br>• **VNC (RFB):** Native client with clipboard synchronization and fullscreen mode. |
-| **File Transfer & Explorer** | • **Integrated SSH Explorer:** Shared-session directory tree, follow-terminal sync, resumable transfers, **interactive SFTP conflict cards**, *Open terminal here*, and inline error banners.<br>• **Dual-Pane File Manager:** Local Disk, SSH/SFTP, SCP, FTP/FTPS, **SMB/network shares**, NFS, and **virtualized S3 / S3-compatible object storage** with server-to-server copy, two-layer progress tracking, recursive search, archive handling, and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11). |
+| **Built-in Troy Disk Auditor** | • **Interactive Sunburst Disk Analyzer (`v0.7.0`, Apache-2.0):** Visualizes disk space usage across **Local drives, SMB/UNC, SSH, SFTP, FTP/FTPS, and S3** directly inside QUASAR with full 6-language localization and `75%–175%` DPI scaling.<br>• **How to Launch:** Click the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.<br>• **Cross-Protocol Operations:** Zero-temp streaming **ZIP64 Backup** with descriptive naming (`<Name>_TroyBackup_<date>_<time>.zip`), cross-protocol Copy, verified Move, Collector dock, Quick Preview, and 10-second Orbital Fuse Delete. |
+| **File Transfer & Explorer** | • **Integrated SSH Explorer:** Shared-session directory tree, sortable **File Type** column before Size, follow-terminal sync, resumable transfers, single-card batch Drag & Drop tasks with a green **DONE. Close** completion button, **interactive SFTP conflict cards**, *Open terminal here*, and inline error banners.<br>• **Dual-Pane File Manager:** Local Disk, SSH/SFTP, SCP, FTP/FTPS (with one-click plain-FTP retry when a server rejects Explicit FTPS), **SMB/network shares**, NFS, and **virtualized S3 / S3-compatible object storage** with server-to-server copy, two-layer progress tracking, recursive search, archive handling, and bidirectional native Drag & Drop (Windows, GNOME/Wayland, X11). |
 | **Code & Text Editor** | • Syntax highlighting (`syntect` / `two-face`), **Markdown preview**, **JSON tree**, **Diff view**, and **Large Log viewer**.<br>• Floating regex **Find & Replace** (case, whole word, regex), JSON/XML formatting, undo/redo, and multi-stage **`sudo` / `doas` remote file save** & **`0600 root` reading**. |
 | **Network Diagnostics** | • **Unified Native 3D Network Topology** across Windows & Linux (multi-layer discovery, VPN/proxy catch-all guard, severity-colored open-port nodes with Name + IP labels, host inspector drawer, and XLSX export).<br>• **Traceroute** with 5pt red route map (WebView2 on Windows, native OSM view on Linux), **multi-host Ping monitor** with RTT charts & CSV export, **TCP port scanner**, **Wake-on-LAN**, searchable sortable **Error Logs** with zoomable copy-on-select details, and full IPv6 support. |
 | **Local Servers & Automation** | • Built-in **SFTP/SSH, HTTP, TFTP, VNC, and NFS** local servers; **Snippets** library; terminal **macro** recording & replay; and **SSH port-forwarding tunnels**. |
@@ -107,8 +108,11 @@ It brings together a low-latency SSH terminal emulator, interactive schematic sp
 ### Unified SSH Terminal, Schematic Splits & SFTP Explorer
 A single SSH connection powers both the high-throughput terminal and the side **SSH Explorer** panel. Organize complex sessions with **interactive schematic split layouts** (6 presets via tab long-press or context menu, drag-and-drop into sectors, light-green active tab highlight, bright green active-split borders, Reset Split button, and pinned-tab persistence) and identify every host instantly via the **SSH top-right frame badge** (`group, name, IP` with Streamer Mode masking). Authenticate with **native PIV smart cards over PC/SC** (slot selection, Vault-isolated PIN, post-`PK_OK` touch confirmation) or prioritize the **system SSH agent** per profile. Hold **`Shift`** (1 s) or double-tap for **Passwords** (`Shift+1`–`9`), hold **`Alt`** for **Command History** (`Alt+1`–`9`), spot active keyboard layouts immediately via the **green/orange cursor and password-field borders**, and safeguard production workflows with **Smart Paste Guard**, **`PROD`/`STG`/`LAB` barriers**, hardened **`Ctrl+C` & arrow-key handling**, **`ZMODEM`**, **`Run on N Hosts`**, **Tear-off windows**, and **`Ctrl+K` Command Palette**.
 
+### Built-in Troy Disk Auditor (Local, SMB, SSH, SFTP, FTP/FTPS, S3)
+Inspect disk usage visually with an interactive sunburst map and run cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, or Delete across **Local drives, SMB/UNC, SSH, SFTP, FTP/FTPS, and S3** without leaving QUASAR. **Launch it anytime** from the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
 ### Dual-Pane Cross-Protocol File Manager
-Manage files across **Local Disk, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 / S3-compatible object storage** in two independent panes. Run direct server-to-server copies with two-layer progress tracking (active file + batch total), interactive SFTP conflict cards, recursive search, and native Drag & Drop across Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
+Manage files across **Local Disk, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, and S3 / S3-compatible object storage** in two independent panes with a sortable **File Type** column before Size, reachability ping dots across all saved connection types, and predictable child-window stacking. Run direct server-to-server copies with single-card batch Drag & Drop progress tracking and a green **DONE. Close** completion button, interactive SFTP conflict cards, recursive search, and native Drag & Drop across Windows, Linux GNOME/Wayland (`wl_data_device`), and X11 (`XDND v5`).
 
 ### Built-in Code Editor, 3D Network Topology & Error Logs
 Edit local and remote configurations directly with `syntect`/`two-face` syntax highlighting, **Markdown preview**, **JSON tree**, **Diff view**, floating regex Find & Replace, JSON/XML formatting, and a multi-stage **`sudo` / `doas`** remote save pipeline (including privileged `0600 root` reading). Map networks in a unified native **3D Network Topology** across Windows and Linux with severity-colored open-port nodes (emerald/orange/red), Name + IP labels, an interactive host inspector, and XLSX export; trace routes on a live OpenStreetMap canvas with bold 5pt red paths; monitor multi-host Ping RTT charts; and diagnose connection issues in a sortable, searchable **Error Log** table with zoomable, select-to-copy details.
@@ -166,18 +170,18 @@ Download the latest verified release from [GitHub Releases](https://github.com/q
   ```
 - **Fedora Linux x86_64 (Direct RPM — one-line install/upgrade):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal-6.43.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb` package):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal_6.43.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.43.0_amd64.deb
   ```
 - **Linux x86_64 (Universal AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/QUASAR-Terminal-6.43.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.43.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.43.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

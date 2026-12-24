@@ -1,6 +1,6 @@
 [package]
 name = "quasar-terminal"
-version = "6.42.0"
+version = "6.43.0"
 edition = "2021"
 publish = false
 license = "Apache-2.0"
@@ -9,7 +9,7 @@ homepage = "https://github.com/qzartec/quasar"
 # Supported and tested compiler baseline, not the minimum possible compiler.
 # Pinned AWS packages alone already require at least 1.94.1.
 rust-version = "1.99.1"
-description = "QUASAR Terminal — native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, network tools, and opt-in AI agent control"
+description = "QUASAR Terminal — native Rust remote workspace for SSH/SFTP, RDP, VNC, tunnels, file management, built-in Troy Disk Auditor, network tools, and opt-in AI agent control"
 readme = "README.md"
 
 [workspace]
@@ -40,11 +40,18 @@ quasar-base = { path = "crates/quasar-base" }
 quasar-ai = { path = "crates/quasar-ai" }
 quasar-rdp = { path = "crates/quasar-rdp" }
 quasar-tools = { path = "crates/quasar-tools" }
+troy-model = { path = "vendor/troy/crates/troy-model" }
+troy-scanner = { path = "vendor/troy/crates/troy-scanner" }
+troy-sunburst = { path = "vendor/troy/crates/troy-sunburst" }
+troy-state = { path = "vendor/troy/crates/troy-state" }
+troy-platform = { path = "vendor/troy/crates/troy-platform" }
+troy-ui = { path = "vendor/troy/crates/troy-ui", default-features = false }
+crossbeam-channel = "0.5"
 tracing = { version = "0.1", default-features = false, features = ["std"] }
 # Static SVG preview: explicit bundled font only; no system font discovery, SVGZ or raster loaders.
 resvg = { version = "=0.49.0", default-features = false, features = ["text"] }
-eframe = { version = "0.29", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "accesskit"] }
-egui-winit = { version = "=0.29.1", default-features = false }
+eframe = { version = "=0.38.1", default-features = false, features = ["default_fonts", "clipboard", "links", "glow", "wayland", "x11", "accesskit"] }
+egui-winit = { version = "=0.38.1", default-features = false }
 portable-pty = "0.9"
 vt100 = "0.18.1"
 vte = { version = "0.15", default-features = false }
@@ -115,14 +122,14 @@ gtk = "0.18"
 [patch.crates-io]
 vt100 = { path = "vendor/vt100" }
 libssh2-sys = { path = "vendor/libssh2-sys" }
-egui-winit = { path = "vendor/egui-winit-0.29.1" }
-eframe = { path = "vendor/eframe-0.29.1" }
+egui-winit = { path = "vendor/egui-winit-0.38.1" }
+eframe = { path = "vendor/eframe-0.38.1" }
 
 [target.'cfg(windows)'.dependencies]
 # Use Direct3D for normal Windows startup independently of the vendor OpenGL ICD.
 # AccessKit publishes the egui widget tree to Windows UI Automation (and thus Narrator).
-eframe = { version = "0.29", default-features = false, features = ["wgpu", "accesskit"] }
-wgpu = { version = "=22.1.0", default-features = false, features = ["dx12"] }
+eframe = { version = "=0.38.1", default-features = false, features = ["wgpu_no_default_features", "accesskit", "clipboard", "links"] }
+wgpu = { version = "=30.0.2", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.59", features = [
   "Win32_Networking_WinSock",
     "Win32_NetworkManagement_WNet",
@@ -154,7 +161,7 @@ quasar-base = { path = "crates/quasar-base", features = ["test-support"] }
 quasar-ai = { path = "crates/quasar-ai", features = ["test-support"] }
 quasar-rdp = { path = "crates/quasar-rdp", features = ["test-support"] }
 quasar-tools = { path = "crates/quasar-tools", features = ["test-support"] }
-egui-winit = { version = "=0.29.1", default-features = false, features = ["rdp-cursor-test-support"] }
+egui-winit = { version = "=0.38.1", default-features = false, features = ["rdp-cursor-test-support"] }
 
 [patch.'https://github.com/Devolutions/IronRDP']
 ironrdp-client = { path = 'vendor/ironrdp-client' }

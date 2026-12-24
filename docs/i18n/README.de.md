@@ -4,7 +4,7 @@
 
 # QUASAR Terminal
 
-**Schneller, nativer Rust-Arbeitsbereich für SSH/SFTP, RDP, VNC, interaktive Split-Layouts, Dateiverwaltung, Code-Bearbeitung, 3D-Netzwerkdiagnose und optionale MCP-KI-Steuerung.**
+**Schneller, nativer Rust-Arbeitsbereich für SSH/SFTP, RDP, VNC, interaktive Split-Layouts, Dateiverwaltung, integrierten Troy Disk Auditor, Code-Bearbeitung, 3D-Netzwerkdiagnose und optionale MCP-KI-Steuerung.**
 
 Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-Laufzeit, kein Konto, keine Paywall, keine Telemetrie.
 
@@ -94,18 +94,18 @@ QUASAR Terminal bietet eine standardmäßig deaktivierte (fail-closed) vierstufi
   ```
 - **Fedora Linux x86_64 (Direktes RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal-6.43.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb`-Paket):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal_6.43.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.43.0_amd64.deb
   ```
 - **Linux x86_64 (Universelles AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/QUASAR-Terminal-6.43.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.43.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.43.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

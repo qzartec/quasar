@@ -892,7 +892,7 @@ impl Manager {
         let mut visible = self.visible;
         let mut close_clicked = false;
         crate::ui_dialogs::Window::new("msg.45c0ac83a98580ef")
-            .id(egui::Id::new("known-hosts-manager"))
+            .id(egui::Id::unique("known-hosts-manager"))
             .open(&mut visible)
             .default_size([740.0_f32, 460.0_f32])
             .resizable(true)
@@ -1063,7 +1063,7 @@ impl Manager {
             let mut confirmed = false;
             let mut cancelled = false;
             crate::ui_dialogs::Window::new("msg.a53e03c0df86e072")
-                .id(egui::Id::new("known-hosts-delete-confirm"))
+                .id(egui::Id::unique("known-hosts-delete-confirm"))
                 .modal(true)
                 .collapsible(false)
                 .open(&mut modal_open)

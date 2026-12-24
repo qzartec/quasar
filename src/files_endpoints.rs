@@ -181,6 +181,9 @@ impl Pane {
                             (password, Zeroizing::new(String::new()))
                         };
                         manager.configure_ssh_browser(&explorer);
+                        if explorer.port != profile.port {
+                            manager.credential_scope = Some(vault::profile_key(profile));
+                        }
                         manager.active_profile = Some(explorer.clone());
                         manager.is_openssh_sftp = needs_openssh;
                         let is_prod = manager.is_profile_prod(&explorer);
@@ -207,6 +210,22 @@ impl Pane {
                         manager.connecting = true;
                         manager.status = FileStatus::Phrase("msg.4728c8072e97f02e");
                         manager.panels.active = Side::Remote;
+                        manager.push_connection_log(
+                            false,
+                            format!(
+                                "Connecting {} to {}:{} (user={})",
+                                if needs_openssh {
+                                    "OpenSSH SFTP"
+                                } else if compatibility {
+                                    "SCP"
+                                } else {
+                                    "SFTP"
+                                },
+                                profile.host,
+                                profile.port,
+                                profile.user
+                            ),
+                        );
                     }
                 }
                 Choice::Ftp(profile) => {
@@ -216,8 +235,12 @@ impl Pane {
                         manager.ftp_mode = true;
                         manager.set_file_error_phrase(block_key);
                     } else {
-                        manager.credential_scope = Some(profile.credential_key());
+                        let scope_key = profile.credential_key();
+                        manager.credential_scope = Some(scope_key.clone());
                         manager.legacy_credential_scope = Some(profile.legacy_credential_key());
+                        if !password.is_empty() {
+                            manager.login_secret = Some((scope_key, password.clone()));
+                        }
                         manager.active_profile = Some(Session {
                             name: profile.name.clone(),
                             environment: profile.environment.clone(),
@@ -233,7 +256,21 @@ impl Pane {
                         manager.status = FileStatus::Phrase("msg.d497ec17a7fdd413");
                         manager.panels.active = Side::Remote;
                         manager.ftp_mode = true;
+                        manager.ftp_security = profile.security;
                         manager.ftp_encrypted = profile.security != crate::ftp::Security::Plain;
+                        manager.ftp_auth_tls_rejected = false;
+                        let sec = match profile.security {
+                            crate::ftp::Security::Plain => "Plain FTP",
+                            crate::ftp::Security::Explicit => "Explicit FTPS",
+                            crate::ftp::Security::Implicit => "Implicit FTPS",
+                        };
+                        manager.push_connection_log(
+                            false,
+                            format!(
+                                "Opening {sec} connection to {}:{} (user={})",
+                                profile.host, profile.port, profile.user
+                            ),
+                        );
                     }
                 }
                 Choice::ActiveSsh => unreachable!(),
@@ -1169,7 +1206,7 @@ impl Commander {
                     self.workflows
                         .add_bookmark(left_scope.clone(), label, left_cwd.clone());
                     changed = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 if ui
                     .add_enabled(
@@ -1186,7 +1223,7 @@ impl Commander {
                     self.workflows
                         .add_bookmark(right_scope.clone(), label, right_cwd.clone());
                     changed = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 let left_items: Vec<(String, String)> = self
                     .workflows
@@ -1208,7 +1245,7 @@ impl Commander {
                         let caption = crate::tr_format!("msg.0fcc290e0533927f", path = &path);
                         if ui.button(caption).clicked() {
                             nav_pane = Some((0, path.clone()));
-                            ui.close_menu();
+                            ui.close();
                         }
                         if icon_button(
                             ui,
@@ -1230,7 +1267,7 @@ impl Commander {
                         let caption = crate::tr_format!("msg.c903a2d9c462fa56", path = &path);
                         if ui.button(caption).clicked() {
                             nav_pane = Some((1, path.clone()));
-                            ui.close_menu();
+                            ui.close();
                         }
                         if icon_button(
                             ui,
@@ -1276,7 +1313,7 @@ impl Commander {
                         right_path: right_cwd.clone(),
                     });
                     changed = true;
-                    ui.close_menu();
+                    ui.close();
                 }
                 let pairs = self.workflows.saved_pairs.clone();
                 if !pairs.is_empty() {
@@ -1286,7 +1323,7 @@ impl Commander {
                     ui.horizontal(|ui| {
                         if ui.button(&pair.label).clicked() {
                             apply_pair = Some(pair.clone());
-                            ui.close_menu();
+                            ui.close();
                         }
                         if icon_button(
                             ui,
@@ -1542,7 +1579,7 @@ impl Commander {
             egui::Button::new(egui::RichText::new(button_text)).truncate(),
         );
         if button_response.clicked() {
-            ui.memory_mut(|m| m.toggle_popup(popup_id));
+            egui::Popup::toggle_id(ui.ctx(), popup_id);
             self.active = index;
             self.reload_wsl_places();
             self.reload_network_shares();
@@ -1553,12 +1590,11 @@ impl Commander {
                 }
             }
         }
-        egui::popup_below_widget(
-            ui,
-            popup_id,
-            &button_response,
-            egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
+        egui::Popup::from_response(&button_response)
+            .id(popup_id)
+            .open_memory(None)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
                 ui.set_min_width(width.clamp(160.0, 360.0));
                 egui::ScrollArea::vertical()
                     .max_height(320.0)
@@ -1572,14 +1608,14 @@ impl Commander {
                             .clicked()
                         {
                             picked = true;
-                            ui.memory_mut(|m| m.close_popup());
+                            egui::Popup::close_all(ui.ctx());
                         }
                         if !self.wsl_places.is_empty() {
                             ui.collapsing("WSL", |ui| {
                                 for place in &self.wsl_places {
                                     if ui.selectable_label(false, &place.name).clicked() {
                                         picked_wsl = Some(place.unc_root.clone());
-                                        ui.memory_mut(|m| m.close_popup());
+                                        egui::Popup::close_all(ui.ctx());
                                     }
                                 }
                             });
@@ -1594,7 +1630,7 @@ impl Commander {
                                     );
                                     if ui.selectable_label(selected, &label).clicked() {
                                         picked_share = Some(share.clone());
-                                        ui.memory_mut(|m| m.close_popup());
+                                        egui::Popup::close_all(ui.ctx());
                                     }
                                 }
                             });
@@ -1620,7 +1656,7 @@ impl Commander {
                                     };
                                     if allowed && item_resp.clicked() {
                                         picked = true;
-                                        ui.memory_mut(|m| m.close_popup());
+                                        egui::Popup::close_all(ui.ctx());
                                     }
                                 }
                             };
@@ -1631,8 +1667,7 @@ impl Commander {
                             }
                         }
                     });
-            },
-        );
+            });
         if let Some(share) = picked_share {
             self.pending_network_share_pane = Some(index);
             self.pending_network_share_launch = Some(super::super::NetworkShareLaunchRequest {
@@ -1715,6 +1750,45 @@ impl Commander {
             }
         }
         self.active = index;
+    }
+    fn reconnect_pane_plain_ftp(
+        &mut self,
+        parent: &mut Manager,
+        index: usize,
+        socket: Option<&Path>,
+    ) {
+        if let Choice::Ftp(mut profile) = self.panes[index].choice.clone() {
+            profile.security = crate::ftp::Security::Plain;
+            let cached_password = self.panes[index]
+                .manager
+                .as_ref()
+                .and_then(|m| m.login_secret.as_ref().map(|(_, pw)| pw.clone()))
+                .unwrap_or_else(|| Zeroizing::new(String::new()));
+            let existing_scopes = self.panes[index].manager.as_ref().map(|manager| {
+                (
+                    manager.credential_scope.clone(),
+                    manager.legacy_credential_scope.clone(),
+                )
+            });
+            self.panes[index].select_password(
+                Choice::Ftp(profile.clone()),
+                index,
+                socket,
+                cached_password,
+            );
+            if let Some(manager) = &mut self.panes[index].manager {
+                manager.set_env_registry(&parent.env_registry);
+                if let Some((scope, legacy_scope)) = existing_scopes {
+                    if let Some(scope) = scope {
+                        manager.credential_scope = Some(scope);
+                    }
+                    if let Some(legacy_scope) = legacy_scope {
+                        manager.legacy_credential_scope = Some(legacy_scope);
+                    }
+                }
+            }
+            self.active = index;
+        }
     }
     fn reconnect_pane(&mut self, parent: &mut Manager, index: usize, socket: Option<&Path>) {
         let choice = self.panes[index].choice.clone();
@@ -1925,7 +1999,7 @@ impl Commander {
                     .as_ref()
                     .is_some_and(|manager| manager.has_panel_focus(&ctx))
             });
-        if (!ctx.wants_keyboard_input() || list_focus)
+        if (!ctx.egui_wants_keyboard_input() || list_focus)
             && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
         {
             self.active = 1 - self.active;
@@ -1972,7 +2046,7 @@ impl Commander {
         self.show_workflows_bar(ui, parent, sessions, socket);
         self.sync_folder_compare(parent);
         if ctx
-            .data_mut(|d| d.remove_temp::<bool>(egui::Id::new("commander-compare-request")))
+            .data_mut(|d| d.remove_temp::<bool>(egui::Id::unique("commander-compare-request")))
             .unwrap_or(false)
         {
             self.compare_panels(parent);
@@ -2001,6 +2075,7 @@ impl Commander {
             })
             .or_else(|| ctx.pointer_hover_pos());
         let mut reconnect_panes = Vec::new();
+        let mut reconnect_plain_ftp_panes = Vec::new();
         crate::ui_widgets::resizable_columns(ui, "file-endpoints", 2, |columns| {
             for (index, column) in columns.iter_mut().enumerate() {
                 column.set_max_height(height);
@@ -2011,6 +2086,7 @@ impl Commander {
                         self.panes[index].choice,
                         Choice::Computer | Choice::NetworkShare(_) | Choice::ActiveSsh
                     );
+                    let choice_is_ftp = matches!(self.panes[index].choice, Choice::Ftp(_));
                     let target_ready = self.panes[1 - index].ready(parent);
                     let clip_before = self.sync_clipboard_to_pane(index, parent);
                     let manager = self.panes[index].manager(parent);
@@ -2026,7 +2102,7 @@ impl Commander {
                             format!("remote:{ep}")
                         }
                     };
-                    let pane_rect_id = egui::Id::new(("file-manager-pane-rect", index));
+                    let pane_rect_id = egui::Id::unique(("file-manager-pane-rect", index));
                     let prev_rect = ctx.data(|d| d.get_temp::<egui::Rect>(pane_rect_id));
                     let wheel = prev_rect
                         .is_some_and(|r| pointer_pos.is_some_and(|p| r.contains(p)));
@@ -2039,7 +2115,7 @@ impl Commander {
                         )
                     });
                     if zoom_reset || zoom_steps != 0.0 {
-                        let default_size = egui::TextStyle::Body.resolve(&ctx.style()).size;
+                        let default_size = egui::TextStyle::Body.resolve(&ctx.global_style()).size;
                         let next = if zoom_reset {
                             default_size
                         } else {
@@ -2078,6 +2154,18 @@ impl Commander {
                                 {
                                     reconnect_panes.push(index);
                                 }
+                                if manager.ftp_mode
+                                    && manager.ftp_auth_tls_rejected
+                                    && choice_is_ftp
+                                {
+                                    if ui
+                                        .button(crate::i18n::text("msg.4a24951256ea8622"))
+                                        .on_hover_text(crate::i18n::text("msg.4b535d923326e807"))
+                                        .clicked()
+                                    {
+                                        reconnect_plain_ftp_panes.push(index);
+                                    }
+                                }
                             });
                         }
                     }
@@ -2109,6 +2197,9 @@ impl Commander {
         });
         for index in reconnect_panes {
             self.reconnect_pane(parent, index, socket);
+        }
+        for index in reconnect_plain_ftp_panes {
+            self.reconnect_pane_plain_ftp(parent, index, socket);
         }
         if let Some((moving, entries)) = toolbar_action {
             self.request_transfer(parent, toolbar_source, entries, moving);
@@ -2263,7 +2354,7 @@ impl Commander {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.c60c962fc21b369a")
                 .open(&mut dialog_open)
-                .id(egui::Id::new("endpoint-move-confirmation"))
+                .id(egui::Id::unique("endpoint-move-confirmation"))
                 .collapsible(false)
                 .modal(true)
                 .resizable(false)
@@ -2308,7 +2399,7 @@ impl Commander {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.190e2d85be75a4a4")
                 .open(&mut dialog_open)
-                .id(egui::Id::new("endpoint-ftp-overwrite-confirmation"))
+                .id(egui::Id::unique("endpoint-ftp-overwrite-confirmation"))
                 .collapsible(false)
                 .modal(true)
                 .resizable(false)

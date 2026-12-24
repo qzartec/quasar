@@ -77,7 +77,7 @@ impl Manager {
         let mut cancel = false;
         let mut owner = ctx.viewport_id();
         crate::ui_dialogs::Window::new("msg.352ecfded29aa181")
-            .id(egui::Id::new("ai-legacy-migration"))
+            .id(egui::Id::unique("ai-legacy-migration"))
             .open(&mut open)
             .default_size([960., 540.])
             .show(ctx, |ui| {
@@ -167,7 +167,7 @@ impl Manager {
             let mut allow = false;
             let mut refuse = false;
             crate::ui_dialogs::Window::new("msg.3d31252b9a80c446")
-                .id(egui::Id::new("ai-legacy-migration-confirm"))
+                .id(egui::Id::unique("ai-legacy-migration-confirm"))
                 .owner(owner)
                 .open(&mut confirm_open)
                 .modal(true)

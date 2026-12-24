@@ -1966,21 +1966,59 @@ impl Drop for AskpassGuard {
     }
 }
 
-fn sanitize_openssh_stderr(raw: &[u8], secret: Option<&str>) -> String {
-    let text = String::from_utf8_lossy(raw);
-    let redacted = if let Some(sec) = secret.filter(|s| !s.is_empty()) {
-        text.replace(sec, "***")
-    } else {
-        text.into_owned()
-    };
-    redacted
-        .chars()
+fn sanitize_openssh_stderr_many(raw: &[u8], secrets: &[Option<&str>]) -> String {
+    let mut text = String::from_utf8_lossy(raw).into_owned();
+    for sec in secrets.iter().flatten().copied().filter(|s| !s.is_empty()) {
+        text = text.replace(sec, "***");
+    }
+    text.chars()
         .filter(|c| !c.is_control() || *c == '\n')
         .collect::<String>()
         .trim()
         .chars()
         .take(512)
         .collect()
+}
+
+fn sanitize_openssh_stderr(raw: &[u8], secret: Option<&str>) -> String {
+    sanitize_openssh_stderr_many(raw, &[secret])
+}
+
+fn select_openssh_askpass_secret<'a>(
+    profile: &Session,
+    password: Option<&'a str>,
+    passphrase: Option<&'a str>,
+) -> (Option<&'a str>, bool) {
+    let clean_pw = password.filter(|s| !s.is_empty());
+    let clean_pp = passphrase.filter(|s| !s.is_empty());
+    match (clean_pw, clean_pp) {
+        (Some(pw), Some(pp)) => {
+            let key_raw = profile.key.trim();
+            if !key_raw.is_empty() {
+                let key_path = crate::ssh_session_info::expand_user_path(key_raw);
+                if crate::sftp::is_key_file_encrypted(&key_path).unwrap_or(true) {
+                    return (Some(pp), true);
+                }
+            }
+            (Some(pw), false)
+        }
+        (None, Some(pp)) => (Some(pp), true),
+        (Some(pw), None) => (Some(pw), false),
+        (None, None) => (None, false),
+    }
+}
+
+fn append_passphrase_only_auth_guards(args: &mut Vec<String>) {
+    let insert_at = args.iter().position(|a| a == "--").unwrap_or(args.len());
+    args.splice(
+        insert_at..insert_at,
+        [
+            "-o".to_owned(),
+            "PasswordAuthentication=no".to_owned(),
+            "-o".to_owned(),
+            "KbdInteractiveAuthentication=no".to_owned(),
+        ],
+    );
 }
 
 pub fn is_openssh_auth_error_text(text: &str) -> bool {
@@ -2120,12 +2158,14 @@ impl OpenSshSftpClient {
         stop: Option<&AtomicBool>,
     ) -> Result<Self> {
         enforce_sftp_enterprise_policy()?;
-        let secret = password
-            .filter(|s| !s.is_empty())
-            .or_else(|| passphrase.filter(|s| !s.is_empty()));
+        let (secret, passphrase_only) =
+            select_openssh_askpass_secret(profile, password, passphrase);
         let batch_mode = secret.is_none();
         let (kh_opts, kh_guard) = prepare_known_hosts_options(profile)?;
         let mut args = build_ssh_sftp_args_with_kh(profile, batch_mode, &kh_opts)?;
+        if passphrase_only {
+            append_passphrase_only_auth_guards(&mut args);
+        }
         let (exe, path_override) = ssh_executable_for_profile(profile)?;
         let proxy_option = splice_proxy_args(profile, &mut args)?;
 
@@ -2275,7 +2315,8 @@ impl OpenSshSftpClient {
                     return Err(error);
                 }
                 let raw_stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-                let stderr_text = sanitize_openssh_stderr(&raw_stderr, secret);
+                let stderr_text =
+                    sanitize_openssh_stderr_many(&raw_stderr, &[password, passphrase]);
                 if !stderr_text.is_empty() && is_openssh_auth_error_text(&stderr_text) {
                     return Err(anyhow::Error::new(crate::sftp::AuthFailure(stderr_text)));
                 }
@@ -3022,10 +3063,236 @@ pub fn relay_file_pipelined<S: SftpRelayClient, D: SftpRelayClient>(
     }
 }
 
-pub fn run_openssh_remote_command(
+pub(crate) struct OpenSshStreamChild {
+    child: Arc<Mutex<Option<Child>>>,
+    _askpass_guard: Option<AskpassGuard>,
+    _kh_guard: Option<KnownHostsGuard>,
+    proxy_option: Option<String>,
+}
+
+impl OpenSshStreamChild {
+    pub(crate) fn killer(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let slot = Arc::clone(&self.child);
+        Arc::new(move || {
+            if let Ok(mut guard) = slot.lock() {
+                if let Some(proc) = guard.as_mut() {
+                    let _ = proc.kill();
+                }
+            }
+        })
+    }
+
+    pub(crate) fn wait_exit(mut self) -> std::io::Result<i32> {
+        let child_opt = self.child.lock().ok().and_then(|mut g| g.take());
+        let code = match child_opt {
+            Some(mut proc) => proc.wait()?.code().unwrap_or(1),
+            None => 0,
+        };
+        if let Some(opt) = self.proxy_option.take() {
+            crate::network_proxy::cleanup_proxy_option_file(&opt);
+        }
+        Ok(code)
+    }
+}
+
+impl Drop for OpenSshStreamChild {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.child.lock() {
+            if let Some(mut proc) = guard.take() {
+                let _ = proc.kill();
+                let _ = proc.wait();
+            }
+        }
+        if let Some(opt) = self.proxy_option.take() {
+            crate::network_proxy::cleanup_proxy_option_file(&opt);
+        }
+    }
+}
+
+fn spawn_openssh_stream_inner(
     profile: &Session,
     password: Option<&str>,
     passphrase: Option<&str>,
+    agent_socket: Option<&Path>,
+    sftp_subsystem: bool,
+    remote_command: Option<&str>,
+) -> Result<(
+    ChildStdout,
+    Option<ChildStdin>,
+    std::process::ChildStderr,
+    OpenSshStreamChild,
+)> {
+    enforce_sftp_enterprise_policy()?;
+    let (secret, passphrase_only) = select_openssh_askpass_secret(profile, password, passphrase);
+    let batch_mode = secret.is_none();
+    let (kh_opts, kh_guard) = prepare_known_hosts_options(profile)?;
+    let mut args = if sftp_subsystem {
+        build_ssh_sftp_args_with_kh(profile, batch_mode, &kh_opts)?
+    } else {
+        build_ssh_exec_args_with_kh(profile, batch_mode, &kh_opts, remote_command.unwrap_or(""))?
+    };
+    if passphrase_only {
+        append_passphrase_only_auth_guards(&mut args);
+    }
+    let (exe, path_override) = ssh_executable_for_profile(profile)?;
+    let proxy_option = splice_proxy_args(profile, &mut args)?;
+
+    let mut cmd = Command::new(&exe);
+    if let Some(path_env) = path_override {
+        cmd.env("PATH", path_env);
+    }
+    if let Some(sock) = agent_socket.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.env("SSH_AUTH_SOCK", sock);
+    }
+
+    let askpass_guard = match secret {
+        Some(sec) => {
+            let guard = match AskpassGuard::create() {
+                Ok(guard) => guard,
+                Err(error) => {
+                    if let Some(opt) = proxy_option.as_deref() {
+                        crate::network_proxy::cleanup_proxy_option_file(opt);
+                    }
+                    return Err(error);
+                }
+            };
+            cmd.env("SSH_ASKPASS", &guard.script_path);
+            cmd.env("SSH_ASKPASS_REQUIRE", "force");
+            cmd.env("DISPLAY", "quasar:0");
+            cmd.env("QZARTEC_SSH_ASKPASS_SECRET", sec);
+            Some(guard)
+        }
+        None => None,
+    };
+
+    cmd.args(&args)
+        .stdin(if sftp_subsystem {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let mut child = match cmd.spawn() {
+        Ok(child) => child,
+        Err(error) => {
+            drop(askpass_guard);
+            drop(kh_guard);
+            if let Some(opt) = proxy_option.as_deref() {
+                crate::network_proxy::cleanup_proxy_option_file(opt);
+            }
+            return Err(error).with_context(|| {
+                format!(
+                    "{}: {}",
+                    crate::i18n::text("msg.560f039a1fcf66c0"),
+                    exe.display()
+                )
+            });
+        }
+    };
+
+    let stdin = if sftp_subsystem {
+        child.stdin.take()
+    } else {
+        None
+    };
+    let Some(stdout) = child.stdout.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(askpass_guard);
+        drop(kh_guard);
+        if let Some(opt) = proxy_option.as_deref() {
+            crate::network_proxy::cleanup_proxy_option_file(opt);
+        }
+        bail!(crate::i18n::text("msg.d566541cd1c4ece0"));
+    };
+    let Some(stderr) = child.stderr.take() else {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(askpass_guard);
+        drop(kh_guard);
+        if let Some(opt) = proxy_option.as_deref() {
+            crate::network_proxy::cleanup_proxy_option_file(opt);
+        }
+        bail!(crate::i18n::text("msg.d566541cd1c4ece0"));
+    };
+    if sftp_subsystem && stdin.is_none() {
+        let _ = child.kill();
+        let _ = child.wait();
+        drop(askpass_guard);
+        drop(kh_guard);
+        if let Some(opt) = proxy_option.as_deref() {
+            crate::network_proxy::cleanup_proxy_option_file(opt);
+        }
+        bail!(crate::i18n::text("msg.d566541cd1c4ece0"));
+    }
+
+    let guard = OpenSshStreamChild {
+        child: Arc::new(Mutex::new(Some(child))),
+        _askpass_guard: askpass_guard,
+        _kh_guard: kh_guard,
+        proxy_option,
+    };
+    Ok((stdout, stdin, stderr, guard))
+}
+
+pub(crate) fn spawn_openssh_exec_stream(
+    profile: &Session,
+    password: Option<&str>,
+    passphrase: Option<&str>,
+    agent_socket: Option<&Path>,
+    remote_command: &str,
+) -> Result<(ChildStdout, std::process::ChildStderr, OpenSshStreamChild)> {
+    let (stdout, _stdin, stderr, guard) = spawn_openssh_stream_inner(
+        profile,
+        password,
+        passphrase,
+        agent_socket,
+        false,
+        Some(remote_command),
+    )?;
+    Ok((stdout, stderr, guard))
+}
+
+pub(crate) fn spawn_openssh_sftp_stream(
+    profile: &Session,
+    password: Option<&str>,
+    passphrase: Option<&str>,
+    agent_socket: Option<&Path>,
+) -> Result<(
+    ChildStdout,
+    ChildStdin,
+    std::process::ChildStderr,
+    OpenSshStreamChild,
+)> {
+    let (stdout, stdin, stderr, guard) =
+        spawn_openssh_stream_inner(profile, password, passphrase, agent_socket, true, None)?;
+    let stdin = stdin.ok_or_else(|| anyhow!(crate::i18n::text("msg.d566541cd1c4ece0")))?;
+    Ok((stdout, stdin, stderr, guard))
+}
+
+pub(crate) fn sanitize_openssh_stderr_public(raw: &[u8], secret: Option<&str>) -> String {
+    sanitize_openssh_stderr(raw, secret)
+}
+
+pub(crate) fn sanitize_openssh_stderr_secrets(raw: &[u8], secrets: &[Option<&str>]) -> String {
+    sanitize_openssh_stderr_many(raw, secrets)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run_openssh_remote_command_with_agent(
+    profile: &Session,
+    password: Option<&str>,
+    passphrase: Option<&str>,
+    agent_socket: Option<&Path>,
     remote_command: &str,
     stdin_payload: Option<&[u8]>,
     max_stdout_bytes: usize,
@@ -3037,18 +3304,22 @@ pub fn run_openssh_remote_command(
     if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
         bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
     }
-    let secret = password
-        .filter(|s| !s.is_empty())
-        .or_else(|| passphrase.filter(|s| !s.is_empty()));
+    let (secret, passphrase_only) = select_openssh_askpass_secret(profile, password, passphrase);
     let batch_mode = secret.is_none();
     let (kh_opts, kh_guard) = prepare_known_hosts_options(profile)?;
     let mut args = build_ssh_exec_args_with_kh(profile, batch_mode, &kh_opts, remote_command)?;
+    if passphrase_only {
+        append_passphrase_only_auth_guards(&mut args);
+    }
     let (exe, path_override) = ssh_executable_for_profile(profile)?;
     let proxy_option = splice_proxy_args(profile, &mut args)?;
 
     let mut cmd = Command::new(&exe);
     if let Some(path_env) = path_override {
         cmd.env("PATH", path_env);
+    }
+    if let Some(sock) = agent_socket.filter(|p| !p.as_os_str().is_empty()) {
+        cmd.env("SSH_AUTH_SOCK", sock);
     }
 
     let askpass_guard = match secret {
@@ -3199,8 +3470,35 @@ pub fn run_openssh_remote_command(
     }
     let exit_code = wait_result?;
     let raw_stderr = stderr_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let stderr_text = sanitize_openssh_stderr(&raw_stderr, redact_secret.or(secret));
+    let stderr_text =
+        sanitize_openssh_stderr_many(&raw_stderr, &[redact_secret, password, passphrase]);
     Ok((exit_code, stdout, stderr_text))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_openssh_remote_command(
+    profile: &Session,
+    password: Option<&str>,
+    passphrase: Option<&str>,
+    remote_command: &str,
+    stdin_payload: Option<&[u8]>,
+    max_stdout_bytes: usize,
+    redact_secret: Option<&str>,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<(i32, Vec<u8>, String)> {
+    run_openssh_remote_command_with_agent(
+        profile,
+        password,
+        passphrase,
+        None,
+        remote_command,
+        stdin_payload,
+        max_stdout_bytes,
+        redact_secret,
+        stop,
+        cancel,
+    )
 }
 
 

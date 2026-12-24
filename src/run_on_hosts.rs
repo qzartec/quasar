@@ -960,17 +960,18 @@ fn pump_ssh_jump_channel(
     stop: &AtomicBool,
     keepalive_seconds: u16,
 ) {
-    let mut to_server = [0u8; 16 * 1024];
+    let mut to_server = vec![0u8; 64 * 1024];
     let mut to_server_pos = 0usize;
     let mut to_server_len = 0usize;
     let mut to_server_eof = false;
     let mut server_eof_sent = false;
 
-    let mut to_client = [0u8; 16 * 1024];
+    let mut to_client = vec![0u8; 64 * 1024];
     let mut to_client_pos = 0usize;
     let mut to_client_len = 0usize;
     let mut to_client_eof = false;
     let mut client_eof_sent = false;
+    let mut idle_spins: u32 = 0;
 
     let interval = if keepalive_seconds == 0 {
         crate::session::DEFAULT_KEEPALIVE_SECONDS
@@ -1061,8 +1062,19 @@ fn pump_ssh_jump_channel(
         if server_eof_sent && client_eof_sent {
             break;
         }
-        if !progressed {
-            thread::sleep(Duration::from_millis(2));
+        if progressed {
+            idle_spins = 0;
+        } else {
+            idle_spins = idle_spins.saturating_add(1);
+            if idle_spins <= 4 {
+                thread::yield_now();
+            } else if idle_spins <= 12 {
+                thread::sleep(Duration::from_micros(250));
+            } else if idle_spins <= 28 {
+                thread::sleep(Duration::from_micros(750));
+            } else {
+                thread::sleep(Duration::from_millis(2));
+            }
         }
     }
 }
@@ -1220,12 +1232,28 @@ where
         ));
     }
 
+    let keepalive_secs = hop_profile.effective_keepalive_seconds();
     let _ = stream.set_nodelay(true);
-    let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = crate::sftp::enable_tcp_keepalive(&stream, keepalive_secs);
+    let io_timeout = deadline
+        .saturating_duration_since(Instant::now())
+        .clamp(Duration::from_millis(500), Duration::from_secs(15));
+    let _ = stream.set_read_timeout(Some(io_timeout));
+    let _ = stream.set_write_timeout(Some(io_timeout));
 
     let mut session = ssh2::Session::new()
         .map_err(|err| (HostStatus::ConnectFailed, Some(err.to_string())))?;
+    let effective_hop;
+    let handshake_profile = if hop_profile.port == 0 {
+        effective_hop = Session {
+            port,
+            ..hop_profile.clone()
+        };
+        &effective_hop
+    } else {
+        hop_profile
+    };
+    crate::sftp::configure_ssh2_session_handshake(handshake_profile, &session);
     session.set_tcp_stream(stream);
     session.set_timeout(
         deadline
@@ -1293,11 +1321,22 @@ where
     if !session.authenticated() {
         if !hop_profile.key.trim().is_empty() {
             let key_path = crate::ssh_session_info::expand_user_path(&hop_profile.key);
-            if let Some(cert_p) = effective_cert_path {
-                let _ = session.userauth_pubkey_file(user, Some(cert_p), &key_path, clean_passphrase);
-            }
-            if !session.authenticated() {
-                let _ = session.userauth_pubkey_file(user, None, &key_path, clean_passphrase);
+            if crate::sftp::is_ppk_key_path(&hop_profile.key) {
+                if let Ok(raw_ppk) = std::fs::read_to_string(&key_path).map(Zeroizing::new) {
+                    if let Ok(pem) =
+                        crate::sftp::decode_ppk_key_in_memory(raw_ppk.as_str(), clean_passphrase)
+                    {
+                        let _ = session.userauth_pubkey_memory(user, None, pem.as_str(), None);
+                    }
+                }
+            } else {
+                if let Some(cert_p) = effective_cert_path {
+                    let _ =
+                        session.userauth_pubkey_file(user, Some(cert_p), &key_path, clean_passphrase);
+                }
+                if !session.authenticated() {
+                    let _ = session.userauth_pubkey_file(user, None, &key_path, clean_passphrase);
+                }
             }
         } else if let Some(cert_p) = effective_cert_path {
             try_default_unencrypted_keys(&session, user, clean_host, Some(cert_p));
@@ -1316,6 +1355,36 @@ where
         if let Some(pwd) = password.filter(|value| !value.is_empty()) {
             *tried_password_out = true;
             let _ = session.userauth_password(user, pwd);
+            if !session.authenticated() {
+                struct SingleKbdIntPassword<'a> {
+                    password: &'a str,
+                    used: bool,
+                }
+                impl ssh2::KeyboardInteractivePrompt for SingleKbdIntPassword<'_> {
+                    fn prompt<'a>(
+                        &mut self,
+                        _username: &str,
+                        instructions: &str,
+                        prompts: &[ssh2::Prompt<'a>],
+                    ) -> Vec<String> {
+                        if !self.used
+                            && prompts.len() == 1
+                            && !prompts[0].echo
+                            && !is_kbdint_2fa_prompt(instructions, &prompts[0].text)
+                        {
+                            self.used = true;
+                            vec![self.password.to_owned()]
+                        } else {
+                            vec![String::new(); prompts.len()]
+                        }
+                    }
+                }
+                let mut prompter = SingleKbdIntPassword {
+                    password: pwd,
+                    used: false,
+                };
+                let _ = session.userauth_keyboard_interactive(user, &mut prompter);
+            }
         }
     }
     if !session.authenticated() {
@@ -1324,7 +1393,27 @@ where
             Some(crate::i18n::text("msg.9f23b66a8f496e4d").into()),
         ));
     }
+    session.set_keepalive(false, u32::from(keepalive_secs.max(15)));
     Ok(session)
+}
+
+fn is_kbdint_2fa_prompt(instructions: &str, prompt_text: &str) -> bool {
+    if crate::ssh_totp::is_otp_prompt(prompt_text) || crate::ssh_totp::is_otp_prompt(instructions) {
+        return true;
+    }
+    let combined = format!(
+        "{} {}",
+        instructions.trim().to_ascii_lowercase(),
+        prompt_text.trim().to_ascii_lowercase()
+    );
+    const EXTRA_PHRASES: [&str; 5] = [
+        "passcode",
+        "security code",
+        "auth code",
+        "duo ",
+        "yubikey",
+    ];
+    EXTRA_PHRASES.iter().any(|phrase| combined.contains(phrase))
 }
 
 fn dial_direct_tcp(

@@ -102,8 +102,7 @@ pub(crate) fn paint_atmosphere(painter: &egui::Painter, rect: Rect) {
     painter.rect_stroke(
         rect.shrink(0.5),
         9.,
-        egui::Stroke::new(1_f32, Color32::from_rgb(40, 69, 54)),
-    );
+        egui::Stroke::new(1_f32, Color32::from_rgb(40, 69, 54)), egui::StrokeKind::Inside,);
 }
 
 pub(crate) fn paint_quasar(

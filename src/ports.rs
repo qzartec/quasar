@@ -272,6 +272,28 @@ impl Profile {
             && self.flow == Flow::None
     }
 
+    pub(crate) fn diagnostic_log_target(
+        &self,
+    ) -> (crate::connection_error_log::Protocol, String, String) {
+        match self.protocol {
+            Protocol::Telnet | Protocol::Tcp => (
+                crate::connection_error_log::Protocol::Telnet,
+                format!("{}:{}", self.host.trim(), self.port),
+                format!("{} {}:{}", self.protocol.label(), self.host.trim(), self.port),
+            ),
+            Protocol::Serial => (
+                crate::connection_error_log::Protocol::Serial,
+                format!("{} @ {}", self.device.trim(), self.baud),
+                format!("Serial {} ({} baud)", self.device.trim(), self.baud),
+            ),
+            Protocol::NamedPipe => (
+                crate::connection_error_log::Protocol::Serial,
+                self.device.trim().to_owned(),
+                format!("Named pipe {}", self.device.trim()),
+            ),
+        }
+    }
+
     pub(crate) fn reconnect_copy(
         &self,
         encoding: TextEncoding,
@@ -1646,6 +1668,34 @@ pub(crate) struct Opened {
 }
 
 impl Manager {
+    fn profile_reachability_endpoint(profile: &Profile) -> Option<(String, u16)> {
+        let host = profile.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        match profile.protocol {
+            Protocol::Telnet => Some((
+                host.to_owned(),
+                if profile.port == 0 { 23 } else { profile.port },
+            )),
+            Protocol::Tcp => (profile.port != 0).then(|| (host.to_owned(), profile.port)),
+            Protocol::Serial | Protocol::NamedPipe => None,
+        }
+    }
+
+    pub(crate) fn saved_endpoint(&self, index: usize) -> Option<(String, u16)> {
+        self.profiles
+            .get(index)
+            .and_then(Self::profile_reachability_endpoint)
+    }
+
+    pub(crate) fn reachability_endpoints(&self) -> Vec<(String, u16)> {
+        self.profiles
+            .iter()
+            .filter_map(Self::profile_reachability_endpoint)
+            .collect()
+    }
+
     pub(crate) fn set_draft_group(&mut self, group: &str) {
         self.draft.group = group.to_owned();
     }
@@ -1923,7 +1973,7 @@ impl Manager {
                         } else {
                             ui.add_enabled(
                                 false,
-                                egui::SelectableLabel::new(
+                                egui::Button::selectable(
                                     self.draft.protocol == protocol,
                                     protocol.label(),
                                 ),
@@ -2456,7 +2506,7 @@ impl Manager {
         let mut choice_focused = false;
         let mut terminal = None;
         crate::ui_dialogs::Window::new("msg.e6a39b5577a14201")
-            .id(egui::Id::new("serial-start-device"))
+            .id(egui::Id::unique("serial-start-device"))
             .open(&mut open)
             .owner(owner)
             .owner_modal(true)

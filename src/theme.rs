@@ -22,6 +22,7 @@ pub enum GraphicsMode {
 }
 
 impl GraphicsMode {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::LowPower => crate::i18n::text("msg.4384cbffc9f7d746"),
@@ -31,10 +32,12 @@ impl GraphicsMode {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn keyboard_menu_hint() -> &'static str {
     crate::i18n::text("msg.edc22854cce96612")
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn quick_menus_disabled_hint() -> &'static str {
     crate::i18n::text("msg.5b5afed8ca8b7668")
 }
@@ -53,6 +56,7 @@ pub enum TerminalDoubleClickMode {
 }
 
 impl TerminalDoubleClickMode {
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn label(self) -> &'static str {
         match self {
             Self::SmartWordOrPasteBubble => crate::i18n::text("msg.b1e850d0b8d05d7f"),
@@ -232,7 +236,6 @@ impl SetupStep {
 const WELCOME_MOTION_FILE: &str = "welcome-motion-paused.json";
 
 pub struct Appearance {
-    pub visible: bool,
     wizard_step: Option<SetupStep>,
     wizard_initial_theme: Option<String>,
     welcome_paused: Option<bool>,
@@ -240,12 +243,9 @@ pub struct Appearance {
     snapshot: storage::JsonSnapshot,
     corrupt_on_disk: bool,
     error: String,
-    color_file: colors::FileState,
     matrix: crate::matrix_servers::Scene,
     pending_save: bool,
     env_registry: crate::env_labels::Registry,
-    env_editor: crate::env_labels::EditorState,
-    scroll_to_terminal_input: bool,
 }
 
 fn sanitize_preferences(preferences: &mut Preferences) {
@@ -302,7 +302,6 @@ impl Appearance {
         };
         sanitize_preferences(&mut preferences);
         let mut appearance = Self {
-            visible: false,
             wizard_step: None,
             wizard_initial_theme: None,
             welcome_paused: storage::load(WELCOME_MOTION_FILE).unwrap_or_default(),
@@ -310,12 +309,9 @@ impl Appearance {
             snapshot,
             corrupt_on_disk,
             error,
-            color_file: colors::FileState::default(),
             matrix: Default::default(),
             pending_save: false,
             env_registry: crate::env_labels::Registry::load(),
-            env_editor: crate::env_labels::EditorState::new(),
-            scroll_to_terminal_input: false,
         };
         appearance
             .matrix
@@ -363,7 +359,6 @@ impl Appearance {
     }
 
     pub fn open_setup(&mut self) {
-        self.visible = false;
         if self.wizard_step.is_none() {
             self.wizard_initial_theme = Some(self.preferences.color_theme.clone());
             self.wizard_step = Some(SetupStep::Language);
@@ -371,13 +366,11 @@ impl Appearance {
     }
 
     pub fn open_settings(&mut self) {
-        self.close_setup();
-        self.visible = true;
+        self.open_setup();
     }
 
-    pub fn open_terminal_input_settings(&mut self) {
-        self.open_settings();
-        self.scroll_to_terminal_input = true;
+    pub fn setup_window_id(&self) -> Option<&'static str> {
+        self.wizard_step.map(|step| step.window().0)
     }
 
     pub fn last_error(&self) -> &str {
@@ -722,13 +715,12 @@ impl Appearance {
         colors::publish(ctx, self.selected_colors());
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
-        let mut style = (*ctx.style()).clone();
+        let mut style = (*ctx.global_style()).clone();
         style.visuals = egui::Visuals::dark();
         style.visuals.panel_fill = Color32::BLACK;
         style.visuals.window_fill = Color32::BLACK;
         style_scrollbars(&mut style);
         style.visuals.faint_bg_color = Color32::from_rgb(17, 22, 19);
-        style.visuals.code_bg_color = Color32::from_rgb(12, 16, 13);
         style.visuals.override_text_color = Some(Color32::from_rgb(226, 234, 224));
         style.visuals.hyperlink_color = self.accent();
         style.visuals.widgets.inactive.bg_stroke =
@@ -762,13 +754,13 @@ impl Appearance {
         style.spacing.item_spacing = egui::vec2(crate::ui_widgets::GAP, crate::ui_widgets::GAP);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
         style.spacing.interact_size = egui::vec2(40.0, crate::ui_widgets::CONTROL);
-        style.spacing.window_margin = egui::Margin::same(12.0);
-    style.spacing.menu_margin = egui::Margin {
-        left: 6.0,
-        right: 6.0,
-        top: 6.0,
-        bottom: 8.0,
-    };
+        style.spacing.window_margin = egui::Margin::same(12);
+        style.spacing.menu_margin = egui::Margin {
+            left: 6,
+            right: 6,
+            top: 6,
+            bottom: 8,
+        };
         style.visuals.widgets.inactive.expansion = 0.0;
         style.visuals.widgets.hovered.expansion = 0.0;
         style.visuals.widgets.active.expansion = 0.0;
@@ -778,844 +770,52 @@ impl Appearance {
             } else {
                 0.18
             };
-        ctx.set_style(style);
+        ctx.set_global_style(style);
     }
 
-    pub fn show_settings(
-        &mut self,
-        ctx: &egui::Context,
-        broker: Option<&mut crate::file_picker_broker::Broker>,
-        fonts: &mut crate::terminal_fonts::Manager,
-    ) {
-        if !self.visible {
-            if let Some(step) = self.wizard_step {
-                let mut open = true;
-                let mut open_all_settings = false;
-                let (id, size) = step.window();
-                crate::ui_dialogs::Window::new("msg.c407960b916f3446")
-                    .id(egui::Id::new(id))
-                    .open(&mut open)
-                    .modal(true)
-                    .modal_min_width(size[0])
-                    .body_scroll(false)
-                    .default_size(size)
-                    .show(ctx, |ui| {
-                        match step {
-                            SetupStep::Language => {
-                                if let Some(language) = self.setup_language_step(ui) {
-                                    crate::i18n::select(language);
-                                    self.wizard_step = Some(SetupStep::Theme);
-                                }
-                            }
-                            SetupStep::Theme => {
-                                let (finish, open_all) = self.setup_theme_step_actions(ui);
-                                if open_all {
-                                    self.preferences.colors_configured = true;
-                                    self.save_preferences();
-                                    if self.error.is_empty() {
-                                        self.wizard_initial_theme = None;
-                                        self.wizard_step = None;
-                                        open_all_settings = true;
-                                    }
-                                } else if finish.clicked() {
-                                    self.preferences.colors_configured = true;
-                                    self.save_preferences();
-                                    if self.error.is_empty() {
-                                        self.wizard_initial_theme = None;
-                                        self.wizard_step = None;
-                                    }
-                                }
-                            }
-                        }
-                    });
-                if open_all_settings {
-                    self.visible = true;
-                    ctx.request_repaint();
-                } else {
-                    if !open {
-                        if let Some(previous) = self.wizard_initial_theme.take() {
-                            self.preferences.color_theme = previous;
-                            self.apply(ctx);
-                        }
-                        self.wizard_step = None;
-                    }
-                    if self.wizard_step != Some(step) {
-                        ctx.request_repaint();
-                    }
-                    return;
-                }
-            }
-        }
-        let file_changed = self.poll_color_file(ctx);
-        if !self.visible {
-            self.cancel_color_file();
+    pub fn show_settings(&mut self, ctx: &egui::Context) {
+        let Some(step) = self.wizard_step else {
             return;
-        }
+        };
         let mut open = true;
-        let mut changed = file_changed;
-        if file_changed {
-            self.preferences.colors_configured = true;
-        }
-        let mut close = false;
+        let (id, size) = step.window();
         crate::ui_dialogs::Window::new("msg.c407960b916f3446")
+            .id(egui::Id::unique(id))
             .open(&mut open)
-            .default_size([960.0, 540.0])
-            .show(ctx, |ui| {
-                let column_count = if ui.available_width() >= 780.0 { 2 } else { 1 };
-                crate::ui_widgets::resizable_columns(
-                    ui,
-                    "appearance-settings",
-                    column_count,
-                    |columns| {
-                        let ui = &mut columns[0];
-                        ui.heading(crate::i18n::text("msg.9f1a6c2dbf7a7be0"));
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.minimalist_mode,
-                                crate::i18n::text("msg.e0cb6e97d2426780"),
-                            )
-                            .changed();
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(crate::i18n::text("msg.7d4b9f8ddd69a754"));
-                            egui::ComboBox::from_id_salt("appearance-graphics-mode")
-                                .selected_text(self.preferences.graphics_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        GraphicsMode::LowPower,
-                                        GraphicsMode::Software,
-                                        GraphicsMode::HighPerformance,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.graphics_mode,
-                                                mode,
-                                                mode.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        ui.small(crate::i18n::text("msg.b733017683d6e9f2"));
-                        let minimalist = self.preferences.minimalist_mode;
-                        let mut reduced_motion_val =
-                            minimalist || self.preferences.reduced_motion;
-                        let reduced_resp = ui.add_enabled(
-                            !minimalist,
-                            egui::Checkbox::new(
-                                &mut reduced_motion_val,
-                                crate::i18n::text("msg.90d1dc08bc5b7140"),
-                            ),
-                        );
-                        if !minimalist && reduced_resp.changed() {
-                            self.preferences.reduced_motion = reduced_motion_val;
-                            changed = true;
+            .modal(true)
+            .modal_min_width(size[0])
+            .body_scroll(false)
+            .default_size(size)
+            .show(ctx, |ui| match step {
+                SetupStep::Language => {
+                    if let Some(language) = self.setup_language_step(ui) {
+                        crate::i18n::select(language);
+                        self.wizard_step = Some(SetupStep::Theme);
+                    }
+                }
+                SetupStep::Theme => {
+                    let finish = self.setup_theme_step(ui);
+                    if finish.clicked() {
+                        self.preferences.colors_configured = true;
+                        self.save_preferences();
+                        if self.error.is_empty() {
+                            self.wizard_initial_theme = None;
+                            self.wizard_step = None;
                         }
-                        let mut glow_val = !minimalist && self.preferences.glow;
-                        let glow_resp = ui.add_enabled(
-                            !minimalist,
-                            egui::Checkbox::new(
-                                &mut glow_val,
-                                crate::i18n::text("msg.8c82707b7599418b"),
-                            ),
-                        );
-                        if !minimalist && glow_resp.changed() {
-                            self.preferences.glow = glow_val;
-                            changed = true;
-                        }
-                        let smooth_allowed = !minimalist && !self.preferences.reduced_motion;
-                        let mut smooth_val = smooth_allowed && self.preferences.smooth_cursor;
-                        let smooth_resp = ui.add_enabled(
-                            smooth_allowed,
-                            egui::Checkbox::new(
-                                &mut smooth_val,
-                                crate::i18n::text("msg.10ec0dc513d1c9c7"),
-                            ),
-                        );
-                        if smooth_allowed && smooth_resp.changed() {
-                            self.preferences.smooth_cursor = smooth_val;
-                            changed = true;
-                        }
-                        let mut inline_gfx_val =
-                            !minimalist && self.preferences.inline_graphics_enabled;
-                        let inline_gfx_resp = ui.add_enabled(
-                            !minimalist,
-                            egui::Checkbox::new(
-                                &mut inline_gfx_val,
-                                crate::i18n::text("msg.61c97438756248b3"),
-                            ),
-                        );
-                        if !minimalist && inline_gfx_resp.changed() {
-                            self.preferences.inline_graphics_enabled = inline_gfx_val;
-                            changed = true;
-                        }
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.terminal_highlight,
-                                crate::i18n::text("msg.5efead21b239b22e"),
-                            )
-                            .changed();
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.12d1105379f73e39"),
-                            );
-                            let mode_label =
-                                |mode: crate::terminal_completion::CompletionMode| match mode {
-                                    crate::terminal_completion::CompletionMode::Off => {
-                                        crate::i18n::text("msg.20494f41aba31c1b")
-                                    }
-                                    crate::terminal_completion::CompletionMode::Inline => {
-                                        crate::i18n::text("msg.c40618bc17c66373")
-                                    }
-                                    crate::terminal_completion::CompletionMode::List => {
-                                        crate::i18n::text("msg.93fd1e0f9feb3098")
-                                    }
-                                    crate::terminal_completion::CompletionMode::Hybrid => {
-                                        crate::i18n::text("msg.6bb1915cb11794c3")
-                                    }
-                                };
-                            egui::ComboBox::from_id_salt("appearance-completion-mode")
-                                .selected_text(mode_label(self.preferences.completion_mode))
-                                .width(ui.available_width().max(110.0))
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        crate::terminal_completion::CompletionMode::Off,
-                                        crate::terminal_completion::CompletionMode::Inline,
-                                        crate::terminal_completion::CompletionMode::List,
-                                        crate::terminal_completion::CompletionMode::Hybrid,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.completion_mode,
-                                                mode,
-                                                mode_label(mode),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.24608082e0b3fafa"),
-                            );
-                            let width = ui.available_width();
-                            let number_width = ui.spacing().interact_size.x
-                                + ui.spacing().item_spacing.x * 2.0
-                                + ui.spacing().button_padding.x * 2.0
-                                + 16.0;
-                            let show_value = width >= number_width + 64.;
-                            ui.spacing_mut().slider_width = if show_value {
-                                width - number_width
-                            } else {
-                                width - ui.spacing().item_spacing.x
-                            }
-                            .max(24.);
-                            let response = ui.add(
-                                egui::Slider::new(&mut self.preferences.wcag_min_contrast, 1.0..=7.0)
-                                    .step_by(0.1)
-                                    .show_value(show_value),
-                            );
-                            changed |= response
-                                .on_hover_text(format!("{:.1}", self.preferences.wcag_min_contrast))
-                                .changed();
-                        });
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.d6d54af5faa0cb9f"),
-                            );
-                            let width = ui.available_width();
-                            let number_width = ui.spacing().interact_size.x
-                                + ui.spacing().item_spacing.x * 2.0
-                                + ui.spacing().button_padding.x * 2.0
-                                + 16.0;
-                            let show_value = width >= number_width + 64.;
-                            ui.spacing_mut().slider_width = if show_value {
-                                width - number_width
-                            } else {
-                                width - ui.spacing().item_spacing.x
-                            }
-                            .max(24.);
-                            let response = ui.add(
-                                egui::Slider::new(&mut self.preferences.line_height_scale, 1.0..=2.0)
-                                    .step_by(0.05)
-                                    .show_value(show_value),
-                            );
-                            changed |= response
-                                .on_hover_text(format!("{:.2}", self.preferences.line_height_scale))
-                                .changed();
-                        });
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.verify_sftp_checksum,
-                                crate::i18n::text("msg.520df2ef5c18c6a5"),
-                            )
-                            .changed();
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.cdbd9bac0e3f51ce"),
-                            );
-                            let reach_label =
-                                |mode: crate::ssh_reachability::MonitorMode| match mode {
-                                    crate::ssh_reachability::MonitorMode::AutoIcmpThenTcp => {
-                                        crate::i18n::text("msg.eaa246dbb814dd1f")
-                                    }
-                                    crate::ssh_reachability::MonitorMode::IcmpOnly => {
-                                        crate::i18n::text("msg.3ebed7353c81b845")
-                                    }
-                                    crate::ssh_reachability::MonitorMode::TcpPort => {
-                                        crate::i18n::text("msg.c2ba12a75f0f6475")
-                                    }
-                                };
-                            egui::ComboBox::from_id_salt("appearance-reachability-mode")
-                                .selected_text(reach_label(self.preferences.reachability_mode))
-                                .width(ui.available_width().max(110.0))
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        crate::ssh_reachability::MonitorMode::AutoIcmpThenTcp,
-                                        crate::ssh_reachability::MonitorMode::IcmpOnly,
-                                        crate::ssh_reachability::MonitorMode::TcpPort,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.reachability_mode,
-                                                mode,
-                                                reach_label(mode),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.shell_proxy_export,
-                                crate::i18n::text("msg.e97573e45a9cad99"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.terminal_bidi,
-                                crate::i18n::text("msg.87860836cb0f283e"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.terminal_bell,
-                                crate::i18n::text("msg.db60d7de55f29af6"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.terminal_bell_sound,
-                                crate::i18n::text("msg.ee8701bfa1e85e09"),
-                            )
-                            .changed();
-                        let copy_select_resp = ui.checkbox(
-                            &mut self.preferences.copy_on_select,
-                            crate::i18n::text("msg.30d1c129a07c6ba4"),
-                        );
-                        if std::mem::take(&mut self.scroll_to_terminal_input) {
-                            copy_select_resp.scroll_to_me(Some(egui::Align::Center));
-                        }
-                        changed |= copy_select_resp.changed();
-                        let mut paste_policy = self.paste_newline_policy();
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.057fedd6092ea8f9"),
-                            );
-                            egui::ComboBox::from_id_salt("appearance-paste-newline-policy")
-                                .selected_text(paste_policy.label())
-                                .width(ui.available_width().max(110.0))
-                                .show_ui(ui, |ui| {
-                                    for policy in crate::paste_guard::PasteNewlinePolicy::ALL {
-                                        if ui
-                                            .selectable_value(
-                                                &mut paste_policy,
-                                                policy,
-                                                policy.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            self.preferences.paste_newline_policy = Some(policy);
-                                            self.preferences.paste_guard_enabled = policy
-                                                != crate::paste_guard::PasteNewlinePolicy::SkipOrdinaryPrompt;
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(crate::i18n::text("msg.991641d47ea7b0b4")).small().weak(),
-                            )
-                            .wrap(),
-                        );
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.7e54bf7252664b95"),
-                            );
-                            let mode_label = |mode: crate::paste_guard::MousePasteMode| match mode {
-                                crate::paste_guard::MousePasteMode::ContextMenu => {
-                                    crate::i18n::text("msg.b3c4048b6aedbe89")
-                                }
-                                crate::paste_guard::MousePasteMode::MiddleClick => {
-                                    crate::i18n::text("msg.a94dbf96b5fd3bd9")
-                                }
-                                crate::paste_guard::MousePasteMode::RightClick => {
-                                    crate::i18n::text("msg.51d283c943c94979")
-                                }
-                            };
-                            egui::ComboBox::from_id_salt("appearance-mouse-paste-mode")
-                                .selected_text(mode_label(self.preferences.mouse_paste_mode))
-                                .width(ui.available_width().max(110.0))
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        crate::paste_guard::MousePasteMode::ContextMenu,
-                                        crate::paste_guard::MousePasteMode::MiddleClick,
-                                        crate::paste_guard::MousePasteMode::RightClick,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.mouse_paste_mode,
-                                                mode,
-                                                mode_label(mode),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        if self.preferences.mouse_paste_mode
-                            != crate::paste_guard::MousePasteMode::ContextMenu
-                        {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(keyboard_menu_hint()).small().weak(),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.a131ec8748fa5d37"),
-                            );
-                            egui::ComboBox::from_id_salt("appearance-terminal-double-click-mode")
-                                .selected_text(self.preferences.terminal_double_click_mode.label())
-                                .width(ui.available_width().max(24.0))
-                                .show_ui(ui, |ui| {
-                                    for mode in [
-                                        TerminalDoubleClickMode::SmartWordOrPasteBubble,
-                                        TerminalDoubleClickMode::PasteBubble,
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.terminal_double_click_mode,
-                                                mode,
-                                                mode.label(),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.ssh_quick_menus_enabled,
-                                crate::i18n::text("msg.4369edb6b5c6a95e"),
-                            )
-                            .changed();
-                        if !self.preferences.ssh_quick_menus_enabled {
-                            ui.add(
-                                egui::Label::new(
-                                    RichText::new(quick_menus_disabled_hint()).small().weak(),
-                                )
-                                .wrap(),
-                            );
-                        }
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.ddb8ee43dbaf7fcc"),
-                            );
-                            let width = ui.available_width();
-                            let number_width = ui.spacing().interact_size.x
-                                + ui.spacing().item_spacing.x * 2.0
-                                + ui.spacing().button_padding.x * 2.0
-                                + 16.0;
-                            let show_value = width >= number_width + 64.;
-                            ui.spacing_mut().slider_width = if show_value {
-                                width - number_width
-                            } else {
-                                width - ui.spacing().item_spacing.x
-                            }
-                            .max(24.);
-                            let response = ui.add_enabled(
-                                self.preferences.ssh_quick_menus_enabled,
-                                egui::Slider::new(
-                                    &mut self.preferences.ssh_quick_menu_hold_ms,
-                                    MIN_SSH_QUICK_MENU_HOLD_MS..=MAX_SSH_QUICK_MENU_HOLD_MS,
-                                )
-                                .step_by(50.0)
-                                .show_value(show_value),
-                            );
-                            changed |= response
-                                .on_hover_text(format!("{} ms", self.preferences.ssh_quick_menu_hold_ms))
-                                .changed();
-                        });
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.show_prompt_error_markers,
-                                crate::i18n::text("msg.d75e38a64bfe2580"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .checkbox(
-                                &mut self.preferences.lock_input_on_log_failure,
-                                crate::i18n::text("msg.7c379934b56d07d7"),
-                            )
-                            .changed();
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.e4749fa13b9c4803"),
-                            );
-                            let mode_text = match self.preferences.session_log_mode {
-                                crate::terminal_log::LogMode::Always => {
-                                    crate::i18n::text(crate::terminal_log::phrases::MODE_ALWAYS)
-                                }
-                                _ => crate::i18n::text(crate::terminal_log::phrases::MODE_NEVER),
-                            };
-                            egui::ComboBox::from_id_salt("appearance-global-session-log-mode")
-                                .selected_text(mode_text)
-                                .width(ui.available_width().max(110.0))
-                                .show_ui(ui, |ui| {
-                                    for (mode, key) in [
-                                        (
-                                            crate::terminal_log::LogMode::Never,
-                                            crate::terminal_log::phrases::MODE_NEVER,
-                                        ),
-                                        (
-                                            crate::terminal_log::LogMode::Always,
-                                            crate::terminal_log::phrases::MODE_ALWAYS,
-                                        ),
-                                    ] {
-                                        if ui
-                                            .selectable_value(
-                                                &mut self.preferences.session_log_mode,
-                                                mode,
-                                                crate::i18n::text(key),
-                                            )
-                                            .changed()
-                                        {
-                                            changed = true;
-                                        }
-                                    }
-                                });
-                        });
-                        if self.preferences.session_log_mode == crate::terminal_log::LogMode::Always
-                        {
-                            ui.horizontal(|ui| {
-                                crate::ui_widgets::field_label(
-                                    ui,
-                                    crate::i18n::text("msg.ddecf86b2073d4af"),
-                                );
-                                let fmt_text = match self.preferences.session_log_format {
-                                    crate::terminal_log::LogFormat::Plain => crate::i18n::text(
-                                        crate::terminal_log::phrases::FORMAT_PLAIN,
-                                    ),
-                                    crate::terminal_log::LogFormat::Raw => {
-                                        crate::i18n::text(crate::terminal_log::phrases::FORMAT_RAW)
-                                    }
-                                };
-                                egui::ComboBox::from_id_salt("appearance-global-log-format")
-                                    .selected_text(fmt_text)
-                                    .width(ui.available_width().max(110.0))
-                                    .show_ui(ui, |ui| {
-                                        for (fmt, key) in [
-                                            (
-                                                crate::terminal_log::LogFormat::Plain,
-                                                crate::terminal_log::phrases::FORMAT_PLAIN,
-                                            ),
-                                            (
-                                                crate::terminal_log::LogFormat::Raw,
-                                                crate::terminal_log::phrases::FORMAT_RAW,
-                                            ),
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.preferences.session_log_format,
-                                                    fmt,
-                                                    crate::i18n::text(key),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                crate::ui_widgets::field_label(
-                                    ui,
-                                    crate::i18n::text("msg.8e40fd8371800b61"),
-                                );
-                                let ts_text = match self.preferences.session_log_timestamps {
-                                    crate::terminal_log::TimestampMode::Off => crate::i18n::text(
-                                        crate::terminal_log::phrases::TIMESTAMPS_OFF,
-                                    ),
-                                    crate::terminal_log::TimestampMode::Local => crate::i18n::text(
-                                        crate::terminal_log::phrases::TIMESTAMPS_LOCAL,
-                                    ),
-                                    crate::terminal_log::TimestampMode::Utc => crate::i18n::text(
-                                        crate::terminal_log::phrases::TIMESTAMPS_UTC,
-                                    ),
-                                };
-                                egui::ComboBox::from_id_salt("appearance-global-log-timestamps")
-                                    .selected_text(ts_text)
-                                    .width(ui.available_width().max(110.0))
-                                    .show_ui(ui, |ui| {
-                                        for (ts, key) in [
-                                            (
-                                                crate::terminal_log::TimestampMode::Off,
-                                                crate::terminal_log::phrases::TIMESTAMPS_OFF,
-                                            ),
-                                            (
-                                                crate::terminal_log::TimestampMode::Local,
-                                                crate::terminal_log::phrases::TIMESTAMPS_LOCAL,
-                                            ),
-                                            (
-                                                crate::terminal_log::TimestampMode::Utc,
-                                                crate::terminal_log::phrases::TIMESTAMPS_UTC,
-                                            ),
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.preferences.session_log_timestamps,
-                                                    ts,
-                                                    crate::i18n::text(key),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                crate::ui_widgets::field_label(
-                                    ui,
-                                    crate::i18n::text("msg.27c27bb87afa83ba"),
-                                );
-                                let pol_text = match self.preferences.session_log_existing_policy {
-                                    crate::terminal_log::ExistingLogPolicy::NewNumbered => {
-                                        crate::i18n::text(
-                                            crate::terminal_log::phrases::POLICY_NEW_NUMBERED,
-                                        )
-                                    }
-                                    crate::terminal_log::ExistingLogPolicy::SafeAppend => {
-                                        crate::i18n::text(
-                                            crate::terminal_log::phrases::POLICY_SAFE_APPEND,
-                                        )
-                                    }
-                                };
-                                egui::ComboBox::from_id_salt("appearance-global-log-policy")
-                                    .selected_text(pol_text)
-                                    .width(ui.available_width().max(110.0))
-                                    .show_ui(ui, |ui| {
-                                        for (pol, key) in [
-                                            (
-                                                crate::terminal_log::ExistingLogPolicy::NewNumbered,
-                                                crate::terminal_log::phrases::POLICY_NEW_NUMBERED,
-                                            ),
-                                            (
-                                                crate::terminal_log::ExistingLogPolicy::SafeAppend,
-                                                crate::terminal_log::phrases::POLICY_SAFE_APPEND,
-                                            ),
-                                        ] {
-                                            if ui
-                                                .selectable_value(
-                                                    &mut self.preferences.session_log_existing_policy,
-                                                    pol,
-                                                    crate::i18n::text(key),
-                                                )
-                                                .changed()
-                                            {
-                                                changed = true;
-                                            }
-                                        }
-                                    });
-                            });
-                            ui.horizontal(|ui| {
-                                crate::ui_widgets::field_label(
-                                    ui,
-                                    crate::i18n::text("msg.2f95b86f3d8411af"),
-                                );
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(
-                                            &mut self.preferences.session_log_rotate_mb,
-                                        )
-                                        .range(0..=10_000),
-                                    )
-                                    .changed();
-                            });
-                            ui.horizontal(|ui| {
-                                crate::ui_widgets::field_label(
-                                    ui,
-                                    crate::i18n::text("msg.9c6418517a413342"),
-                                );
-                                changed |= crate::ui_widgets::pasteable_singleline(
-                                    ui,
-                                    egui::TextEdit::singleline(
-                                        &mut self.preferences.session_log_template,
-                                    ),
-                                )
-                                .changed();
-                            });
-                        }
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(crate::i18n::text("msg.d40c02ab29558d56"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut self.preferences.scrollback_lines)
-                                        .range(0..=50_000),
-                                )
-                                .changed();
-                        });
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.f8b48299eee2cb79"),
-                            );
-                            if crate::ui_widgets::pasteable_singleline(
-                                ui,
-                                egui::TextEdit::singleline(
-                                    &mut self.preferences.terminal_answerback,
-                                )
-                                .hint_text(crate::i18n::text("msg.a915f0d70f72447d"))
-                                .char_limit(64),
-                            )
-                            .on_hover_text(crate::i18n::text("msg.08f5defc0180dc5f"))
-                            .changed()
-                            {
-                                sanitize_answerback(&mut self.preferences.terminal_answerback);
-                                changed = true;
-                            }
-                        });
-                        ui.horizontal_wrapped(|ui| {
-                            ui.label(crate::i18n::text("msg.b29d9cbe96343597"));
-                            changed |= ui
-                                .add(
-                                    egui::DragValue::new(&mut self.preferences.screensaver_minutes)
-                                        .range(0..=60),
-                                )
-                                .on_hover_text(crate::i18n::text("msg.3e0cad407b0a95af"))
-                                .changed();
-                        });
-                        ui.horizontal(|ui| {
-                            crate::ui_widgets::field_label(ui, crate::i18n::text("msg.9eade6e36d2b40c3"));
-                            let width = ui.available_width();
-                            let number_width = ui.spacing().interact_size.x + ui.spacing().item_spacing.x;
-                            let show_value = width >= number_width + 64.;
-                            ui.spacing_mut().slider_width = if show_value { width - number_width } else { width }.max(24.);
-                            let response = ui.add(
-                                egui::Slider::new(&mut self.preferences.terminal_font, 12.0..=26.0)
-                                    .show_value(show_value),
-                            );
-                            changed |= response.on_hover_text(self.preferences.terminal_font.to_string()).changed();
-                        });
-                        ui.label(crate::i18n::text("msg.2c1fc844a6033a3d"));
-                        ui.horizontal_wrapped(|ui| {
-                            for (index, name) in [
-                                crate::i18n::text("msg.9b575772933f13f1"),
-                                crate::i18n::text("msg.b194fa317f174e4f"),
-                                crate::i18n::text("msg.3fb83fa8d7a33208"),
-                            ]
-                            .iter()
-                            .enumerate()
-                            {
-                                if ui.selectable_value(&mut self.preferences.palette, index, *name).clicked() {
-                                    self.preferences.colors_configured = true;
-                                    changed = true;
-                                }
-                            }
-                        });
-                        let colors = &mut columns[column_count - 1];
-                        if column_count == 1 {
-                            colors.separator();
-                        }
-                        if self.color_settings(colors) {
-                            self.preferences.colors_configured = true;
-                            changed = true;
-                        }
-                        colors.separator();
-                        fonts.system_settings(colors);
-                        colors.separator();
-                        if crate::env_labels::editor_ui(
-                            colors,
-                            &mut self.env_registry,
-                            &mut self.env_editor,
-                        ) {
-                            if let Err(err) = self.env_registry.save() {
-                                self.error = format!("{err:#}");
-                            } else {
-                                self.error.clear();
-                            }
-                        }
-                    },
-                );
-                ui.add_space(8.0);
-                ui.label(
-                    RichText::new("user@server:~$ ")
-                        .monospace()
-                        .size(self.preferences.terminal_font)
-                        .color(self.accent()),
-                );
-                crate::ui_widgets::error_notification(ui, &self.error);
-                crate::ui_widgets::right_actions(ui, |ui| {
-                    close = ui
-                        .button(crate::i18n::text("msg.a7a4033657e89fc9"))
-                        .clicked();
-                });
+                    }
+                }
             });
-        if close && !self.preferences.colors_configured {
-            self.preferences.colors_configured = true;
-            changed = true;
+        if !open {
+            if let Some(previous) = self.wizard_initial_theme.take() {
+                self.preferences.color_theme = previous;
+                self.apply(ctx);
+            }
+            self.wizard_step = None;
         }
-        self.visible = open && !close;
-        if self.visible {
-            self.start_color_picker(ctx, broker);
-        } else {
-            self.cancel_color_file();
-        }
-        if changed {
-            self.apply(ctx);
-            self.pending_save = true;
-        }
-        if self.pending_save && (!self.visible || !ctx.input(|input| input.pointer.any_down())) {
-            self.pending_save = false;
-            self.save_preferences();
+        if self.wizard_step != Some(step) {
+            ctx.request_repaint();
         }
     }
-
     fn welcome_motion_reduced(&self) -> bool {
         self.preferences.minimalist_mode
             || self.welcome_paused.unwrap_or(self.preferences.reduced_motion)
@@ -1692,46 +892,16 @@ impl Appearance {
         selection
     }
 
-    
-
-    fn setup_theme_step_actions(&mut self, ui: &mut egui::Ui) -> (egui::Response, bool) {
+    fn setup_theme_step(&mut self, ui: &mut egui::Ui) -> egui::Response {
         crate::ui_widgets::error_notification(ui, &self.error);
         let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
-        let font = egui::TextStyle::Button.resolve(ui.style());
-        let pad_x = ui.spacing().button_padding.x * 2.0_f32;
         let finish_label = crate::i18n::text("msg.38aa0ac1ffe1a361");
-        let all_settings_label = crate::i18n::text("msg.a1c75dea8a17a091");
-        let finish_w = ui
-            .painter()
-            .layout_no_wrap(finish_label.to_owned(), font.clone(), ui.visuals().text_color())
-            .size()
-            .x
-            + pad_x;
-        let all_w = ui
-            .painter()
-            .layout_no_wrap(all_settings_label.to_owned(), font, ui.visuals().text_color())
-            .size()
-            .x
-            + pad_x;
-        let rows = if finish_w + all_w + ui.spacing().item_spacing.x + 8.0_f32 > ui.available_width()
-        {
-            2.0_f32
-        } else {
-            1.0_f32
-        };
-        let footer_space = row_h * rows;
-        let available = (ui.available_height() - footer_space).max(1.0_f32);
+        let available = (ui.available_height() - row_h).max(1.0_f32);
         self.setup_theme(ui, available);
-        let mut open_all = false;
-        let finish = crate::ui_widgets::right_actions(ui, |ui| {
-            let primary = crate::ui_widgets::primary_action(ui, finish_label);
-            if ui.button(all_settings_label).clicked() {
-                open_all = true;
-            }
-            primary
+        crate::ui_widgets::right_actions(ui, |ui| {
+            crate::ui_widgets::primary_action(ui, finish_label)
         })
-        .inner;
-        (finish, open_all)
+        .inner
     }
 
     fn setup_theme(&mut self, ui: &mut egui::Ui, available: f32) {
@@ -1812,6 +982,263 @@ impl Drop for Appearance {
     }
 }
 
+#[derive(Clone)]
+struct SwarmParticle {
+    pos: egui::Pos2,
+    vel: egui::Vec2,
+    orbit_u: f32,
+    orbit_speed: f32,
+    orbit_offset: f32,
+    cursor_radius: f32,
+    phase: f32,
+    glyph_seed: usize,
+    font_size: f32,
+}
+
+#[derive(Clone)]
+struct LanguageSwarmState {
+    particles: Vec<SwarmParticle>,
+    last_canvas: egui::Rect,
+    clock: f32,
+}
+
+impl LanguageSwarmState {
+    const COUNT: usize = 52;
+
+    fn new(canvas: egui::Rect) -> Self {
+        use std::f32::consts::TAU;
+        let mut particles = Vec::with_capacity(Self::COUNT);
+        let w = canvas.width().max(1.0);
+        let h = canvas.height().max(1.0);
+        for i in 0..Self::COUNT {
+            // Deterministic low-discrepancy distribution across canvas (20-thread safe).
+            let h1 = ((i * 73 + 19) % 997) as f32 / 997.0;
+            let h2 = ((i * 151 + 47) % 991) as f32 / 991.0;
+            let h3 = ((i * 227 + 83) % 983) as f32 / 983.0;
+            let pos = egui::pos2(
+                canvas.left() + 8.0 + h1 * (w - 16.0).max(1.0),
+                canvas.top() + 8.0 + h2 * (h - 16.0).max(1.0),
+            );
+            particles.push(SwarmParticle {
+                pos,
+                vel: egui::Vec2::ZERO,
+                orbit_u: i as f32 / Self::COUNT as f32,
+                orbit_speed: 0.16 + h3 * 0.18,
+                orbit_offset: 6.0 + h1 * 12.5,
+                cursor_radius: 16.0 + h2 * 38.0,
+                phase: h3 * TAU,
+                glyph_seed: (i * 89 + 43) ^ (i * 23),
+                font_size: 10.0 + h2 * 3.5,
+            });
+        }
+        Self {
+            particles,
+            last_canvas: canvas,
+            clock: 0.0,
+        }
+    }
+
+    fn rescale_if_needed(&mut self, canvas: egui::Rect) {
+        if (self.last_canvas.min - canvas.min).length_sq() < 0.25
+            && (self.last_canvas.size() - canvas.size()).length_sq() < 0.25
+        {
+            return;
+        }
+        let old_w = self.last_canvas.width().max(1.0);
+        let old_h = self.last_canvas.height().max(1.0);
+        let new_w = canvas.width().max(1.0);
+        let new_h = canvas.height().max(1.0);
+        for p in &mut self.particles {
+            let nx = ((p.pos.x - self.last_canvas.left()) / old_w).clamp(0.02, 0.98);
+            let ny = ((p.pos.y - self.last_canvas.top()) / old_h).clamp(0.02, 0.98);
+            p.pos = egui::pos2(canvas.left() + nx * new_w, canvas.top() + ny * new_h);
+        }
+        self.last_canvas = canvas;
+    }
+
+    fn step(
+        &mut self,
+        canvas: egui::Rect,
+        pointer: Option<egui::Pos2>,
+        hovered_card: Option<(egui::Rect, f32)>,
+        dt: f32,
+    ) {
+        use std::f32::consts::TAU;
+        if dt <= 0.0 {
+            return;
+        }
+        self.clock += dt;
+
+        let n = self.particles.len();
+        let sep_radius = if hovered_card.is_some() { 13.0 } else { 18.0 };
+        let sep_radius_sq = sep_radius * sep_radius;
+        let mut sep_forces = vec![egui::Vec2::ZERO; n];
+        for i in 0..n {
+            for j in (i + 1)..n {
+                let delta = self.particles[i].pos - self.particles[j].pos;
+                let dist_sq = delta.length_sq();
+                if dist_sq < sep_radius_sq {
+                    let (dir, dist) = if dist_sq > 1e-4 {
+                        let d = dist_sq.sqrt();
+                        (delta / d, d)
+                    } else {
+                        let ang = self.particles[i].phase;
+                        (egui::vec2(ang.cos(), ang.sin()), 0.1)
+                    };
+                    let strength = (1.0 - dist / sep_radius) * 260.0;
+                    let f = dir * strength;
+                    sep_forces[i] += f;
+                    sep_forces[j] -= f;
+                }
+            }
+        }
+
+        let bounds = if canvas.width() > 12.0 && canvas.height() > 12.0 {
+            canvas.shrink(5.0)
+        } else {
+            canvas
+        };
+        let active_pointer = pointer.filter(|pt| canvas.contains(*pt));
+
+        for (i, p) in self.particles.iter_mut().enumerate() {
+            let mut accel = sep_forces[i];
+            let max_speed = if let Some((card_rect, card_rounding)) = hovered_card {
+                p.orbit_u = (p.orbit_u + dt * p.orbit_speed).rem_euclid(1.0);
+                let expanded = card_rect.expand(p.orbit_offset);
+                let exp_rounding = card_rounding + p.orbit_offset * 0.65;
+                let target = rounded_rect_perimeter_point(expanded, exp_rounding, p.orbit_u);
+                accel += (target - p.pos) * 14.0;
+
+                // Keep glyphs clinging outside the card so card text stays 100% readable.
+                let exclusion = card_rect.expand(3.0);
+                if exclusion.contains(p.pos) {
+                    let out = p.pos - card_rect.center();
+                    let dir = if out.length_sq() > 1e-4 {
+                        out.normalized()
+                    } else {
+                        egui::vec2(p.phase.cos(), p.phase.sin())
+                    };
+                    accel += dir * 620.0;
+                }
+                accel -= p.vel * 5.2;
+                420.0
+            } else if let Some(cursor) = active_pointer {
+                p.orbit_u = (p.orbit_u + dt * p.orbit_speed * 0.75).rem_euclid(1.0);
+                let ang = p.orbit_u * TAU + p.phase;
+                let rad = p.cursor_radius * (0.86 + 0.14 * (self.clock * 1.8 + p.phase).sin());
+                let target = cursor + egui::vec2(ang.cos() * rad, ang.sin() * rad * 0.82);
+                accel += (target - p.pos) * 7.5 - p.vel * 3.8;
+                340.0
+            } else {
+                let rx = (canvas.width() * 0.42).max(12.0);
+                let ry = (canvas.height() * 0.40).max(12.0);
+                let tx = canvas.center().x
+                    + rx * (self.clock * 0.28 + p.phase).cos()
+                        * (0.55 + 0.45 * (p.phase * 2.1).sin());
+                let ty = canvas.center().y
+                    + ry * (self.clock * 0.36 + p.phase * 1.7).sin()
+                        * (0.55 + 0.45 * (p.phase * 1.3).cos());
+                let target = egui::pos2(tx, ty);
+                accel += (target - p.pos) * 1.8 - p.vel * 2.4;
+                140.0
+            };
+
+            p.vel += accel * dt;
+            let speed = p.vel.length();
+            if speed > max_speed {
+                p.vel = p.vel * (max_speed / speed);
+            }
+            p.pos += p.vel * dt;
+
+            if p.pos.x < bounds.left() {
+                p.pos.x = bounds.left();
+                p.vel.x = p.vel.x.abs() * 0.5;
+            } else if p.pos.x > bounds.right() {
+                p.pos.x = bounds.right();
+                p.vel.x = -p.vel.x.abs() * 0.5;
+            }
+            if p.pos.y < bounds.top() {
+                p.pos.y = bounds.top();
+                p.vel.y = p.vel.y.abs() * 0.5;
+            } else if p.pos.y > bounds.bottom() {
+                p.pos.y = bounds.bottom();
+                p.vel.y = -p.vel.y.abs() * 0.5;
+            }
+        }
+    }
+}
+
+/// Returns a uniform arc-length point along the clockwise perimeter of a rounded rectangle
+/// for normalized parameter `u` in `[0.0, 1.0)`.
+fn rounded_rect_perimeter_point(rect: egui::Rect, rounding: f32, u: f32) -> egui::Pos2 {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let r = rounding
+        .min(rect.width() * 0.5)
+        .min(rect.height() * 0.5)
+        .max(0.0);
+    let w = (rect.width() - 2.0 * r).max(0.0);
+    let h = (rect.height() - 2.0 * r).max(0.0);
+    let arc = FRAC_PI_2 * r;
+    let perim = 2.0 * w + 2.0 * h + 4.0 * arc;
+    if perim <= 1e-3 {
+        return rect.center();
+    }
+    let mut d = u.rem_euclid(1.0) * perim;
+    if d <= w {
+        return egui::pos2(rect.left() + r + d, rect.top());
+    }
+    d -= w;
+    if d <= arc && r > 1e-4 {
+        let a = -FRAC_PI_2 + (d / r);
+        return egui::pos2(rect.right() - r + r * a.cos(), rect.top() + r + r * a.sin());
+    }
+    d -= arc;
+    if d <= h {
+        return egui::pos2(rect.right(), rect.top() + r + d);
+    }
+    d -= h;
+    if d <= arc && r > 1e-4 {
+        let a = d / r;
+        return egui::pos2(
+            rect.right() - r + r * a.cos(),
+            rect.bottom() - r + r * a.sin(),
+        );
+    }
+    d -= arc;
+    if d <= w {
+        return egui::pos2(rect.right() - r - d, rect.bottom());
+    }
+    d -= w;
+    if d <= arc && r > 1e-4 {
+        let a = FRAC_PI_2 + (d / r);
+        return egui::pos2(
+            rect.left() + r + r * a.cos(),
+            rect.bottom() - r + r * a.sin(),
+        );
+    }
+    d -= arc;
+    if d <= h {
+        return egui::pos2(rect.left(), rect.bottom() - r - d);
+    }
+    d -= h;
+    if r > 1e-4 {
+        let a = PI + (d / r).min(FRAC_PI_2);
+        return egui::pos2(rect.left() + r + r * a.cos(), rect.top() + r + r * a.sin());
+    }
+    egui::pos2(rect.left(), rect.top())
+}
+
+fn distance_to_rect(rect: egui::Rect, p: egui::Pos2) -> f32 {
+    let dx = (rect.left() - p.x).max(0.0).max(p.x - rect.right());
+    let dy = (rect.top() - p.y).max(0.0).max(p.y - rect.bottom());
+    (dx * dx + dy * dy).sqrt()
+}
+
+fn lerp_u8(a: u8, b: u8, t: f32) -> u8 {
+    let t = t.clamp(0.0, 1.0);
+    (f32::from(a) + (f32::from(b) - f32::from(a)) * t).round() as u8
+}
+
 fn setup_language(
     ui: &mut egui::Ui,
     reduced_motion: bool,
@@ -1827,8 +1254,9 @@ fn setup_language(
     let card = vec2((width * 0.19).min(116.), (height * 0.18).min(46.));
     let orbit = (vec2(width, height) * 0.5 - card * 1.12 - vec2(5., 5.)).max(egui::Vec2::ZERO);
     let (_, canvas) = ui.allocate_space(vec2(width, height));
-    let id = ui.id().with("language-orbit");
-    let dt = ui.input(|input| input.stable_dt).min(0.05);
+    let id = ui.scope_id().with("language-orbit");
+    let dt = ui.input(|input| input.stable_dt).clamp(0.0, 0.05);
+    let pointer_pos = ui.input(|input| input.pointer.hover_pos());
     let (mut angle, previous_hover) = ui.data(|data| {
         data.get_temp::<(f32, Option<usize>)>(id)
             .unwrap_or_default()
@@ -1841,28 +1269,9 @@ fn setup_language(
         .painter()
         .with_clip_rect(canvas.intersect(ui.clip_rect()));
     painter.rect_filled(canvas, 0., Color32::BLACK);
-    if !minimalist {
-        const GLYPHS: [&str; 26] = [
-            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "F", "Z",
-            "ア", "カ", "キ", "サ", "シ", "テ", "ナ", "ハ", "マ", "ラ", "ヨ", "ヲ", "ン",
-        ];
-        let time = ui.input(|input| input.time);
-        let tick = if reduced_motion { 0 } else { (time * 14.) as usize };
-        for row in 0..(height / 18.) as usize {
-            for column in 0..(width / 16.) as usize {
-                let seed = (row * 89 + column * 43) ^ (row * column * 23);
-                let glyph = GLYPHS[(seed + tick / (1 + seed % 3) * (1 + seed % 5)) % GLYPHS.len()];
-                painter.text(
-                    canvas.min + vec2(8. + 16. * column as f32, 9. + 18. * row as f32),
-                    Align2::CENTER_CENTER,
-                    glyph,
-                    FontId::monospace(11.),
-                    Color32::from_gray(34 + (seed % 22) as u8),
-                );
-            }
-        }
-    }
 
+    // Phase 1: interact with the 6 language cards first so the swarm knows the exact
+    // hovered card's rounded-rect perimeter this frame with zero 1-frame lag.
     let count = Language::ALL.len();
     let mut chips: Vec<_> = Language::ALL
         .into_iter()
@@ -1878,8 +1287,23 @@ fn setup_language(
             .cmp(&(Some(b.0) == previous_hover))
             .then_with(|| a.2.total_cmp(&b.2))
     });
+
+    struct CardDraw {
+        position: egui::Pos2,
+        rest: egui::Vec2,
+        size: egui::Vec2,
+        scale: f32,
+        bubble: Rect,
+        rounding: f32,
+        fill: Color32,
+        edge: Color32,
+        label: &'static str,
+    }
+
     let mut hovered = None;
+    let mut hovered_card: Option<(Rect, f32)> = None;
     let mut selection = None;
+    let mut cards_to_draw = Vec::with_capacity(count);
     for (index, language, depth, position) in chips {
         let chip_id = id.with(index);
         let rest = card * (0.94 + 0.16 * depth);
@@ -1889,7 +1313,7 @@ fn setup_language(
         let response = ui
             .interact(rect, chip_id, Sense::click())
             .on_hover_cursor(egui::CursorIcon::PointingHand);
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
         if response.hovered() {
             hovered = Some(index);
         }
@@ -1923,13 +1347,92 @@ fn setup_language(
         };
         let bubble = Rect::from_center_size(position, size);
         let rounding = (size.y * 0.28).min(14.);
-        painter.rect_filled(bubble.translate(vec2(0., 3.)), rounding, Color32::BLACK);
-        painter.rect(bubble, rounding, fill, Stroke::new(1.5_f32, edge));
-        let font = FontId::proportional((rest.y * 0.38).min(15.) * scale);
-        let text = painter.layout_no_wrap(label.to_owned(), font.clone(), Color32::WHITE);
-        let font = FontId::proportional(font.size * (size.x * 0.8 / text.size().x.max(1.)).min(1.));
-        painter.text(position, Align2::CENTER_CENTER, label, font, Color32::WHITE);
+        if response.hovered() {
+            hovered_card = Some((bubble, rounding));
+        }
+        cards_to_draw.push(CardDraw {
+            position,
+            rest,
+            size,
+            scale,
+            bubble,
+            rounding,
+            fill,
+            edge,
+            label,
+        });
     }
+
+    // Phase 2: step and paint the interactive background glyph swarm behind the cards.
+    if !minimalist {
+        const GLYPHS: [&str; 26] = [
+            "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "F", "Z",
+            "ア", "カ", "キ", "サ", "シ", "テ", "ナ", "ハ", "マ", "ラ", "ヨ", "ヲ", "ン",
+        ];
+        let swarm_id = id.with("swarm");
+        let mut swarm = ui.data(|data| {
+            data.get_temp::<LanguageSwarmState>(swarm_id)
+                .unwrap_or_else(|| LanguageSwarmState::new(canvas))
+        });
+        swarm.rescale_if_needed(canvas);
+        if !reduced_motion {
+            swarm.step(canvas, pointer_pos, hovered_card, dt);
+        }
+        let time = ui.input(|input| input.time);
+        let tick = if reduced_motion { 0 } else { (time * 9.0) as usize };
+        for p in &swarm.particles {
+            let glyph = GLYPHS[(p.glyph_seed + tick / (2 + p.glyph_seed % 4)) % GLYPHS.len()];
+            let base_r = 40 + (p.glyph_seed % 18) as u8;
+            let base_g = 62 + (p.glyph_seed % 26) as u8;
+            let base_b = 54 + (p.glyph_seed % 20) as u8;
+            let color = if let Some((card_rect, _)) = hovered_card {
+                let dist = distance_to_rect(card_rect, p.pos);
+                let glow = (1.0 - dist / 48.0).clamp(0.0, 1.0);
+                let pulse = 0.85 + 0.15 * (swarm.clock * 3.0 + p.phase).sin();
+                let t = (glow * pulse).clamp(0.0, 1.0);
+                Color32::from_rgb(
+                    lerp_u8(base_r, 92, t),
+                    lerp_u8(base_g, 224, t),
+                    lerp_u8(base_b, 170, t),
+                )
+            } else if let Some(cursor) = pointer_pos.filter(|pt| canvas.contains(*pt)) {
+                let dist = (p.pos - cursor).length();
+                let glow = (1.0 - dist / 85.0).clamp(0.0, 1.0);
+                Color32::from_rgb(
+                    lerp_u8(base_r, 76, glow),
+                    lerp_u8(base_g, 184, glow),
+                    lerp_u8(base_b, 142, glow),
+                )
+            } else {
+                Color32::from_rgb(base_r, base_g, base_b)
+            };
+            painter.text(
+                p.pos,
+                Align2::CENTER_CENTER,
+                glyph,
+                FontId::monospace(p.font_size),
+                color,
+            );
+        }
+        ui.data_mut(|data| data.insert_temp(swarm_id, swarm));
+    }
+
+    // Phase 3: paint the 6 language cards on top so labels stay crisp and unobstructed.
+    for c in cards_to_draw {
+        painter.rect_filled(c.bubble.translate(vec2(0., 3.)), c.rounding, Color32::BLACK);
+        painter.rect(
+            c.bubble,
+            c.rounding,
+            c.fill,
+            Stroke::new(1.5_f32, c.edge),
+            egui::StrokeKind::Inside,
+        );
+        let font = FontId::proportional((c.rest.y * 0.38).min(15.) * c.scale);
+        let text = painter.layout_no_wrap(c.label.to_owned(), font.clone(), Color32::WHITE);
+        let font = FontId::proportional(font.size * (c.size.x * 0.8 / text.size().x.max(1.)).min(1.));
+        painter.text(c.position, Align2::CENTER_CENTER, c.label, font, Color32::WHITE);
+    }
+
     ui.data_mut(|data| data.insert_temp(id, (angle, hovered)));
     if !reduced_motion && !minimalist {
         ui.ctx()
@@ -1939,7 +1442,7 @@ fn setup_language(
 }
 
 pub(crate) fn welcome_credits(ui: &mut egui::Ui, welcome: bool, reduced: bool) {
-    let id = egui::Id::new("welcome-credits-start");
+    let id = egui::Id::unique("welcome-credits-start");
     let initial = crate::i18n::text("msg.7a24980c0825c96c");
     if !welcome {
         ui.data_mut(|data| data.remove::<f64>(id));

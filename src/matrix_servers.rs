@@ -548,7 +548,7 @@ impl Scene {
                     );
                     next_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             next_enabled,
                             next_label,
                         )
@@ -585,7 +585,7 @@ impl Scene {
                         );
                         page_resp.widget_info(|| {
                             egui::WidgetInfo::selected(
-                                egui::WidgetType::Button,
+                                egui::Role::Button,
                                 true,
                                 page_selected,
                                 &page_label,
@@ -626,7 +626,7 @@ impl Scene {
                     );
                     prev_resp.widget_info(|| {
                         egui::WidgetInfo::labeled(
-                            egui::WidgetType::Button,
+                            egui::Role::Button,
                             prev_enabled,
                             prev_label,
                         )
@@ -665,7 +665,7 @@ impl Scene {
                             .hint_text(search_hint),
                     );
                     search_resp.widget_info(|| {
-                        egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, search_hint)
+                        egui::WidgetInfo::labeled(egui::Role::TextInput, true, search_hint)
                     });
                     let search_id = crate::ui_automation::register_node(
                         ui.ctx(),
@@ -706,7 +706,7 @@ impl Scene {
                     .hint_text(search_hint),
             );
             search_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, search_hint)
+                egui::WidgetInfo::labeled(egui::Role::TextInput, true, search_hint)
             });
             let search_id = crate::ui_automation::register_node(
                 ui.ctx(),
@@ -843,7 +843,7 @@ impl Scene {
                 .copied()
                 .unwrap_or([x + jitter, y + jitter]);
             let mut top_left = normalized_to_pixel(move_area, position);
-            let id = ui.id().with(("welcome-server", key, index));
+            let id = ui.scope_id().with(("welcome-server", key, index));
             let normal = Rect::from_min_size(top_left, card_size);
             
             let mut amount = 0.;
@@ -914,7 +914,7 @@ impl Scene {
                 };
                 response.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::SelectableLabel,
+                        egui::Role::Button,
                         true,
                         card_selected,
                         card_label,
@@ -959,7 +959,7 @@ impl Scene {
                         .clicked()
                     {
                         card_action = Some(CardContextAction::Connect(index));
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui
@@ -967,14 +967,14 @@ impl Scene {
                         .clicked()
                     {
                         card_action = Some(CardContextAction::Edit(index));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .button(crate::i18n::text("msg.405d7000d00d7ca6"))
                         .clicked()
                     {
                         card_action = Some(CardContextAction::Duplicate(index));
-                        ui.close_menu();
+                        ui.close();
                     }
                     if ui
                         .add_enabled(
@@ -984,7 +984,7 @@ impl Scene {
                         .clicked()
                     {
                         reset_position = true;
-                        ui.close_menu();
+                        ui.close();
                     }
                     ui.separator();
                     if ui
@@ -992,7 +992,7 @@ impl Scene {
                         .clicked()
                     {
                         card_action = Some(CardContextAction::Delete(index));
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
                 if reset_position {
@@ -1054,7 +1054,7 @@ impl Scene {
         if card_action.is_none()
             && self.turn.is_none()
             && !modal_open
-            && !ui.memory(|m| m.any_popup_open())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !text_edit_focused
         {
             if let Some(index) = selected_visible_index {
@@ -1138,6 +1138,7 @@ impl Scene {
                     vec![epaint::ClippedShape {
                         clip_rect: rect,
                         shape: egui::Shape::Vec(shapes),
+                        transform_after_tessellation: egui::emath::TSTransform::IDENTITY,
                     }],
                 ) {
                     if let epaint::Primitive::Mesh(mut mesh) = primitive.primitive {
@@ -1202,16 +1203,11 @@ fn tessellate_subpixel(
     ctx: &egui::Context,
     shapes: Vec<epaint::ClippedShape>,
 ) -> Vec<epaint::ClippedPrimitive> {
-    let options = epaint::TessellationOptions {
-        round_text_to_pixels: false,
-        ..ctx.tessellation_options(|options| *options)
-    };
-    let atlas = ctx.fonts(|fonts| fonts.texture_atlas());
-    let (size, discs) = {
-        let atlas = atlas.lock();
-        (atlas.size(), atlas.prepared_discs())
-    };
-    epaint::Tessellator::new(ctx.pixels_per_point(), options, size, discs).tessellate_shapes(shapes)
+    let prev = ctx.tessellation_options(|options| options.round_text_to_pixels);
+    ctx.options_mut(|options| options.tessellation_options.round_text_to_pixels = false);
+    let primitives = ctx.tessellate(shapes, ctx.pixels_per_point());
+    ctx.options_mut(|options| options.tessellation_options.round_text_to_pixels = prev);
+    primitives
 }
 
 fn paint_subpixel(painter: &egui::Painter, name: &str, draw: impl FnOnce(&egui::Painter)) {
@@ -1410,6 +1406,7 @@ fn card_shapes(
             rounding,
             rgba(mixed(background, hover_background), alpha * 0.96),
             Stroke::new(border_width, rgba(mixed(border, hover_border), alpha)),
+            egui::StrokeKind::Inside,
         )
         .into(),
     );
@@ -1473,7 +1470,7 @@ fn card_shapes(
         &server.label
     };
     let left = card.left() + 9. * scale;
-    let title_size = (painter.ctx().screen_rect().width() * 0.0112).clamp(10.88, 16.);
+    let title_size = (painter.ctx().content_rect().width() * 0.0112).clamp(10.88, 16.);
     for (value, size, color, y) in [
         (name.to_uppercase(), title_size, title, -14.),
         (server.address.clone(), 9.6, address, 4.),

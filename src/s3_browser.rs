@@ -369,8 +369,10 @@ pub struct Browser {
     error: S3Text,
     error_is_local: bool,
     pending_logged_errors: VecDeque<LoggedS3Error>,
+    pending_lifecycle_logs: VecDeque<LoggedS3Error>,
     picker: Option<PendingPicker>,
     connection_generation: u64,
+    pending_troy_audit: Option<crate::troy_audit::types::AuditTarget>,
 }
 
 fn normalize_s3_region(raw: &str) -> String {
@@ -605,11 +607,11 @@ fn show_error_banner(ui: &mut egui::Ui, text: &str) {
         return;
     }
     let color = ui.visuals().error_fg_color;
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(color.linear_multiply(0.14))
         .stroke(egui::Stroke::new(1.0_f32, color.linear_multiply(0.65)))
-        .rounding(egui::Rounding::same(4.0_f32))
-        .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 6))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
@@ -768,8 +770,26 @@ impl Browser {
         }
     }
 
+    fn record_lifecycle(&mut self, details: String) {
+        if details.trim().is_empty() {
+            return;
+        }
+        let (profile, endpoint) = self.current_error_context();
+        self.pending_lifecycle_logs.push_back(LoggedS3Error {
+            profile,
+            endpoint,
+            details,
+        });
+        while self.pending_lifecycle_logs.len() > 64 {
+            self.pending_lifecycle_logs.pop_front();
+        }
+    }
+
     pub(crate) fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
         use crate::connection_error_log::Protocol::S3;
+        while let Some(item) = self.pending_lifecycle_logs.pop_front() {
+            journal.record_raw(S3, &item.profile, &item.endpoint, &item.details);
+        }
         while let Some(item) = self.pending_logged_errors.pop_front() {
             journal.record(S3, &item.profile, &item.endpoint, &item.details);
         }
@@ -952,6 +972,90 @@ impl Browser {
                     format!("{} · {}", p.region, p.bucket),
                 )
             })
+            .collect()
+    }
+
+    fn parse_endpoint_host_port(endpoint_url: &str) -> Option<(String, u16)> {
+        let raw = endpoint_url.trim();
+        if raw.is_empty() {
+            return None;
+        }
+        let (default_port, rest) = if let Some(after) = raw.strip_prefix("http://") {
+            (80_u16, after)
+        } else if let Some(after) = raw.strip_prefix("https://") {
+            (443_u16, after)
+        } else if let Some(idx) = raw.find("://") {
+            let scheme = &raw[..idx];
+            let default = if scheme.eq_ignore_ascii_case("http") {
+                80
+            } else {
+                443
+            };
+            (default, &raw[idx + 3..])
+        } else {
+            (443_u16, raw)
+        };
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("").trim();
+        let host_port = authority
+            .rsplit_once('@')
+            .map(|(_, right)| right)
+            .unwrap_or(authority)
+            .trim();
+        if host_port.is_empty() {
+            return None;
+        }
+        if let Some(after_bracket) = host_port.strip_prefix('[') {
+            let (host, tail) = after_bracket.split_once(']')?;
+            let host = host.trim();
+            if host.is_empty() {
+                return None;
+            }
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.trim().parse::<u16>().ok())
+                .filter(|&p| p != 0)
+                .unwrap_or(default_port);
+            return Some((host.to_owned(), port));
+        }
+        if host_port.bytes().filter(|&b| b == b':').count() == 1 {
+            if let Some((host, port_str)) = host_port.rsplit_once(':') {
+                let host = host.trim();
+                if !host.is_empty() {
+                    if let Ok(port) = port_str.trim().parse::<u16>() {
+                        return Some((
+                            host.to_owned(),
+                            if port != 0 { port } else { default_port },
+                        ));
+                    }
+                }
+            }
+        }
+        Some((host_port.to_owned(), default_port))
+    }
+
+    fn profile_reachability_endpoint(profile: &Profile) -> Option<(String, u16)> {
+        if let Some(endpoint) = Self::parse_endpoint_host_port(&profile.endpoint_url) {
+            return Some(endpoint);
+        }
+        let region = profile.region.trim();
+        if region.is_empty() {
+            return None;
+        }
+        Some((format!("s3.{region}.amazonaws.com"), 443))
+    }
+
+    pub(crate) fn saved_endpoint(&self, index: usize) -> Option<(String, u16)> {
+        self.saved
+            .profiles
+            .get(index)
+            .and_then(Self::profile_reachability_endpoint)
+    }
+
+    pub(crate) fn reachability_endpoints(&self) -> Vec<(String, u16)> {
+        self.saved
+            .profiles
+            .iter()
+            .filter_map(Self::profile_reachability_endpoint)
             .collect()
     }
 
@@ -1520,6 +1624,12 @@ impl Browser {
                 self.connection = Some(Connection { requests, results });
                 self.connecting = true;
                 let bucket = self.direct_bucket.trim().to_owned();
+                let target_desc = if bucket.is_empty() {
+                    format!("Connecting S3 (region={region})")
+                } else {
+                    format!("Connecting S3 bucket={bucket} (region={region})")
+                };
+                self.record_lifecycle(target_desc);
                 let location = if bucket.is_empty() {
                     Location::Buckets { region }
                 } else {
@@ -1763,7 +1873,11 @@ impl Browser {
                 page,
                 resolved_region,
             })) => {
+                let was_connecting = self.connecting;
                 self.connecting = false;
+                if was_connecting {
+                    self.record_lifecycle("Connected to S3".into());
+                }
                 if let Some(mut request) = self.pending.take() {
                     if let Some(actual_region) = resolved_region {
                         if let Location::Objects { region, .. } = &mut request.location {
@@ -1892,6 +2006,7 @@ impl Browser {
     }
 
     pub fn disconnect(&mut self) {
+        let was_connected = self.connection.is_some();
         self.picker = None;
         self.connection_generation = self.connection_generation.wrapping_add(1);
         if let Some(progress) = self.transfer.take() {
@@ -1900,6 +2015,9 @@ impl Browser {
         self.connection = None;
         self.connecting = false;
         self.cancel_active_test();
+        if was_connected {
+            self.record_lifecycle("Disconnected from S3".into());
+        }
         self.loading = false;
         self.last_requested = None;
         self.pending = None;
@@ -1926,6 +2044,7 @@ impl Browser {
         self.create_folder_name.clear();
         self.pending_proxy_vault = None;
         self.pending_test = false;
+        self.pending_troy_audit = None;
         self.status.clear();
         self.error.clear();
         self.error_is_local = false;
@@ -1939,8 +2058,8 @@ impl Browser {
     }
 
     fn clear_secret_inputs(ctx: &egui::Context) {
-        crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::new(S3_SECRET_FIELD_ID));
-        crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::new(S3_TOKEN_FIELD_ID));
+        crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::unique(S3_SECRET_FIELD_ID));
+        crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::unique(S3_TOKEN_FIELD_ID));
     }
 
     fn close_and_cleanup(&mut self, ctx: &egui::Context) {
@@ -2085,7 +2204,7 @@ impl Browser {
                     if crate::ui_widgets::secret_text_edit_enabled(
                         ui,
                         true,
-                        egui::Id::new(S3_SECRET_FIELD_ID),
+                        egui::Id::unique(S3_SECRET_FIELD_ID),
                         Some(egui::vec2(field_width, ui.spacing().interact_size.y)),
                         &mut *self.secret,
                     )
@@ -2117,7 +2236,7 @@ impl Browser {
                 if crate::ui_widgets::secret_text_edit_enabled(
                     ui,
                     true,
-                    egui::Id::new(S3_TOKEN_FIELD_ID),
+                    egui::Id::unique(S3_TOKEN_FIELD_ID),
                     None,
                     &mut *self.token,
                 )
@@ -2141,7 +2260,7 @@ impl Browser {
             let mut confirm_abort = false;
             let mut keep_open = false;
             crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
-                .id(egui::Id::new("s3-confirm-close-transfer"))
+                .id(egui::Id::unique("s3-confirm-close-transfer"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2185,7 +2304,7 @@ impl Browser {
             let mut skip_file = false;
             let mut cancel_remaining = false;
             crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
-                .id(egui::Id::new("s3-confirm-overwrite-object"))
+                .id(egui::Id::unique("s3-confirm-overwrite-object"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2258,7 +2377,7 @@ impl Browser {
             let mut rename_folder = false;
             let mut cancelled = false;
             crate::ui_dialogs::Window::new("msg.fcead30f269d035a")
-                .id(egui::Id::new("s3-confirm-prefix-exists"))
+                .id(egui::Id::unique("s3-confirm-prefix-exists"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2321,7 +2440,7 @@ impl Browser {
             let mut confirmed = false;
             let mut cancelled = false;
             crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
-                .id(egui::Id::new("s3-confirm-delete-object"))
+                .id(egui::Id::unique("s3-confirm-delete-object"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2367,7 +2486,7 @@ impl Browser {
             let mut cancelled = false;
             let sanitized = sanitize_folder_name(&self.create_folder_name);
             crate::ui_dialogs::Window::new("msg.fcead30f269d035a")
-                .id(egui::Id::new("s3-create-prefix-dialog"))
+                .id(egui::Id::unique("s3-create-prefix-dialog"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2436,7 +2555,7 @@ impl Browser {
             let mut confirmed = false;
             let mut cancelled = false;
             crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
-                .id(egui::Id::new("s3-confirm-reset-snapshot"))
+                .id(egui::Id::unique("s3-confirm-reset-snapshot"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
@@ -2601,7 +2720,7 @@ impl Browser {
         let mut open = true;
         let mut cancel_close = false;
         let browser_active = self.is_browser_active();
-        let s3_window = crate::ui_dialogs::Window::new(S3_WINDOW_TITLE);
+        let s3_window = crate::ui_dialogs::Window::new(S3_WINDOW_TITLE).independent(true);
         let s3_viewport = s3_window.viewport_id();
         let has_modal_child = self.confirm_close
             || self.confirm_overwrite.is_some()
@@ -2888,7 +3007,7 @@ impl Browser {
                     .unwrap_or_default()
             });
             let request = crate::file_picker::Request {
-                id: egui::Id::new("s3-transfer-picker"),
+                id: egui::Id::unique("s3-transfer-picker"),
                 owner: viewport,
                 title: Some(title),
                 mode,
@@ -2916,6 +3035,171 @@ impl Browser {
             self.error = S3Text::Phrase("msg.cc993a7d4be5ccd4");
             self.error_is_local = true;
         }
+    }
+
+    /// Drains any pending Troy Disk Auditor launch request triggered from the S3 Browser toolbar.
+    pub fn take_pending_troy_audit(&mut self) -> Option<crate::troy_audit::types::AuditTarget> {
+        self.pending_troy_audit.take()
+    }
+
+    /// Returns active in-memory S3 credentials for `(endpoint_url, region, bucket)` (if connected
+    /// to the same normalized endpoint and region) so `QuasarDestinationPicker` can reuse live
+    /// session auth without leaking credentials across S3 accounts.
+    #[allow(dead_code)]
+    pub(crate) fn active_s3_auth_for_endpoint(
+        &self,
+        endpoint_url: Option<&str>,
+        region: &str,
+        bucket: &str,
+    ) -> Option<crate::troy_audit::types::AuditAuthInput> {
+        if self.connection.is_none() || self.access_key.trim().is_empty() || self.secret.is_empty()
+        {
+            return None;
+        }
+        let active_ep = normalize_s3_endpoint_for_match(
+            (!self.endpoint_url.trim().is_empty()).then_some(self.endpoint_url.as_str()),
+        );
+        let target_ep = normalize_s3_endpoint_for_match(endpoint_url);
+        if active_ep != target_ep {
+            return None;
+        }
+        let active_region = match &self.location {
+            Some(Location::Objects { region, .. }) | Some(Location::Buckets { region })
+                if !region.trim().is_empty() =>
+            {
+                region.as_str()
+            }
+            _ => self.region.as_str(),
+        };
+        if normalize_s3_region_for_match(active_region) != normalize_s3_region_for_match(region) {
+            return None;
+        }
+        let matches_bucket = match &self.location {
+            Some(Location::Objects { bucket: cur, .. }) => cur == bucket,
+            Some(Location::Buckets { .. }) => !bucket.trim().is_empty(),
+            None => self.direct_bucket == bucket,
+        };
+        if !matches_bucket {
+            return None;
+        }
+        Some(crate::troy_audit::types::AuditAuthInput::S3Keys {
+            access_key_id: self.access_key.trim().to_owned(),
+            secret_access_key: self.secret.clone(),
+            session_token: (!self.token.is_empty()).then(|| self.token.clone()),
+        })
+    }
+
+    /// Legacy single-argument lookup retained for compatibility; never wildcards across
+    /// `Location::Buckets` so cross-account credentials cannot leak.
+    #[allow(dead_code)]
+    pub(crate) fn active_s3_auth_for(
+        &self,
+        bucket: &str,
+    ) -> Option<crate::troy_audit::types::AuditAuthInput> {
+        if self.connection.is_none() || self.access_key.trim().is_empty() || self.secret.is_empty()
+        {
+            return None;
+        }
+        let matches_bucket = match &self.location {
+            Some(Location::Objects { bucket: cur, .. }) => cur == bucket,
+            Some(Location::Buckets { .. }) => false,
+            None => self.direct_bucket == bucket,
+        };
+        if !matches_bucket {
+            return None;
+        }
+        Some(crate::troy_audit::types::AuditAuthInput::S3Keys {
+            access_key_id: self.access_key.trim().to_owned(),
+            secret_access_key: self.secret.clone(),
+            session_token: (!self.token.is_empty()).then(|| self.token.clone()),
+        })
+    }
+
+    /// Reveals an S3 object/prefix inside the S3 Browser window.
+    pub fn reveal_troy_s3_path(
+        &mut self,
+        ctx: &egui::Context,
+        bucket: &str,
+        remote_key: &str,
+    ) -> bool {
+        if !crate::enterprise_policy::current().allow_s3 {
+            return false;
+        }
+        self.visible = true;
+        self.pending_focus = true;
+        crate::ui_dialogs::Window::new(S3_WINDOW_TITLE).focus_existing(ctx);
+        let trimmed = remote_key.trim_start_matches('/');
+        let prefix = if trimmed.ends_with('/') {
+            trimmed.to_owned()
+        } else if let Some((dir, _)) = trimmed.rsplit_once('/') {
+            format!("{dir}/")
+        } else {
+            String::new()
+        };
+        let region = match &self.location {
+            Some(Location::Objects { region, .. }) | Some(Location::Buckets { region })
+                if !region.is_empty() =>
+            {
+                region.clone()
+            }
+            _ => self.region.clone(),
+        };
+        if self.connection.is_some() {
+            self.request(
+                Location::Objects {
+                    bucket: bucket.to_owned(),
+                    region,
+                    prefix,
+                },
+                None,
+            );
+            true
+        } else {
+            false
+        }
+    }
+
+    fn build_troy_audit_target_for_location(
+        &self,
+        location: &Location,
+    ) -> Option<crate::troy_audit::types::AuditTarget> {
+        use crate::troy_audit::types::{AuditAuthInput, AuditTarget, QuasarEndpoint};
+
+        if !crate::enterprise_policy::current().allow_s3 {
+            return None;
+        }
+        let Location::Objects {
+            bucket,
+            region,
+            prefix,
+        } = location
+        else {
+            return None;
+        };
+        let endpoint_url = (!self.endpoint_url.trim().is_empty())
+            .then(|| self.endpoint_url.trim().to_owned());
+        let profile_name = if !self.profile_name.trim().is_empty() {
+            self.profile_name.trim().to_owned()
+        } else {
+            bucket.clone()
+        };
+        let ep = QuasarEndpoint::S3 {
+            profile_name,
+            endpoint_url,
+            region: region.clone(),
+            bucket: bucket.clone(),
+            prefix: prefix.clone(),
+            force_path_style: self.force_path_style,
+        };
+        let mut target = AuditTarget::new(ep, prefix.clone(), false);
+        if !self.access_key.trim().is_empty() && !self.secret.is_empty() {
+            target.auth = AuditAuthInput::S3Keys {
+                access_key_id: self.access_key.trim().to_owned(),
+                secret_access_key: self.secret.clone(),
+                session_token: (!self.token.is_empty()).then(|| self.token.clone()),
+            };
+        }
+        Some(target)
     }
 
     fn show_page(
@@ -2996,6 +3280,19 @@ impl Browser {
                 {
                     navigate = Some(location.clone());
                 }
+                let audit_enabled = matches!(&location, Location::Objects { .. })
+                    && crate::enterprise_policy::current().allow_s3;
+                if crate::ui_widgets::icon_button(
+                    ui,
+                    crate::ui_widgets::Icon::DiskAuditor,
+                    crate::troy_audit::strings::toolbar_tooltip(),
+                    false,
+                    audit_enabled,
+                )
+                .clicked()
+                {
+                    self.pending_troy_audit = self.build_troy_audit_target_for_location(&location);
+                }
             });
             ui.add_space(4.0);
             crate::ui_widgets::pasteable_singleline(
@@ -3052,7 +3349,7 @@ impl Browser {
         } else {
             self.cursor.index = None;
         }
-        let popup_open = ui.memory(|m| m.any_popup_open()) || self.context_menu_open;
+        let popup_open = egui::Popup::is_any_open(ui.ctx()) || self.context_menu_open;
         let focused_other = ui.memory(|m| m.focused()).is_some_and(|id| {
             self.last_focused_list_row_id != Some(id) && !self.list_row_ids.contains(&id)
         });
@@ -3232,7 +3529,7 @@ impl Browser {
                                                     .clicked()
                                                     {
                                                         download_key = Some(key_for_menu.clone());
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                     ui.separator();
                                                     if crate::ui_widgets::tree_menu_item(
@@ -3246,7 +3543,7 @@ impl Browser {
                                                             ui.ctx(),
                                                             s3_uri.clone(),
                                                         );
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                     if crate::ui_widgets::tree_menu_item(
                                                         ui,
@@ -3259,7 +3556,7 @@ impl Browser {
                                                             ui.ctx(),
                                                             key_for_menu.clone(),
                                                         );
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                     ui.separator();
                                                     if crate::ui_widgets::tree_menu_item(
@@ -3274,7 +3571,7 @@ impl Browser {
                                                             region: region_for_menu.clone(),
                                                             key: key_for_menu.clone(),
                                                         });
-                                                        ui.close_menu();
+                                                        ui.close();
                                                     }
                                                 });
                                             }
@@ -3327,7 +3624,7 @@ impl Browser {
                         }
                     });
                 ui.spacing_mut().item_spacing.y = prev_spacing_y;
-                self.list_scroll_offset = scroll_out.state.offset.y;
+                self.list_scroll_offset = scroll_out.state.clamped_offset().y;
                 self.list_viewport_height = scroll_out.inner_rect.height();
             }
         });
@@ -4116,3 +4413,29 @@ fn is_folder_placeholder(key: &str, prefix: &str, size: Option<i64>) -> bool {
 
 
 
+
+#[allow(dead_code)]
+fn normalize_s3_endpoint_for_match(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Ok(parsed) = url::Url::parse(trimmed) {
+        let scheme = parsed.scheme().to_ascii_lowercase();
+        let host = parsed.host_str().unwrap_or("").to_ascii_lowercase();
+        let port_part = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+        let path = parsed.path().trim_end_matches('/');
+        return Some(format!("{scheme}://{host}{port_part}{path}"));
+    }
+    Some(trimmed.to_ascii_lowercase())
+}
+
+#[allow(dead_code)]
+fn normalize_s3_region_for_match(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        "us-east-1".to_string()
+    } else {
+        trimmed.to_ascii_lowercase()
+    }
+}

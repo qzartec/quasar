@@ -1040,7 +1040,7 @@ impl Manager {
         let mut open = true;
         let busy = self.job.is_some() || self.file_picker.is_some();
         crate::ui_dialogs::Window::new("msg.fe1743df26db87ef")
-            .id(egui::Id::new(("ai-auth-manager", &profile.id)))
+            .id(egui::Id::unique(("ai-auth-manager", &profile.id)))
             .open(&mut open)
             .default_size([900.0, 506.0])
             .body_scroll(false)
@@ -1095,7 +1095,7 @@ impl Manager {
                                             ui.ctx(),
                                             code.clone(),
                                         );
-                                        ui.close_menu();
+                                        ui.close();
                                     }
                                 });
                                 if ui.button(copy_label).clicked() {
@@ -1189,7 +1189,7 @@ impl Manager {
             {
                 broker.activate_owner(owner);
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("ai-auth-credential-picker"),
+                    id: egui::Id::unique("ai-auth-credential-picker"),
                     owner: viewport,
                     title: Some("msg.b47314f4829a0e43"),
                     mode: crate::file_picker::Mode::OpenFile,
@@ -1272,7 +1272,7 @@ impl Manager {
         crate::ui_widgets::secret_multiline_edit_enabled(
             ui,
             !busy,
-            egui::Id::new(("ai-auth-secret", &profile.id)),
+            egui::Id::unique(("ai-auth-secret", &profile.id)),
             desired_rows,
             &mut *self.secret,
         );
@@ -1693,7 +1693,7 @@ impl Manager {
         let mut allow = false;
         let mut deny = false;
         crate::ui_dialogs::Window::new("msg.86ad453220b08451")
-            .id(egui::Id::new("ai-operation-consent"))
+            .id(egui::Id::unique("ai-operation-consent"))
             .modal(true)
             .owner(self.owner)
             .open(&mut open)
@@ -1826,7 +1826,7 @@ impl Manager {
         let mut open = true;
         let mut confirmed = false;
         crate::ui_dialogs::Window::new("msg.4f6e66a3e969b80d")
-            .id(egui::Id::new("ai-delete-credential"))
+            .id(egui::Id::unique("ai-delete-credential"))
             .modal(true)
             .owner(self.owner)
             .open(&mut open)
@@ -1868,7 +1868,7 @@ impl Manager {
         let mut accept = false;
         let mut reject = false;
         crate::ui_dialogs::Window::new("msg.a23662d4ccd50412")
-            .id(egui::Id::new("ai-auth-account-review"))
+            .id(egui::Id::unique("ai-auth-account-review"))
             .modal(true)
             .owner(self.owner)
             .open(&mut open)

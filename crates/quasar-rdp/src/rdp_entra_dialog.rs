@@ -181,7 +181,7 @@ impl EntraDialog {
         let viewport = ctx.viewport_id();
         if self.owner == Some(viewport) {
             Window::new(Self::TITLE)
-                .id(egui::Id::new(Self::WINDOW_ID))
+                .id(egui::Id::unique(Self::WINDOW_ID))
                 .focus_existing(ctx);
             return;
         }
@@ -207,7 +207,7 @@ impl EntraDialog {
         let mut cancel = false;
         let mut action = None;
         Window::new(Self::TITLE)
-            .id(egui::Id::new(Self::WINDOW_ID))
+            .id(egui::Id::unique(Self::WINDOW_ID))
             .owner(owner)
             .owner_modal(true)
             .default_width(620.0)

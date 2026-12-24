@@ -11,8 +11,20 @@ pub enum ToolbarAction {
     ToggleCopyMode,
     TogglePortForwards,
     OpenHostTools,
+    OpenDiskAuditor,
     ToggleAsciicast,
     ToggleStreamerMode,
+}
+
+/// Returns `true` when the Troy Disk Auditor toolbar button should be enabled for `tab`.
+#[must_use]
+pub(crate) fn disk_auditor_enabled_for_terminal(tab: &Terminal) -> bool {
+    if tab.ssh_profile_for_navigation().is_some() {
+        let policy = crate::enterprise_policy::current();
+        !tab.ended && tab.ssh_authenticated() && (policy.allow_ssh || policy.allow_sftp)
+    } else {
+        tab.is_local_session()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -180,6 +192,17 @@ pub(crate) fn show_extended_actions_with_motion(
     {
         actions.push(ToolbarAction::OpenHostTools);
     }
+    if command_button(
+        ui,
+        ui_widgets::Icon::DiskAuditor,
+        crate::troy_audit::strings::toolbar_tooltip(),
+        false,
+        disk_auditor_enabled_for_terminal(tab),
+    )
+    .clicked()
+    {
+        actions.push(ToolbarAction::OpenDiskAuditor);
+    }
     let recording = tab.is_asciicast_recording();
     let rec_icon = if recording {
         ui_widgets::Icon::Stop
@@ -264,7 +287,7 @@ pub(crate) fn show(
     let search_width = (row_width - height - gap)
         .clamp(MIN_SEARCH_WIDTH, MAX_SEARCH_WIDTH)
         .min(row_width);
-    let search_open_key = egui::Id::new(("terminal-toolbar-search-open", tab.id));
+    let search_open_key = egui::Id::unique(("terminal-toolbar-search-open", tab.id));
     let search_was_open = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(search_open_key).unwrap_or(false));
@@ -284,7 +307,7 @@ pub(crate) fn show(
         );
         search.widget_info(|| {
             egui::WidgetInfo::labeled(
-                egui::WidgetType::Button,
+                egui::Role::Button,
                 true,
                 i18n::text("msg.180f58ab975323f9"),
             )
@@ -294,19 +317,19 @@ pub(crate) fn show(
 
         let _ = bell;
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new("terminal-search-target-width"), search_width);
-            data.insert_temp(egui::Id::new("terminal-search-rendered-open"), false);
-            data.remove_temp::<bool>(egui::Id::new("terminal-search-closed-refocus"));
+            data.insert_temp(egui::Id::unique("terminal-search-target-width"), search_width);
+            data.insert_temp(egui::Id::unique("terminal-search-rendered-open"), false);
+            data.remove_temp::<bool>(egui::Id::unique("terminal-search-closed-refocus"));
         });
         tab.show_search(ui, search.clicked());
         let (rendered_open, refocus_terminal) = ui.ctx().data_mut(|data| {
             let open = data
-                .remove_temp::<bool>(egui::Id::new("terminal-search-rendered-open"))
+                .remove_temp::<bool>(egui::Id::unique("terminal-search-rendered-open"))
                 .unwrap_or(false);
             let refocus = data
-                .remove_temp::<bool>(egui::Id::new("terminal-search-closed-refocus"))
+                .remove_temp::<bool>(egui::Id::unique("terminal-search-closed-refocus"))
                 .unwrap_or(false);
-            data.remove_temp::<f32>(egui::Id::new("terminal-search-target-width"));
+            data.remove_temp::<f32>(egui::Id::unique("terminal-search-target-width"));
             data.insert_temp(search_open_key, open);
             (open, refocus)
         });
@@ -359,7 +382,7 @@ fn show_encoding(ui: &mut egui::Ui, tab: &mut Terminal, error: &mut String) {
                 .selectable_value(&mut selected, choice, choice.label())
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
             }
         }
     });
@@ -404,6 +427,16 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
     let count = directory.history().len().min(50);
     let has_history = count != 0;
     let popup = ui.make_persistent_id(("ssh-history-bubble", tab.id));
+    let history_open_id = popup.with("history-open");
+    if egui::Popup::is_id_open(ui.ctx(), popup) {
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(history_open_id, true);
+        });
+        egui::Popup::close_id(ui.ctx(), popup);
+    }
+    let was_history_open = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(history_open_id).unwrap_or(false));
     let label = i18n::text("msg.7d049346ca7825c4");
     let bubble = ui_widgets::pulsing_icon_button(
         ui,
@@ -411,15 +444,18 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
         label,
         has_history,
         has_history,
-        animate && has_history && !tab.ended && !ui.memory(|memory| memory.is_popup_open(popup)),
+        animate && has_history && !tab.ended && !was_history_open,
     )
     .on_disabled_hover_text(label);
     ui_widgets::reveal_focused(ui, &bubble);
     
     if bubble.clicked() {
-        ui.memory_mut(|memory| memory.toggle_popup(popup));
+        ui.ctx().data_mut(|data| {
+            let open = data.get_temp::<bool>(history_open_id).unwrap_or(false);
+            data.insert_temp(history_open_id, !open);
+        });
     }
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let width = (screen.width() * 0.36_f32)
         .clamp(80.0_f32, 320.0_f32)
         .min(screen.width());
@@ -428,7 +464,7 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
     let available_rows = (screen.height() - 12.0_f32 - frame_margin).max(1.0_f32);
     let rows = count.clamp(1, 15) as f32;
     let min_row =
-        ui.fonts(|fonts| fonts.row_height(&egui::TextStyle::Monospace.resolve(ui.style())))
+        ui.ctx().fonts_mut(|fonts| fonts.row_height(&egui::TextStyle::Monospace.resolve(ui.style())))
             + 1.0_f32;
     let row_height = (available_rows / rows - row_gap)
         .min(ui_widgets::CONTROL)
@@ -446,7 +482,10 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
     let mut close = false;
     let mut preview = None;
     let can_insert = tab.ssh_authenticated();
-    if has_history && ui.memory(|memory| memory.is_popup_open(popup)) {
+    let is_history_open = ui
+        .ctx()
+        .data(|data| data.get_temp::<bool>(history_open_id).unwrap_or(false));
+    if has_history && is_history_open {
         let area = egui::Area::new(popup)
             .order(egui::Order::Foreground)
             .fade_in(false)
@@ -553,7 +592,10 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
         close |= ui.input(|input| input.key_pressed(egui::Key::Escape));
     }
     if close {
-        ui.memory_mut(|memory| memory.close_popup());
+        ui.ctx().data_mut(|data| {
+            data.insert_temp(history_open_id, false);
+        });
+        egui::Popup::close_id(ui.ctx(), popup);
     }
     if let Some(command) = command {
         let mut input_id = crate::App::terminal_input_id(tab);
@@ -563,7 +605,7 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
         } else {
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
-                    egui::Id::new(("terminal-toolbar-paste-request", tab.id)),
+                    egui::Id::unique(("terminal-toolbar-paste-request", tab.id)),
                     command,
                 );
             });
@@ -574,9 +616,11 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
 
 pub(crate) fn take_pending_paste(ctx: &egui::Context, tab_id: u64) -> Option<String> {
     ctx.data_mut(|data| {
-        data.remove_temp::<String>(egui::Id::new(("terminal-toolbar-paste-request", tab_id)))
+        data.remove_temp::<String>(egui::Id::unique(("terminal-toolbar-paste-request", tab_id)))
     })
 }
+
+
 
 
 

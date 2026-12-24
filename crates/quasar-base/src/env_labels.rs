@@ -1,5 +1,5 @@
 use anyhow::{bail, ensure, Result};
-use eframe::egui::{self, Color32, Pos2, Rect, Response, RichText, Rounding, Sense, Stroke, Ui};
+use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, Response, RichText, Sense, Stroke, Ui};
 use serde::{Deserialize, Serialize};
 
 pub const STORAGE_FILE: &str = "environments.json";
@@ -503,7 +503,7 @@ impl Registry {
 
 pub fn paint_prod_top_stripe(painter: &egui::Painter, rect: Rect) {
     let stripe = Rect::from_min_max(rect.min, Pos2::new(rect.max.x, (rect.min.y + 2.0).min(rect.max.y)));
-    painter.rect_filled(stripe, Rounding::ZERO, ColorId::Red.border_color());
+    painter.rect_filled(stripe, CornerRadius::ZERO, ColorId::Red.border_color());
 }
 
 fn paint_shape_marker(painter: &egui::Painter, center: Pos2, radius: f32, shape: BadgeShape, color: Color32) {
@@ -535,7 +535,7 @@ fn paint_shape_marker(painter: &egui::Painter, center: Pos2, radius: f32, shape:
         BadgeShape::Tag => {
             let side = radius * 1.45;
             let square = Rect::from_center_size(center, egui::vec2(side, side));
-            painter.rect_filled(square, Rounding::same(1.5), color);
+            painter.rect_filled(square, CornerRadius::same(2), color);
         }
     }
 }
@@ -610,10 +610,10 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
         let rounding = match env.shape {
-            BadgeShape::Shield => Rounding::same(2.0),
-            BadgeShape::Diamond => Rounding::same(4.0),
-            BadgeShape::Circle => Rounding::same(size.y * 0.5),
-            BadgeShape::Tag | BadgeShape::None => Rounding::same(3.0),
+            BadgeShape::Shield => CornerRadius::same(2),
+            BadgeShape::Diamond => CornerRadius::same(4),
+            BadgeShape::Circle => CornerRadius::same((size.y * 0.5).round() as u8),
+            BadgeShape::Tag | BadgeShape::None => CornerRadius::same(3),
         };
         let stroke_width = if env.is_prod() { 1.5_f32 } else { 1.0_f32 };
         ui.painter().rect(
@@ -621,6 +621,7 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
             rounding,
             env.bg_color(),
             Stroke::new(stroke_width, env.border_color()),
+            egui::StrokeKind::Inside,
         );
         let center = Pos2::new(rect.min.x + pad_x + 4.0, rect.center().y);
         paint_shape_marker(ui.painter(), center, 3.6, env.shape, env.border_color());
@@ -635,7 +636,7 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
 
 pub fn selector_field(
     ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     current: &mut String,
     registry: &Registry,
 ) -> bool {
@@ -648,7 +649,7 @@ pub fn selector_field(
 
 pub fn selector(
     ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     current: &mut String,
     registry: &Registry,
 ) -> bool {
@@ -659,7 +660,7 @@ pub fn selector(
     } else {
         format!("{} {}", resolved.glyph, resolved.display_label)
     };
-    egui::ComboBox::from_id_salt(id_salt)
+    egui::ComboBox::from_id_salt(egui::Id::unique(id_salt))
         .selected_text(selected_text)
         .width(ui.available_width().max(110.0))
         .show_ui(ui, |ui| {
@@ -732,7 +733,7 @@ pub fn editor_ui(ui: &mut Ui, registry: &mut Registry, state: &mut EditorState) 
         let mut confirmed = false;
         let mut cancelled = false;
         crate::ui_dialogs::Window::new("msg.faca3f35e93d0959")
-            .id(egui::Id::new("env-label-delete-confirm"))
+            .id(egui::Id::unique("env-label-delete-confirm"))
             .owner(ui.ctx().viewport_id())
             .open(&mut open)
             .modal(true)

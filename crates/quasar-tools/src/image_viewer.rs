@@ -795,7 +795,7 @@ impl Viewer {
                 self.error.clear();
                 crate::ui_widgets::notify(
                     viewport_ctx,
-                    egui::Id::new("image-viewer-copy-image"),
+                    egui::Id::unique("image-viewer-copy-image"),
                     crate::i18n::text("msg.425bbb92e670119e"),
                 );
             }
@@ -1011,6 +1011,7 @@ impl Viewer {
         };
         let mut visible = self.visible;
         let mut window = crate::ui_dialogs::Window::new("msg.0a6258a5f30f27c8")
+            .independent(true)
             .open(&mut visible)
             .body_scroll(false);
         if let Some(caption) = &caption {
@@ -1030,7 +1031,8 @@ impl Viewer {
                                     .raw
                                     .dropped_files
                                     .iter()
-                                    .find_map(|file| file.path.clone())
+                                    .next()
+                                    .map(|file| file.path().to_path_buf())
                             })
                             .flatten()
                     })
@@ -1228,7 +1230,7 @@ impl Viewer {
             self.refresh(ctx);
         }
         
-        let search_id = egui::Id::new("image-viewer-search");
+        let search_id = egui::Id::unique("image-viewer-search");
         let mut inline_search = false;
         ui.horizontal_wrapped(|ui| {
             use crate::ui_widgets::{icon_button, sized_icon_button, tooltip_with_shortcut, Icon};
@@ -1467,11 +1469,11 @@ impl Viewer {
         }
         ui.horizontal(|ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.1fb883143c35e685"));
-            let margin = egui::Margin::symmetric(4.0, 2.0);
+            let margin = egui::Margin::symmetric(4, 2);
             let edit_width = (ui.available_width() - margin.sum().x).max(24.0);
             let response = crate::ui_widgets::pasteable_singleline_with_id(
                 ui,
-                egui::Id::new("image-viewer-address"),
+                egui::Id::unique("image-viewer-address"),
                 egui::TextEdit::singleline(&mut self.address)
                     .margin(margin)
                     .desired_width(edit_width)
@@ -1520,11 +1522,11 @@ impl Viewer {
             let sidebar_w = (ui.available_width() * 0.18).clamp(136.0, 178.0);
             let avail_h = ui.available_height().max(120.0);
             ui.horizontal_top(|ui| {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                    .rounding(4.0)
-                    .inner_margin(egui::Margin::same(6.0))
+                    .corner_radius(4)
+                    .inner_margin(egui::Margin::same(6))
                     .show(ui, |ui| {
                         ui.vertical(|ui| {
                             ui.set_width((sidebar_w - 12.0).max(80.0));
@@ -1660,7 +1662,7 @@ impl Viewer {
                     }
                 }
             }
-            let list_focus_id = egui::Id::new("image-viewer-list-focus");
+            let list_focus_id = egui::Id::unique("image-viewer-list-focus");
             let want_scroll = std::mem::take(&mut browser.scroll_to_selected);
             let selected_pos = browser.selected.as_ref().and_then(|selected| {
                 shown
@@ -1743,7 +1745,7 @@ impl Viewer {
                                     .add(egui::Button::new(open_label).shortcut_text("Enter"))
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     activate = Some(if directory {
                                         Activate::Directory(ctx_path.clone())
                                     } else {
@@ -1760,7 +1762,7 @@ impl Viewer {
                                         )
                                         .clicked()
                                     {
-                                        ui.close_menu();
+                                        ui.close();
                                         open_fullscreen_path = Some(ctx_path.clone());
                                     }
                                 }
@@ -1775,7 +1777,7 @@ impl Viewer {
                                         )
                                         .clicked()
                                     {
-                                        ui.close_menu();
+                                        ui.close();
                                         copy_ctx_image_path = Some(ctx_path.clone());
                                     }
                                 }
@@ -1788,7 +1790,7 @@ impl Viewer {
                                     )
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     copy_ctx_text_path = Some(ctx_path.clone());
                                 }
                             });
@@ -1820,8 +1822,12 @@ impl Viewer {
             );
             if list_focus_resp.has_focus() {
                 browser.list_focus = true;
-                ui.painter()
-                    .rect_stroke(list_rect, 3.0, ui.visuals().selection.stroke);
+                ui.painter().rect_stroke(
+                    list_rect,
+                    3,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
             }
             if let Some(focused) = ui.memory(|memory| memory.focused()) {
                 if focused != list_focus_id {
@@ -2279,7 +2285,7 @@ impl Viewer {
             self.zoom / 100.0
         };
         let scale = ctx.animate_value_with_time(
-            egui::Id::new(("image-scale", self.picture_generation)),
+            egui::Id::unique(("image-scale", self.picture_generation)),
             target_scale,
             ui.style().animation_time,
         );
@@ -2287,7 +2293,7 @@ impl Viewer {
         let (canvas_rect, response) =
             ui.allocate_exact_size(viewport, egui::Sense::click_and_drag());
         if response.hovered() {
-            let scroll_y = ui.input(|i| i.raw_scroll_delta.y);
+            let scroll_y = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll_y.abs() > 0.5 {
                 let factor = if scroll_y > 0.0 { 1.15 } else { 1.0 / 1.15 };
                 self.step_zoom(factor, fit_scale);
@@ -2328,7 +2334,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 menu_copy_image = true;
             }
             if ui
@@ -2338,7 +2344,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 menu_copy_path = true;
             }
             ui.separator();
@@ -2351,7 +2357,7 @@ impl Viewer {
                 .add(egui::Button::new(fs_menu_label).shortcut_text("F11"))
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 menu_toggle_fullscreen = true;
             }
             ui.separator();
@@ -2362,7 +2368,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 self.fit = true;
                 self.pan = egui::Vec2::ZERO;
             }
@@ -2373,7 +2379,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 self.fit = false;
                 self.zoom = 100.0;
                 self.pan = egui::Vec2::ZERO;
@@ -2385,7 +2391,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 self.step_zoom(1.25, fit_scale);
             }
             if ui
@@ -2395,7 +2401,7 @@ impl Viewer {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 self.step_zoom(0.8, fit_scale);
             }
             if has_siblings {
@@ -2407,7 +2413,7 @@ impl Viewer {
                     )
                     .clicked()
                 {
-                    ui.close_menu();
+                    ui.close();
                     self.step_sibling(ctx, -1);
                 }
                 if ui
@@ -2417,7 +2423,7 @@ impl Viewer {
                     )
                     .clicked()
                 {
-                    ui.close_menu();
+                    ui.close();
                     self.step_sibling(ctx, 1);
                 }
             }
@@ -2535,12 +2541,8 @@ fn column_header(
         );
         let resp = ui.interact(
             cell_rect,
-            ui.id().with(("img-sort-col", key)),
-            egui::Sense {
-                click: true,
-                drag: false,
-                focusable: false,
-            },
+            ui.scope_id().with(("img-sort-col", key)),
+            egui::Sense::CLICK,
         );
         if resp.hovered() {
             ui.painter()
@@ -2625,19 +2627,20 @@ fn entry_row(
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(
         egui::vec2(ui.available_width(), crate::ui_widgets::CONTROL),
-        egui::Sense {
-            click: true,
-            drag: false,
-            focusable: false,
-        },
+        egui::Sense::CLICK,
     );
     if !ui.is_rect_visible(rect) {
         return response;
     }
     let visuals = ui.style().interact_selectable(&response, selected);
     if selected || response.hovered() {
-        ui.painter()
-            .rect(rect.shrink(1.5), 4.0, visuals.weak_bg_fill, visuals.bg_stroke);
+        ui.painter().rect(
+            rect.shrink(1.5),
+            4,
+            visuals.weak_bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
     } else if zebra {
         ui.painter()
             .rect_filled(rect.shrink(1.5), 2.0, ui.visuals().faint_bg_color);

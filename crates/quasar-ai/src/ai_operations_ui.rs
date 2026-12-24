@@ -756,7 +756,7 @@ impl Manager {
             OperationPhrase("msg.0f02a3224fb216f8")
         );
         let existing_pixels = self.images.iter().fold(0usize, |sum, image| {
-            let size = image.texture.size();
+            let size = image.texture.resolution();
             sum.saturating_add(size[0].saturating_mul(size[1]).saturating_mul(4))
         });
         ensure!(
@@ -818,7 +818,7 @@ impl Manager {
             .as_ref()
             .map(|secret| Zeroizing::new(secret.to_string()));
         let existing_pixels = self.images.iter().fold(0usize, |sum, image| {
-            let size = image.texture.size();
+            let size = image.texture.resolution();
             sum.saturating_add(size[0].saturating_mul(size[1]).saturating_mul(4))
         });
         let (send, receive) = mpsc::sync_channel(1);
@@ -1424,7 +1424,7 @@ impl Manager {
         let mut remove_preview = None;
         let mut owner = ctx.viewport_id();
         crate::ui_dialogs::Window::new("msg.4a8b7e14a89d79f4")
-            .id(egui::Id::new("ai-independent-operation"))
+            .id(egui::Id::unique("ai-independent-operation"))
             .open(&mut open)
             .default_size([960., 540.])
             .show(ctx, |ui| {
@@ -1513,7 +1513,7 @@ impl Manager {
             let mut allow = false;
             let mut refuse = false;
             crate::ui_dialogs::Window::new("msg.c4ad0e9cb742f7eb")
-                .id(egui::Id::new("ai-independent-operation-consent"))
+                .id(egui::Id::unique("ai-independent-operation-consent"))
                 .owner(owner)
                 .open(&mut consent_open)
                 .modal(true)
@@ -1610,7 +1610,7 @@ impl Manager {
             let mut allow = false;
             let mut refuse = false;
             crate::ui_dialogs::Window::new("msg.03c7de70780904ad")
-                .id(egui::Id::new("ai-image-job-poll-consent"))
+                .id(egui::Id::unique("ai-image-job-poll-consent"))
                 .owner(owner)
                 .open(&mut open)
                 .modal(true)
@@ -1664,7 +1664,7 @@ impl Manager {
             let mut allow = false;
             let mut cancel = false;
             crate::ui_dialogs::Window::new("msg.0871dfddac4ad273")
-                .id(egui::Id::new("ai-image-download-consent"))
+                .id(egui::Id::unique("ai-image-download-consent"))
                 .owner(owner)
                 .open(&mut open)
                 .modal(true)
@@ -1743,7 +1743,7 @@ impl Manager {
             broker.activate_owner(owner);
             let attach = matches!(&action, PickerAction::Attach { .. });
             let request = crate::file_picker::Request {
-                id: egui::Id::new("ai-operation-file-picker"),
+                id: egui::Id::unique("ai-operation-file-picker"),
                 owner: viewport,
                 title: None,
                 mode: if attach {

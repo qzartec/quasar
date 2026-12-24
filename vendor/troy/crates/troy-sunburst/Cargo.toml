@@ -1,0 +1,9 @@
+[package]
+name = "troy-sunburst"
+edition = "2021"
+version = "0.7.0"
+license = "Apache-2.0"
+
+# Pure std/math crate — depends only on troy-model (zero other external crates).
+[dependencies]
+troy-model = { path = "../troy-model" }

@@ -348,20 +348,19 @@ pub fn selector(ui: &mut egui::Ui) {
             .on_hover_cursor(egui::CursorIcon::PointingHand);
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new("qa-language-trigger"), response.rect);
+            data.insert_temp(egui::Id::unique("qa-language-trigger"), response.rect);
         });
         let popup = response.id.with("languages");
         if response.clicked() {
-            ui.memory_mut(|memory| memory.toggle_popup(popup));
+            egui::Popup::toggle_id(ui.ctx(), popup);
         }
-        if let Some(Some(chosen)) = egui::popup_above_or_below_widget(
-            ui,
-            popup,
-            &response,
-            egui::AboveOrBelow::Above,
-            egui::PopupCloseBehavior::CloseOnClickOutside,
-            |ui| {
-                let width = (ui.ctx().screen_rect().width() - 24.).clamp(1., 510.);
+        if let Some(chosen) = egui::Popup::from_response(&response)
+            .id(popup)
+            .open_memory(None)
+            .align(egui::RectAlign::TOP_START)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+            .show(|ui| {
+                let width = (ui.ctx().content_rect().width() - 24.).clamp(1., 510.);
                 ui.set_width(width);
                 egui::ScrollArea::horizontal()
                     .auto_shrink([false, true])
@@ -375,7 +374,7 @@ pub fn selector(ui: &mut egui::Ui) {
                                 #[cfg(any(test, feature = "test-support"))]
                                 ui.ctx().data_mut(|data| {
                                     data.insert_temp(
-                                        egui::Id::new(("qa-language-link", item.code())),
+                                        egui::Id::unique(("qa-language-link", item.code())),
                                         option.rect,
                                     );
                                 });
@@ -388,17 +387,18 @@ pub fn selector(ui: &mut egui::Ui) {
                         .inner
                     })
                     .inner
-            },
-        ) {
+            })
+            .and_then(|r| r.inner)
+        {
             select(chosen);
-            ui.memory_mut(|memory| memory.close_popup());
+            egui::Popup::close_id(ui.ctx(), popup);
             ui.ctx().request_repaint();
         }
     });
     while let Some(message) = take_error() {
         crate::ui_widgets::notify(
             ui.ctx(),
-            egui::Id::new("language-preference-save"),
+            egui::Id::unique("language-preference-save"),
             &message,
         );
     }

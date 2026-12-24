@@ -277,7 +277,9 @@ impl Manager {
             }
         }
         let mut visible = self.visible;
-        let window = crate::ui_dialogs::Window::new("msg.b28808f8ef685044").open(&mut visible);
+        let window = crate::ui_dialogs::Window::new("msg.b28808f8ef685044")
+            .independent(true)
+            .open(&mut visible);
         let window = if self.report.is_some() {
             window.default_size([820., 550.])
         } else {
@@ -378,7 +380,7 @@ impl Manager {
                     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
                     let list_height = ui.available_height().min(430.0).max(row_height);
                     let page_size = (list_height / row_height).floor().max(1.0) as usize;
-                    let allow_keys = !ui.memory(|m| m.any_popup_open())
+                    let allow_keys = !egui::Popup::is_any_open(ui.ctx())
                         && ui
                             .ctx()
                             .memory(|m| m.focused().is_none_or(|id| id == list_focus_id));
@@ -440,7 +442,7 @@ impl Manager {
                                     .button(crate::i18n::text("msg.db57a57f0e3139df"))
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     crate::ui_widgets::copy_text_with_toast(
                                         ui.ctx(),
                                         full_line.clone(),
@@ -478,7 +480,7 @@ impl Manager {
                     let row_height = ui.text_style_height(&egui::TextStyle::Body).max(20.0);
                     let list_height = ui.available_height().min(430.0).max(row_height);
                     let page_size = (list_height / row_height).floor().max(1.0) as usize;
-                    let allow_keys = !ui.memory(|m| m.any_popup_open())
+                    let allow_keys = !egui::Popup::is_any_open(ui.ctx())
                         && ui
                             .ctx()
                             .memory(|m| m.focused().is_none_or(|id| id == list_focus_id));
@@ -556,7 +558,7 @@ impl Manager {
                                     )
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     open = Some([Some(left_p.clone()), Some(right_p.clone())]);
                                 }
                                 ui.separator();
@@ -564,7 +566,7 @@ impl Manager {
                                     .button(crate::i18n::text("msg.6e87c17915379359"))
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     crate::ui_widgets::copy_text_with_toast(
                                         ui.ctx(),
                                         rel_path.clone(),
@@ -605,7 +607,7 @@ impl Manager {
                     })
                     .unwrap_or_default();
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("compare-picker"),
+                    id: egui::Id::unique("compare-picker"),
                     owner: viewport,
                     title: Some("msg.d1aa228df8cfe68f"),
                     mode: match mode {

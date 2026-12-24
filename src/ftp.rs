@@ -113,6 +113,7 @@ pub enum Event {
         original: String,
     },
     Notice(String),
+    Diagnostic(String),
     Closed,
 }
 
@@ -144,6 +145,9 @@ fn append_reply_text(mut base: String, text: &str) -> String {
 #[derive(Debug)]
 enum FtpDetail {
     Reply(u16, String),
+    AuthTlsRejected(u16, String),
+    UserRejected(u16, String),
+    ProtocolReply(u16, String),
     Passive(u16, String),
     Active(u16, String),
     UnsupportedLocal(String),
@@ -157,7 +161,10 @@ enum FtpDetail {
 impl std::fmt::Display for FtpDetail {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let message = match self {
-            Self::Reply(code, text) => {
+            Self::Reply(code, text)
+            | Self::AuthTlsRejected(code, text)
+            | Self::UserRejected(code, text)
+            | Self::ProtocolReply(code, text) => {
                 append_reply_text(crate::tr_format!("msg.c01b42ce3a6524f6", code), text)
             }
             Self::Passive(code, text) => {
@@ -186,9 +193,33 @@ impl std::fmt::Display for FtpDetail {
 impl std::error::Error for FtpDetail {}
 
 pub(crate) fn is_auth_failure(error: &anyhow::Error) -> bool {
-    error
-        .chain()
-        .any(|cause| matches!(cause.downcast_ref::<FtpDetail>(), Some(FtpDetail::Reply(530, _))))
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<FtpDetail>(),
+            Some(FtpDetail::Reply(530 | 430, _))
+        )
+    })
+}
+
+pub(crate) fn is_auth_tls_rejected(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<FtpDetail>(),
+            Some(FtpDetail::AuthTlsRejected(_, _))
+        )
+    })
+}
+
+pub(crate) fn reply_detail(error: &anyhow::Error) -> Option<(u16, &str)> {
+    error.chain().find_map(|cause| match cause.downcast_ref::<FtpDetail>() {
+        Some(
+            FtpDetail::Reply(code, text)
+            | FtpDetail::AuthTlsRejected(code, text)
+            | FtpDetail::UserRejected(code, text)
+            | FtpDetail::ProtocolReply(code, text),
+        ) => Some((*code, text.as_str())),
+        _ => None,
+    })
 }
 
 pub(crate) fn is_rename_unsupported(error: &anyhow::Error) -> bool {
@@ -1180,6 +1211,28 @@ impl<'a> Client<'a> {
         if stop.load(Ordering::Relaxed) {
             bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
         }
+        let security_label = match security {
+            Security::Plain => "Plain FTP",
+            Security::Explicit => "Explicit FTPS",
+            Security::Implicit => "Implicit FTPS",
+        };
+        let mode_label = if active { "ACTIVE" } else { "PASSIVE" };
+        let emit_diag = |msg: String| {
+            if let Some((events, _)) = &trust_events {
+                let _ = events.send(Event::Diagnostic(msg));
+            }
+        };
+        let user = {
+            let trimmed = user.trim();
+            if trimmed.is_empty() {
+                "anonymous"
+            } else {
+                trimmed
+            }
+        };
+        emit_diag(format!(
+            "Connecting to {host}:{port} ({security_label}, {mode_label}, user={user})"
+        ));
         let (uses_proxy, proxy_route, stream) =
             crate::network_proxy::connect_snapshot_route(host, port, Duration::from_secs(8));
         let stream = configure_socket(stream?)?;
@@ -1195,12 +1248,16 @@ impl<'a> Client<'a> {
             let active_proxy = uses_proxy
                 .then(|| proxy_route.as_ref().map(|(route, _)| route))
                 .flatten();
-            Some(Tls::new(host, port, active_proxy, trust_events)?)
+            Some(Tls::new(host, port, active_proxy, trust_events.clone())?)
         };
         let stream = if security == Security::Implicit {
-            tls.as_ref()
+            emit_diag(format!("Starting Implicit TLS handshake with {host}:{port}"));
+            let encrypted = tls
+                .as_ref()
                 .context(crate::file_ops::LocalizedFileError("msg.7f09e455588b6228"))?
-                .connect(stream)?
+                .connect(stream)?;
+            emit_diag("Implicit TLS handshake established".into());
+            encrypted
         } else {
             Stream::Plain(stream)
         };
@@ -1226,11 +1283,42 @@ impl<'a> Client<'a> {
         if greeting.code == 120 {
             greeting = ftp.reply()?;
         }
-        greeting.require(&[220])?;
+        emit_diag(format!(
+            "Server greeting: {} {}",
+            greeting.code,
+            sanitize_reply_text(&greeting.line)
+        ));
+        if greeting.code != 220 {
+            bail!(FtpDetail::ProtocolReply(
+                greeting.code,
+                sanitize_reply_text(&greeting.line),
+            ));
+        }
         if security == Security::Explicit {
-            ftp.command("AUTH", Some("TLS"))?
-                .require(&[234])
-                .context(crate::file_ops::LocalizedFileError("msg.5fc18782e285b18f"))?;
+            let mut auth_reply = ftp.command("AUTH", Some("TLS"))?;
+            emit_diag(format!(
+                "AUTH TLS -> {} {}",
+                auth_reply.code,
+                sanitize_reply_text(&auth_reply.line)
+            ));
+            if matches!(auth_reply.code, 500 | 501 | 502 | 504) {
+                let ssl_reply = ftp.command("AUTH", Some("SSL"))?;
+                emit_diag(format!(
+                    "AUTH SSL -> {} {}",
+                    ssl_reply.code,
+                    sanitize_reply_text(&ssl_reply.line)
+                ));
+                if ssl_reply.code == 234 {
+                    auth_reply = ssl_reply;
+                }
+            }
+            if auth_reply.code != 234 {
+                return Err(anyhow::Error::new(FtpDetail::AuthTlsRejected(
+                    auth_reply.code,
+                    sanitize_reply_text(&auth_reply.line),
+                )))
+                .context(crate::file_ops::LocalizedFileError("msg.5fc18782e285b18f"));
+            }
             if !ftp.control.buffer().is_empty() {
                 bail!(crate::file_ops::LocalizedFileError("msg.a6f0c5c350116d2a"));
             }
@@ -1243,29 +1331,94 @@ impl<'a> Client<'a> {
                     .context(crate::file_ops::LocalizedFileError("msg.7f09e455588b6228"))?
                     .connect(socket)?,
             );
+            emit_diag("Explicit TLS handshake established".into());
         }
-        let user_reply = ftp.command("USER", Some(user))?.require(&[230, 331])?;
-        if user_reply.code == 331 {
-            let pass_to_send = if password.is_empty() && is_anonymous_user(user) {
-                "anonymous@"
-            } else {
-                password
-            };
-            ftp.command("PASS", Some(pass_to_send))?
-                .require(&[230, 202])?;
+        let user_reply = ftp.command("USER", Some(user))?;
+        emit_diag(format!(
+            "USER {user} -> {} {}",
+            user_reply.code,
+            sanitize_reply_text(&user_reply.line)
+        ));
+        match user_reply.code {
+            230 => {}
+            331 => {
+                let pass_to_send = if password.is_empty() && is_anonymous_user(user) {
+                    "anonymous@"
+                } else {
+                    password
+                };
+                let pass_reply = ftp.command("PASS", Some(pass_to_send))?;
+                emit_diag(format!(
+                    "PASS -> {} {}",
+                    pass_reply.code,
+                    sanitize_reply_text(&pass_reply.line)
+                ));
+                match pass_reply.code {
+                    230 | 202 => {}
+                    332 => {
+                        let acct_reply = ftp.command("ACCT", Some(""))?;
+                        if !matches!(acct_reply.code, 230 | 202) {
+                            bail!(FtpDetail::Reply(
+                                acct_reply.code,
+                                sanitize_reply_text(&acct_reply.line),
+                            ));
+                        }
+                    }
+                    code => {
+                        bail!(FtpDetail::Reply(code, sanitize_reply_text(&pass_reply.line)));
+                    }
+                }
+            }
+            332 => {
+                let acct_reply = ftp.command("ACCT", Some(""))?;
+                if !matches!(acct_reply.code, 230 | 202) {
+                    bail!(FtpDetail::UserRejected(
+                        acct_reply.code,
+                        sanitize_reply_text(&acct_reply.line),
+                    ));
+                }
+            }
+            code => {
+                bail!(FtpDetail::UserRejected(
+                    code,
+                    sanitize_reply_text(&user_reply.line),
+                ));
+            }
         }
         if security != Security::Plain {
-            ftp.command("PBSZ", Some("0"))?.require(&[200])?;
-            ftp.command("PROT", Some("P"))?
-                .require(&[200])
-                .context(crate::file_ops::LocalizedFileError("msg.a722e68192d2cba4"))?;
+            let pbsz = ftp.command("PBSZ", Some("0"))?;
+            if !matches!(pbsz.code, 200 | 202) {
+                bail!(FtpDetail::ProtocolReply(
+                    pbsz.code,
+                    sanitize_reply_text(&pbsz.line),
+                ));
+            }
+            let prot = ftp.command("PROT", Some("P"))?;
+            if prot.code != 200 {
+                return Err(anyhow::Error::new(FtpDetail::ProtocolReply(
+                    prot.code,
+                    sanitize_reply_text(&prot.line),
+                )))
+                .context(crate::file_ops::LocalizedFileError("msg.a722e68192d2cba4"));
+            }
+            emit_diag("FTPS data channel protection enabled (PBSZ 0 / PROT P)".into());
         }
         let utf8 = ftp.command("OPTS", Some("UTF8 ON"))?;
         if utf8.code == 421 {
-            bail!(FtpDetail::Reply(utf8.code, sanitize_reply_text(&utf8.line)));
+            bail!(FtpDetail::ProtocolReply(
+                utf8.code,
+                sanitize_reply_text(&utf8.line),
+            ));
         }
         ftp.probe_features()?;
-        ftp.command("TYPE", Some("I"))?.require(&[200])?;
+        let type_reply = ftp.command("TYPE", Some("I"))?;
+        if !matches!(type_reply.code, 200 | 202) {
+            bail!(FtpDetail::ProtocolReply(
+                type_reply.code,
+                sanitize_reply_text(&type_reply.line),
+            ));
+        }
+        emit_diag(format!("Connected to {host}:{port} ({security_label})"));
         Ok(ftp)
     }
 
@@ -1307,6 +1460,13 @@ impl<'a> Client<'a> {
                 .context(crate::file_ops::LocalizedFileError("msg.82b5d939178a1a50"))?,
         )?
         .parse()?;
+        if first.len() == 3 {
+            return Ok(Reply {
+                code,
+                line: String::new(),
+                lines: Vec::new(),
+            });
+        }
         let separator = first
             .get(3)
             .copied()
@@ -1324,10 +1484,16 @@ impl<'a> Client<'a> {
         let mut lines = Vec::new();
         for _ in 0..256 {
             let line = read_control_line(&mut self.control)?;
-            if line.get(..3) == first.get(..3) && line.get(3) == Some(&b' ') {
+            if line.get(..3) == first.get(..3)
+                && (line.len() == 3 || line.get(3) == Some(&b' '))
+            {
                 return Ok(Reply {
                     code,
-                    line: String::from_utf8_lossy(&line[4..]).into_owned(),
+                    line: if line.len() > 4 {
+                        String::from_utf8_lossy(&line[4..]).into_owned()
+                    } else {
+                        String::new()
+                    },
                     lines,
                 });
             }
@@ -1358,7 +1524,7 @@ impl<'a> Client<'a> {
         let port = if reply.code == 229 {
             epsv_port(&reply.line)?
         } else if allow_pasv_fallback(&self.host, peer.ip(), uses_proxy)
-            && matches!(reply.code, 500 | 501 | 502 | 504 | 522)
+            && matches!(reply.code, 500 | 501 | 502 | 503 | 504 | 522 | 550)
         {
             let reply = self.command("PASV", None)?.require(&[227])?;
             pasv_port(&reply.line)?
@@ -1901,7 +2067,14 @@ impl<'a> Client<'a> {
     }
 
     fn current_directory(&mut self) -> Result<String> {
-        pwd(&self.command("PWD", None)?.require(&[257])?.line)
+        let reply = self.command("PWD", None)?;
+        if reply.code != 257 {
+            bail!(FtpDetail::ProtocolReply(
+                reply.code,
+                sanitize_reply_text(&reply.line),
+            ));
+        }
+        pwd(&reply.line)
     }
 
     fn verify_complete(&mut self, remote: &str, local: &std::path::Path) -> Result<()> {

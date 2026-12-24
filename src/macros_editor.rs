@@ -30,6 +30,7 @@ impl Manager {
         }
         let mut open = true;
         crate::ui_dialogs::Window::new(EDITOR_TITLE)
+            .independent(true)
             .open(&mut open)
             .default_size([850., 600.])
             .show(ctx, |ui| self.full_editor_content(ui, terminal, remote));
@@ -297,15 +298,18 @@ impl Manager {
                                         }
                                     }
                                     if response.hovered() {
-                                        egui::show_tooltip_at(
-                                            ui.ctx(),
+                                        egui::Tooltip::always_open(
+                                            ui.ctx().clone(),
                                             ui.layer_id(),
                                             response.id.with("activation-hotkey"),
-                                            egui::pos2(rect.left() + 120., rect.bottom() + 6.),
-                                            |ui| {
-                                                ui.label(super::hotkey_label(item.hotkey));
-                                            },
-                                        );
+                                            egui::PopupAnchor::Position(egui::pos2(
+                                                rect.left() + 120.,
+                                                rect.bottom() + 6.,
+                                            )),
+                                        )
+                                        .show(|ui| {
+                                            ui.label(super::hotkey_label(item.hotkey));
+                                        });
                                     }
                                     
                                     if response.clicked() || response.secondary_clicked() {
@@ -328,7 +332,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             run = Some(item.id);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if ui
@@ -341,7 +345,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             edit = Some(item.id);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -354,7 +358,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             duplicate = Some(item.id);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if ui
@@ -368,7 +372,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             rename = Some(item.id);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -381,7 +385,7 @@ impl Manager {
                                             .clicked()
                                         {
                                             remove = Some(item.id);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     });
                                 },

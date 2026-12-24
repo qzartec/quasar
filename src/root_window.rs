@@ -509,7 +509,7 @@ fn fit_startup_size(ctx: &egui::Context, normal_size: Option<Vec2>) -> bool {
     if !normal {
         return false;
     }
-    let size = ctx.screen_rect().size();
+    let size = ctx.content_rect().size();
     #[cfg(windows)]
     if let Some(outer) = outer {
         let scale = ctx.pixels_per_point();

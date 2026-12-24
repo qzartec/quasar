@@ -1,0 +1,1027 @@
+//! Fine 45° cross-hatching for folders and crisp flat fills for files distinguish object types even when staged.
+use crate::strings::TroyStrings;
+use crate::theme::{scale_alpha, to_color32};
+use crate::widgets::{hover, icon, title, Icon};
+use egui::{vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, TextureHandle, Ui};
+use troy_model::{FileCategory, NodeId, ThemePalette};
+use troy_state::AppState;
+use troy_sunburst::{SectorKind, SunburstSector};
+
+const FOLDER_HATCH_TEX_RES: usize = 32;
+/// Logical pixel period of the seamless repeating 45° cross-hatch tile for folders.
+/// Parallel ±45° lines are spaced `FOLDER_HATCH_TILE_PX / √2 ≈ 5.66 px` apart.
+pub const FOLDER_HATCH_TILE_PX: f32 = 8.0;
+
+/// Builds a seamless repeating 32×32 anti-aliased ±45° cross-hatch tile for folder wedges:
+/// - The diagonals pass through `(u + v) mod 1 = 0.5` and `(u - v) mod 1 = 0.5`, leaving a
+///   wide pure-white diamond centered at `(0, 0)` so all files and overlays sampling `uv = (0, 0)`
+///   remain 100% pure flat color.
+pub fn folder_texture(ui: &Ui) -> TextureHandle {
+    let mut tile =
+        egui::ColorImage::filled([FOLDER_HATCH_TEX_RES, FOLDER_HATCH_TEX_RES], Color32::WHITE);
+    let diag_scale = FOLDER_HATCH_TILE_PX * std::f32::consts::FRAC_1_SQRT_2;
+    for y in 0..FOLDER_HATCH_TEX_RES {
+        let v = (y as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
+        for x in 0..FOLDER_HATCH_TEX_RES {
+            let u = (x as f32 + 0.5) / FOLDER_HATCH_TEX_RES as f32;
+            let d1 = ((u + v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
+            let d2 = ((u - v).rem_euclid(1.0) - 0.5).abs() * diag_scale;
+            let dist_px = d1.min(d2);
+            let t = ((dist_px - 0.35) / 0.50).clamp(0.0, 1.0);
+            let smooth = t * t * (3.0 - 2.0 * t);
+            let gray = (240.0 + 15.0 * smooth).round().clamp(240.0, 255.0) as u8;
+            tile[(x, y)] = Color32::from_gray(gray);
+        }
+    }
+    ui.ctx().load_texture(
+        "folder-crosshatch",
+        tile,
+        egui::TextureOptions::LINEAR_REPEAT,
+    )
+}
+
+struct Symbol {
+    node: Option<NodeId>,
+    glyph: Icon,
+    ink: Color32,
+    angle: f32,
+    radius: f32,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum LegendGroup {
+    Folders,
+    Files,
+    Type(FileCategory),
+}
+
+pub(crate) const ALL_FILE_CATEGORIES: [FileCategory; 8] = [
+    FileCategory::Video,
+    FileCategory::Image,
+    FileCategory::Audio,
+    FileCategory::Archive,
+    FileCategory::Document,
+    FileCategory::Code,
+    FileCategory::Application,
+    FileCategory::Other,
+];
+
+/// Returns the canonical index of `category` in [`ALL_FILE_CATEGORIES`] (legend order).
+#[must_use]
+pub(crate) const fn file_category_index(category: FileCategory) -> usize {
+    match category {
+        FileCategory::Video => 0,
+        FileCategory::Image => 1,
+        FileCategory::Audio => 2,
+        FileCategory::Archive => 3,
+        FileCategory::Document => 4,
+        FileCategory::Code => 5,
+        FileCategory::Application => 6,
+        FileCategory::Other => 7,
+    }
+}
+
+/// Active hover state passed from the sunburst to [`MapKey::paint_legend`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub(crate) struct HoveredLegendState {
+    pub kind: Option<SectorKind>,
+    /// Normalized `[0.0, 1.0]` share per [`FileCategory`] in [`ALL_FILE_CATEGORIES`] order.
+    pub category_shares: [f32; 8],
+}
+
+impl HoveredLegendState {
+    #[must_use]
+    pub(crate) fn for_file(category: Option<FileCategory>) -> Self {
+        let mut shares = [0.0f32; 8];
+        if let Some(cat) = category {
+            shares[file_category_index(cat)] = 1.0;
+        }
+        Self {
+            kind: Some(SectorKind::File),
+            category_shares: shares,
+        }
+    }
+
+    #[must_use]
+    pub(crate) const fn for_folder(category_shares: [f32; 8]) -> Self {
+        Self {
+            kind: Some(SectorKind::Folder),
+            category_shares,
+        }
+    }
+}
+
+/// Returns Original Troy's canonical dark or light theme palette for the sunburst
+/// legend, selected from canvas darkness so embedded host themes (e.g. terminal green
+/// or custom palettes) never alter the legend's colors.
+#[must_use]
+pub(crate) fn canonical_legend_palette(pal: &ThemePalette) -> ThemePalette {
+    if pal.canvas.relative_luminance() < 0.35 {
+        ThemePalette::obsidian_dark()
+    } else {
+        ThemePalette::daylight_light()
+    }
+}
+
+/// Returns Original Troy's canonical sky-blue swatch tint for the `Folders` and
+/// `Files` legend entries.
+#[must_use]
+pub(crate) fn legend_swatch_tint(is_dark: bool) -> Color32 {
+    if is_dark {
+        Color32::from_rgb(116, 201, 255)
+    } else {
+        Color32::from_rgb(144, 207, 255)
+    }
+}
+
+/// Computes the logical width required by the vertical sunburst legend column for the
+/// active localization so the sunburst stays clear of long category names without
+/// shifting wide Original Troy layouts unnecessarily.
+#[must_use]
+pub(crate) fn vertical_legend_width(ui: &Ui, strings: &dyn TroyStrings) -> f32 {
+    let p = ui.painter();
+    let header_font = title(ui, 13.0);
+    let sub_font = FontId::proportional(12.0);
+    let cat_font = FontId::proportional(12.0);
+
+    let mut max_right = 132.0_f32;
+    for label in [strings.legend_folders(), strings.legend_files()] {
+        let w = p
+            .layout_no_wrap(label.into_owned(), header_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        max_right = max_right.max(41.0 + w + 8.0);
+    }
+    for sub in [strings.legend_by_branch(), strings.legend_by_extension()] {
+        let w = p
+            .layout_no_wrap(sub.into_owned(), sub_font.clone(), Color32::WHITE)
+            .size()
+            .x;
+        max_right = max_right.max(41.0 + w + 8.0);
+    }
+    for category in ALL_FILE_CATEGORIES {
+        let w = p
+            .layout_no_wrap(
+                strings.file_category_label(category).into_owned(),
+                cat_font.clone(),
+                Color32::WHITE,
+            )
+            .size()
+            .x;
+        max_right = max_right.max(33.0 + w + 8.0);
+    }
+    max_right.clamp(132.0, 196.0)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VerticalLegendMetrics {
+    top_pad: f32,
+    swatch_size: egui::Vec2,
+    subtitle_dy: f32,
+    files_gap: f32,
+    cat_start: f32,
+    cat_step: f32,
+    header_font: f32,
+    sub_font: f32,
+    cat_font: f32,
+    dot_r: f32,
+    header_hit_top: f32,
+    header_hit_h: f32,
+    cat_hit_h: f32,
+}
+
+impl VerticalLegendMetrics {
+    /// Default Original Troy vertical legend height (`25 + 58 + 49 + 7*23 + 11`).
+    const FULL_HEIGHT_PX: f32 = 304.0;
+    /// Tightest vertical legend height where all 8 file categories still fit cleanly.
+    const MIN_HEIGHT_PX: f32 = 192.0;
+
+    fn for_height(avail_h: f32) -> Self {
+        let t = ((avail_h - Self::MIN_HEIGHT_PX) / (Self::FULL_HEIGHT_PX - Self::MIN_HEIGHT_PX))
+            .clamp(0.0, 1.0);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        Self {
+            top_pad: lerp(13.0, 25.0),
+            swatch_size: vec2(lerp(22.0, 26.0), lerp(18.0, 22.0)),
+            subtitle_dy: lerp(14.0, 18.0),
+            files_gap: lerp(38.0, 58.0),
+            cat_start: lerp(30.0, 49.0),
+            cat_step: lerp(14.8, 23.0),
+            header_font: lerp(12.0, 13.0),
+            sub_font: lerp(10.5, 12.0),
+            cat_font: lerp(11.0, 12.0),
+            dot_r: lerp(3.8, 4.5),
+            header_hit_top: lerp(11.0, 14.0),
+            header_hit_h: lerp(32.0, 45.0),
+            cat_hit_h: lerp(14.5, 22.0),
+        }
+    }
+}
+
+fn paint_clamped_text(
+    p: &Painter,
+    pos: Pos2,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> f32 {
+    let full = p.layout_no_wrap(text.to_owned(), font.clone(), color);
+    let full_w = full.size().x;
+    if max_width <= 0.0 || full_w <= max_width {
+        let rect = Align2::LEFT_CENTER.anchor_size(pos, full.size());
+        p.galley(rect.min, full, color);
+        return full_w;
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    let mut best = String::from("…");
+    while lo < hi {
+        let mid = (lo + hi).div_ceil(2);
+        let mut candidate: String = chars[..mid].iter().collect();
+        candidate.push('…');
+        let w = p
+            .layout_no_wrap(candidate.clone(), font.clone(), color)
+            .size()
+            .x;
+        if w <= max_width {
+            best = candidate;
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let galley = p.layout_no_wrap(best, font, color);
+    let drawn_w = galley.size().x;
+    let rect = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    p.galley(rect.min, galley, color);
+    drawn_w
+}
+
+/// Smooth continuous animation toward `target ∈ [0.0, 1.0]` for proportional 1x..2x legend scaling.
+fn legend_scale_anim(ui: &Ui, id: egui::Id, target: f32) -> f32 {
+    let target = target.clamp(0.0, 1.0);
+    let base = ui.style().animation_time;
+    if base <= 0.0 {
+        return target;
+    }
+    let duration = (base * 1.4).clamp(0.08, 0.24);
+    ui.ctx()
+        .animate_value_with_time(id, target, duration)
+        .clamp(0.0, 1.0)
+}
+
+#[derive(Default)]
+pub struct MapKey {
+    symbols: Vec<Symbol>,
+    highlights: Vec<(LegendGroup, f32)>,
+    pinned: Option<LegendGroup>,
+    active_group: Option<LegendGroup>,
+    pointer_over_legend: bool,
+}
+
+impl MapKey {
+    pub fn clear(&mut self) {
+        self.symbols.clear();
+        self.highlights.clear();
+    }
+
+    pub(crate) fn active_group(&self) -> Option<LegendGroup> {
+        self.active_group
+    }
+
+    pub(crate) fn clear_pinned(&mut self) {
+        self.pinned = None;
+    }
+
+    pub(crate) fn pointer_over_legend(&self) -> bool {
+        self.pointer_over_legend
+    }
+
+    pub fn record(&mut self, sector: &SunburstSector) {
+        let radius = sector.mid_radius();
+        // An upright icon must fit within the sector even at diagonal angles.
+        if sector.outer_radius - sector.inner_radius < 28. || radius * sector.angular_span() < 37. {
+            return;
+        }
+        let glyph = match sector.kind {
+            _ if sector.flags.is_restricted() => Icon::Lock,
+            SectorKind::Folder | SectorKind::File => return,
+            SectorKind::SmallerObjects { .. } => Icon::More,
+            SectorKind::HiddenSpace => Icon::Lock,
+        };
+        let ink = if sector.outer_color.relative_luminance() > 0.16 {
+            Color32::from_rgb(7, 23, 46)
+        } else {
+            Color32::WHITE
+        };
+        self.symbols.push(Symbol {
+            node: sector.node_id,
+            glyph,
+            ink,
+            angle: sector.mid_angle(),
+            radius,
+        });
+    }
+
+    pub fn paint_symbols(&self, p: &Painter, center: Pos2, state: &AppState) {
+        for marker in &self.symbols {
+            let lift = state
+                .clock
+                .motion
+                .sector_lifts()
+                .find(|(id, _)| Some(NodeId(*id as u32)) == marker.node)
+                .map_or(0., |(_, px)| px);
+            let at = center + egui::Vec2::angled(marker.angle) * (marker.radius + lift);
+            icon(p, at, marker.glyph, scale_alpha(marker.ink, 0.92));
+        }
+    }
+
+    pub fn is_highlighting(&self) -> bool {
+        !self.highlights.is_empty()
+    }
+
+    /// Computes legend-driven dimming using a custom matcher so selecting a file category
+    /// keeps folders and `…smaller objects…` sectors containing that category highlighted.
+    pub(crate) fn dim_with(
+        &self,
+        sector: &SunburstSector,
+        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
+    ) -> f32 {
+        self.highlights
+            .iter()
+            .filter(|(group, _)| !matches_fn(*group, sector))
+            .map(|(_, amount)| 0.69 * amount)
+            .fold(0., f32::max)
+    }
+
+    /// Returns `(group, color, strength)` for the strongest active legend highlight matching `sector`.
+    pub(crate) fn active_highlight_match(
+        &self,
+        sector: &SunburstSector,
+        pal: &ThemePalette,
+        matches_fn: impl Fn(LegendGroup, &SunburstSector) -> bool,
+    ) -> Option<(LegendGroup, Color32, f32)> {
+        let legend_pal = canonical_legend_palette(pal);
+        self.highlights
+            .iter()
+            .filter(|(group, amount)| *amount > 0.01 && matches_fn(*group, sector))
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .map(|&(group, amount)| {
+                let col = match group {
+                    LegendGroup::Folders | LegendGroup::Files => {
+                        legend_swatch_tint(legend_pal.is_dark)
+                    }
+                    LegendGroup::Type(cat) => {
+                        to_color32(legend_pal.map_file_color(cat, 0, 0).to_srgba8())
+                    }
+                };
+                (group, col, amount)
+            })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn paint_legend(
+        &mut self,
+        ui: &Ui,
+        p: &Painter,
+        area: Rect,
+        pal: &ThemePalette,
+        texture: &TextureHandle,
+        compact: bool,
+        hovered: HoveredLegendState,
+        present_categories: [bool; 8],
+        strings: &dyn TroyStrings,
+    ) {
+        if let Some(LegendGroup::Type(cat)) = self.pinned {
+            if !present_categories[file_category_index(cat)] {
+                self.pinned = None;
+            }
+        }
+        let legend_pal = canonical_legend_palette(pal);
+        let text = to_color32(legend_pal.text_primary);
+        let muted = to_color32(legend_pal.text_secondary);
+        let tint = legend_swatch_tint(legend_pal.is_dark);
+        let metrics = VerticalLegendMetrics::for_height(area.height());
+        let origin = area.min + vec2(20., if compact { 13. } else { metrics.top_pad });
+        self.highlights.clear();
+        self.pointer_over_legend = false;
+        let mut hovered_legend_group: Option<LegendGroup> = None;
+        let primary_clicked = ui.input(|i| i.pointer.primary_clicked());
+
+        let sector_weight = |group: LegendGroup| -> f32 {
+            match group {
+                LegendGroup::Folders => f32::from(hovered.kind == Some(SectorKind::Folder)),
+                LegendGroup::Files => f32::from(hovered.kind == Some(SectorKind::File)),
+                LegendGroup::Type(c) => hovered.category_shares[file_category_index(c)].clamp(0.0, 1.0),
+            }
+        };
+
+        // Direct legend hover or click highlights the legend item and dims unrelated sunburst wedges;
+        // clicking toggles a pinned category filter preview (with exact 0 B hub readout when absent).
+        let mut interact_group = |group: LegendGroup, hit: Rect, color: Color32| -> f32 {
+            let inside = ui.rect_contains_pointer(hit);
+            if inside {
+                self.pointer_over_legend = true;
+                ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                if primary_clicked {
+                    if self.pinned == Some(group) {
+                        self.pinned = None;
+                    } else {
+                        self.pinned = Some(group);
+                    }
+                }
+            }
+            let over_legend = inside && !ui.input(|i| i.pointer.any_down());
+            if over_legend {
+                hovered_legend_group = Some(group);
+            }
+            let is_pinned = self.pinned == Some(group);
+            let legend_k = hover(
+                ui,
+                ui.make_persistent_id(("map-legend", group)),
+                over_legend || is_pinned,
+            );
+            let eff_k = if is_pinned { 1.0 } else { legend_k };
+            if eff_k > 0.001 {
+                self.highlights.push((group, eff_k));
+                p.rect_filled(
+                    hit,
+                    6,
+                    scale_alpha(color, if is_pinned { 0.24 } else { 0.16 * eff_k }),
+                );
+                if is_pinned {
+                    p.rect_stroke(
+                        hit,
+                        6,
+                        egui::Stroke::new(1.0, scale_alpha(color, 0.78)),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            let target_weight = if is_pinned { 1.0 } else { sector_weight(group) };
+            legend_scale_anim(
+                ui,
+                ui.make_persistent_id(("map-legend-sync", group)),
+                target_weight,
+            )
+        };
+
+        let max_header_hit_w = (area.width() - 4.0).max(96.0);
+        let mut label = |at: Pos2, name: &str, subtitle: Option<&str>, group: LegendGroup| {
+            let swatch_size = if compact {
+                vec2(26., 22.)
+            } else {
+                metrics.swatch_size
+            };
+            let hit = if compact {
+                Rect::from_min_size(at - vec2(18., 14.), vec2(96., 28.))
+            } else {
+                let name_w = p
+                    .layout_no_wrap(name.to_owned(), title(ui, metrics.header_font), text)
+                    .size()
+                    .x;
+                let sub_w = subtitle.map_or(0.0, |sub| {
+                    p.layout_no_wrap(sub.to_owned(), FontId::proportional(metrics.sub_font), muted)
+                        .size()
+                        .x
+                });
+                let hit_w = (39.0 + name_w.max(sub_w) + 8.0)
+                    .clamp(126.0_f32.min(max_header_hit_w), max_header_hit_w);
+                Rect::from_min_size(
+                    at - vec2(18., metrics.header_hit_top),
+                    vec2(hit_w, metrics.header_hit_h),
+                )
+            };
+            let sync_k = interact_group(group, hit, tint);
+            let draw_swatch = Rect::from_center_size(at, swatch_size * (1.0 + 0.14 * sync_k));
+            if matches!(group, LegendGroup::Folders) {
+                paint_folder_swatch(p, draw_swatch, texture, tint);
+            } else {
+                p.rect_filled(draw_swatch, 2, tint);
+            }
+            let base_size = if compact { 13.0 } else { metrics.header_font };
+            let text_size = base_size * (1.0 + sync_k);
+            let text_pos = if compact {
+                at + vec2(21. + 2.0 * sync_k, 0.)
+            } else {
+                at + vec2(21. + 2.0 * sync_k, -2.5 * sync_k)
+            };
+            if compact {
+                p.text(text_pos, Align2::LEFT_CENTER, name, title(ui, text_size), text);
+            } else {
+                let avail_w = (area.right() - text_pos.x - 2.0).max(40.0);
+                let _ = paint_clamped_text(
+                    p,
+                    text_pos,
+                    name,
+                    title(ui, text_size),
+                    text,
+                    avail_w * (1.0 + 1.35 * sync_k),
+                );
+                if let Some(sub) = subtitle {
+                    let _ = paint_clamped_text(
+                        p,
+                        at + vec2(21., metrics.subtitle_dy + 5.0 * sync_k),
+                        sub,
+                        FontId::proportional(metrics.sub_font),
+                        muted,
+                        avail_w,
+                    );
+                }
+            }
+        };
+
+        let folders_sub = strings.legend_by_branch();
+        let files_sub = strings.legend_by_extension();
+        label(
+            origin,
+            strings.legend_folders().as_ref(),
+            (!compact).then_some(folders_sub.as_ref()),
+            LegendGroup::Folders,
+        );
+        let files = origin
+            + if compact {
+                vec2(100., 0.)
+            } else {
+                vec2(0., metrics.files_gap)
+            };
+        label(
+            files,
+            strings.legend_files().as_ref(),
+            (!compact).then_some(files_sub.as_ref()),
+            LegendGroup::Files,
+        );
+        if compact {
+            for (visible_idx, category) in ALL_FILE_CATEGORIES
+                .into_iter()
+                .filter(|&cat| present_categories[file_category_index(cat)])
+                .enumerate()
+            {
+                let at = files + vec2(98. + visible_idx as f32 * 24., 0.);
+                if at.x + 12. > area.right() {
+                    break;
+                }
+                let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
+                let hit = Rect::from_center_size(at, vec2(23., 24.));
+                let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+                p.circle_filled(at, 5.0 * (1.0 + 0.8 * sync_k), color);
+                ui.interact(
+                    hit,
+                    ui.make_persistent_id(("type-dot", category)),
+                    egui::Sense::hover(),
+                )
+                .on_hover_text(strings.file_category_label(category).as_ref());
+            }
+            self.active_group = hovered_legend_group.or(self.pinned);
+            return;
+        }
+        let max_cat_hit_w = (area.width() - 8.0).max(96.0);
+        let mut deferred_enlarged: Vec<(Pos2, Color32, std::borrow::Cow<'_, str>, f32)> =
+            Vec::new();
+        for (visible_idx, category) in ALL_FILE_CATEGORIES
+            .into_iter()
+            .filter(|&cat| present_categories[file_category_index(cat)])
+            .enumerate()
+        {
+            let at = files + vec2(0., metrics.cat_start + visible_idx as f32 * metrics.cat_step);
+            if at.y + metrics.cat_hit_h * 0.45 > area.bottom() + 1.0 {
+                break;
+            }
+            let color = to_color32(legend_pal.map_file_color(category, 0, 0).to_srgba8());
+            let cat_label = strings.file_category_label(category);
+            let resting_w = p
+                .layout_no_wrap(
+                    cat_label.as_ref().to_owned(),
+                    FontId::proportional(metrics.cat_font),
+                    text,
+                )
+                .size()
+                .x;
+            let hit_w = (25.0 + resting_w + 8.0)
+                .clamp(132.0_f32.min(max_cat_hit_w), max_cat_hit_w);
+            let hit = Rect::from_min_size(
+                at - vec2(12., metrics.cat_hit_h * 0.5),
+                vec2(hit_w, metrics.cat_hit_h),
+            );
+            let sync_k = interact_group(LegendGroup::Type(category), hit, color);
+            if sync_k > 0.01 {
+                deferred_enlarged.push((at, color, cat_label, sync_k));
+            } else {
+                p.circle_filled(at, metrics.dot_r, color);
+                let text_pos = at + vec2(13., 0.);
+                let avail_cat_w = (area.right() - text_pos.x - 2.0).max(40.0);
+                let _ = paint_clamped_text(
+                    p,
+                    text_pos,
+                    cat_label.as_ref(),
+                    FontId::proportional(metrics.cat_font),
+                    text,
+                    avail_cat_w,
+                );
+            }
+        }
+        // Paint enlarged category labels in ascending weight order so the dominant category sits on top.
+        deferred_enlarged.sort_by(|a, b| a.3.total_cmp(&b.3));
+        for (at, color, cat_label, sync_k) in deferred_enlarged {
+            let dot_r = metrics.dot_r * (1.0 + 0.65 * sync_k);
+            p.circle_filled(at, dot_r, color);
+            let text_size = metrics.cat_font * (1.0 + sync_k);
+            let font = if sync_k > 0.05 {
+                title(ui, text_size)
+            } else {
+                FontId::proportional(text_size)
+            };
+            let text_pos = at + vec2(13. + 3.5 * sync_k, 0.);
+            let base_avail = (area.right() - text_pos.x - 2.0).max(40.0);
+            let avail_cat_w = base_avail * (1.0 + 1.35 * sync_k);
+            let _ = paint_clamped_text(p, text_pos, cat_label.as_ref(), font, text, avail_cat_w);
+        }
+        self.active_group = hovered_legend_group.or(self.pinned);
+    }
+}
+
+fn paint_folder_swatch(p: &Painter, swatch: Rect, texture: &TextureHandle, tint: Color32) {
+    let mut mesh = egui::epaint::Mesh::with_texture(texture.id());
+    let u1 = swatch.width() / FOLDER_HATCH_TILE_PX;
+    let v1 = swatch.height() / FOLDER_HATCH_TILE_PX;
+    // Fine 45° cross-hatching over flat folder color, matching folder wedges on the sunburst.
+    mesh.vertices.extend_from_slice(&[
+        egui::epaint::Vertex {
+            pos: swatch.left_top(),
+            uv: Pos2::new(0.0, 0.0),
+            color: tint,
+        },
+        egui::epaint::Vertex {
+            pos: swatch.right_top(),
+            uv: Pos2::new(u1, 0.0),
+            color: tint,
+        },
+        egui::epaint::Vertex {
+            pos: swatch.left_bottom(),
+            uv: Pos2::new(0.0, v1),
+            color: tint,
+        },
+        egui::epaint::Vertex {
+            pos: swatch.right_bottom(),
+            uv: Pos2::new(u1, v1),
+            color: tint,
+        },
+    ]);
+    mesh.indices.extend_from_slice(&[0, 1, 2, 2, 1, 3]);
+    p.add(Shape::mesh(mesh));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troy_model::{NodeFlags, Rgba8};
+
+    fn sector(kind: SectorKind, flags: NodeFlags, node_id: Option<NodeId>) -> SunburstSector {
+        SunburstSector {
+            node_id,
+            parent_id: NodeId::ROOT,
+            ring: 0,
+            start_angle: 0.,
+            end_angle: 1.2,
+            inner_radius: 60.,
+            outer_radius: 120.,
+            bytes: 100,
+            share_of_root: 0.5,
+            kind,
+            file_category: (kind == SectorKind::File).then_some(FileCategory::Image),
+            inner_color: Rgba8::rgb(120, 180, 240),
+            outer_color: Rgba8::rgb(80, 140, 210),
+            rim_color: Rgba8::rgb(160, 210, 255),
+            flags,
+        }
+    }
+
+    #[test]
+    fn folders_and_files_omit_sector_icons_while_special_sectors_keep_theirs() {
+        let mut key = MapKey::default();
+        key.record(&sector(SectorKind::Folder, NodeFlags::DIR, Some(NodeId(1))));
+        key.record(&sector(SectorKind::File, NodeFlags::FILE, Some(NodeId(3))));
+        assert!(key.symbols.is_empty());
+
+        key.record(&sector(
+            SectorKind::Folder,
+            NodeFlags::from_bits_truncate(NodeFlags::DIR.bits() | NodeFlags::RESTRICTED.bits()),
+            Some(NodeId(2)),
+        ));
+        key.record(&sector(
+            SectorKind::SmallerObjects {
+                count: 3,
+                parent_id: NodeId::ROOT,
+            },
+            NodeFlags::NONE,
+            None,
+        ));
+        key.record(&sector(
+            SectorKind::HiddenSpace,
+            NodeFlags::HIDDEN_SPACE,
+            Some(NodeId(4)),
+        ));
+        assert_eq!(key.symbols.len(), 3);
+        assert!(matches!(key.symbols[0].glyph, Icon::Lock));
+        assert!(matches!(key.symbols[1].glyph, Icon::More));
+        assert!(matches!(key.symbols[2].glyph, Icon::Lock));
+    }
+
+    #[test]
+    fn canonical_legend_palette_preserves_original_troy_colors_for_custom_host_themes() {
+        let mut matrix_green = ThemePalette::obsidian_dark();
+        matrix_green.canvas = Rgba8::from_hex(0x0D0208);
+        matrix_green.text_primary = Rgba8::from_hex(0x00FF41);
+        matrix_green.text_secondary = Rgba8::rgb(132, 146, 134);
+        matrix_green.accent_primary = Rgba8::from_hex(0x008F11);
+        assert_eq!(
+            canonical_legend_palette(&matrix_green),
+            ThemePalette::obsidian_dark()
+        );
+        assert_eq!(legend_swatch_tint(true), Color32::from_rgb(116, 201, 255));
+
+        // Even if a host passes is_dark=true on a light background, canvas luminance selects Daylight Light.
+        let mut light_host = ThemePalette::obsidian_dark();
+        light_host.canvas = Rgba8::from_hex(0xFDF6E3);
+        light_host.is_dark = true;
+        assert_eq!(
+            canonical_legend_palette(&light_host),
+            ThemePalette::daylight_light()
+        );
+        assert_eq!(legend_swatch_tint(false), Color32::from_rgb(144, 207, 255));
+    }
+
+    #[test]
+    fn vertical_legend_metrics_exact_at_full_height_and_fits_all_8_categories_when_short() {
+        let full = VerticalLegendMetrics::for_height(420.0);
+        assert_eq!(full.top_pad, 25.0);
+        assert_eq!(full.files_gap, 58.0);
+        assert_eq!(full.cat_start, 49.0);
+        assert_eq!(full.cat_step, 23.0);
+        assert_eq!(full.swatch_size, vec2(26.0, 22.0));
+
+        for avail_h in [192.0_f32, 240.0, 285.0, 304.0, 420.0] {
+            let m = VerticalLegendMetrics::for_height(avail_h);
+            let files_y = m.top_pad + m.files_gap;
+            let last_cat_y = files_y + m.cat_start + 7.0 * m.cat_step;
+            assert!(
+                last_cat_y + m.cat_hit_h * 0.45 <= avail_h + 1.0,
+                "8th category must fit inside avail_h={avail_h}, got bottom={}",
+                last_cat_y + m.cat_hit_h * 0.45
+            );
+            // Folders subtitle and Files swatch must stay separated.
+            assert!(
+                m.top_pad + m.subtitle_dy + m.sub_font * 0.5 < files_y - m.swatch_size.y * 0.5,
+                "Folders subtitle overlapped Files swatch at avail_h={avail_h}"
+            );
+            // Category rows must not overlap vertically.
+            assert!(
+                m.cat_step >= m.cat_hit_h,
+                "cat_step ({}) < cat_hit_h ({}) at avail_h={avail_h}",
+                m.cat_step,
+                m.cat_hit_h
+            );
+        }
+    }
+
+    #[test]
+    fn legend_smoothly_scales_both_kind_and_data_type_to_2x_for_folders_and_files() {
+        use crate::strings::DefaultEnglishStrings;
+
+        let pal = ThemePalette::obsidian_dark();
+        let strings = DefaultEnglishStrings;
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 420.0));
+
+        let measure_sizes = |ctx: &egui::Context,
+                             key: &mut MapKey,
+                             tex: &mut Option<TextureHandle>,
+                             anim_time: f32,
+                             time_sec: f64,
+                             hovered: HoveredLegendState|
+         -> std::collections::HashMap<String, f32> {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    time: Some(time_sec),
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 500.0))),
+                    ..Default::default()
+                },
+                |ui| {
+                    ui.style_mut().animation_time = anim_time;
+                    let handle = tex.get_or_insert_with(|| folder_texture(ui));
+                    let painter = ui.painter_at(area);
+                    key.paint_legend(
+                        ui,
+                        &painter,
+                        area,
+                        &pal,
+                        handle,
+                        false,
+                        hovered,
+                        [true; 8],
+                        &strings,
+                    );
+                },
+            );
+            let mut sizes = std::collections::HashMap::new();
+            for clipped in &out.shapes {
+                if let egui::Shape::Text(t) = &clipped.shape {
+                    let text = t.galley.text().to_owned();
+                    let font_size = t.galley.job.sections[0].format.font_id.size;
+                    sizes.insert(text, font_size);
+                }
+            }
+            out.textures_delta.clear();
+            sizes
+        };
+
+        let folders_lbl = strings.legend_folders().into_owned();
+        let files_lbl = strings.legend_files().into_owned();
+        let video_lbl = strings.file_category_label(FileCategory::Video).into_owned();
+        let archive_lbl = strings.file_category_label(FileCategory::Archive).into_owned();
+        let image_lbl = strings.file_category_label(FileCategory::Image).into_owned();
+
+        // 1. Resting 1x baseline (Reduced / instant mode).
+        let ctx = egui::Context::default();
+        let mut key = MapKey::default();
+        let mut tex = None;
+        let base = measure_sizes(
+            &ctx,
+            &mut key,
+            &mut tex,
+            0.0,
+            0.0,
+            HoveredLegendState::default(),
+        );
+        let folders_1x = base[&folders_lbl];
+        let files_1x = base[&files_lbl];
+        let video_1x = base[&video_lbl];
+        let archive_1x = base[&archive_lbl];
+        let image_1x = base[&image_lbl];
+
+        // 2. Hovering a Folder containing 70% Video + 30% Archive scales:
+        //    Folders -> 2.0x, Video -> 1.70x, Archive -> 1.30x, others -> 1.0x.
+        let mut shares_70_30 = [0.0f32; 8];
+        shares_70_30[file_category_index(FileCategory::Video)] = 0.70;
+        shares_70_30[file_category_index(FileCategory::Archive)] = 0.30;
+        let folder_mix = measure_sizes(
+            &ctx,
+            &mut key,
+            &mut tex,
+            0.0,
+            0.1,
+            HoveredLegendState::for_folder(shares_70_30),
+        );
+        assert!((folder_mix[&folders_lbl] - folders_1x * 2.0).abs() < 1e-3);
+        assert!((folder_mix[&video_lbl] - video_1x * 1.70).abs() < 1e-3);
+        assert!((folder_mix[&archive_lbl] - archive_1x * 1.30).abs() < 1e-3);
+        assert!((folder_mix[&files_lbl] - files_1x).abs() < 1e-3);
+        assert!((folder_mix[&image_lbl] - image_1x).abs() < 1e-3);
+
+        // 3. Hovering a File with type Archive scales BOTH Files and Archive to exact 2.0x.
+        let file_archive = measure_sizes(
+            &ctx,
+            &mut key,
+            &mut tex,
+            0.0,
+            0.2,
+            HoveredLegendState::for_file(Some(FileCategory::Archive)),
+        );
+        assert!((file_archive[&files_lbl] - files_1x * 2.0).abs() < 1e-3);
+        assert!((file_archive[&archive_lbl] - archive_1x * 2.0).abs() < 1e-3);
+        assert!((file_archive[&folders_lbl] - folders_1x).abs() < 1e-3);
+        assert!((file_archive[&video_lbl] - video_1x).abs() < 1e-3);
+
+        // 4. In animated mode (FullMotion), scaling progresses smoothly toward proportional targets.
+        let ctx_anim = egui::Context::default();
+        let mut key_anim = MapKey::default();
+        let mut tex_anim = None;
+        let _ = measure_sizes(
+            &ctx_anim,
+            &mut key_anim,
+            &mut tex_anim,
+            0.16,
+            0.0,
+            HoveredLegendState::default(),
+        );
+        let _ = measure_sizes(
+            &ctx_anim,
+            &mut key_anim,
+            &mut tex_anim,
+            0.16,
+            0.01,
+            HoveredLegendState::for_folder(shares_70_30),
+        );
+        let mid = measure_sizes(
+            &ctx_anim,
+            &mut key_anim,
+            &mut tex_anim,
+            0.16,
+            0.10,
+            HoveredLegendState::for_folder(shares_70_30),
+        );
+        assert!(
+            mid[&folders_lbl] > folders_1x + 0.5 && mid[&folders_lbl] < folders_1x * 2.0 - 0.5,
+            "expected smooth intermediate Folders size, got {}",
+            mid[&folders_lbl]
+        );
+        assert!(
+            mid[&video_lbl] > video_1x + 0.3 && mid[&video_lbl] < video_1x * 1.70 - 0.3,
+            "expected smooth intermediate Video size, got {}",
+            mid[&video_lbl]
+        );
+        assert!(
+            mid[&archive_lbl] > archive_1x + 0.1 && mid[&archive_lbl] < archive_1x * 1.30 - 0.1,
+            "expected smooth intermediate Archive size, got {}",
+            mid[&archive_lbl]
+        );
+        let end = measure_sizes(
+            &ctx_anim,
+            &mut key_anim,
+            &mut tex_anim,
+            0.16,
+            0.50,
+            HoveredLegendState::for_folder(shares_70_30),
+        );
+        assert!((end[&folders_lbl] - folders_1x * 2.0).abs() < 1e-3);
+        assert!((end[&video_lbl] - video_1x * 1.70).abs() < 1e-3);
+        assert!((end[&archive_lbl] - archive_1x * 1.30).abs() < 1e-3);
+    }
+
+    #[test]
+    fn legend_omits_absent_file_categories_and_packs_present_ones() {
+        use crate::strings::DefaultEnglishStrings;
+
+        let pal = ThemePalette::obsidian_dark();
+        let strings = DefaultEnglishStrings;
+        let area = Rect::from_min_size(Pos2::ZERO, vec2(220.0, 420.0));
+        let ctx = egui::Context::default();
+        let mut key = MapKey::default();
+        let mut tex = None;
+
+        let mut present = [false; 8];
+        present[file_category_index(FileCategory::Image)] = true;
+        present[file_category_index(FileCategory::Archive)] = true;
+
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(400.0, 500.0))),
+                ..Default::default()
+            },
+            |ui| {
+                let handle = tex.get_or_insert_with(|| folder_texture(ui));
+                let painter = ui.painter_at(area);
+                key.paint_legend(
+                    ui,
+                    &painter,
+                    area,
+                    &pal,
+                    handle,
+                    false,
+                    HoveredLegendState::default(),
+                    present,
+                    &strings,
+                );
+            },
+        );
+        let labels: Vec<(String, f32)> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some((t.galley.text().to_owned(), t.pos.y)),
+                _ => None,
+            })
+            .collect();
+        out.textures_delta.clear();
+
+        let img_lbl = strings.file_category_label(FileCategory::Image);
+        let arc_lbl = strings.file_category_label(FileCategory::Archive);
+        let vid_lbl = strings.file_category_label(FileCategory::Video);
+        let aud_lbl = strings.file_category_label(FileCategory::Audio);
+        let doc_lbl = strings.file_category_label(FileCategory::Document);
+
+        let img_y = labels
+            .iter()
+            .find(|(s, _)| s == img_lbl.as_ref())
+            .map(|&(_, y)| y)
+            .expect("present Image must be rendered");
+        let arc_y = labels
+            .iter()
+            .find(|(s, _)| s == arc_lbl.as_ref())
+            .map(|&(_, y)| y)
+            .expect("present Archive must be rendered");
+        assert!(
+            (arc_y - img_y - 23.0).abs() < 1.0,
+            "present categories must pack tightly without gaps (img_y={img_y}, arc_y={arc_y})"
+        );
+        for absent in [vid_lbl, aud_lbl, doc_lbl] {
+            assert!(
+                !labels.iter().any(|(s, _)| s == absent.as_ref()),
+                "absent category '{}' must NOT appear in the legend",
+                absent
+            );
+        }
+    }
+}

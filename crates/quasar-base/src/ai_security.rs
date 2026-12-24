@@ -968,6 +968,24 @@ fn has_disallowed_dollar_expansion(command: &str) -> bool {
 }
 
 pub fn classify_command(command: &str, auto: bool) -> Decision {
+    classify_command_allowing_scripts(command, auto, false)
+}
+
+pub fn is_script_policy_rejection(command: &str) -> bool {
+    matches!(
+        classify_command(command, false),
+        Decision::Reject(ref reason) if reason == crate::i18n::text("msg.2cae1c17063c767a")
+    ) && !matches!(
+        classify_command_allowing_scripts(command, false, true),
+        Decision::Reject(_)
+    )
+}
+
+pub fn classify_command_allowing_scripts(
+    command: &str,
+    auto: bool,
+    allow_scripts: bool,
+) -> Decision {
     let reject = |reason: &str| Decision::Reject(reason.to_owned());
     if command.trim().is_empty() || command.len() > 2048 {
         return reject(crate::i18n::text("msg.939479e42afb4484"));
@@ -1361,7 +1379,7 @@ pub fn classify_command(command: &str, auto: bool) -> Decision {
     {
         return reject(crate::i18n::text("msg.9534568c55e19bce"));
     }
-    if words.iter().any(|word| {
+    if !allow_scripts && words.iter().any(|word| {
         let base = word
             .rsplit('/')
             .next()

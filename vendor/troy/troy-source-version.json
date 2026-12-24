@@ -1,0 +1,19 @@
+{
+    "schema_version":  1,
+    "product":  "TroyDiskAuditor",
+    "version":  "0.7.0",
+    "edition":  "2021",
+    "license":  "Apache-2.0",
+    "synced_utc":  "2026-12-24T11:08:58Z",
+    "source_fingerprint_sha256":  "0575aa8f27b83cf1b31a5371874d8aa58d6e40ca69c40239500083cba6eaad89",
+    "synced_tree_sha256":  "a5afa8042b1c508bdc230aa654391ae26cb8bc27114c7842e9c189662b9becd6",
+    "source_max_mtime_unix_secs":  1798104249,
+    "crates":  [
+                   "troy-model",
+                   "troy-scanner",
+                   "troy-sunburst",
+                   "troy-state",
+                   "troy-platform",
+                   "troy-ui"
+               ]
+}

@@ -232,7 +232,7 @@ impl RegistryState {
 struct RegistryHandle(Arc<Mutex<RegistryState>>);
 
 fn collection_mode(ctx: &egui::Context) -> Option<bool> {
-    ctx.data(|data| data.get_temp::<bool>(egui::Id::new(ACTIVE_FLAG_KEY)))
+    ctx.data(|data| data.get_temp::<bool>(egui::Id::unique(ACTIVE_FLAG_KEY)))
 }
 
 fn should_collect(ctx: &egui::Context) -> bool {
@@ -240,14 +240,14 @@ fn should_collect(ctx: &egui::Context) -> bool {
 }
 
 fn get_registry_if_present(ctx: &egui::Context) -> Option<RegistryHandle> {
-    ctx.data(|data| data.get_temp::<RegistryHandle>(egui::Id::new(REGISTRY_KEY)))
+    ctx.data(|data| data.get_temp::<RegistryHandle>(egui::Id::unique(REGISTRY_KEY)))
 }
 
 fn get_or_init_registry(ctx: &egui::Context) -> RegistryHandle {
     if let Some(handle) = get_registry_if_present(ctx) {
         return handle;
     }
-    let id = egui::Id::new(REGISTRY_KEY);
+    let id = egui::Id::unique(REGISTRY_KEY);
     ctx.data_mut(|data| {
         if let Some(existing) = data.get_temp::<RegistryHandle>(id) {
             existing
@@ -353,7 +353,7 @@ fn make_automation_id(
 
 pub fn set_collection_active(ctx: &egui::Context, active: bool) {
     ctx.data_mut(|data| {
-        data.insert_temp(egui::Id::new(ACTIVE_FLAG_KEY), active);
+        data.insert_temp(egui::Id::unique(ACTIVE_FLAG_KEY), active);
     });
     if active {
         let _ = get_or_init_registry(ctx);

@@ -80,7 +80,7 @@ impl Compatibility {
             self.line.clear();
         }
         if clear_history {
-            ui.close_menu();
+            ui.close();
         }
         clear_history
     }

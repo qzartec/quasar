@@ -88,7 +88,7 @@ impl RdCleanPathDialog {
         let viewport = ctx.viewport_id();
         if self.owner == Some(viewport) {
             crate::ui_dialogs::Window::new(TITLE)
-                .id(egui::Id::new(Self::WINDOW_ID))
+                .id(egui::Id::unique(Self::WINDOW_ID))
                 .focus_existing(ctx);
             return;
         }
@@ -209,7 +209,7 @@ impl RdCleanPathDialog {
         let mut cancel = false;
         let mut approved = None;
         crate::ui_dialogs::Window::new(TITLE)
-            .id(egui::Id::new(Self::WINDOW_ID))
+            .id(egui::Id::unique(Self::WINDOW_ID))
             .owner(owner)
             .modal(true)
             .default_width(580.0)
@@ -369,7 +369,7 @@ impl RdCleanPathDialog {
         };
         broker.activate_owner(owner);
         let request = crate::file_picker::Request {
-            id: egui::Id::new("rdp-clean-path-leaf"),
+            id: egui::Id::unique("rdp-clean-path-leaf"),
             owner: viewport,
             title: Some(CHOOSE_CERT),
             mode: crate::file_picker::Mode::OpenFile,

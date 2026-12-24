@@ -777,7 +777,7 @@ pub struct RulesEditorLabels<'a> {
 
 fn measure_labels_width(ui: &egui::Ui, labels: &[&str]) -> f32 {
     let font_id = egui::TextStyle::Body.resolve(ui.style());
-    ui.fonts(|fonts| {
+    ui.ctx().fonts_mut(|fonts| {
         labels
             .iter()
             .map(|label| {

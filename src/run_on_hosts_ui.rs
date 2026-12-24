@@ -408,12 +408,13 @@ impl Manager {
         let mut export_mode: Option<ExportFormat> = None;
         let mut window_viewport = ctx.viewport_id();
         let is_running = self.is_running();
-        let screen_rect = ctx.screen_rect();
+        let screen_rect = ctx.content_rect();
         let default_width = 920.0_f32.min((screen_rect.width() - 24.0_f32).max(280.0_f32));
         let default_height = 620.0_f32.min((screen_rect.height() - 24.0_f32).max(220.0_f32));
 
         crate::ui_dialogs::Window::new("msg.dd43b61dc7167a31")
-            .id(egui::Id::new("run-on-hosts-window"))
+            .id(egui::Id::unique("run-on-hosts-window"))
+            .independent(true)
             .open(&mut visible)
             .default_size([default_width, default_height])
             .resizable(true)
@@ -1007,7 +1008,7 @@ impl RunExportTask {
         broker.activate_owner(owner);
         let extension = format.extension();
         let request = crate::file_picker::Request {
-            id: egui::Id::new(format.id()),
+            id: egui::Id::unique(format.id()),
             owner: viewport,
             title: None,
             mode: crate::file_picker::Mode::SaveFile,

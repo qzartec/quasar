@@ -3864,7 +3864,7 @@ impl Update {
             crate::tr_format!("msg.20c87e5a586aa6ab", version = version)
         };
 
-        let avail = ctx.available_rect();
+        let avail = ctx.content_rect();
         let margin = (avail.width().min(avail.height()) * 0.04).clamp(6.0, 16.0);
         let interactive = enabled
             && self.ready.is_none()
@@ -3892,7 +3892,7 @@ impl Update {
             } else {
                 label
             };
-            egui::Area::new(egui::Id::new("quasar-update-banner"))
+            egui::Area::new(egui::Id::unique("quasar-update-banner"))
                 .order(order)
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-margin, -margin))
                 .movable(false)
@@ -3937,7 +3937,7 @@ impl Update {
             ctx.request_repaint_after(Duration::from_millis(33));
             t
         };
-        egui::Area::new(egui::Id::new("quasar-update-banner"))
+        egui::Area::new(egui::Id::unique("quasar-update-banner"))
             .order(order)
             .fixed_pos(pos)
             .movable(false)
@@ -4030,7 +4030,7 @@ impl Update {
                             (inner.width() - 4.0).max(24.0),
                         );
                         job.halign = egui::Align::Center;
-                        let galley = ui.fonts(|fonts| fonts.layout_job(job));
+                        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
                         chosen_size = size;
                         chosen = Some(galley.clone());
                         if galley.size().y <= body_max_h
@@ -4096,11 +4096,11 @@ impl Update {
             let mut keep_confirm_open = false;
             let now_unix = self.current_unix_secs();
             let status = self.notification_status_at(now_unix);
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             let modal_w = (screen.width() - 48.0).clamp(500.0, 1080.0);
             let modal_h = (screen.height() - 64.0).clamp(380.0, 760.0);
             crate::ui_dialogs::Window::new(UPDATE_TITLE)
-                .id(egui::Id::new("batat-update-confirmation"))
+                .id(egui::Id::unique("batat-update-confirmation"))
                 .default_size(egui::vec2(modal_w, modal_h))
                 .modal_min_width(540.0)
                 .body_scroll(false)
@@ -4311,7 +4311,7 @@ impl Update {
                 UPDATE_RESTART_CONFIRM
             };
             crate::ui_dialogs::Window::new(UPDATE_TITLE)
-                .id(egui::Id::new("quasar-update-disconnect"))
+                .id(egui::Id::unique("quasar-update-disconnect"))
                 .default_width(440.0)
                 .open(&mut open)
                 .modal(true)
@@ -4356,8 +4356,8 @@ impl Update {
             }
         }
         if self.failed || self.cancelled || self.manual_notice.is_some() {
-            let screen = ctx.screen_rect();
-            egui::Area::new(egui::Id::new("quasar-update-notice-backdrop"))
+            let screen = ctx.content_rect();
+            egui::Area::new(egui::Id::unique("quasar-update-notice-backdrop"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(screen.min)
                 .movable(false)
@@ -4380,14 +4380,14 @@ impl Update {
                 440.0
             };
             let card_width = (screen.width() - 32.0).clamp(240.0, max_card);
-            egui::Area::new(egui::Id::new("quasar-update-notice-card"))
+            egui::Area::new(egui::Id::unique("quasar-update-notice-card"))
                 .order(egui::Order::Tooltip)
                 .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
                 .movable(false)
                 .fade_in(false)
                 .show(ctx, |ui| {
                     egui::Frame::window(ui.style())
-                        .inner_margin(16.0_f32)
+                        .inner_margin(16)
                         .show(ui, |ui| {
                             ui.set_width(card_width);
                             ui.horizontal(|ui| {
@@ -4427,11 +4427,11 @@ impl Update {
                                 }
                                 if let Some(detail) = &self.failure_detail {
                                     ui.add_space(6.0);
-                                    egui::Frame::none()
+                                    egui::Frame::NONE
                                         .fill(ui.visuals().extreme_bg_color)
                                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                        .rounding(4.0_f32)
-                                        .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+                                        .corner_radius(4)
+                                        .inner_margin(egui::Margin::symmetric(8, 6))
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             egui::ScrollArea::vertical()
@@ -4483,11 +4483,11 @@ impl Update {
                                         );
                                         if let Some(reason) = detail.as_deref().filter(|s| !s.trim().is_empty()) {
                                             ui.add_space(6.0);
-                                            egui::Frame::none()
+                                            egui::Frame::NONE
                                                 .fill(ui.visuals().extreme_bg_color)
                                                 .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                                                .rounding(4.0_f32)
-                                                .inner_margin(egui::Margin::symmetric(8.0_f32, 6.0_f32))
+                                                .corner_radius(4)
+                                                .inner_margin(egui::Margin::symmetric(8, 6))
                                                 .show(ui, |ui| {
                                                     ui.set_width(ui.available_width());
                                                     egui::ScrollArea::vertical()
@@ -4568,7 +4568,7 @@ fn paint_bright_overlay_text(
     let layout = |fill: egui::Color32| {
         let mut job = egui::text::LayoutJob::simple(text.to_owned(), font.clone(), fill, max_width);
         job.halign = halign;
-        ui.fonts(|fonts| fonts.layout_job(job))
+        ui.fonts_mut(|fonts| fonts.layout_job(job))
     };
     let shadow = layout(egui::Color32::from_rgba_unmultiplied(8, 4, 2, 225));
     for offset in [

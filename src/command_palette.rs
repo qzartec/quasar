@@ -1643,11 +1643,11 @@ fn draw_palette_row_enabled(
     } else {
         egui::Stroke::NONE
     };
-    let frame = egui::Frame::none()
+    let frame = egui::Frame::NONE
         .fill(fill)
         .stroke(stroke)
-        .rounding(egui::Rounding::same(4.0))
-        .inner_margin(egui::Margin::symmetric(8.0, 4.0));
+        .corner_radius(egui::CornerRadius::same(4))
+        .inner_margin(egui::Margin::symmetric(8, 4));
     let rendered = frame.show(ui, |ui| {
         let inner_width = ui.available_width().max(1.0);
         let row_height = ui.spacing().interact_size.y;
@@ -2134,7 +2134,7 @@ impl App {
                     if self.detached_tabs.contains(&tab_id) {
                         ui_dialogs::focus_existing_dialog(
                             ctx,
-                            Id::new(("detached-terminal-window", tab_id)),
+                            Id::unique(("detached-terminal-window", tab_id)),
                         );
                     } else {
                         if self.active_rdp_tab.is_some() {
@@ -2153,7 +2153,7 @@ impl App {
                     if self.detached_rdp_tabs.contains(&rdp_id) {
                         ui_dialogs::focus_existing_dialog(
                             ctx,
-                            Id::new(("detached-rdp-window", rdp_id)),
+                            Id::unique(("detached-rdp-window", rdp_id)),
                         );
                     } else {
                         self.rdp.select_client(idx);
@@ -2506,7 +2506,7 @@ impl App {
             Ftp => (
                 &mut self.ftp.visible,
                 ui_dialogs::Window::new("msg.a4303f9e40ad0869")
-                    .id(Id::new("file-connection-editor")),
+                    .id(Id::unique("file-connection-editor")),
             ),
             Smb | Nfs => {
                 use crate::network_shares::Protocol;
@@ -2533,7 +2533,7 @@ impl App {
                 }
                 (
                     &mut self.winrm.open,
-                    ui_dialogs::Window::new("msg.a84920d37bc8ffb1").id(Id::new("winrm-connect")),
+                    ui_dialogs::Window::new("msg.a84920d37bc8ffb1").id(Id::unique("winrm-connect")),
                 )
             }
             Serial => (
@@ -2653,7 +2653,7 @@ impl App {
             AsciicastPlayer => (
                 &mut self.asciicast_player_visible,
                 ui_dialogs::Window::new("msg.25a2993b836f16a4")
-                    .id(Id::new("asciicast-player-window")),
+                    .id(Id::unique("asciicast-player-window")),
             ),
             ExportDiagnosticZip => {
                 self.export_diagnostic_bundle();
@@ -2695,7 +2695,10 @@ impl App {
                 let window = ui_dialogs::Window::new(setting.key());
                 match setting {
                     crate::navigation_menu::Setting::Appearance => {
-                        self.appearance.open_settings();
+                        self.appearance.open_setup();
+                        if let Some(id) = self.appearance.setup_window_id() {
+                            return window.id(egui::Id::unique(id)).focus_existing(ctx);
+                        }
                         return window.focus_existing(ctx);
                     }
                     crate::navigation_menu::Setting::Vault => {
@@ -2710,7 +2713,7 @@ impl App {
                     crate::navigation_menu::Setting::KnownHosts => {
                         self.known_hosts.open();
                         return ui_dialogs::Window::new("msg.45c0ac83a98580ef")
-                            .id(Id::new("known-hosts-manager"))
+                            .id(Id::unique("known-hosts-manager"))
                             .focus_existing(ctx);
                     }
                     crate::navigation_menu::Setting::TrustedCerts => {
@@ -2736,14 +2739,14 @@ impl App {
                     }
                     crate::navigation_menu::Setting::Ai => (
                         &mut self.ai.settings_visible,
-                        ui_dialogs::Window::new("msg.de885e7fab91760a").id(Id::new("ai-settings")),
+                        ui_dialogs::Window::new("msg.de885e7fab91760a").id(Id::unique("ai-settings")),
                     ),
                     crate::navigation_menu::Setting::AiAgentGuide => {
                         self.ai_agent_guide_window.open();
                         return ui_dialogs::Window::new(
                             crate::agent_settings_ui::I18N_AI_AGENT_GUIDE_TITLE,
                         )
-                        .id(Id::new(crate::agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
+                        .id(Id::unique(crate::agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
                         .focus_existing(ctx);
                     }
                     crate::navigation_menu::Setting::Log => {

@@ -164,7 +164,7 @@ impl CloudLaunchDialog {
         let viewport = ctx.viewport_id();
         if self.owner == Some(viewport) {
             crate::ui_dialogs::Window::new(Self::TITLE)
-                .id(egui::Id::new(Self::WINDOW_ID))
+                .id(egui::Id::unique(Self::WINDOW_ID))
                 .focus_existing(ctx);
             return;
         }
@@ -191,7 +191,7 @@ impl CloudLaunchDialog {
         let mut cancel = false;
         let mut launch = false;
         crate::ui_dialogs::Window::new(Self::TITLE)
-            .id(egui::Id::new(Self::WINDOW_ID))
+            .id(egui::Id::unique(Self::WINDOW_ID))
             .owner(owner)
             .default_width(540.0)
             .open(&mut visible)

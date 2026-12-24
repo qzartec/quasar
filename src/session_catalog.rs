@@ -367,7 +367,7 @@ impl Manager {
             broker.activate_owner(owner);
             let exporting = snapshot.is_some();
             let request = crate::file_picker::Request {
-                id: egui::Id::new("session-catalog-picker"),
+                id: egui::Id::unique("session-catalog-picker"),
                 owner: viewport,
                 title: Some(if exporting {
                     "msg.b663420f30cb7f1d"

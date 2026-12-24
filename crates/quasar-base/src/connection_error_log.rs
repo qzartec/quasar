@@ -20,11 +20,13 @@ pub enum Protocol {
     Smb,
     Nfs,
     S3,
+    Telnet,
+    Serial,
     Update,
 }
 
 impl Protocol {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Ssh,
         Self::Rdp,
         Self::Vnc,
@@ -33,6 +35,8 @@ impl Protocol {
         Self::Smb,
         Self::Nfs,
         Self::S3,
+        Self::Telnet,
+        Self::Serial,
         Self::Update,
     ];
 
@@ -46,9 +50,41 @@ impl Protocol {
             Self::Smb => "SMB",
             Self::Nfs => "NFS",
             Self::S3 => "S3",
+            Self::Telnet => "Telnet",
+            Self::Serial => "Serial",
             Self::Update => "UPDATE",
         }
     }
+}
+
+fn redact_ftp_pass_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i + 5 <= bytes.len() {
+        let boundary = i == 0 || matches!(bytes[i - 1], b' ' | b'\t' | b':' | b'>' | b'|');
+        if boundary
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"PASS")
+            && bytes[i + 4] == b' '
+        {
+            let mut out = String::with_capacity(i + 15);
+            out.push_str(&line[..i]);
+            out.push_str("PASS [REDACTED]");
+            return out;
+        }
+        i += 1;
+    }
+    line.to_owned()
+}
+
+fn scrub_connection_log_text(text: &str) -> String {
+    let mut scrubbed = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            scrubbed.push('\n');
+        }
+        scrubbed.push_str(&redact_ftp_pass_line(line));
+    }
+    crate::ai_security::redact_text(&scrubbed)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -64,7 +100,7 @@ struct Entry {
 impl Entry {
     fn new(protocol: Protocol, profile: &str, endpoint: &str, details: &str) -> Self {
         let scrub = |text: &str, limit| {
-            crate::ai_security::redact_text(text)
+            scrub_connection_log_text(text)
                 .chars()
                 .take(limit)
                 .collect::<String>()
@@ -384,9 +420,11 @@ pub struct Journal {
     observed: HashMap<(Protocol, u64), (u64, u64)>,
     frame: u64,
     history: History,
-    send: Option<mpsc::SyncSender<Change>>,
+    in_flight_pushes: VecDeque<(u64, Entry)>,
+    next_seq: u64,
+    send: Option<mpsc::SyncSender<(u64, Change)>>,
     exit: mpsc::Sender<mpsc::Sender<bool>>,
-    replies: mpsc::Receiver<(History, Option<String>)>,
+    replies: mpsc::Receiver<(u64, History, Option<String>)>,
     disk_error: Option<String>,
     search: String,
     protocol: Option<Protocol>,
@@ -419,7 +457,7 @@ impl Journal {
     }
 
     pub fn new(ctx: &egui::Context) -> Self {
-        let (send, queue) = mpsc::sync_channel(128);
+        let (send, queue) = mpsc::sync_channel::<(u64, Change)>(512);
         let (reply, replies) = mpsc::channel();
         let (exit, exit_request) = mpsc::channel::<mpsc::Sender<bool>>();
         let repaint = ctx.clone();
@@ -428,11 +466,15 @@ impl Journal {
             .spawn(move || {
                 let mut memory = History::default();
                 let mut pending = Vec::new();
-                while let Ok(first) = queue.recv() {
+                while let Ok((first_seq, first)) = queue.recv() {
                     let mut changes = std::mem::take(&mut pending);
                     let waiting = changes.len();
+                    let mut acked_seq = first_seq;
                     changes.push(first);
-                    changes.extend(queue.try_iter());
+                    for (seq, change) in queue.try_iter() {
+                        acked_seq = acked_seq.max(seq);
+                        changes.push(change);
+                    }
                     let failed = match stored(&changes) {
                         Ok((history, notice)) => {
                             for change in &changes {
@@ -476,7 +518,7 @@ impl Journal {
                             Some(format!("{error:#}"))
                         }
                     };
-                    if reply.send((memory.clone(), failed)).is_err() {
+                    if reply.send((acked_seq, memory.clone(), failed)).is_err() {
                         break;
                     }
                     repaint.request_repaint();
@@ -499,6 +541,8 @@ impl Journal {
             observed: HashMap::new(),
             frame: 0,
             history: History::default(),
+            in_flight_pushes: VecDeque::new(),
+            next_seq: 0,
             send: Some(send),
             exit,
             replies,
@@ -519,10 +563,51 @@ impl Journal {
         journal
     }
 
+    fn drain_replies(&mut self) {
+        let mut latest = None;
+        for reply in self.replies.try_iter() {
+            latest = Some(reply);
+        }
+        if let Some((acked_seq, mut history, failed)) = latest {
+            while self
+                .in_flight_pushes
+                .front()
+                .is_some_and(|(seq, _)| *seq <= acked_seq)
+            {
+                self.in_flight_pushes.pop_front();
+            }
+            for (_, entry) in &self.in_flight_pushes {
+                history.append(entry.clone());
+            }
+            self.history = history;
+            self.disk_error = failed;
+        }
+    }
+
     fn submit(&mut self, change: Change) {
+        self.drain_replies();
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
+        match &change {
+            Change::Push(entry) | Change::PushAndRemove { entry, .. } => {
+                self.history.append(entry.clone());
+                self.in_flight_pushes.push_back((seq, entry.clone()));
+                while self.in_flight_pushes.len() > LIMIT {
+                    self.in_flight_pushes.pop_front();
+                }
+            }
+            Change::Clear { from, through } => {
+                self.history
+                    .entries
+                    .retain(|entry| entry.at < *from || entry.at > *through);
+                self.in_flight_pushes
+                    .retain(|(_, entry)| entry.at < *from || entry.at > *through);
+            }
+            Change::Refresh | Change::ActiveRdp(_) | Change::ExitRdp => {}
+        }
         match self.send.as_ref() {
             Some(send) => {
-                if let Err(error) = send.try_send(change) {
+                if let Err(error) = send.try_send((seq, change)) {
                     self.disk_error = Some(error.to_string());
                 }
             }
@@ -540,8 +625,10 @@ impl Journal {
             .iter()
             .map(|item| Entry::new(Protocol::Rdp, &item.profile, &item.endpoint, &item.details))
             .collect();
+        self.next_seq = self.next_seq.wrapping_add(1);
+        let seq = self.next_seq;
         match self.send.as_ref() {
-            Some(send) => match send.try_send(Change::ActiveRdp(entries)) {
+            Some(send) => match send.try_send((seq, Change::ActiveRdp(entries))) {
                 Ok(()) => self.last_rdp = checkpoints,
                 Err(error) => self.disk_error = Some(error.to_string()),
             },
@@ -666,10 +753,7 @@ impl Journal {
     pub fn show(&mut self, ctx: &egui::Context) {
         self.observed.retain(|_, (_, frame)| *frame == self.frame);
         self.frame = self.frame.wrapping_add(1);
-        for (history, failed) in self.replies.try_iter() {
-            self.history = history;
-            self.disk_error = failed;
-        }
+        self.drain_replies();
         if self.visible && !self.was_visible {
             self.submit(Change::Refresh);
         }
@@ -841,7 +925,7 @@ impl Journal {
     ) {
         crate::ui_widgets::pasteable_singleline_with_id(
             ui,
-            ui.id().with("error-log-search"),
+            ui.scope_id().with("error-log-search"),
             egui::TextEdit::singleline(&mut self.search)
                 .hint_text(crate::i18n::text("msg.f859a812a1fdd863"))
                 .desired_width(f32::INFINITY),
@@ -911,7 +995,7 @@ impl Journal {
                         );
                         #[cfg(any(test, feature = "test-support"))]
                         ui.ctx().data_mut(|d| {
-                            d.insert_temp(egui::Id::new(("qa-error-log-header", idx)), rect);
+                            d.insert_temp(egui::Id::unique(("qa-error-log-header", idx)), rect);
                         });
                         if resp.clicked() {
                             self.toggle_sort(col);
@@ -972,6 +1056,7 @@ impl Journal {
                                     row_rect.shrink(0.5),
                                     2.0,
                                     ui.visuals().selection.stroke,
+                                    egui::StrokeKind::Inside,
                                 );
                             }
                             let date_str = format_date_eu(entry.at);
@@ -1013,7 +1098,7 @@ impl Journal {
                                     break_anywhere: true,
                                     overflow_character: Some('…'),
                                 };
-                                let galley = ui.fonts(|f| f.layout_job(job));
+                                let galley = ui.fonts_mut(|f| f.layout_job(job));
                                 let clip = ui
                                     .painter()
                                     .with_clip_rect(cell_rect.shrink2(egui::vec2(4.0, 0.0)));
@@ -1037,7 +1122,7 @@ impl Journal {
                             );
                             #[cfg(any(test, feature = "test-support"))]
                             ui.ctx().data_mut(|d| {
-                                d.insert_temp(egui::Id::new(("qa-error-log-row", entry.id)), row_rect);
+                                d.insert_temp(egui::Id::unique(("qa-error-log-row", entry.id)), row_rect);
                             });
                             let full_ip = entry_ip(entry).to_owned();
                             let full_details = entry.details.clone();
@@ -1052,7 +1137,7 @@ impl Journal {
                                         ui.ctx(),
                                         hover_summary.clone(),
                                     );
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if !full_ip.is_empty()
                                     && ui
@@ -1063,7 +1148,7 @@ impl Journal {
                                         ui.ctx(),
                                         full_ip.clone(),
                                     );
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                                 if !full_details.is_empty()
                                     && ui
@@ -1074,7 +1159,7 @@ impl Journal {
                                         ui.ctx(),
                                         full_details.clone(),
                                     );
-                                    ui.close_menu();
+                                    ui.close();
                                 }
                             });
                             if row_resp.clicked() {
@@ -1107,7 +1192,7 @@ impl Journal {
 
         let legend_font = egui::TextStyle::Small.resolve(ui.style());
         let legend_max_w = (outer.width() - 32.0).max(40.0);
-        let legend_galley = ui.fonts(|fonts| {
+        let legend_galley = ui.fonts_mut(|fonts| {
             fonts.layout(
                 legend_text.clone(),
                 legend_font,
@@ -1118,7 +1203,7 @@ impl Journal {
         let first_line_h = legend_galley
             .rows
             .first()
-            .map(|row| row.rect.height())
+            .map(|row| row.rect().height())
             .unwrap_or(14.0);
         let border_top = outer.top() + first_line_h * 0.5;
         let frame_rect = egui::Rect::from_min_max(egui::pos2(outer.left(), border_top), outer.max);
@@ -1128,6 +1213,7 @@ impl Journal {
             4.0,
             ui.visuals().extreme_bg_color,
             ui.visuals().widgets.noninteractive.bg_stroke,
+            egui::StrokeKind::Inside,
         );
 
         let legend_pos = egui::pos2(outer.left() + 12.0, outer.top());
@@ -1141,11 +1227,11 @@ impl Journal {
             .galley(legend_pos, legend_galley, ui.visuals().strong_text_color());
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new("qa-error-log-frame-legend"), legend_text);
-            d.insert_temp(egui::Id::new("qa-error-log-frame-rect"), frame_rect);
+            d.insert_temp(egui::Id::unique("qa-error-log-frame-legend"), legend_text);
+            d.insert_temp(egui::Id::unique("qa-error-log-frame-rect"), frame_rect);
         });
 
-        let details_id = ui.id().with("error-log-details-text");
+        let details_id = ui.scope_id().with("error-log-details-text");
         let pointer_in_frame = ui.input(|i| {
             i.pointer
                 .latest_pos()
@@ -1204,7 +1290,7 @@ impl Journal {
                             ui,
                             egui::TextEdit::multiline(&mut text_slice)
                                 .id(details_id)
-                                .frame(false)
+                                .frame(egui::Frame::NONE)
                                 .desired_width(f32::INFINITY)
                                 .desired_rows(1)
                                 .margin(egui::Margin::ZERO),
@@ -1212,15 +1298,15 @@ impl Journal {
                         #[cfg(any(test, feature = "test-support"))]
                         ui.ctx().data_mut(|d| {
                             d.insert_temp(
-                                egui::Id::new("qa-error-log-details-rect"),
+                                egui::Id::unique("qa-error-log-details-rect"),
                                 details_response.rect,
                             );
                         });
                         if let Some(range) = egui::TextEdit::load_state(ui.ctx(), details_id)
                             .and_then(|state| state.cursor.char_range())
                         {
-                            let min_idx = range.primary.index.min(range.secondary.index);
-                            let max_idx = range.primary.index.max(range.secondary.index);
+                            let min_idx = range.primary.index.0.min(range.secondary.index.0);
+                            let max_idx = range.primary.index.0.max(range.secondary.index.0);
                             let selection_key = (entry_id, min_idx, max_idx);
                             if min_idx < max_idx {
                                 let pointer_released = ui.input(|i| i.pointer.primary_released())

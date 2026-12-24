@@ -312,7 +312,7 @@ impl View {
             use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
             let viewport_id = ctx.viewport_id();
             if let Some(window) = ctx.data(|data| {
-                data.get_temp::<isize>(egui::Id::new((
+                data.get_temp::<isize>(egui::Id::unique((
                     "qzartec-native-viewport-hwnd",
                     viewport_id,
                 )))
@@ -363,9 +363,9 @@ impl View {
                 );
             };
             let viewport = ctx.viewport_id();
-            let marker = egui::Id::new(("qa-network-embedded-ready", viewport));
+            let marker = egui::Id::unique(("qa-network-embedded-ready", viewport));
             let Some(parent) = ctx.data(|d| {
-                d.get_temp::<isize>(egui::Id::new(("qzartec-native-viewport-hwnd", viewport)))
+                d.get_temp::<isize>(egui::Id::unique(("qzartec-native-viewport-hwnd", viewport)))
             }) else {
                 let started = *self
                     .hwnd_wait_started

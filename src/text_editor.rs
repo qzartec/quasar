@@ -50,7 +50,7 @@ pub use tools::{render_status_bar, show_text_readonly, StatusBarInfo, TextTools}
 
 pub fn initial_width(ctx: &egui::Context) -> f32 {
     let spacing = ctx
-        .style()
+        .global_style()
         .spacing
         .item_spacing
         .x
@@ -291,7 +291,7 @@ impl Editor {
     
     
     pub(crate) fn window_id(&self) -> egui::Id {
-        egui::Id::new(("local-file-editor", self.id_salt))
+        egui::Id::unique(("local-file-editor", self.id_salt))
     }
     
     
@@ -692,7 +692,7 @@ impl Editor {
                 .map(|s| s.path.to_string_lossy().into_owned())
                 .unwrap_or_else(|| "untitled.txt".into());
             let document_id =
-                egui::Id::new(("text-editor-document", self.id_salt, self.generation));
+                egui::Id::unique(("text-editor-document", self.id_salt, self.generation));
             ui.ctx()
                 .data_mut(|data| data.insert_temp(document_id.with("footer-reserve"), 28.0_f32));
             let mut action = None;
@@ -834,6 +834,7 @@ impl Editor {
         }
         window
             .id(self.window_id())
+            .independent(true)
             .open(&mut visible)
             .close_on_escape(false)
             .default_size([initial_width(ctx), 600.0])
@@ -851,9 +852,9 @@ impl Editor {
                 .open(&mut confirmation_open)
                 .owner(egui::ViewportId::from_hash_of((
                     "codebase-dialog",
-                    egui::Id::new(("local-file-editor", self.id_salt)),
+                    egui::Id::unique(("local-file-editor", self.id_salt)),
                 )))
-                .id(egui::Id::new((
+                .id(egui::Id::unique((
                     "local-unsaved-confirmation",
                     self.id_salt,
                     self.generation,
@@ -898,9 +899,9 @@ impl Editor {
                 .open(&mut confirmation_open)
                 .owner(egui::ViewportId::from_hash_of((
                     "codebase-dialog",
-                    egui::Id::new(("local-file-editor", self.id_salt)),
+                    egui::Id::unique(("local-file-editor", self.id_salt)),
                 )))
-                .id(egui::Id::new((
+                .id(egui::Id::unique((
                     "local-editor-exit-confirmation",
                     self.id_salt,
                     self.generation,
@@ -947,9 +948,9 @@ impl Editor {
                 .open(&mut confirmation_open)
                 .owner(egui::ViewportId::from_hash_of((
                     "codebase-dialog",
-                    egui::Id::new(("local-file-editor", self.id_salt)),
+                    egui::Id::unique(("local-file-editor", self.id_salt)),
                 )))
-                .id(egui::Id::new((
+                .id(egui::Id::unique((
                     "local-save-confirmation",
                     self.id_salt,
                     self.generation,

@@ -318,6 +318,7 @@ pub enum Event {
         profile: Session,
         password: Zeroizing<String>,
     },
+    PassphraseAccepted,
     AuthRejected {
         profile: Session,
     },
@@ -383,6 +384,10 @@ pub enum Event {
     },
     ConnectionFailed(String),
     Notice(String),
+    Diagnostic {
+        message: String,
+        is_error: bool,
+    },
     SmartCardTouch(Option<String>),
     Disconnected,
 }
@@ -481,6 +486,7 @@ struct Interactive<'a> {
     totp_secret: Option<Zeroizing<String>>,
     totp_config: crate::ssh_totp::TotpConfig,
     totp_attempted: bool,
+    retry_notice: bool,
 }
 
 impl Interactive<'_> {
@@ -540,11 +546,16 @@ impl ssh2::KeyboardInteractivePrompt for Interactive<'_> {
             return vec![code];
         }
         let (answer, receive) = mpsc::channel();
+        let effective_instructions = if instructions.trim().is_empty() && self.retry_notice {
+            crate::i18n::text("msg.80fa428cb9f34ae4")
+        } else {
+            instructions
+        };
         let event = Event::Authentication {
             source: self.source,
             host: self.host.clone(),
             username: username.chars().take(256).collect(),
-            instructions: instructions.chars().take(4096).collect(),
+            instructions: effective_instructions.chars().take(4096).collect(),
             prompts: prompts
                 .iter()
                 .map(|prompt| AuthPrompt {
@@ -1105,6 +1116,7 @@ pub(super) fn is_auto_retry() -> bool {
 pub struct Connection {
     pub requests: SyncSender<Request>,
     pub events: Receiver<Event>,
+    scan: Option<(crate::transfer_queue::Endpoint, live_scan::Client)>,
     stop: Arc<AtomicBool>,
     socket: Arc<Mutex<Option<TcpStream>>>,
     conflict_ctx: Option<Arc<SftpConflictContext>>,
@@ -1131,6 +1143,7 @@ pub(crate) fn workspace_active_port_forwards(
 }
 
 pub(crate) use workspace::RemoteMonitorSnapshot;
+pub(crate) use workspace::live_scan;
 
 pub(crate) fn workspace_detected_remote_ports(
     stop_token: &Arc<AtomicBool>,
@@ -1196,6 +1209,14 @@ pub(crate) fn workspace_set_monitoring_enabled(enabled: bool) {
 
 #[cfg_attr(not(test), allow(dead_code))]
 impl Connection {
+    pub(crate) fn scan_client(&self, profile: &Session) -> Option<live_scan::Client> {
+        let (endpoint, client) = self.scan.as_ref()?;
+        (!profile.options.shell_only
+            && !self.stop.load(Ordering::Acquire)
+            && endpoint == &crate::transfer_queue::Endpoint::from_profile(profile))
+            .then(|| client.clone())
+    }
+
     pub(crate) fn register_batch_id(&self, request_id: u64, batch_id: u64) {
         if let Some(ctx) = &self.conflict_ctx {
             ctx.set_batch_id(request_id, batch_id);
@@ -1226,6 +1247,7 @@ impl Connection {
         Self {
             requests,
             events,
+            scan: None,
             stop,
             socket: Arc::new(Mutex::new(None)),
             conflict_ctx,
@@ -1308,6 +1330,8 @@ impl Connection {
         let thread_stop = stop.clone();
         let thread_socket = socket.clone();
         let thread_ctx = conflict_ctx.clone();
+        let (client, mut pump) = live_scan::pair();
+        let scan = Some((crate::transfer_queue::Endpoint::from_profile(&profile), client));
         thread::spawn(move || {
             let _guard = ActiveConflictGuard::install(thread_ctx);
             let passphrase = Zeroizing::new(String::new());
@@ -1328,10 +1352,14 @@ impl Connection {
                 allow_openssh_fallback,
                 collect_metrics: true,
             };
-            match worker.serve_workspace(&receive, &mut port) {
+            match worker.serve_workspace(&receive, &mut port, &mut pump) {
                 Ok(()) => {}
                 Err(error) if error.downcast_ref::<OpenSshFallbackNeeded>().is_some() => {
                     if !thread_stop.load(Ordering::Relaxed) {
+                        let _ = send.send(Event::Diagnostic {
+                            message: format!("Built-in SSH switching to OpenSSH fallback: {error:#}"),
+                            is_error: false,
+                        });
                         port.request_openssh_fallback(format!("{error:#}"));
                     }
                 }
@@ -1349,6 +1377,7 @@ impl Connection {
         Self {
             requests,
             events,
+            scan,
             stop,
             socket,
             conflict_ctx,
@@ -1410,6 +1439,8 @@ impl Connection {
         let thread_stop = stop.clone();
         let thread_socket = socket.clone();
         let thread_ctx = conflict_ctx.clone();
+        let (client, mut pump) = live_scan::pair();
+        let scan = Some((crate::transfer_queue::Endpoint::from_profile(&profile), client));
         thread::spawn(move || {
             let panic_send = send.clone();
             let panic_stop = thread_stop.clone();
@@ -1432,7 +1463,7 @@ impl Connection {
                     allow_openssh_fallback: false,
                     collect_metrics,
                 };
-                if let Err(error) = worker.serve(&receive) {
+                if let Err(error) = worker.serve(&receive, &mut pump) {
                     if !thread_stop.load(Ordering::Relaxed) {
                         let error = Arc::new(error);
                         let _ = send.send(Event::ConnectionFailureDetail(error.clone()));
@@ -1460,6 +1491,7 @@ impl Connection {
         Self {
             requests,
             events,
+            scan,
             stop,
             socket,
             conflict_ctx,
@@ -2897,6 +2929,25 @@ fn filter_legacy_algorithms_by_default(session: &ssh2::Session) {
             }
         }
     }
+}
+
+pub(crate) fn is_key_file_encrypted(path: &Path) -> Result<bool> {
+    key_prompt::is_encrypted(path)
+}
+
+pub(crate) fn configure_ssh2_session_handshake(profile: &Session, session: &ssh2::Session) {
+    session.set_compress(profile.compression);
+    if profile.options.allow_legacy_algorithms {
+        apply_compat_kex_preferences(session, true);
+    } else {
+        filter_legacy_algorithms_by_default(session);
+    }
+    prioritize_saved_host_keys(profile, session);
+    apply_profile_algorithms(
+        &profile.algorithms,
+        profile.options.allow_legacy_algorithms,
+        session,
+    );
 }
 
 fn handshake_retry_delay(attempt: usize) -> Duration {
@@ -4501,12 +4552,14 @@ fn authenticate_session(
         if is_partial_success {
             if !current_passphrase.is_empty() {
                 accepted_passphrase = Some(current_passphrase.clone());
+                let _ = send.send(Event::PassphraseAccepted);
             }
             attempt_result = Ok(());
             log_connect(log, "Publickey partial success; continuing auth chain.");
         }
         if session.authenticated() && !current_passphrase.is_empty() {
             accepted_passphrase = Some(current_passphrase);
+            let _ = send.send(Event::PassphraseAccepted);
         } else if !session.authenticated() && !password.is_empty() {
             if server_offers("password", after_key_methods.as_deref()) {
                 authentication = Authentication::Password;
@@ -4681,6 +4734,7 @@ fn authenticate_session(
                         },
                         totp_config: get_profile_totp_config(profile),
                         totp_attempted: totp_auto_attempted,
+                        retry_notice: interactive_attempts > 0 || supplied_password_rejected,
                     };
                     let outcome = {
                         let _timeout = SessionTimeoutGuard::new(
@@ -4744,6 +4798,7 @@ fn authenticate_session(
                         totp_secret: None,
                         totp_config: crate::ssh_totp::TotpConfig::default(),
                         totp_attempted: true,
+                        retry_notice: false,
                     };
                     let instructions = if password_attempts > 0 || supplied_password_rejected {
                         crate::i18n::text("msg.80fa428cb9f34ae4")
@@ -5180,7 +5235,7 @@ fn authenticate_agent_capped(
 }
 
 impl Worker<'_> {
-    fn serve(&mut self, receive: &Receiver<Request>) -> Result<()> {
+    fn serve(&mut self, receive: &Receiver<Request>, scan: &mut live_scan::Pump) -> Result<()> {
         let initial = self.connect(false, true)?;
         if let Some(method) = initial.resolved_method {
             let _ = self.send.send(Event::ConnectMethodResolved(method));
@@ -5227,8 +5282,17 @@ impl Worker<'_> {
             }
         }
         while !self.stop.load(Ordering::Relaxed) {
-            let request = match receive.recv_timeout(Duration::from_millis(200)) {
+            let progress = scan.tick(transport.as_ref().map(|active| &active.session));
+            let timeout = if progress {
+                Duration::ZERO
+            } else if scan.active() {
+                Duration::from_millis(4)
+            } else {
+                Duration::from_millis(200)
+            };
+            let request = match receive.recv_timeout(timeout) {
                 Ok(request) => request,
+                Err(mpsc::RecvTimeoutError::Timeout) if scan.active() => continue,
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     if let Some(active) = &mut transport {
                         if active.keepalive_if_due().is_err() {
@@ -5251,6 +5315,7 @@ impl Worker<'_> {
             let mut reconnected = false;
             let result = self.run(&mut transport, &identity, &request, &mut reconnected);
             if reconnected {
+                scan.disconnected();
                 proc_poller.reset();
             }
             let event = match result {

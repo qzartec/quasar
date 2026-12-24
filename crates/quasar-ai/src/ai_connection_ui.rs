@@ -1370,7 +1370,7 @@ impl Manager {
             content(ui);
         } else {
             crate::ui_dialogs::Window::new("msg.d0ac51cd6d01731d")
-                .id(egui::Id::new("ai-connections-manager"))
+                .id(egui::Id::unique("ai-connections-manager"))
                 .open(&mut open)
                 .default_size([1040., 585.])
                 .show(ctx, &mut content);
@@ -1384,7 +1384,7 @@ impl Manager {
         if let Some(id) = self.pending_delete.clone() {
             let mut open = true;
             crate::ui_dialogs::Window::new("msg.8d4d4b878c655b77")
-                .id(egui::Id::new(("ai-delete-connection", &id)))
+                .id(egui::Id::unique(("ai-delete-connection", &id)))
                 .owner(owner)
                 .open(&mut open)
                 .modal(true)

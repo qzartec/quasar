@@ -380,6 +380,7 @@ impl Manager {
         let mut visible = self.visible;
         let mut close_clicked = false;
         crate::ui_dialogs::Window::new("msg.e50df7e7e82f7aed")
+            .independent(true)
             .open(&mut visible)
             .default_width(1050.0)
             .show(ctx, |ui| {
@@ -436,7 +437,7 @@ impl Manager {
                     );
                 });
                 if self.exported {
-                    crate::ui_widgets::notify(ctx, egui::Id::new("scan-export"), "");
+                    crate::ui_widgets::notify(ctx, egui::Id::unique("scan-export"), "");
                     self.exported = false;
                 }
                 ui.horizontal(|ui| {
@@ -492,7 +493,7 @@ impl Manager {
                                 } else {
                                     self.error = ScanError::Phrase("msg.cc993a7d4be5ccd4");
                                 }
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });

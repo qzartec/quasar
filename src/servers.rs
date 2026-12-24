@@ -199,6 +199,7 @@ impl Manager {
         let allow_servers = crate::enterprise_policy::current().allow_local_servers;
         let mut visible = self.visible;
         crate::ui_dialogs::Window::new("msg.28af2c489a8b3957")
+            .independent(true)
             .open(&mut visible)
             .default_width(500.0)
             .body_scroll(false)

@@ -294,6 +294,7 @@ pub struct Manager {
     error: String,
     error_phrase: Option<(&'static str, String)>,
     error_is_local: bool,
+    close_after_save: bool,
     cert_trust: crate::saved_connections::CertTrustUi,
 }
 
@@ -346,6 +347,7 @@ impl Default for Manager {
             error: String::new(),
             error_phrase: None,
             error_is_local: false,
+            close_after_save: false,
             cert_trust: crate::saved_connections::CertTrustUi::new(),
         }
     }
@@ -410,9 +412,10 @@ impl Manager {
         self.error.clear();
         self.error_phrase = None;
         self.error_is_local = false;
+        self.close_after_save = false;
         self.visible = true;
         crate::ui_dialogs::Window::new("msg.a4303f9e40ad0869")
-            .id(egui::Id::new("file-connection-editor"))
+            .id(egui::Id::unique("file-connection-editor"))
             .focus_existing(ctx);
     }
 
@@ -452,6 +455,7 @@ impl Manager {
         self.error.clear();
         self.error_phrase = None;
         self.error_is_local = false;
+        self.close_after_save = false;
         self.visible = true;
     }
 
@@ -612,6 +616,12 @@ impl Manager {
             }
             self.flush_key_migrations(vault);
             self.credentials.save = false;
+            if self.close_after_save {
+                self.close_after_save = false;
+                self.visible = false;
+                self.password.zeroize();
+                return;
+            }
             if self.named_waiting && self.named_epoch != vault.cancellation_epoch() {
                 self.named_waiting = false;
                 self.named_waiting_unlock = false;
@@ -731,7 +741,12 @@ impl Manager {
         }
         if ready_to_open {
             self.active_named_credential_id = None;
+            self.close_after_save = false;
             self.request_open();
+        } else if self.close_after_save {
+            self.close_after_save = false;
+            self.visible = false;
+            self.password.zeroize();
         }
     }
     pub(crate) fn fill_saved(&mut self, key: &str, credentials: &crate::vault::Credentials) {
@@ -1366,7 +1381,7 @@ impl Manager {
         }
         let mut open = true;
         crate::ui_dialogs::Window::new("msg.a4303f9e40ad0869")
-            .id(egui::Id::new("file-connection-editor"))
+            .id(egui::Id::unique("file-connection-editor"))
             .owner_modal(true)
             .open(&mut open)
             .default_width(860.)
@@ -1425,6 +1440,7 @@ impl Manager {
                     ) {
                         if self.save_profile() {
                             self.credentials.save = true;
+                            self.close_after_save = true;
                         }
                     }
                 });
@@ -1437,6 +1453,7 @@ impl Manager {
             self.password.zeroize();
             self.key_picker = None;
             self.open_request = None;
+            self.close_after_save = false;
             self.cert_trust.invalidate();
         }
         if let Some(viewport) = self.key_picker_request.take().filter(|_| self.visible) {
@@ -1445,7 +1462,7 @@ impl Manager {
             {
                 broker.activate_owner(owner);
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("ftp-ssh-key-picker"),
+                    id: egui::Id::unique("ftp-ssh-key-picker"),
                     owner: viewport,
                     title: Some("msg.17f00b12c6c25727"),
                     mode: crate::file_picker::Mode::OpenFile,
@@ -1495,6 +1512,33 @@ impl Manager {
                     format!("{} · {}@{}:{}", p.protocol_label(), p.user, p.host, p.port),
                 )
             })
+            .collect()
+    }
+    fn profile_reachability_endpoint(profile: &Profile) -> Option<(String, u16)> {
+        let host = profile.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = if profile.port != 0 {
+            profile.port
+        } else {
+            match (profile.protocol, profile.security) {
+                (Protocol::Sftp, _) => 22,
+                (Protocol::Ftp, Security::Implicit) => 990,
+                (Protocol::Ftp, _) => 21,
+            }
+        };
+        Some((host.to_owned(), port))
+    }
+    pub(crate) fn saved_endpoint(&self, index: usize) -> Option<(String, u16)> {
+        self.profiles
+            .get(index)
+            .and_then(Self::profile_reachability_endpoint)
+    }
+    pub(crate) fn reachability_endpoints(&self) -> Vec<(String, u16)> {
+        self.profiles
+            .iter()
+            .filter_map(Self::profile_reachability_endpoint)
             .collect()
     }
     pub(crate) fn saved_entry_cert_targets(

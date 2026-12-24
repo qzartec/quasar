@@ -336,7 +336,7 @@ fn action_table(
 ) {
     let global = draft.global;
     let remote_protocol = draft.remote_protocol;
-    let focus_id = ui.id().with("macro-new-step-focus");
+    let focus_id = ui.scope_id().with("macro-new-step-focus");
     let mut appended = false;
     let text_edit_focused = ui
         .ctx()
@@ -649,7 +649,7 @@ impl Manager {
                             }
                             if ui.add(button).clicked() {
                                 execute = Some((id, terminal, title.to_owned()));
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     });
@@ -660,7 +660,7 @@ impl Manager {
                     .clicked()
             {
                 self.cancel(crate::i18n::text("msg.77d8f33b1e06148f").into());
-                ui.close_menu();
+                ui.close();
             }
         });
         if let Some((id, target, title)) = execute {
@@ -835,7 +835,7 @@ impl Manager {
             let mut discard = false;
             let mut cancel = false;
             crate::ui_dialogs::Window::new("msg.0e6ee6fcecdc2680")
-                .id(egui::Id::new("recording-exit-save"))
+                .id(egui::Id::unique("recording-exit-save"))
                 .modal(true)
                 .open(&mut open)
                 .show(ctx, |ui| {
@@ -913,7 +913,7 @@ impl Manager {
                 title,
                 if draft.modified() { " *" } else { "" }
             ))
-            .id(egui::Id::new("macro-command-editor"))
+            .id(egui::Id::unique("macro-command-editor"))
             .open(&mut open)
             .default_size([1000.0, 650.0])
             .body_scroll(false)
@@ -1026,7 +1026,7 @@ impl Manager {
                 });
                 save = crate::ui_widgets::confirm_save(
                     ui.ctx(),
-                    ui.id().with("macro-editor-save"),
+                    ui.scope_id().with("macro-editor-save"),
                     save,
                 );
             });
@@ -1041,7 +1041,7 @@ impl Manager {
                 let mut dialog_open = true;
                 crate::ui_dialogs::Window::new("msg.01860c0dd0ce24cd")
                     .open(&mut dialog_open)
-                    .id(egui::Id::new("macro-discard-dialog"))
+                    .id(egui::Id::unique("macro-discard-dialog"))
                     .collapsible(false)
                     .modal(true)
                     .show(ctx, |ui| {

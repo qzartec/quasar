@@ -1,8 +1,8 @@
 use eframe::egui::{
     self,
     epaint::{Mesh, Vertex},
-    Align, Color32, FontFamily, FontId, Margin, Pos2, Rect, Rounding, Sense, Stroke, TextFormat,
-    Vec2,
+    Align, Color32, CornerRadius, FontFamily, FontId, Margin, Pos2, Rect, Sense, Stroke,
+    StrokeKind, TextFormat, Vec2,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -603,17 +603,19 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 fn paint_hero_emblem(painter: &egui::Painter, rect: Rect, accent: Color32, is_downgrade: bool) {
-    let rounding = Rounding::same((rect.width() * 0.24).clamp(7.0, 12.0));
+    let rounding = CornerRadius::same((rect.width() * 0.24).clamp(7.0, 12.0).round() as u8);
     painter.rect_stroke(
         rect.expand(2.5),
         rounding,
         Stroke::new(2.0_f32, accent.gamma_multiply(0.18)),
+        StrokeKind::Inside,
     );
     painter.rect(
         rect,
         rounding,
         Color32::from_rgb(13, 27, 19),
         Stroke::new(1.5_f32, accent.gamma_multiply(0.74)),
+        StrokeKind::Inside,
     );
     let c = rect.center();
     let r = rect.width() * 0.27;
@@ -734,7 +736,7 @@ fn paint_category_icon(painter: &egui::Painter, rect: Rect, category: Category, 
         }
         Category::Interface => {
             let box_rect = Rect::from_center_size(c, Vec2::splat(r * 1.8));
-            painter.rect_stroke(box_rect, Rounding::same(3.0), stroke);
+            painter.rect_stroke(box_rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
             let split_y = box_rect.top() + box_rect.height() * 0.34;
             painter.line_segment(
                 [
@@ -754,7 +756,7 @@ fn paint_category_icon(painter: &egui::Painter, rect: Rect, category: Category, 
         }
         Category::Terminal => {
             let box_rect = Rect::from_center_size(c, Vec2::new(r * 1.9, r * 1.55));
-            painter.rect_stroke(box_rect, Rounding::same(3.0), stroke);
+            painter.rect_stroke(box_rect, CornerRadius::same(3), stroke, StrokeKind::Inside);
             painter.line_segment(
                 [
                     Pos2::new(c.x - r * 0.56, c.y - r * 0.34),
@@ -825,11 +827,11 @@ fn pill_chip(
     monospace: bool,
     dot: Option<Color32>,
 ) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(bg)
         .stroke(Stroke::new(1.0_f32, border))
-        .rounding(Rounding::same(999.0))
-        .inner_margin(Margin::symmetric(9.0, 3.0))
+        .corner_radius(CornerRadius::same(u8::MAX))
+        .inner_margin(Margin::symmetric(9, 3))
         .show(ui, |ui| {
             ui.spacing_mut().interact_size.y = 14.0;
             ui.horizontal(|ui| {
@@ -862,14 +864,14 @@ fn show_hero_card(
     is_downgrade: bool,
 ) {
     let radius = 12.0;
-    let rounding = Rounding::same(radius);
-    let pad_x = if compact { 14.0 } else { 18.0 };
-    let pad_y = if compact { 11.0 } else { 15.0 };
+    let rounding = CornerRadius::same(12);
+    let pad_x: i8 = if compact { 14 } else { 18 };
+    let pad_y: i8 = if compact { 11 } else { 15 };
 
     let deco_idx = ui.painter().add(egui::Shape::Noop);
 
-    let frame_response = egui::Frame::none()
-        .rounding(rounding)
+    let frame_response = egui::Frame::NONE
+        .corner_radius(rounding)
         .inner_margin(Margin::symmetric(pad_x, pad_y))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -952,11 +954,11 @@ fn show_hero_card(
                             0.0,
                             TextFormat::simple(mono, Color32::from_rgb(240, 250, 242)),
                         );
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(Color32::from_rgb(9, 15, 11))
                             .stroke(Stroke::new(1.0_f32, Color32::from_rgb(34, 56, 42)))
-                            .rounding(Rounding::same(999.0))
-                            .inner_margin(Margin::symmetric(9.0, 3.0))
+                            .corner_radius(CornerRadius::same(u8::MAX))
+                            .inner_margin(Margin::symmetric(9, 3))
                             .show(ui, |ui| {
                                 ui.spacing_mut().interact_size.y = 14.0;
                                 ui.horizontal(|ui| {
@@ -1032,6 +1034,7 @@ fn show_hero_card(
         rect,
         rounding,
         Stroke::new(1.0_f32, border_col),
+        StrokeKind::Inside,
     ));
     deco_shapes.push(egui::Shape::line_segment(
         [
@@ -1121,17 +1124,17 @@ fn render_group_header(ui: &mut egui::Ui, title: &str, category: Category, accen
 
 fn render_feature_card(ui: &mut egui::Ui, item: &FeatureItem, accent: Color32) {
     let cat_color = item.category.color(accent);
-    let rounding = Rounding::same(10.0);
+    let rounding = CornerRadius::same(10);
     let card_bg_idx = ui.painter().add(egui::Shape::Noop);
     let narrow = ui.available_width() < 340.0;
 
-    let frame = egui::Frame::none()
-        .rounding(rounding)
+    let frame = egui::Frame::NONE
+        .corner_radius(rounding)
         .inner_margin(Margin {
-            left: if narrow { 14.0 } else { 16.0 },
-            right: 14.0,
-            top: 11.0,
-            bottom: 11.0,
+            left: if narrow { 14 } else { 16 },
+            right: 14,
+            top: 11,
+            bottom: 11,
         })
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -1144,9 +1147,10 @@ fn render_feature_card(ui: &mut egui::Ui, item: &FeatureItem, accent: Color32) {
                             ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
                         ui.painter().rect(
                             icon_rect,
-                            Rounding::same(6.0),
+                            CornerRadius::same(6),
                             cat_color.gamma_multiply(0.14),
                             Stroke::new(1.0_f32, cat_color.gamma_multiply(0.38)),
+                            StrokeKind::Inside,
                         );
                         paint_category_icon(ui.painter(), icon_rect, item.category, cat_color);
                         pill_chip(
@@ -1168,9 +1172,10 @@ fn render_feature_card(ui: &mut egui::Ui, item: &FeatureItem, accent: Color32) {
                     let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
                     ui.painter().rect(
                         icon_rect,
-                        Rounding::same(8.0),
+                        CornerRadius::same(8),
                         cat_color.gamma_multiply(0.13),
                         Stroke::new(1.0_f32, cat_color.gamma_multiply(0.36)),
+                        StrokeKind::Inside,
                     );
                     paint_category_icon(ui.painter(), icon_rect, item.category, cat_color);
                     ui.vertical(|ui| {
@@ -1206,8 +1211,8 @@ fn render_feature_card(ui: &mut egui::Ui, item: &FeatureItem, accent: Color32) {
         card_bg_idx,
         egui::Shape::Vec(vec![
             egui::Shape::rect_filled(rect, rounding, fill),
-            egui::Shape::rect_stroke(rect, rounding, Stroke::new(1.0_f32, border)),
-            egui::Shape::rect_filled(bar_rect, Rounding::same(2.0), cat_color.gamma_multiply(0.85)),
+            egui::Shape::rect_stroke(rect, rounding, Stroke::new(1.0_f32, border), StrokeKind::Inside),
+            egui::Shape::rect_filled(bar_rect, CornerRadius::same(2), cat_color.gamma_multiply(0.85)),
         ]),
     );
 }
@@ -1423,11 +1428,11 @@ pub(super) fn show_release_notes_view(
             ui.spacing_mut().item_spacing.y = 8.0;
 
             if parsed.sections.is_empty() {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(Color32::from_rgb(12, 18, 14))
                     .stroke(Stroke::new(1.0_f32, Color32::from_rgb(28, 44, 34)))
-                    .rounding(Rounding::same(10.0))
-                    .inner_margin(Margin::symmetric(16.0, 18.0))
+                    .corner_radius(CornerRadius::same(10))
+                    .inner_margin(Margin::symmetric(16, 18))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(
@@ -1452,11 +1457,11 @@ pub(super) fn show_release_notes_view(
                 }
 
                 for paragraph in &section.lead {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(Color32::from_rgb(13, 21, 16))
                         .stroke(Stroke::new(1.0_f32, Color32::from_rgb(30, 50, 38)))
-                        .rounding(Rounding::same(9.0))
-                        .inner_margin(Margin::symmetric(14.0, 10.0))
+                        .corner_radius(CornerRadius::same(9))
+                        .inner_margin(Margin::symmetric(14, 10))
                         .show(ui, |ui| {
                             ui.set_width(ui.available_width());
                             let job = build_inline_layout(

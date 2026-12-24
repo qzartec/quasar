@@ -274,7 +274,7 @@ pub fn metadata(ui: &mut egui::Ui, group: &mut String, name: &mut String) {
 pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
     let groups = ui
         .ctx()
-        .data(|data| data.get_temp::<Vec<String>>(egui::Id::new("saved-connection-group-choices")))
+        .data(|data| data.get_temp::<Vec<String>>(egui::Id::unique("saved-connection-group-choices")))
         .unwrap_or_default();
     let base_id = ui.make_persistent_id("saved-connection-group-combo");
     let open_id = base_id.with("open");
@@ -362,10 +362,10 @@ pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
 
     let chevron_w = 22.0_f32;
     let margin = egui::Margin {
-        left: 4.0,
-        right: chevron_w + 4.0,
-        top: 2.0,
-        bottom: 2.0,
+        left: 4,
+        right: (chevron_w + 4.0) as i8,
+        top: 2,
+        bottom: 2,
     };
     let field = crate::ui_widgets::pasteable_singleline_with_id(
         ui,
@@ -402,11 +402,7 @@ pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
         .interact(
             chevron_rect,
             base_id.with("chevron"),
-            egui::Sense {
-                click: true,
-                drag: false,
-                focusable: false,
-            },
+            egui::Sense::CLICK,
         )
         .on_hover_text(crate::i18n::text("msg.907efbd4ce48253b"));
     let chevron_color = if chevron_resp.hovered() || is_open {
@@ -437,8 +433,8 @@ pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
 
     #[cfg(any(test, feature = "test-support"))]
     ui.ctx().data_mut(|data| {
-        data.insert_temp(egui::Id::new("qa-group-picker"), chevron_rect);
-        data.insert_temp(egui::Id::new("qa-group-field"), field_rect);
+        data.insert_temp(egui::Id::unique("qa-group-picker"), chevron_rect);
+        data.insert_temp(egui::Id::unique("qa-group-field"), field_rect);
     });
 
     if is_open {
@@ -476,7 +472,7 @@ pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
                                 #[cfg(any(test, feature = "test-support"))]
                                 ui.ctx().data_mut(|data| {
                                     data.insert_temp(
-                                        egui::Id::new(("qa-group-choice", choice)),
+                                        egui::Id::unique(("qa-group-choice", choice)),
                                         response.rect,
                                     )
                                 });
@@ -505,7 +501,7 @@ pub fn group_selector(ui: &mut egui::Ui, group: &mut String) {
     } else if was_open {
         let viewport = ui.ctx().viewport_id();
         ui.ctx().data_mut(|d| {
-            d.insert_temp(egui::Id::new(("suppress-escape-close", viewport)), false);
+            d.insert_temp(egui::Id::unique(("suppress-escape-close", viewport)), false);
         });
     }
 
@@ -1188,7 +1184,7 @@ impl CertTrustUi {
             cancel = true;
         }
         crate::ui_dialogs::Window::new("msg.1144f5648574a684")
-            .id(egui::Id::new((id_salt, "cert-trust-revoke-confirm")))
+            .id(egui::Id::unique((id_salt, "cert-trust-revoke-confirm")))
             .open(&mut open)
             .modal(true)
             .collapsible(false)
@@ -1258,7 +1254,7 @@ impl CertTrustUi {
         let endpoints = self.modal_endpoints.clone();
         let endpoint_filter = (!endpoints.is_empty()).then_some(endpoints.as_slice());
         crate::ui_dialogs::Window::new_display(title)
-            .id(egui::Id::new("saved-connection-cert-trust-modal"))
+            .id(egui::Id::unique("saved-connection-cert-trust-modal"))
             .open(&mut open)
             .default_size([560.0, 360.0])
             .resizable(true)

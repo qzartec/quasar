@@ -268,7 +268,7 @@ impl Manager {
         };
         broker.activate_owner(owner);
         let request = crate::file_picker::Request {
-            id: egui::Id::new("key-generator-private-picker"),
+            id: egui::Id::unique("key-generator-private-picker"),
             owner: viewport,
             title: Some("msg.eb124799ea759ae6"),
             mode: crate::file_picker::Mode::SaveFile,
@@ -772,7 +772,7 @@ impl Manager {
                         crate::ui_widgets::secret_text_edit_enabled(
                             ui,
                             ui.is_enabled(),
-                            egui::Id::new("key-generator-passphrase"),
+                            egui::Id::unique("key-generator-passphrase"),
                             None,
                             &mut *self.password,
                         );
@@ -786,7 +786,7 @@ impl Manager {
                         crate::ui_widgets::secret_text_edit_enabled(
                             ui,
                             ui.is_enabled(),
-                            egui::Id::new("key-generator-passphrase-confirm"),
+                            egui::Id::unique("key-generator-passphrase-confirm"),
                             None,
                             &mut *self.confirmation,
                         );
@@ -936,7 +936,7 @@ impl Manager {
                         })
                         .unwrap_or_default();
                     let req = crate::file_picker::Request {
-                        id: egui::Id::new("ssh-key-deploy-pub-picker"),
+                        id: egui::Id::unique("ssh-key-deploy-pub-picker"),
                         owner: viewport,
                         title: Some("msg.cf7f568bb37d5fa5"),
                         mode: crate::file_picker::Mode::OpenFile,
@@ -1039,7 +1039,7 @@ impl Manager {
         }
 
         crate::ui_dialogs::Window::new("msg.ecb0d4a6fb6a8e53")
-            .id(egui::Id::new("ssh-key-deploy-modal"))
+            .id(egui::Id::unique("ssh-key-deploy-modal"))
             .modal(true)
             .collapsible(false)
             .open(&mut open)
@@ -1198,7 +1198,7 @@ impl Manager {
                                 crate::ui_widgets::secret_text_edit_enabled(
                                     ui,
                                     ui.is_enabled(),
-                                    egui::Id::new("ssh-key-deploy-password"),
+                                    egui::Id::unique("ssh-key-deploy-password"),
                                     None,
                                     &mut *modal.password,
                                 );
@@ -1212,7 +1212,7 @@ impl Manager {
                                 crate::ui_widgets::secret_text_edit_enabled(
                                     ui,
                                     ui.is_enabled(),
-                                    egui::Id::new("ssh-key-deploy-passphrase"),
+                                    egui::Id::unique("ssh-key-deploy-passphrase"),
                                     None,
                                     &mut *modal.passphrase,
                                 );
@@ -1420,7 +1420,7 @@ impl Manager {
             let mut open = true;
             let mut decision = None;
             crate::ui_dialogs::Window::new("msg.ddd2774d22c5adc6")
-                .id(egui::Id::new("key-generator-public-overwrite"))
+                .id(egui::Id::unique("key-generator-public-overwrite"))
                 .owner(
                     self.worker_owner
                         .map_or(egui::ViewportId::ROOT, |owner| owner.viewport),

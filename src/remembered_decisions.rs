@@ -377,7 +377,7 @@ impl WindowState {
     }
 
     pub(crate) fn window<'a>() -> ui_dialogs::Window<'a> {
-        ui_dialogs::Window::new(WINDOW_TITLE_KEY).id(egui::Id::new(WINDOW_ID_SALT))
+        ui_dialogs::Window::new(WINDOW_TITLE_KEY).id(egui::Id::unique(WINDOW_ID_SALT))
     }
 
     pub(crate) fn show(
@@ -489,7 +489,7 @@ impl WindowState {
                                     let selected = snapshot.app_close == choice;
                                     let resp = ui.add_enabled(
                                         enabled,
-                                        egui::SelectableLabel::new(selected, choice.label()),
+                                        egui::Button::selectable(selected, choice.label()),
                                     );
                                     if resp.clicked() && !selected {
                                         actions.push(DecisionAction::SetAppClose(choice));
@@ -1064,7 +1064,7 @@ impl WindowState {
         };
         let resp = egui::Frame::group(ui.style())
             .stroke(stroke)
-            .inner_margin(egui::Margin::same(8.0))
+            .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -1116,7 +1116,7 @@ impl WindowState {
         let mut confirmed = false;
         let mut cancelled = false;
         ui_dialogs::Window::new("msg.819c1acd4581f2ee")
-            .id(egui::Id::new("restore-ordinary-prompts-confirm"))
+            .id(egui::Id::unique("restore-ordinary-prompts-confirm"))
             .owner(owner_vp)
             .open(&mut open)
             .modal(true)
@@ -1165,7 +1165,7 @@ impl WindowState {
         let mut confirmed = false;
         let mut cancelled = false;
         ui_dialogs::Window::new("msg.0c0d6a9c50521f19")
-            .id(egui::Id::new("discard-external-edit-confirm"))
+            .id(egui::Id::unique("discard-external-edit-confirm"))
             .owner(owner_vp)
             .open(&mut open)
             .modal(true)

@@ -17,7 +17,8 @@
     <ul>
       <li>Low-latency SSH terminal emulator with integrated SFTP Explorer (libssh2 and full OpenSSH SFTP), interactive schematic split layouts with drag-and-drop and pinned-tab persistence, light-green active tab highlight, SSH top-right frame identity (group, name, IP), hardened Ctrl+C and arrow-key handling, adaptive VPN-bypass routing, 1-second hold or fast double-tap Shift/Alt quick Passwords and Command History submenus (1–9 shortcuts), keyboard-layout cursor and password border indicators, Smart Paste Guard, PROD/STG/LAB barriers, output highlighting, OSC 8/OSC 133, built-in ZMODEM, ssh-copy-id, staged Run on N Hosts, Tear-off windows, and Ctrl+K Command Palette</li>
       <li>Native RDP (IronRDP with live selectable connection log terminal, TLS 1.2 compatibility fallback, real connection tests, ping markers, USB redirection, Entra ID, Touch, Relative Mouse, multi-monitor) and VNC (RFB) remote desktop clients</li>
-      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and virtualized S3 with interactive conflict cards and native Wayland/GNOME and X11 Drag and Drop</li>
+      <li>Built-in Troy Disk Auditor — interactive sunburst disk usage analyzer and cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, and Delete across Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3, launched from the color Disk Auditor toolbar button in Local Terminal, SSH Terminal/Explorer, File Manager, or S3 Browser</li>
+      <li>Dual-pane cross-protocol file manager across Local Disk, SFTP, SCP, FTP/FTPS, SMB, NFS, and virtualized S3 with a sortable File Type column, single-card batch Drag and Drop transfers with a green DONE. Close button, interactive conflict cards, and native Wayland/GNOME and X11 Drag and Drop</li>
       <li>Syntax-highlighted code editor with Markdown preview, JSON tree, Diff view, floating Find and Replace, JSON/XML formatting, multi-stage sudo/doas remote save pipeline, and sortable zoomable Connection Error Logs</li>
       <li>Unified native 3D Network Topology across Windows and Linux with open-port severity coloring and host inspector, OpenStreetMap Traceroute, multi-host Ping monitor, port scanner, Wake-on-LAN, and full IPv6 support</li>
       <li>Unified Settings AI submenu with an optional SSH AI assistant (disabled by default, confirmed ui_action &amp; direct remote file open) and opt-in four-level External AI Agent Control (stdio MCP server, ctl CLI, AT-SPI2/AccessKit accessibility tree, and Set-of-Mark redacted screenshots), plus Named Vault credentials, known_hosts manager, read-only Enterprise Policy mode, Minimalist zero-repaint mode, and locale-independent in-app updates</li>
@@ -63,6 +64,12 @@
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>
+    <release version="6.43.0" date="2026-12-24">
+      <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.43.0-1.fc45</url>
+      <description>
+        <p>Integrates built-in Troy Disk Auditor across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 (launch via the color Disk Auditor toolbar icon in Local Terminal, SSH Terminal/Explorer, File Manager, or S3 Browser), upgrades the workspace to egui/eframe 0.38.1, unifies the Appearance setup wizard with an interactive language-picker glyph swarm, adds reachability ping indicators for all saved connection types, adds a File Type column in SSH Explorer and File Manager, groups batch Drag and Drop transfers into a single task with a DONE. Close button, improves child window stacking, adds an inline Allow button for AI Assistant scripts, and wires immediate secret-free Error Logs across all connection types.</p>
+      </description>
+    </release>
     <release version="6.42.0" date="2026-12-22">
       <url type="details">https://github.com/qzartec/quasar/releases/tag/v6.42.0-1.fc45</url>
       <description>

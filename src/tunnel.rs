@@ -353,6 +353,7 @@ impl Manager {
         }
         let mut open = true;
         crate::ui_dialogs::Window::new("msg.234f173aaf851294")
+            .independent(true)
             .open(&mut open)
             .default_width(740.0)
             .show(ctx, |ui| {

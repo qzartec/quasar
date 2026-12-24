@@ -2124,7 +2124,7 @@ impl SnippetLibraryUi {
                         if ui
                             .add_enabled(
                                 !ctx.is_prod,
-                                egui::SelectableLabel::new(
+                                egui::Button::selectable(
                                     self.high_risk_run_mode && !ctx.is_prod,
                                     crate::i18n::text("msg.ab0a1f2291f64ff3"),
                                 ),

@@ -620,8 +620,7 @@ impl NativeTopologyView {
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)),
-        );
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)), egui::StrokeKind::Inside,);
 
         if hosts.is_empty() && self.nodes.is_empty() {
             painter.text(
@@ -641,7 +640,7 @@ impl NativeTopologyView {
         }
 
         if response.hovered() {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
                 let factor = if scroll > 0.0 { 1.1 } else { 0.9 };
                 self.zoom = (self.zoom * factor).clamp(0.3, 4.0);
@@ -860,11 +859,11 @@ impl NativeTopologyView {
                         .layout(egui::Layout::top_down(egui::Align::Min)),
                 );
                 child.set_clip_rect(card_rect);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgba_unmultiplied(8, 24, 32, 238))
                     .stroke(egui::Stroke::new(1.2_f32, egui::Color32::from_rgb(41, 104, 78)))
-                    .rounding(10.0)
-                    .inner_margin(10.0)
+                    .corner_radius(10.0)
+                    .inner_margin(10)
                     .show(&mut child, |ui| {
                         ui.horizontal(|ui| {
                             ui.horizontal(|ui| {
@@ -1445,7 +1444,7 @@ impl NativeMapView {
         painter.rect_filled(rect, 6.0, egui::Color32::from_rgb(8, 22, 30));
 
         if response.hovered() {
-            let scroll = ui.input(|i| i.raw_scroll_delta.y);
+            let scroll = ui.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.1 {
                 let step = if scroll > 0.0 { 0.5 } else { -0.5 };
                 self.zoom = (self.zoom + step).clamp(1.0, 17.0);
@@ -1503,8 +1502,7 @@ impl NativeMapView {
                     painter.rect_stroke(
                         tile_rect,
                         0.0,
-                        egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(20, 48, 44)),
-                    );
+                        egui::Stroke::new(0.5_f32, egui::Color32::from_rgb(20, 48, 44)), egui::StrokeKind::Inside,);
                     needed_tiles.push(key);
                 }
             }
@@ -1607,22 +1605,21 @@ impl NativeMapView {
             } else {
                 format!("#{} {}{}\n{}", point.ttl, point.ip, rtt, loc)
             };
-            egui::show_tooltip_at(
-                ui.ctx(),
+            egui::Tooltip::always_open(
+                ui.ctx().clone(),
                 ui.layer_id(),
-                egui::Id::new("native-map-hop-tooltip"),
-                hp + egui::vec2(14.0, 14.0),
-                |ui| {
-                    ui.label(text);
-                },
-            );
+                egui::Id::unique("native-map-hop-tooltip"),
+                egui::PopupAnchor::Position(hp + egui::vec2(14.0, 14.0)),
+            )
+            .show(|ui| {
+                ui.label(text);
+            });
         }
 
         painter.rect_stroke(
             rect,
             6.0,
-            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)),
-        );
+            egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 64, 56)), egui::StrokeKind::Inside,);
 
         ui.horizontal(|ui| {
             ui.small("© OpenStreetMap contributors");

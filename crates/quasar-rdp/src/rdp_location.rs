@@ -115,7 +115,7 @@ impl LocationTab {
         let mut cancel = false;
         let mut confirmed = None;
         Window::new("msg.b2bd643c2771df8a")
-            .id(egui::Id::new(("rdp-location-confirm", tab_id)))
+            .id(egui::Id::unique(("rdp-location-confirm", tab_id)))
             .owner(ui.ctx().viewport_id())
             .modal(true)
             .open(&mut open)

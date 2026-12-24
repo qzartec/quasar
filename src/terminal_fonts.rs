@@ -101,7 +101,7 @@ impl SystemFonts {
                     continue;
                 }
                 if let Ok(loaded) = load(choice, false) {
-                    budget = budget.saturating_sub(loaded.font.font.len() as u64);
+                    budget = budget.saturating_sub(loaded.font.font.as_ref().as_ref().len() as u64);
                     preview.push((index, loaded.font));
                 }
             }
@@ -204,7 +204,9 @@ impl Manager {
         for (slot, font) in self.loaded.iter().enumerate() {
             if let Some(font) = font {
                 let name = NAMES[slot].to_owned();
-                definitions.font_data.insert(name.clone(), font.clone());
+                definitions
+                    .font_data
+                    .insert(name.clone(), Arc::new(font.clone()));
                 if slot == 0 {
                     family.insert(0, name);
                 } else {
@@ -223,7 +225,9 @@ impl Manager {
         let fallbacks = definitions.families[&FontFamily::Proportional].clone();
         for (index, face) in &self.system.preview {
             let name = format!("system-font-preview-{index}");
-            definitions.font_data.insert(name.clone(), face.clone());
+            definitions
+                .font_data
+                .insert(name.clone(), Arc::new(face.clone()));
             let fonts = std::iter::once(name.clone()).chain(fallbacks.iter().cloned()).collect();
             definitions.families.insert(FontFamily::Name(Arc::from(name)), fonts);
         }

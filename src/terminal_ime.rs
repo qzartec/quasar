@@ -25,8 +25,7 @@ impl Composition {
         let mut committed = false;
         for event in ctx.input(|input| input.events.clone()) {
             match event {
-                Event::Ime(ImeEvent::Enabled) => {}
-                Event::Ime(ImeEvent::Preedit(text)) => {
+                Event::Ime(ImeEvent::Preedit { text, .. }) => {
                     self.preedit = text
                         .chars()
                         .filter(|ch| !ch.is_control())
@@ -41,7 +40,7 @@ impl Composition {
                         terminal.push(Event::Text(text));
                     }
                 }
-                Event::Ime(ImeEvent::Disabled) => self.clear(),
+                Event::Ime(_) => {}
                 Event::Key { .. } | Event::Text(_) if self.active => {}
                 Event::Key {
                     key: egui::Key::Enter | egui::Key::Escape,

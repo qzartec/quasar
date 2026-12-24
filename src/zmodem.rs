@@ -2377,11 +2377,11 @@ impl ZmodemUiState {
         } else {
             crate::ui_widgets::BUTTON_BORDER
         };
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(egui::Color32::from_rgb(20, 26, 22))
             .stroke(egui::Stroke::new(1.0_f32, border_color))
-            .inner_margin(egui::Margin::symmetric(10.0_f32, 6.0_f32))
-            .rounding(egui::Rounding::same(4.0_f32))
+            .inner_margin(egui::Margin::symmetric(10, 6))
+            .corner_radius(egui::CornerRadius::same(4))
             .show(ui, |ui| match self {
                 Self::Idle => {}
                 Self::PendingOffer {
@@ -2572,7 +2572,7 @@ pub(crate) fn file_picker_request(
 ) -> crate::file_picker::Request {
     match direction {
         ZmodemDirection::Receive => crate::file_picker::Request {
-            id: egui::Id::new(("zmodem-receive-picker", terminal_id)),
+            id: egui::Id::unique(("zmodem-receive-picker", terminal_id)),
             owner,
             title: None,
             mode: crate::file_picker::Mode::Folder,
@@ -2581,7 +2581,7 @@ pub(crate) fn file_picker_request(
             filters: Vec::new(),
         },
         ZmodemDirection::Send => crate::file_picker::Request {
-            id: egui::Id::new(("zmodem-send-picker", terminal_id)),
+            id: egui::Id::unique(("zmodem-send-picker", terminal_id)),
             owner,
             title: None,
             mode: crate::file_picker::Mode::OpenFiles,

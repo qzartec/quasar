@@ -4,7 +4,7 @@
 
 # QUASAR Terminal
 
-**基于 Rust 构建的高性能原生远程工作台，集 SSH/SFTP、RDP、VNC、交互式分屏、双栏文件管理、代码编辑、3D 网络诊断与可选 MCP AI 代理控制于一体。**
+**基于 Rust 构建的高性能原生远程工作台，集 SSH/SFTP、RDP、VNC、交互式分屏、双栏文件管理、内置 Troy 磁盘审计器、代码编辑、3D 网络诊断与可选 MCP AI 代理控制于一体。**
 
 面向个人与企业永久免费开源 —— 非浏览器运行时、无需账号、无付费墙、无遥测。
 
@@ -94,18 +94,18 @@ QUASAR Terminal 在 **设置 → AI** 中提供默认关闭（fail-closed）的�
   ```
 - **Fedora Linux x86_64（直接安装 RPM）：**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal-6.42.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal-6.43.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64（`.deb` 安装包）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/quasar-terminal_6.42.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.42.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal_6.43.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.43.0_amd64.deb
   ```
 - **Linux x86_64（通用 AppImage — Ubuntu、Debian、Mint、Arch、Fedora）：**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.42.0-1.fc45/QUASAR-Terminal-6.42.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.42.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.42.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/QUASAR-Terminal-6.43.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.43.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.43.0-x86_64.AppImage
   ```
 - **Linux x86_64（Homebrew）：**
   ```bash

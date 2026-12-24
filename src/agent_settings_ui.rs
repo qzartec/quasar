@@ -124,7 +124,7 @@ impl AiAgentGuideWindow {
         let mut open = self.visible;
         let mut action = AiAgentGuideAction::default();
         ui_dialogs::Window::new_display(crate::i18n::text(I18N_AI_AGENT_GUIDE_TITLE))
-            .id(egui::Id::new(AI_AGENT_GUIDE_WINDOW_KEY))
+            .id(egui::Id::unique(AI_AGENT_GUIDE_WINDOW_KEY))
             .automation_key(AI_AGENT_GUIDE_WINDOW_KEY)
             .security_class(crate::ui_automation::WindowSecurityClass::Normal)
             .open(&mut open)
@@ -157,11 +157,11 @@ impl AiAgentGuideWindow {
 
         let footer_reserve = ui.spacing().interact_size.y + ui_widgets::GAP * 4.0 + 8.0;
         let scroll_height = (ui.available_height() - footer_reserve).max(120.0);
-        let editor_resp = egui::Frame::none()
+        let editor_resp = egui::Frame::NONE
             .fill(CARD_FILL)
             .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-            .rounding(6.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .corner_radius(6.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width().max(1.0));
                 egui::ScrollArea::vertical()
@@ -314,7 +314,7 @@ impl AgentSettingsWindow {
         let mut open = self.visible;
         let mut action = AgentSettingsAction::default();
         ui_dialogs::Window::new_display(crate::i18n::text(I18N_AGENT_WINDOW_TITLE))
-            .id(egui::Id::new(AGENT_SETTINGS_WINDOW_KEY))
+            .id(egui::Id::unique(AGENT_SETTINGS_WINDOW_KEY))
             .automation_key(AGENT_SETTINGS_WINDOW_KEY)
             .open(&mut open)
             .default_size(egui::vec2(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
@@ -409,11 +409,11 @@ impl AgentSettingsWindow {
                     } else {
                         text.to_owned()
                     };
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(bg)
                         .stroke(Stroke::new(1.0_f32, border))
-                        .rounding(4.0)
-                        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::symmetric(8, 3))
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(RichText::new(display).color(fg).strong())
@@ -783,7 +783,7 @@ pub fn render_active_agent_badge(ui: &mut egui::Ui, active_clients: usize) -> bo
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(
         rect,
-        egui::Id::new("quasar-active-agent-badge"),
+        egui::Id::unique("quasar-active-agent-badge"),
         egui::Sense::click(),
     );
     let fill = if response.hovered() {
@@ -792,13 +792,13 @@ pub fn render_active_agent_badge(ui: &mut egui::Ui, active_clients: usize) -> bo
         BADGE_FILL
     };
     ui.painter()
-        .rect(rect, 4.0, fill, Stroke::new(1.0_f32, BADGE_BORDER));
+        .rect(rect, 4.0, fill, Stroke::new(1.0_f32, BADGE_BORDER), egui::StrokeKind::Inside);
     let text_pos = egui::pos2(
         rect.left() + padding.x,
         rect.center().y - galley.size().y * 0.5,
     );
     ui.painter().galley(text_pos, galley, BADGE_TEXT);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, &text));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
     response
         .on_hover_text(crate::i18n::text(I18N_AGENT_BADGE_TOOLTIP))
         .clicked()
@@ -830,11 +830,11 @@ fn responsive_label_width(available_width: f32, measured: f32) -> f32 {
 }
 
 fn section_card<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(CARD_FILL)
         .stroke(Stroke::new(1.0_f32, CARD_BORDER))
-        .rounding(6.0)
-        .inner_margin(egui::Margin::symmetric(12.0, 10.0))
+        .corner_radius(6.0)
+        .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(1.0));
             ui.label(RichText::new(title).strong().color(Color32::WHITE));

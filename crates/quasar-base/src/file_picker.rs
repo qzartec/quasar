@@ -1271,9 +1271,9 @@ impl Picker {
         let dialog_viewport = egui::ViewportId::from_hash_of(("codebase-dialog", self.request.id));
         if self.creating_folder || self.replace_path.is_some() {
             ctx.data_mut(|data| {
-                data.insert_temp(egui::Id::new(("suppress-escape-close", root_viewport)), true);
+                data.insert_temp(egui::Id::unique(("suppress-escape-close", root_viewport)), true);
                 data.insert_temp(
-                    egui::Id::new(("suppress-escape-close", dialog_viewport)),
+                    egui::Id::unique(("suppress-escape-close", dialog_viewport)),
                     true,
                 );
             });
@@ -1604,7 +1604,7 @@ impl Picker {
 
             ui.horizontal(|ui| {
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.1fb883143c35e685"));
-                let margin = egui::Margin::symmetric(4.0, 2.0);
+                let margin = egui::Margin::symmetric(4, 2);
                 let edit_width = (ui.available_width() - margin.sum().x).max(24.0);
                 let response = crate::ui_widgets::pasteable_singleline_with_id(
                     ui,
@@ -1658,7 +1658,7 @@ impl Picker {
                     let cancel_label = crate::i18n::text("msg.8fbe9b75cbdfbfa6");
                     let btn_font = egui::TextStyle::Button.resolve(ui.style());
                     let pad_x = ui.spacing().button_padding.x * 2.0 + ui.spacing().item_spacing.x;
-                    let buttons_w = ui.fonts(|f| {
+                    let buttons_w = ui.fonts_mut(|f| {
                         f.layout_no_wrap(
                             create_label.to_owned(),
                             btn_font.clone(),
@@ -1941,11 +1941,11 @@ impl Picker {
 
             ui.horizontal_top(|ui| {
                 if show_sidebar {
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(ui.visuals().faint_bg_color)
                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                        .rounding(4.0)
-                        .inner_margin(egui::Margin::same(6.0))
+                        .corner_radius(4.0)
+                        .inner_margin(egui::Margin::same(6))
                         .show(ui, |ui| {
                             ui.vertical(|ui| {
                                 ui.set_width((sidebar_w - 12.0).max(80.0));
@@ -2029,11 +2029,11 @@ impl Picker {
                         .sense(egui::Sense::click()),
                     |ui| {
                         let list_focus_id = ui.response().id;
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(ui.visuals().extreme_bg_color)
                             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-                            .rounding(4.0)
-                            .inner_margin(egui::Margin::same(4.0))
+                            .corner_radius(4.0)
+                            .inner_margin(egui::Margin::same(4))
                             .show(ui, |ui| {
                                 ui.vertical(|ui| {
                         let inner_w = (list_outer_w - 10.0).max(120.0);
@@ -2066,11 +2066,7 @@ impl Picker {
                                                      align: egui::Align2| {
                             let (rect, resp) = ui.allocate_exact_size(
                                 egui::vec2(width, 22.0),
-                                egui::Sense {
-                                    click: true,
-                                    drag: false,
-                                    focusable: false,
-                                },
+                                egui::Sense::CLICK,
                             );
                             if resp.hovered() {
                                 ui.painter().rect_filled(
@@ -2189,11 +2185,7 @@ impl Picker {
                                     let row_w = ui.available_width().max(inner_w - 8.0);
                                     let (row_rect, response) = ui.allocate_exact_size(
                                         egui::vec2(row_w, row_h),
-                                        egui::Sense {
-                                            click: true,
-                                            drag: false,
-                                            focusable: false,
-                                        },
+                                        egui::Sense::CLICK,
                                     );
                                     self.row_ids.push(response.id);
                                     if want_scroll && selected_last == Some(index) {
@@ -2344,7 +2336,7 @@ impl Picker {
                                             )
                                             .clicked()
                                         {
-                                            ui.close_menu();
+                                            ui.close();
                                             if row_is_dir {
                                                 target = Some(row_path.clone());
                                             } else {
@@ -2370,7 +2362,7 @@ impl Picker {
                                             )
                                             .clicked()
                                         {
-                                            ui.close_menu();
+                                            ui.close();
                                             crate::ui_widgets::copy_text_with_toast(
                                                 ui.ctx(),
                                                 row_path.to_string_lossy().into_owned(),
@@ -2387,7 +2379,7 @@ impl Picker {
                                             )
                                             .clicked()
                                         {
-                                            ui.close_menu();
+                                            ui.close();
                                             self.creating_folder = true;
                                             self.new_folder_name.clear();
                                             self.new_folder_focus = true;
@@ -2403,7 +2395,7 @@ impl Picker {
                                             )
                                             .clicked()
                                         {
-                                            ui.close_menu();
+                                            ui.close();
                                             do_refresh = true;
                                         }
                                     });
@@ -2449,7 +2441,7 @@ impl Picker {
                         )
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         self.creating_folder = true;
                         self.new_folder_name.clear();
                         self.new_folder_focus = true;
@@ -2462,7 +2454,7 @@ impl Picker {
                         )
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         self.show_hidden = !self.show_hidden;
                         self.selected.clear();
                         self.selection_anchor = None;
@@ -2475,7 +2467,7 @@ impl Picker {
                         )
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         crate::ui_widgets::copy_text_with_toast(
                             ui.ctx(),
                             self.directory.to_string_lossy().into_owned(),
@@ -2490,7 +2482,7 @@ impl Picker {
                         )
                         .clicked()
                     {
-                        ui.close_menu();
+                        ui.close();
                         do_refresh = true;
                     }
                 });
@@ -2500,6 +2492,7 @@ impl Picker {
                         list_focus_resp.rect,
                         4.0,
                         ui.visuals().selection.stroke,
+                        egui::StrokeKind::Inside,
                     );
                 }
                 if let Some(col) = sort_clicked {
@@ -2568,7 +2561,7 @@ impl Picker {
                     .unwrap_or_else(|| crate::i18n::text("msg.e35a57c34371d722"));
                 let btn_font = egui::TextStyle::Button.resolve(ui.style());
                 let combo_reserve = if has_filter_row {
-                    (ui.fonts(|f| {
+                    (ui.fonts_mut(|f| {
                         f.layout_no_wrap(
                             filter_caption.to_owned(),
                             btn_font,
@@ -2735,7 +2728,7 @@ impl Picker {
             let inner_viewport = ui.ctx().viewport_id();
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
-                    egui::Id::new(("suppress-escape-close", inner_viewport)),
+                    egui::Id::unique(("suppress-escape-close", inner_viewport)),
                     suppress_escape,
                 );
             });
@@ -2743,11 +2736,11 @@ impl Picker {
         if !self.creating_folder && self.replace_path.is_none() {
             ctx.data_mut(|data| {
                 data.insert_temp(
-                    egui::Id::new(("suppress-escape-close", root_viewport)),
+                    egui::Id::unique(("suppress-escape-close", root_viewport)),
                     false,
                 );
                 data.insert_temp(
-                    egui::Id::new(("suppress-escape-close", dialog_viewport)),
+                    egui::Id::unique(("suppress-escape-close", dialog_viewport)),
                     false,
                 );
             });

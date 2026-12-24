@@ -378,7 +378,7 @@ impl Manager {
             {
                 broker.activate_owner(owner);
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("shared-sessions-picker"),
+                    id: egui::Id::unique("shared-sessions-picker"),
                     owner: viewport,
                     title: Some("msg.5375f6942e037803"),
                     mode: crate::file_picker::Mode::OpenFile,

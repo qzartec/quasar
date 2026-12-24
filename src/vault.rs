@@ -1940,7 +1940,9 @@ fn execute_cancellable(
             let unlocked = refresh_or_lock(state)?;
             let mut updated = unlocked.contents.clone();
             if let Some(stored) = updated.records.iter_mut().find(|r| r.key == record.key) {
-                std::mem::swap(&mut stored.label, &mut record.label);
+                if !record.label.is_empty() && named_credential_id(&record.key).is_none() {
+                    std::mem::swap(&mut stored.label, &mut record.label);
+                }
                 if record.hint.is_some() {
                     stored.hint = record.hint.take();
                 }
@@ -3326,6 +3328,9 @@ impl Manager {
         if credentials.is_empty() || self.worker_dead || self.locking {
             return false;
         }
+        if let Some(named_id) = named_credential_id(&key) {
+            self.clear_rejected(named_id);
+        }
         if let Some(pending) = self
             .pending_records
             .iter_mut()
@@ -3371,6 +3376,9 @@ impl Manager {
         }
         if credentials.is_empty() || self.worker_dead || self.locking {
             return false;
+        }
+        if let Some(named_id) = named_credential_id(&key) {
+            self.clear_rejected(named_id);
         }
         if let Some(pending) = self
             .pending_records

@@ -84,6 +84,10 @@ pub struct PreparedScreenshotJob {
 
 pub struct ScreenshotCoordinator {
     pending: HashMap<egui::ViewportId, VecDeque<PendingScreenshotRequest>>,
+    completed: std::sync::Arc<
+        std::sync::Mutex<Vec<(egui::ViewportId, std::sync::Arc<egui::ColorImage>)>>,
+    >,
+    repaint_ctx: std::sync::Arc<std::sync::Mutex<Option<egui::Context>>>,
     timeout: Duration,
 }
 
@@ -97,7 +101,22 @@ impl ScreenshotCoordinator {
     pub fn new(timeout: Duration) -> Self {
         Self {
             pending: HashMap::new(),
+            completed: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+            repaint_ctx: std::sync::Arc::new(std::sync::Mutex::new(None)),
             timeout,
+        }
+    }
+
+    pub fn set_repaint_ctx(&self, ctx: &egui::Context) {
+        if let Ok(mut guard) = self.repaint_ctx.lock() {
+            *guard = Some(ctx.clone());
+        }
+    }
+
+    pub fn drain_completed(&self) -> Vec<(egui::ViewportId, std::sync::Arc<egui::ColorImage>)> {
+        match self.completed.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
         }
     }
 
@@ -154,7 +173,21 @@ impl ScreenshotCoordinator {
                 nodes,
                 requested_at: now,
             });
-        Ok(egui::ViewportCommand::Screenshot)
+        let completed = std::sync::Arc::clone(&self.completed);
+        let repaint_ctx = std::sync::Arc::clone(&self.repaint_ctx);
+        Ok(egui::ViewportCommand::Screenshot(
+            egui::ScreenshotCallback::new(move |image| {
+                match completed.lock() {
+                    Ok(mut guard) => guard.push((viewport_id, image)),
+                    Err(poisoned) => poisoned.into_inner().push((viewport_id, image)),
+                }
+                if let Ok(guard) = repaint_ctx.lock() {
+                    if let Some(ctx) = guard.as_ref() {
+                        ctx.request_repaint();
+                    }
+                }
+            }),
+        ))
     }
 
     #[allow(dead_code)]
@@ -343,12 +376,13 @@ pub fn process_color_image(
     if is_blocked_window_security(window_security) {
         return Err(AgentErrorCode::SecretWindowBlocked);
     }
-    let width = u32::try_from(image.size[0]).map_err(|_| AgentErrorCode::InvalidRequest)?;
-    let height = u32::try_from(image.size[1]).map_err(|_| AgentErrorCode::InvalidRequest)?;
+    let [img_w, img_h] = image.resolution();
+    let width = u32::try_from(img_w).map_err(|_| AgentErrorCode::InvalidRequest)?;
+    let height = u32::try_from(img_h).map_err(|_| AgentErrorCode::InvalidRequest)?;
     let expected_pixels = (width as usize)
         .checked_mul(height as usize)
         .ok_or(AgentErrorCode::InvalidRequest)?;
-    if image.pixels.len() != expected_pixels {
+    if image.pixels().len() != expected_pixels {
         return Err(AgentErrorCode::InvalidRequest);
     }
     let mut rgba = Vec::with_capacity(
@@ -356,7 +390,7 @@ pub fn process_color_image(
             .checked_mul(4)
             .ok_or(AgentErrorCode::InvalidRequest)?,
     );
-    for pixel in &image.pixels {
+    for pixel in image.pixels() {
         rgba.extend_from_slice(&pixel.to_array());
     }
     process_screenshot_rgba(

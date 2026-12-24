@@ -373,7 +373,7 @@ impl Settings {
             let mut cancel = false;
             let mut confirm = false;
             crate::ui_dialogs::Window::new("msg.dd27b71fc9e3a127")
-                .id(egui::Id::new("storage-leave-vault-warning"))
+                .id(egui::Id::unique("storage-leave-vault-warning"))
                 .modal(true)
                 .open(&mut modal_open)
                 .default_width(480.)
@@ -617,8 +617,9 @@ struct Recovery {
     panel: MigrationPanel,
 }
 impl eframe::App for Recovery {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = &ui.ctx().clone();
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading(crate::i18n::text("msg.678b859effa94e78"));
                 crate::ui_widgets::error_notification(ui, &self.error);
@@ -652,7 +653,7 @@ pub fn recovery(error: anyhow::Error) -> eframe::Result<()> {
         Box::new(move |cc| {
             crate::ui_fonts::install(&cc.egui_ctx);
             cc.egui_ctx.set_theme(egui::ThemePreference::Dark);
-            cc.egui_ctx.style_mut(crate::theme::style_scrollbars);
+            cc.egui_ctx.global_style_mut(crate::theme::style_scrollbars);
             Ok(Box::new(app))
         }),
     )

@@ -258,6 +258,20 @@ pub fn events_with_explicit_paste(
                 modifiers,
                 ..
             } => {
+                if matches!(
+                    *key,
+                    Key::ShiftLeft
+                        | Key::ShiftRight
+                        | Key::ControlLeft
+                        | Key::ControlRight
+                        | Key::AltLeft
+                        | Key::AltRight
+                        | Key::SuperLeft
+                        | Key::SuperRight
+                ) {
+                    index += 1;
+                    continue;
+                }
                 let mut end = index + 1;
                 while end < events.len() && matches!(events[end], egui::Event::Text(_)) {
                     end += 1;

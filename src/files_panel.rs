@@ -58,6 +58,7 @@ impl Selection {
 enum SortColumn {
     #[default]
     Name,
+    Type,
     Size,
     Modified,
 }
@@ -139,6 +140,7 @@ pub(super) struct View {
     pub(super) compare_hide_identical: bool,
     sort_column: SortColumn,
     sort_descending: bool,
+    type_col_width: f32,
     size_col_width: f32,
     modified_col_width: f32,
 }
@@ -252,7 +254,7 @@ fn consume_clipboard_shortcut(
     has_selection: bool,
     can_paste: bool,
 ) -> Option<ClipboardShortcut> {
-    if text_edit_focused(ui.ctx()) || ui.memory(|memory| memory.any_popup_open()) {
+    if text_edit_focused(ui.ctx()) || egui::Popup::is_any_open(ui.ctx()) {
         return None;
     }
     ui.input_mut(|input| {
@@ -403,7 +405,7 @@ fn type_ahead_input(ui: &egui::Ui, view: &mut View, rows: &[(Entry, usize)], foc
     if view.inline.is_some()
         || !ui.is_enabled()
         || text_edit_focused(ui.ctx())
-        || ui.memory(|memory| memory.any_popup_open())
+        || egui::Popup::is_any_open(ui.ctx())
         || ui.input(|input| input.viewport().focused == Some(false))
     {
         view.type_ahead.clear();
@@ -611,8 +613,10 @@ fn show_row_menu(
     ui: &mut egui::Ui,
     entries: &[(bool, RowMenuAction, &'static str, &'static str, bool)],
 ) -> Option<RowMenuAction> {
-    let available = ui.ctx().screen_rect().right() - ui.cursor().left() - 8.;
+    let available = ui.ctx().content_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
+    ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
+    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
     for &(separator, action, key, shortcut, enabled) in entries {
         if separator {
             ui.separator();
@@ -625,7 +629,7 @@ fn show_row_menu(
         
         
         if response.clicked() {
-            ui.close_menu();
+            ui.close();
             return Some(action);
         }
     }
@@ -643,7 +647,7 @@ fn show_directory_background_menu(
     cache: &HashMap<String, Vec<Entry>>,
     events: &mut Vec<Event>,
 ) {
-    let available = ui.ctx().screen_rect().right() - ui.cursor().left() - 8.;
+    let available = ui.ctx().content_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
     let refresh_shortcut = if sidebar { "F5" } else { "Ctrl+R" };
     if ui
@@ -653,7 +657,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         events.push(Event::OpenTerminalHere(root.to_owned()));
     }
     if ui
@@ -665,7 +669,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         events.push(Event::Action(Action::ClipboardPaste));
     }
     ui.separator();
@@ -678,7 +682,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         start_create(view, side, root, cache);
     }
     if ui
@@ -688,7 +692,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         start_create_kind(view, side, root, cache, true);
     }
     ui.separator();
@@ -701,7 +705,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         if let Some(entries) = cache.get(root) {
             view.selection.paths = entries.iter().map(|entry| entry.path.clone()).collect();
             view.selection.anchor = entries.first().map(|entry| entry.path.clone());
@@ -716,7 +720,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         events.push(Event::Search);
     }
     if ui
@@ -728,7 +732,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         crate::ui_widgets::copy_text_with_toast(ui.ctx(), root.to_owned());
     }
     ui.separator();
@@ -741,7 +745,7 @@ fn show_directory_background_menu(
         )
         .clicked()
     {
-        ui.close_menu();
+        ui.close();
         events.push(Event::Refresh);
     }
 }
@@ -758,13 +762,12 @@ fn copy_progress(
     let height = 22.0;
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, height), egui::Sense::hover());
     let painter = ui.painter();
-    let rounding = egui::Rounding::same(4.0);
+    let rounding = egui::CornerRadius::same(4);
     painter.rect(
         rect,
         rounding,
         egui::Color32::from_rgb(18, 22, 26),
-        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(54, 68, 76)),
-    );
+        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(54, 68, 76)), egui::StrokeKind::Inside,);
     let file_fraction = if file_bytes > 0 {
         (file_done as f64 / file_bytes as f64).clamp(0.0, 1.0) as f32
     } else {
@@ -845,9 +848,25 @@ fn backup_destination(home: &Path, name: &str) -> Result<PathBuf> {
 }
 
 #[derive(Default)]
+struct CopyOverlayState {
+    saved_pos: Option<[f32; 2]>,
+    dismissed_job_ids: HashSet<u64>,
+    speed_samples: HashMap<u64, (u64, std::time::Instant, f64)>,
+    completed_local_count: usize,
+    completed_local_bytes: u64,
+    completed_local_last_file: String,
+    last_painted_frame: u64,
+    last_painted_viewport: Option<egui::ViewportId>,
+}
+
+const LOCAL_COPY_OVERLAY_TASK_ID: u64 = u64::MAX - 1;
+const BATCH_COPY_OVERLAY_TASK_ID_MASK: u64 = 1u64 << 62;
+
+#[derive(Default)]
 struct LocalCopy {
     progress: crate::file_ops::CopyProgress,
     expected_bytes: u64,
+    file_name: String,
     cancel: AtomicBool,
     finished: AtomicBool,
 }
@@ -861,6 +880,7 @@ enum Event {
     Backup(Entry),
     OpenTerminalHere(String),
     OpenPanels,
+    AuditDisk,
     DropError(String),
 }
 pub(super) enum Dialog {
@@ -1322,10 +1342,12 @@ pub(super) struct State {
     pub(super) pending_remote_cut_clear: Option<(u64, Vec<u64>)>,
     pub(super) cleared_clipboard_epoch: Option<u64>,
     pub(super) search: Option<Search>,
+    pub(super) pending_troy_audit: Option<crate::troy_audit::types::AuditTarget>,
     work: Option<mpsc::Receiver<Result<()>>>,
     queue: VecDeque<Box<dyn FnOnce() -> Result<()> + Send>>,
     local_copies: VecDeque<Arc<LocalCopy>>,
     local_copy_batch_done: u64,
+    copy_overlay: CopyOverlayState,
     next_copy_batch: u64,
     picker_request: Option<PanelPickerRequest>,
     picker: Option<(
@@ -1356,11 +1378,11 @@ pub(in crate::files) fn error_banner(ui: &mut egui::Ui, message: &str) -> bool {
         return false;
     }
     let mut dismissed = false;
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(egui::Color32::from_rgba_unmultiplied(120, 26, 26, 95))
         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(210, 82, 82)))
-        .rounding(4.0)
-        .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 5))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
@@ -1536,10 +1558,11 @@ fn external_drop(
     let mut first_error: Option<String> = None;
     let mut saw_non_local = false;
     for file in dropped_files {
-        let Some(path) = file.path else {
+        let path = file.path().to_path_buf();
+        if path.as_os_str().is_empty() {
             saw_non_local = true;
             continue;
-        };
+        }
         let metadata = match std::fs::metadata(&path).or_else(|_| std::fs::symlink_metadata(&path))
         {
             Ok(meta) => meta,
@@ -1612,6 +1635,59 @@ fn items(view: &View, cache: &HashMap<String, Vec<Entry>>, side: Side) -> Vec<En
         })
         .collect()
 }
+fn file_type_label(entry: &Entry) -> String {
+    if entry.directory {
+        return crate::i18n::text("msg.73a0f69d548df647").to_owned();
+    }
+    if entry.mode.is_some_and(|m| (m & 0o170000) == 0o120000) {
+        return crate::i18n::text("msg.cee03da240c61985").to_owned();
+    }
+    let Some(ext_raw) = Path::new(&entry.name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| !e.is_empty())
+    else {
+        return crate::i18n::text("msg.f242456b22736979").to_owned();
+    };
+    let lower = ext_raw.to_ascii_lowercase();
+    let ext = ext_raw.to_ascii_uppercase();
+    match lower.as_str() {
+        "txt" | "log" => crate::i18n::text("msg.4300495fb5187139").to_owned(),
+        "exe" | "msi" | "appimage" | "deb" | "rpm" | "apk" | "dmg" | "pkg" => {
+            crate::i18n::text("msg.26b855cc1660a365").to_owned()
+        }
+        "dll" | "so" | "dylib" | "sys" => crate::i18n::text("msg.c7912e1a1bf426b5").to_owned(),
+        "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp" | "ico" | "svg" | "tif" | "tiff"
+        | "heic" | "avif" => crate::tr_format!("msg.b1006c40932dd0a3", ext = ext),
+        "mp3" | "wav" | "flac" | "ogg" | "aac" | "m4a" | "opus" | "wma" => {
+            crate::tr_format!("msg.1b98b5a493528edd", ext = ext)
+        }
+        "mp4" | "mkv" | "avi" | "mov" | "webm" | "wmv" | "m4v" | "flv" => {
+            crate::tr_format!("msg.fcfe1ae49d4c44a8", ext = ext)
+        }
+        "zip" | "tar" | "gz" | "tgz" | "bz2" | "xz" | "7z" | "rar" | "zst" | "lz4" => {
+            crate::tr_format!("msg.6c8197a6acdb47d7", ext = ext)
+        }
+        "pdf" | "doc" | "docx" | "odt" | "rtf" | "md" | "markdown" => {
+            crate::tr_format!("msg.bc7eb4622fef859c", ext = ext)
+        }
+        "xls" | "xlsx" | "ods" | "csv" => crate::tr_format!("msg.a55c9286522ea1a4", ext = ext),
+        "ppt" | "pptx" | "odp" => crate::tr_format!("msg.799d6044bb3a3ecd", ext = ext),
+        "sh" | "bash" | "zsh" | "bat" | "cmd" | "ps1" | "py" | "rb" | "pl" | "lua" => {
+            crate::tr_format!("msg.2f03f1ab3098f5e8", ext = ext)
+        }
+        "json" | "yaml" | "yml" | "toml" | "ini" | "cfg" | "conf" | "env" | "xml"
+        | "properties" => crate::tr_format!("msg.ba836300cc64cb58", ext = ext),
+        "html" | "htm" | "css" | "scss" | "js" | "mjs" | "cjs" | "ts" | "tsx" | "jsx" | "rs"
+        | "c" | "h" | "cpp" | "hpp" | "cc" | "go" | "java" | "kt" | "cs" | "php" | "sql"
+        | "swift" => crate::tr_format!("msg.7897399f873a192e", ext = ext),
+        "pem" | "crt" | "cer" | "key" | "pub" | "p12" | "pfx" | "ppk" => {
+            crate::tr_format!("msg.79acfb8a59668e04", ext = ext)
+        }
+        _ => crate::tr_format!("msg.45d90f99d0ad8437", ext = ext),
+    }
+}
+
 fn compare_entries(a: &Entry, b: &Entry, col: SortColumn, desc: bool) -> std::cmp::Ordering {
     let dir_ord = b.directory.cmp(&a.directory);
     if dir_ord != std::cmp::Ordering::Equal {
@@ -1625,6 +1701,10 @@ fn compare_entries(a: &Entry, b: &Entry, col: SortColumn, desc: bool) -> std::cm
     };
     let primary = match col {
         SortColumn::Name => name_ord(),
+        SortColumn::Type => file_type_label(a)
+            .to_lowercase()
+            .cmp(&file_type_label(b).to_lowercase())
+            .then_with(name_ord),
         SortColumn::Size => a
             .size
             .unwrap_or(0)
@@ -1715,7 +1795,7 @@ fn start_create_kind(
     });
 }
 fn explorer_name_tooltip(ui: &egui::Ui, row: &egui::Response, left: f32, name: &str) {
-    if !row.hovered() || ui.memory(|memory| memory.any_popup_open()) {
+    if !row.hovered() || egui::Popup::is_any_open(ui.ctx()) {
         return;
     }
     let delay = ui.style().interaction.tooltip_delay;
@@ -1729,14 +1809,14 @@ fn explorer_name_tooltip(ui: &egui::Ui, row: &egui::Response, left: f32, name: &
         ui.ctx().request_repaint_after_secs(delay - idle);
         return;
     }
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let width = (screen.right() - left - 16.0).min(480.0);
     if width < 24.0 {
         return;
     }
     let font = egui::TextStyle::Body.resolve(ui.style());
     let galley =
-        ui.fonts(|fonts| fonts.layout(name.to_owned(), font, ui.visuals().text_color(), width));
+        ui.ctx().fonts_mut(|fonts| fonts.layout(name.to_owned(), font, ui.visuals().text_color(), width));
     let top = row
         .rect
         .top()
@@ -1979,6 +2059,21 @@ fn render(
                         events.push(Event::Action(action));
                     }
                 }
+                let audit_enabled = connected && {
+                    let policy = crate::enterprise_policy::current();
+                    policy.allow_ssh || policy.allow_sftp
+                };
+                if icon_button(
+                    ui,
+                    Icon::DiskAuditor,
+                    crate::troy_audit::strings::toolbar_tooltip(),
+                    false,
+                    audit_enabled,
+                )
+                .clicked()
+                {
+                    events.push(Event::AuditDisk);
+                }
             });
         }
         if view.address.is_empty() {
@@ -1996,13 +2091,13 @@ fn render(
                             ui,
                             Icon::Down,
                             crate::i18n::text("msg.0c63726ee6f72ae3"),
-                            ui.memory(|m| m.is_popup_open(popup_id)),
+                            egui::Popup::is_id_open(ui.ctx(), popup_id),
                             connected && !recent_paths.is_empty(),
                             button_size,
                             0.0,
                         );
                         if toggle.clicked() {
-                            ui.memory_mut(|m| m.toggle_popup(popup_id));
+                            egui::Popup::toggle_id(ui.ctx(), popup_id);
                         }
                         let address = ui
                             .add_enabled_ui(connected, |ui| {
@@ -2026,38 +2121,39 @@ fn render(
                 .inner;
             let popup_width = ui
                 .available_width()
-                .min(ui.ctx().screen_rect().width() - 16.0)
+                .min(ui.ctx().content_rect().width() - 16.0)
                 .max(180.0);
-            egui::popup_below_widget(
-                ui,
-                popup_id,
-                &row,
-                egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-                |ui| {
+            egui::Popup::from_response(&row)
+                .id(popup_id)
+                .open_memory(None)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .show(|ui| {
                     ui.set_width(popup_width);
-                    let max_height = (ui.ctx().screen_rect().height() * 0.5).clamp(80.0, 360.0);
+                    let max_height = (ui.ctx().content_rect().height() * 0.5).clamp(80.0, 360.0);
                     egui::ScrollArea::vertical()
                         .id_salt("ssh-explorer-recent-addresses-scroll")
                         .max_height(max_height)
                         .auto_shrink([false, true])
                         .show(ui, |ui| {
+                            ui.spacing_mut().item_spacing.y = 2.0;
+                            ui.spacing_mut().interact_size.y = 16.0;
                             for path in recent_paths.iter().take(crate::ssh_recent::MAX_RECENT) {
                                 let label = ui.add(
-                                    egui::SelectableLabel::new(
+                                    egui::Button::selectable(
                                         path == root,
                                         egui::RichText::new(path),
-                                    ),
+                                    )
+                                    .small(),
                                 );
                                 let clicked = label.clone().on_hover_text(path).clicked();
                                 if clicked {
                                     view.address = path.clone();
                                     events.push(Event::Navigate(path.clone()));
-                                    ui.memory_mut(|m| m.close_popup());
+                                    egui::Popup::close_all(ui.ctx());
                                 }
                             }
                         });
-                },
-            );
+                });
         } else {
             let address = ui
                 .add_enabled_ui(connected, |ui| {
@@ -2077,29 +2173,42 @@ fn render(
         ui.separator();
         let total_col_width = ui.available_width().max(1.0);
         let show_size_col = total_col_width >= 210.0;
-        let show_mod_col = total_col_width >= 290.0;
+        let show_type_col = total_col_width >= 270.0;
+        let show_mod_col = total_col_width >= 370.0;
         let div_w = 6.0_f32;
+        if view.type_col_width <= 0.0 {
+            view.type_col_width = 96.0;
+        }
         if view.size_col_width <= 0.0 {
             view.size_col_width = 68.0;
         }
         if view.modified_col_width <= 0.0 {
             view.modified_col_width = 104.0;
         }
-        let max_mod = (total_col_width - 120.0).clamp(72.0, 200.0);
+        let max_mod = (total_col_width - 180.0).clamp(72.0, 200.0);
         let mod_col_w = if show_mod_col {
             view.modified_col_width.clamp(72.0, max_mod)
         } else {
             0.0
         };
-        let max_size = (total_col_width - mod_col_w - 84.0).clamp(44.0, 180.0);
+        let max_size = (total_col_width - mod_col_w - 130.0).clamp(44.0, 180.0);
         let size_col_w = if show_size_col {
             view.size_col_width.clamp(44.0, max_size)
         } else {
             0.0
         };
-        let dividers_total =
-            if show_mod_col { div_w * 2.0 } else if show_size_col { div_w } else { 0.0 };
-        let name_col_w = (total_col_width - size_col_w - mod_col_w - dividers_total).max(1.0);
+        let max_type = (total_col_width - mod_col_w - size_col_w - 84.0).clamp(56.0, 220.0);
+        let type_col_w = if show_type_col {
+            view.type_col_width.clamp(56.0, max_type)
+        } else {
+            0.0
+        };
+        let visible_dividers = usize::from(show_type_col)
+            + usize::from(show_size_col)
+            + usize::from(show_mod_col);
+        let dividers_total = div_w * visible_dividers as f32;
+        let name_col_w =
+            (total_col_width - type_col_w - size_col_w - mod_col_w - dividers_total).max(1.0);
         let header_h = (ui.text_style_height(&egui::TextStyle::Small) + 6.0).max(20.0);
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 0.0;
@@ -2146,6 +2255,32 @@ fn render(
                     }
                 };
             header_cell(ui, SortColumn::Name, "msg.1da7e9372e2f45a2", name_col_w, false);
+            if show_type_col {
+                let (d_rect, d_resp) = ui.allocate_exact_size(
+                    egui::vec2(div_w, header_h),
+                    egui::Sense::drag(),
+                );
+                if d_resp.hovered() || d_resp.dragged() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+                }
+                let line_color = if d_resp.hovered() || d_resp.dragged() {
+                    ui.visuals().selection.stroke.color
+                } else {
+                    ui.visuals().widgets.noninteractive.bg_stroke.color
+                };
+                ui.painter().line_segment(
+                    [
+                        egui::pos2(d_rect.center().x, d_rect.top() + 2.0),
+                        egui::pos2(d_rect.center().x, d_rect.bottom() - 2.0),
+                    ],
+                    egui::Stroke::new(1.0_f32, line_color),
+                );
+                if d_resp.dragged() {
+                    let dx = d_resp.drag_delta().x;
+                    view.type_col_width = (type_col_w - dx).clamp(56.0, max_type);
+                }
+                header_cell(ui, SortColumn::Type, "msg.d4a6795c199fb461", type_col_w, false);
+            }
             if show_size_col {
                 let (d_rect, d_resp) = ui.allocate_exact_size(
                     egui::vec2(div_w, header_h),
@@ -2168,6 +2303,9 @@ fn render(
                 );
                 if d_resp.dragged() {
                     let dx = d_resp.drag_delta().x;
+                    if show_type_col {
+                        view.type_col_width = (type_col_w + dx).clamp(56.0, max_type);
+                    }
                     view.size_col_width = (size_col_w - dx).clamp(44.0, max_size);
                 }
                 header_cell(ui, SortColumn::Size, "msg.572095d4a787920a", size_col_w, true);
@@ -2215,13 +2353,13 @@ fn render(
             .max_rect()
             .bottom()
             .min(ui.clip_rect().bottom())
-            .min(ui.ctx().screen_rect().bottom() - 12.);
+            .min(ui.ctx().content_rect().bottom() - 12.);
         let height = (usable_bottom - ui.next_widget_position().y - footer).max(0.0);
         let frame_rect = egui::Rect::from_min_size(
             ui.next_widget_position(),
             egui::vec2(ui.available_width(), height),
         );
-        let focus_id = ui.id().with("file-list-keyboard");
+        let focus_id = ui.scope_id().with("file-list-keyboard");
         view.keyboard_ids.insert(ui.ctx().viewport_id(), focus_id);
         let list_focus = ui.interact(frame_rect, focus_id, egui::Sense::click());
         zones.push(Zone {
@@ -2251,7 +2389,7 @@ fn render(
         ) {
             events.push(Event::DropError(error));
         }
-        let drag_hint_id = egui::Id::new(("files-active-drag-point", ui.ctx().viewport_id()));
+        let drag_hint_id = egui::Id::unique(("files-active-drag-point", ui.ctx().viewport_id()));
         let frame_nr = ui.ctx().cumulative_pass_nr();
         if let Some(point) = drag.as_ref().and_then(|drag| drag.point) {
             ui.ctx()
@@ -2336,7 +2474,7 @@ fn render(
         if connected
             && view.inline.is_none()
             && !text_edit_focused(ui.ctx())
-            && !ui.memory(|m| m.any_popup_open())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
             && ui.memory(|m| m.has_focus(focus_id))
         {
@@ -2523,6 +2661,22 @@ fn render(
                             if sidebar && index > 0 && elided {
                                 explorer_name_tooltip(ui, &name, tooltip_x, &entry.name);
                             }
+                            if show_type_col {
+                                ui.add_space(div_w);
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(type_col_w, row_height),
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add_space(4.0);
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(file_type_label(entry)).weak(),
+                                            )
+                                            .truncate(),
+                                        );
+                                    },
+                                );
+                            }
                             ui.add_space(div_w);
                             ui.allocate_ui_with_layout(
                                 egui::vec2(size_col_w, row_height),
@@ -2625,7 +2779,7 @@ fn render(
                             egui::Rect::from_min_max(row.inner.rect.min, row.response.rect.max);
                         row.inner.union(ui.interact(
                             hit_rect,
-                            ui.id().with("full-file-row"),
+                            ui.scope_id().with("full-file-row"),
                             egui::Sense::click_and_drag(),
                         ))
                     } else {
@@ -2640,7 +2794,7 @@ fn render(
                     let row_enabled = connected;
                     response.widget_info(|| {
                         egui::WidgetInfo::selected(
-                            egui::WidgetType::SelectableLabel,
+                            egui::Role::Button,
                             row_enabled,
                             row_selected,
                             &entry.name,
@@ -2759,8 +2913,7 @@ fn render(
                             ui.painter().rect_stroke(
                                 row_drop_rect.shrink(0.5),
                                 3.0,
-                                ui.visuals().selection.stroke,
-                            );
+                                ui.visuals().selection.stroke, egui::StrokeKind::Inside,);
                         }
                     }
                     if reveal == Some(entry.path.as_str()) {
@@ -2890,7 +3043,7 @@ fn render(
             && view.inline.is_none()
             && list_focus.has_focus()
             && !text_edit_focused(ui.ctx())
-            && !ui.memory(|m| m.any_popup_open())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
         {
             if view.can_paste {
@@ -2946,7 +3099,7 @@ fn render(
             && view.inline.is_none()
             && list_focus.has_focus()
             && !text_edit_focused(ui.ctx())
-            && !ui.memory(|m| m.any_popup_open())
+            && !egui::Popup::is_any_open(ui.ctx())
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
         {
             let any = !selected.is_empty();
@@ -3011,7 +3164,7 @@ fn render(
                     } else {
                         egui::Stroke::new(1.5_f32, egui::Color32::LIGHT_RED)
                     };
-                    ui.painter().rect_stroke(frame_rect.shrink(1.0), 3.0, stroke);
+                    ui.painter().rect_stroke(frame_rect.shrink(1.0), 3.0, stroke, egui::StrokeKind::Inside);
                 }
             }
         }
@@ -3032,11 +3185,11 @@ fn render(
                         "msg.7a9fb6903ef0a689",
                         prefix = &view.type_ahead.prefix
                     );
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(ui.visuals().selection.bg_fill.gamma_multiply(0.35))
                         .stroke(egui::Stroke::new(1.0_f32, ui.visuals().selection.stroke.color))
-                        .rounding(3.0)
-                        .inner_margin(egui::Margin::symmetric(4.0, 1.0))
+                        .corner_radius(3.0)
+                        .inner_margin(egui::Margin::symmetric(4, 1))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 ui.spacing_mut().item_spacing.x = 3.0;
@@ -3299,7 +3452,7 @@ impl Manager {
                 if self.panel_picker_valid(ctx, owner, &request) {
                     broker.activate_owner(owner);
                     let picker_request = crate::file_picker::Request {
-                        id: egui::Id::new(("files-panel-picker", self.ui_namespace)),
+                        id: egui::Id::unique(("files-panel-picker", self.ui_namespace)),
                         owner: request.viewport,
                         title: None,
                         mode: if request.import {
@@ -3357,7 +3510,7 @@ impl Manager {
         };
         let response = ui.add_sized(
             [ui.available_width(), 28.0],
-            egui::SelectableLabel::new(active, title),
+            egui::Button::selectable(active, title),
         );
         if response.clicked() {
             self.panels.active = side;
@@ -3370,7 +3523,7 @@ impl Manager {
         }
     }
     pub(super) fn commander_toolbar(&mut self, ui: &mut egui::Ui) {
-        if (!ui.ctx().wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
+        if (!ui.ctx().egui_wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
             && ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Tab))
         {
@@ -3568,11 +3721,22 @@ impl Manager {
                     false,
                     connected && self.external_target,
                 );
-                
                 if compare.clicked() {
                     ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::new("commander-compare-request"), true));
+                        .data_mut(|d| d.insert_temp(egui::Id::unique("commander-compare-request"), true));
                 }
+            }
+            let audit_enabled = self.can_audit_active_panel(side);
+            let audit_btn = icon_button(
+                ui,
+                Icon::DiskAuditor,
+                crate::troy_audit::strings::toolbar_tooltip(),
+                false,
+                audit_enabled,
+            );
+            
+            if audit_btn.clicked() {
+                self.request_troy_audit_for_side(ui.ctx(), side);
             }
         });
         let active_inline = if side == Side::Local {
@@ -3593,8 +3757,8 @@ impl Manager {
         });
         let can_handle_keys = !active_inline
             && !text_edit_focused(ui.ctx())
-            && !ui.memory(|m| m.any_popup_open())
-            && (!ui.ctx().wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
+            && !egui::Popup::is_any_open(ui.ctx())
+            && (!ui.ctx().egui_wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
             && !crate::ui_dialogs::modal_is_open(ui.ctx());
         egui_winit::set_remote_clipboard_capture(ui.ctx(), connected && can_handle_keys && can_paste);
         if can_handle_keys {
@@ -3991,10 +4155,12 @@ impl Manager {
     fn local_copy(
         &mut self,
         expected_bytes: u64,
+        file_name: String,
         work: impl FnOnce(&LocalCopy) -> Result<()> + Send + 'static,
     ) {
         let mut copy = LocalCopy::default();
         copy.expected_bytes = expected_bytes;
+        copy.file_name = file_name;
         let copy = Arc::new(copy);
         self.panels.local_copies.push_back(copy.clone());
         self.local_job(move || {
@@ -4007,10 +4173,25 @@ impl Manager {
         self.panels.local_copies.retain(|copy| {
             if copy.finished.load(Ordering::Acquire) {
                 let (done, total) = copy.progress.amounts();
-                self.panels.local_copy_batch_done = self
-                    .panels
-                    .local_copy_batch_done
-                    .saturating_add(done.max(total).max(copy.expected_bytes));
+                let chunk = done.max(total).max(copy.expected_bytes);
+                self.panels.local_copy_batch_done =
+                    self.panels.local_copy_batch_done.saturating_add(chunk);
+                if !copy.cancel.load(Ordering::Acquire) {
+                    self.panels.copy_overlay.completed_local_count = self
+                        .panels
+                        .copy_overlay
+                        .completed_local_count
+                        .saturating_add(1);
+                    self.panels.copy_overlay.completed_local_bytes = self
+                        .panels
+                        .copy_overlay
+                        .completed_local_bytes
+                        .saturating_add(chunk);
+                    if !copy.file_name.trim().is_empty() {
+                        self.panels.copy_overlay.completed_local_last_file =
+                            copy.file_name.clone();
+                    }
+                }
                 false
             } else {
                 true
@@ -4122,7 +4303,7 @@ impl Manager {
     pub fn wants_clipboard_paste_capture(&self, ctx: &egui::Context) -> bool {
         if crate::ui_dialogs::modal_is_open(ctx)
             || text_edit_focused(ctx)
-            || ctx.memory(|m| m.any_popup_open())
+            || egui::Popup::is_any_open(ctx)
         {
             return false;
         }
@@ -4135,45 +4316,413 @@ impl Manager {
         side_ready(&self.panels.remote, self.connected) || side_ready(&self.panels.local, true)
     }
 
+    fn sample_copy_speed(&mut self, task_id: u64, completed_bytes: u64, running: bool) -> f64 {
+        let now = std::time::Instant::now();
+        if !running {
+            self.panels.copy_overlay.speed_samples.remove(&task_id);
+            return 0.0;
+        }
+        let entry = self
+            .panels
+            .copy_overlay
+            .speed_samples
+            .entry(task_id)
+            .or_insert((completed_bytes, now, 0.0));
+        let dt = now.saturating_duration_since(entry.1).as_secs_f64();
+        if dt >= 0.25 {
+            let delta = completed_bytes.saturating_sub(entry.0) as f64;
+            let inst = delta / dt;
+            entry.2 = if entry.2 <= 0.1 {
+                inst
+            } else {
+                entry.2 * 0.65 + inst * 0.35
+            };
+            entry.0 = completed_bytes;
+            entry.1 = now;
+        }
+        entry.2
+    }
+
+    fn copy_connection_name(&self) -> String {
+        if let Some(profile) = self.active_profile.as_ref() {
+            let name = profile.name.trim();
+            if !name.is_empty() {
+                return name.to_owned();
+            }
+            let host = profile.host.trim();
+            if !host.is_empty() {
+                return host.to_owned();
+            }
+        }
+        if let Some(label) = self.panels.local.mount_label.as_deref() {
+            let trimmed = label.trim();
+            if !trimmed.is_empty() {
+                return trimmed.to_owned();
+            }
+        }
+        String::new()
+    }
+
+    fn format_copy_file_label(connection_name: &str, file_name: &str) -> String {
+        let conn = connection_name.trim();
+        let file = file_name.trim();
+        if !conn.is_empty() && !file.is_empty() {
+            if file.starts_with(conn) {
+                file.to_owned()
+            } else {
+                format!("{conn} · {file}")
+            }
+        } else if !file.is_empty() {
+            file.to_owned()
+        } else {
+            conn.to_owned()
+        }
+    }
+
+    fn show_copy_tasks_overlay(&mut self, ctx: &egui::Context) {
+        if self.external_transfer_active {
+            return;
+        }
+        let frame_nr = ctx.cumulative_frame_nr();
+        let vp_id = ctx.viewport_id();
+        if self.panels.copy_overlay.last_painted_frame == frame_nr
+            && self.panels.copy_overlay.last_painted_viewport == Some(vp_id)
+        {
+            return;
+        }
+        self.panels.copy_overlay.last_painted_frame = frame_nr;
+        self.panels.copy_overlay.last_painted_viewport = Some(vp_id);
+
+        let connection_name = self.copy_connection_name();
+        let mut tasks: Vec<troy_platform::TaskProgressSnapshot> = Vec::new();
+
+        // 1. Remote copy jobs (uploads, downloads, remote-to-remote copies), grouped by batch_id
+        struct CopyJobSnap {
+            id: u64,
+            batch_id: Option<u64>,
+            label: String,
+            item: String,
+            done: u64,
+            expected_total: u64,
+            fdone: u64,
+            ftotal: u64,
+            finished: bool,
+            succeeded: bool,
+        }
+
+        let copy_jobs: Vec<CopyJobSnap> = self
+            .jobs
+            .iter()
+            .filter(|j| {
+                j.copying && !self.panels.copy_overlay.dismissed_job_ids.contains(&j.id)
+            })
+            .map(|j| {
+                let (done, total) = j.copy_amounts();
+                let (fdone, ftotal) = j.file_amounts();
+                CopyJobSnap {
+                    id: j.id,
+                    batch_id: j.batch_id,
+                    label: j.label.clone(),
+                    item: j.item.clone().unwrap_or_default(),
+                    done,
+                    expected_total: total.max(j.expected_bytes),
+                    fdone,
+                    ftotal,
+                    finished: j.finished,
+                    succeeded: j.succeeded,
+                }
+            })
+            .collect();
+
+        let mut grouped: Vec<(Option<u64>, Vec<CopyJobSnap>)> = Vec::new();
+        for snap in copy_jobs {
+            if let Some(bid) = snap.batch_id {
+                if let Some((_, bucket)) = grouped.iter_mut().find(|(k, _)| *k == Some(bid)) {
+                    bucket.push(snap);
+                    continue;
+                }
+                grouped.push((Some(bid), vec![snap]));
+            } else {
+                grouped.push((None, vec![snap]));
+            }
+        }
+
+        for (batch_id, group) in grouped {
+            let Some(first) = group.first() else {
+                continue;
+            };
+            let task_id = match batch_id {
+                Some(bid) => BATCH_COPY_OVERLAY_TASK_ID_MASK | bid,
+                None => first.id,
+            };
+            let running = group.iter().any(|g| !g.finished);
+            let all_succeeded = group.iter().all(|g| g.finished && g.succeeded);
+            let status = if running {
+                troy_platform::TaskStatus::Running
+            } else if all_succeeded {
+                troy_platform::TaskStatus::Completed
+            } else {
+                troy_platform::TaskStatus::Cancelled
+            };
+            let mut total_bytes = 0u64;
+            let mut completed_bytes = 0u64;
+            let mut completed_files = 0usize;
+            for g in &group {
+                let item_total = if g.finished && g.succeeded {
+                    g.done.max(g.expected_total)
+                } else {
+                    g.expected_total.max(g.done)
+                };
+                let item_done = if g.finished && g.succeeded {
+                    completed_files += 1;
+                    item_total
+                } else {
+                    g.done.min(item_total)
+                };
+                total_bytes = total_bytes.saturating_add(item_total);
+                completed_bytes = completed_bytes.saturating_add(item_done);
+            }
+            let speed = self.sample_copy_speed(task_id, completed_bytes, running);
+            let eta_secs = if running && speed > 1.0 && total_bytes > completed_bytes {
+                Some((total_bytes - completed_bytes) as f64 / speed)
+            } else {
+                None
+            };
+            let active = group
+                .iter()
+                .find(|g| !g.finished)
+                .or_else(|| group.last())
+                .unwrap_or(first);
+            let raw_file = if !active.item.trim().is_empty() {
+                active.item.trim().to_owned()
+            } else {
+                active.label.trim().to_owned()
+            };
+            let current_file_name = Self::format_copy_file_label(&connection_name, &raw_file);
+            let title = if group.len() > 1 {
+                let action_title = crate::i18n::text("msg.cde00b19a4f7e08b");
+                if !connection_name.is_empty() {
+                    format!("{connection_name} · {action_title}")
+                } else {
+                    action_title.to_owned()
+                }
+            } else if first.label.trim().is_empty() {
+                connection_name.clone()
+            } else if !connection_name.is_empty() && !first.label.contains(&connection_name) {
+                format!("{connection_name} · {}", first.label)
+            } else {
+                first.label.clone()
+            };
+            let (current_file_bytes, current_file_total) = if !running && all_succeeded {
+                (completed_bytes, total_bytes)
+            } else {
+                (active.fdone, active.ftotal)
+            };
+            tasks.push(troy_platform::TaskProgressSnapshot {
+                id: task_id,
+                title,
+                source_scope: (!connection_name.is_empty()).then(|| connection_name.clone()),
+                kind: troy_platform::TaskKindSummary::BackupCopy {
+                    target_path: PathBuf::from(&self.remote_cwd),
+                },
+                status,
+                total_bytes,
+                completed_bytes,
+                buffered_bytes: 0,
+                ram_batch_active: false,
+                total_files: group.len(),
+                completed_files,
+                skipped_files: 0,
+                current_file_name,
+                current_file_bytes,
+                current_file_total,
+                speed_bytes_per_sec: speed,
+                eta_secs,
+            });
+        }
+
+        // 2. Local panel copies
+        let local_conn_label = self
+            .panels
+            .local
+            .mount_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| crate::troy_audit::strings::protocol_mode_local().to_owned());
+        if let Some(current) = self.panels.local_copies.front() {
+            let (fdone, ftotal) = current.progress.file_amounts();
+            let current_raw = if !current.file_name.trim().is_empty() {
+                current.file_name.clone()
+            } else {
+                self.local_cwd.display().to_string()
+            };
+            let current_file_name = Self::format_copy_file_label(&local_conn_label, &current_raw);
+            let mut total_done = self.panels.local_copy_batch_done;
+            let mut total_bytes = self.panels.local_copy_batch_done;
+            for copy in &self.panels.local_copies {
+                let (d, t) = copy.progress.amounts();
+                let exp = if t > 0 { t } else { copy.expected_bytes };
+                total_done = total_done.saturating_add(d);
+                total_bytes = total_bytes.saturating_add(exp);
+            }
+            total_bytes = total_bytes.max(total_done);
+            let speed = self.sample_copy_speed(LOCAL_COPY_OVERLAY_TASK_ID, total_done, true);
+            let eta_secs = if speed > 1.0 && total_bytes > total_done {
+                Some((total_bytes - total_done) as f64 / speed)
+            } else {
+                None
+            };
+            tasks.push(troy_platform::TaskProgressSnapshot {
+                id: LOCAL_COPY_OVERLAY_TASK_ID,
+                title: crate::i18n::text("msg.cde00b19a4f7e08b").to_string(),
+                source_scope: Some(local_conn_label),
+                kind: troy_platform::TaskKindSummary::BackupCopy {
+                    target_path: self.local_cwd.clone(),
+                },
+                status: troy_platform::TaskStatus::Running,
+                total_bytes,
+                completed_bytes: total_done,
+                buffered_bytes: 0,
+                ram_batch_active: false,
+                total_files: self.panels.local_copies.len(),
+                completed_files: 0,
+                skipped_files: 0,
+                current_file_name,
+                current_file_bytes: fdone,
+                current_file_total: ftotal,
+                speed_bytes_per_sec: speed,
+                eta_secs,
+            });
+        } else if self.panels.copy_overlay.completed_local_count > 0 {
+            let bytes_done = self.panels.copy_overlay.completed_local_bytes;
+            let last_raw = if !self.panels.copy_overlay.completed_local_last_file.trim().is_empty() {
+                self.panels.copy_overlay.completed_local_last_file.clone()
+            } else {
+                self.local_cwd.display().to_string()
+            };
+            let current_file_name = Self::format_copy_file_label(&local_conn_label, &last_raw);
+            tasks.push(troy_platform::TaskProgressSnapshot {
+                id: LOCAL_COPY_OVERLAY_TASK_ID,
+                title: crate::i18n::text("msg.cde00b19a4f7e08b").to_string(),
+                source_scope: Some(local_conn_label),
+                kind: troy_platform::TaskKindSummary::BackupCopy {
+                    target_path: self.local_cwd.clone(),
+                },
+                status: troy_platform::TaskStatus::Completed,
+                total_bytes: bytes_done,
+                completed_bytes: bytes_done,
+                buffered_bytes: 0,
+                ram_batch_active: false,
+                total_files: self.panels.copy_overlay.completed_local_count,
+                completed_files: self.panels.copy_overlay.completed_local_count,
+                skipped_files: 0,
+                current_file_name,
+                current_file_bytes: bytes_done,
+                current_file_total: bytes_done,
+                speed_bytes_per_sec: 0.0,
+                eta_secs: None,
+            });
+        }
+
+        if tasks.is_empty() {
+            return;
+        }
+
+        let mut agg = troy_platform::AggregateTaskProgress::default();
+        for t in &tasks {
+            if t.status.is_active_or_queued() {
+                agg.active_count += 1;
+                agg.speed_bytes_per_sec += t.speed_bytes_per_sec;
+            }
+            agg.total_bytes = agg.total_bytes.saturating_add(t.total_bytes);
+            agg.completed_bytes = agg.completed_bytes.saturating_add(t.completed_bytes);
+        }
+        agg.remaining_bytes = agg.total_bytes.saturating_sub(agg.completed_bytes);
+        if agg.speed_bytes_per_sec > 1.0 && agg.remaining_bytes > 0 {
+            agg.eta_secs = Some(agg.remaining_bytes as f64 / agg.speed_bytes_per_sec);
+        }
+
+        let snapshot = troy_platform::TaskQueueSnapshot { tasks, aggregate: agg };
+        let palette = crate::troy_audit::window::quasar_troy_palette(ctx, false);
+        let mut pos_changed = false;
+        let actions = troy_ui::show_task_queue_overlay_positioned_with_strings(
+            ctx,
+            &snapshot,
+            troy_model::SizeUnit::Iec,
+            &palette,
+            &mut self.panels.copy_overlay.saved_pos,
+            &mut pos_changed,
+            &crate::troy_audit::strings::QuasarTroyStrings,
+        );
+
+        for action in actions {
+            match action {
+                troy_ui::TaskQueueAction::Cancel(id) => {
+                    if id == LOCAL_COPY_OVERLAY_TASK_ID {
+                        for copy in &self.panels.local_copies {
+                            copy.cancel.store(true, Ordering::Relaxed);
+                        }
+                    } else if (id & BATCH_COPY_OVERLAY_TASK_ID_MASK) != 0 {
+                        let bid = id & !BATCH_COPY_OVERLAY_TASK_ID_MASK;
+                        for job in &self.jobs {
+                            if job.batch_id == Some(bid) && !job.finished {
+                                job.cancel.store(true, Ordering::Relaxed);
+                            }
+                        }
+                    } else if let Some(job) = self.jobs.iter().find(|j| j.id == id) {
+                        job.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                troy_ui::TaskQueueAction::RequestCancelAll => {
+                    for job in &self.jobs {
+                        if job.copying && !job.finished {
+                            job.cancel.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    for copy in &self.panels.local_copies {
+                        copy.cancel.store(true, Ordering::Relaxed);
+                    }
+                }
+                troy_ui::TaskQueueAction::Dismiss(id) => {
+                    if id == LOCAL_COPY_OVERLAY_TASK_ID {
+                        self.panels.copy_overlay.completed_local_count = 0;
+                        self.panels.copy_overlay.completed_local_bytes = 0;
+                        self.panels.copy_overlay.completed_local_last_file.clear();
+                    } else if (id & BATCH_COPY_OVERLAY_TASK_ID_MASK) != 0 {
+                        let bid = id & !BATCH_COPY_OVERLAY_TASK_ID_MASK;
+                        for job in &self.jobs {
+                            if job.batch_id == Some(bid) {
+                                self.panels.copy_overlay.dismissed_job_ids.insert(job.id);
+                            }
+                        }
+                    } else {
+                        self.panels.copy_overlay.dismissed_job_ids.insert(id);
+                    }
+                }
+                troy_ui::TaskQueueAction::DismissCompleted => {
+                    for job in &self.jobs {
+                        if job.copying && job.finished {
+                            self.panels.copy_overlay.dismissed_job_ids.insert(job.id);
+                        }
+                    }
+                    self.panels.copy_overlay.completed_local_count = 0;
+                    self.panels.copy_overlay.completed_local_bytes = 0;
+                    self.panels.copy_overlay.completed_local_last_file.clear();
+                }
+                _ => {}
+            }
+        }
+
+        if snapshot.has_running() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(66));
+        }
+    }
+
     pub(super) fn panel_body(&mut self, ui: &mut egui::Ui, side: Side, sidebar: bool) {
         remember_window(ui, &mut self.panels.windows);
-        let remote_progress = (!self.external_transfer_active && side == Side::Remote).then(|| {
-            let active = self.jobs.iter().find(|job| job.copying && !job.finished)?;
-            let file_amounts = active.file_amounts();
-            let total_amounts = if let Some(batch) = active.batch_id {
-                let mut total_done = 0_u64;
-                let mut total_bytes = 0_u64;
-                for job in self.jobs.iter().filter(|j| j.copying && j.batch_id == Some(batch)) {
-                    let (done, total) = job.copy_amounts();
-                    let expected = if total > 0 { total } else { job.expected_bytes };
-                    if job.finished {
-                        total_done = total_done.saturating_add(done.max(expected));
-                    } else {
-                        total_done = total_done.saturating_add(done);
-                    }
-                    total_bytes = total_bytes.saturating_add(expected);
-                }
-                (total_done, total_bytes)
-            } else {
-                active.copy_amounts()
-            };
-            Some((total_amounts, file_amounts, active.cancel.as_ref()))
-        }).flatten();
-        let local_progress = (!self.external_transfer_active && side == Side::Local)
-            .then(|| {
-                let current = self.panels.local_copies.front()?;
-                let file_amounts = current.progress.file_amounts();
-                let mut total_done = self.panels.local_copy_batch_done;
-                let mut total_bytes = self.panels.local_copy_batch_done;
-                for copy in &self.panels.local_copies {
-                    let (done, total) = copy.progress.amounts();
-                    let expected = if total > 0 { total } else { copy.expected_bytes };
-                    total_done = total_done.saturating_add(done);
-                    total_bytes = total_bytes.saturating_add(expected);
-                }
-                Some(((total_done, total_bytes), file_amounts, &current.cancel))
-            })
-            .flatten();
+        self.show_copy_tasks_overlay(ui.ctx());
         let active_remote_batch = (!self.external_transfer_active && side == Side::Remote)
             .then(|| {
                 let active = self.jobs.iter().find(|job| job.copying && !job.finished)?;
@@ -4183,47 +4732,30 @@ impl Manager {
             })
             .flatten();
         let mut reset_batch_id: Option<u64> = None;
-        if let Some((total_amounts, file_amounts, cancel)) = remote_progress.or(local_progress)
-        {
-            egui::TopBottomPanel::bottom(ui.id().with("file-copy-progress"))
-                .show_inside(ui, |ui| {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if icon_button(ui, Icon::Stop, crate::i18n::text("msg.178af1e3448b4721"), false,
-                            !cancel.load(Ordering::Relaxed)).clicked()
-                        {
-                            cancel.store(true, Ordering::Relaxed);
+        if let Some((batch_id, action)) = active_remote_batch {
+            egui::Panel::bottom(ui.scope_id().with("file-copy-progress"))
+                .show(ui, |ui| {
+                    let status_key = match action {
+                        crate::transfer_stage::ConflictAction::Skip => "msg.aaad0ccf0ddfc1b5",
+                        crate::transfer_stage::ConflictAction::Overwrite => {
+                            "msg.82760624a963dca2"
                         }
-                        copy_progress(
-                            ui,
-                            total_amounts.0,
-                            total_amounts.1,
-                            file_amounts.0,
-                            file_amounts.1,
-                        );
+                        crate::transfer_stage::ConflictAction::RenameNew => {
+                            "msg.b667d7f74dfe1aa2"
+                        }
+                        crate::transfer_stage::ConflictAction::OnlyIfNewer => {
+                            "msg.f514c82a849a0e99"
+                        }
+                    };
+                    ui.horizontal_wrapped(|ui| {
+                        ui.small(crate::i18n::text(status_key));
+                        if ui
+                            .small_button(crate::i18n::text("msg.4db9a7e53c67efba"))
+                            .clicked()
+                        {
+                            reset_batch_id = Some(batch_id);
+                        }
                     });
-                    if let Some((batch_id, action)) = active_remote_batch {
-                        let status_key = match action {
-                            crate::transfer_stage::ConflictAction::Skip => "msg.aaad0ccf0ddfc1b5",
-                            crate::transfer_stage::ConflictAction::Overwrite => {
-                                "msg.82760624a963dca2"
-                            }
-                            crate::transfer_stage::ConflictAction::RenameNew => {
-                                "msg.b667d7f74dfe1aa2"
-                            }
-                            crate::transfer_stage::ConflictAction::OnlyIfNewer => {
-                                "msg.f514c82a849a0e99"
-                            }
-                        };
-                        ui.horizontal_wrapped(|ui| {
-                            ui.small(crate::i18n::text(status_key));
-                            if ui
-                                .small_button(crate::i18n::text("msg.4db9a7e53c67efba"))
-                                .clicked()
-                            {
-                                reset_batch_id = Some(batch_id);
-                            }
-                        });
-                    }
                 });
         }
         if let Some(batch_id) = reset_batch_id {
@@ -4400,6 +4932,7 @@ impl Manager {
                 Event::Backup(entry) => self.backup_entry(side, entry),
                 Event::OpenTerminalHere(path) => self.request_open_terminal_here(side, path),
                 Event::OpenPanels => self.visible = true,
+                Event::AuditDisk => self.request_troy_audit_for_side(ui.ctx(), side),
                 Event::DropError(error) => {
                     self.clear_file_error();
                     self.error = error;
@@ -4790,6 +5323,325 @@ impl Manager {
         }
     }
 
+    fn can_audit_active_panel(&self, side: Side) -> bool {
+        let policy = crate::enterprise_policy::current();
+        match side {
+            Side::Local => {
+                let is_smb = self.panels.local.local_mount_root.is_some()
+                    || crate::troy_audit::local_smb::extract_smb_share_root(&self.local_cwd)
+                        .is_some();
+                if is_smb {
+                    policy.allow_smb
+                } else {
+                    true
+                }
+            }
+            Side::Remote => {
+                if !self.connected || self.active_profile.is_none() {
+                    return false;
+                }
+                if self.ftp_mode {
+                    policy.allow_ftp
+                } else {
+                    policy.allow_ssh || policy.allow_sftp
+                }
+            }
+        }
+    }
+
+    /// Builds a [`crate::troy_audit::types::AuditTarget`] targeting the currently active panel
+    /// (`Local`, `SMB`, `SSH`, `SFTP`, or `FTP`), enforcing Enterprise Policy.
+    
+
+    fn build_troy_audit_target(&self, side: Side) -> Option<crate::troy_audit::types::AuditTarget> {
+        use crate::troy_audit::types::{AuditAuthInput, AuditTarget, QuasarEndpoint};
+
+        if !self.can_audit_active_panel(side) {
+            return None;
+        }
+        let policy = crate::enterprise_policy::current();
+        match side {
+            Side::Local => {
+                let cwd = self.local_cwd.clone();
+                let target_path = cwd.to_string_lossy().into_owned();
+                let smb_root = self
+                    .panels
+                    .local
+                    .local_mount_root
+                    .clone()
+                    .or_else(|| crate::troy_audit::local_smb::extract_smb_share_root(&cwd));
+                let endpoint = if let Some(share_root) = smb_root {
+                    let (host, share) = parse_smb_host_share(&share_root);
+                    let profile_name = self
+                        .panels
+                        .local
+                        .mount_label
+                        .clone()
+                        .unwrap_or_else(|| format!("{host}/{share}"));
+                    QuasarEndpoint::Smb {
+                        profile_name,
+                        share_root,
+                        mount_path: cwd,
+                        host,
+                        share,
+                        domain: None,
+                        username: None,
+                        is_active_lease: true,
+                    }
+                } else {
+                    QuasarEndpoint::Local { root_path: cwd }
+                };
+                Some(AuditTarget::new(endpoint, target_path, false))
+            }
+            Side::Remote => {
+                let profile = self.active_profile.as_ref()?;
+                let explorer_trimmed = self.explorer_root.trim();
+                let cwd_trimmed = self.remote_cwd.trim();
+                let remote_root = if !explorer_trimmed.is_empty()
+                    && !matches!(explorer_trimmed, "~" | ".")
+                {
+                    explorer_trimmed.to_owned()
+                } else if !cwd_trimmed.is_empty() && !matches!(cwd_trimmed, "~" | ".") {
+                    cwd_trimmed.to_owned()
+                } else if !explorer_trimmed.is_empty() {
+                    explorer_trimmed.to_owned()
+                } else if !cwd_trimmed.is_empty() {
+                    cwd_trimmed.to_owned()
+                } else {
+                    "/".to_owned()
+                };
+                let (endpoint, auth) = if self.ftp_mode {
+                    let security = if self.ftp_security != crate::ftp::Security::Plain {
+                        self.ftp_security
+                    } else if self.ftp_encrypted {
+                        crate::ftp::Security::Explicit
+                    } else {
+                        crate::ftp::Security::Plain
+                    };
+                    let ep = QuasarEndpoint::Ftp {
+                        profile_name: profile.name.clone(),
+                        host: profile.host.clone(),
+                        port: profile.port,
+                        username: profile.user.clone(),
+                        security,
+                        root_path: remote_root.clone(),
+                    };
+                    let named_key = profile
+                        .credential_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|cid| !cid.is_empty())
+                        .map(vault::named_credential_key);
+                    let cached_pw = self
+                        .login_secret
+                        .as_ref()
+                        .and_then(|(stored, pw)| {
+                            let scope_matches = self.credential_scope.as_deref()
+                                == Some(stored.as_str())
+                                || self.legacy_credential_scope.as_deref() == Some(stored.as_str())
+                                || stored == &vault::profile_key(profile)
+                                || named_key.as_deref() == Some(stored.as_str());
+                            (scope_matches && !pw.is_empty()).then(|| pw.clone())
+                        })
+                        .or_else(|| {
+                            (!self.password.is_empty())
+                                .then(|| Zeroizing::new(self.password.clone()))
+                        });
+                    let auth = match cached_pw {
+                        Some(pw) => AuditAuthInput::Password(pw),
+                        None => AuditAuthInput::None,
+                    };
+                    (ep, auth)
+                } else {
+                    let key_path = (!profile.key.trim().is_empty())
+                        .then(|| PathBuf::from(profile.key.trim()));
+                    let ep = if policy.allow_ssh {
+                        QuasarEndpoint::Ssh {
+                            profile_name: profile.name.clone(),
+                            host: profile.host.clone(),
+                            port: profile.port,
+                            username: profile.user.clone(),
+                            root_path: remote_root.clone(),
+                            key_path: key_path.clone(),
+                            allow_exec: true,
+                        }
+                    } else {
+                        QuasarEndpoint::Sftp {
+                            profile_name: profile.name.clone(),
+                            host: profile.host.clone(),
+                            port: profile.port,
+                            username: profile.user.clone(),
+                            root_path: remote_root.clone(),
+                            key_path: key_path.clone(),
+                        }
+                    };
+                    let login_pw = self.login_password(profile);
+                    let password = self
+                        .active_terminal
+                        .and_then(|id| self.terminal_passwords.get(&id))
+                        .filter(|p| !p.is_empty())
+                        .cloned()
+                        .or_else(|| (!login_pw.is_empty()).then_some(login_pw))
+                        .or_else(|| {
+                            (!self.password.is_empty())
+                                .then(|| Zeroizing::new(self.password.clone()))
+                        });
+                    let passphrase = (!self.passphrase.is_empty())
+                        .then(|| Zeroizing::new(self.passphrase.clone()));
+                    let auth = if password.is_some() || passphrase.is_some() {
+                        AuditAuthInput::SshSecrets {
+                            password,
+                            passphrase,
+                        }
+                    } else {
+                        AuditAuthInput::None
+                    };
+                    (ep, auth)
+                };
+                let mut target = AuditTarget::new(endpoint, remote_root, false);
+                if matches!(
+                    &target.endpoint,
+                    QuasarEndpoint::Ssh { .. } | QuasarEndpoint::Sftp { .. }
+                ) {
+                    target.live_ssh = self.connection.as_ref().and_then(|c| c.scan_client(profile));
+                }
+                target.auth = auth;
+                Some(target)
+            }
+        }
+    }
+
+    fn request_troy_audit_for_side(&mut self, ctx: &egui::Context, side: Side) {
+        if let Some(target) = self.build_troy_audit_target(side) {
+            self.panels.pending_troy_audit = Some(target.clone());
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::unique("quasar-troy-audit-request"),
+                    Some(target),
+                );
+            });
+        }
+    }
+
+    /// Drains any pending Troy Disk Auditor launch request emitted from SSH Explorer or
+    /// any active pane of the dual-pane File Manager.
+    pub fn take_pending_troy_audit(
+        &mut self,
+        ctx: &egui::Context,
+    ) -> Option<crate::troy_audit::types::AuditTarget> {
+        let direct = self.panels.pending_troy_audit.take();
+        let from_ctx = ctx.data_mut(|data| {
+            data.remove_temp::<Option<crate::troy_audit::types::AuditTarget>>(egui::Id::unique(
+                "quasar-troy-audit-request",
+            ))
+            .flatten()
+        });
+        direct.or(from_ctx)
+    }
+
+    /// Reveals a path requested by embedded Troy inside the File Manager or SSH Explorer.
+    pub fn reveal_troy_path(&mut self, req: &crate::troy_audit::types::RevealRequest) -> bool {
+        use crate::troy_audit::types::AuditProtocol;
+
+        match req.protocol {
+            AuditProtocol::Local => {
+                let dir = if req.path.is_dir() {
+                    req.path.clone()
+                } else {
+                    req.path
+                        .parent()
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| req.path.clone())
+                };
+                self.visible = true;
+                self.panels.active = Side::Local;
+                self.panels.local.pending_selection =
+                    Some(req.path.to_string_lossy().into_owned());
+                self.open_local_folder(dir);
+                true
+            }
+            AuditProtocol::Smb => {
+                // Avoid blocking synchronous SMB `is_dir()` stat on the UI thread; open the
+                // parent folder (or share root itself) asynchronously and select `req.path`.
+                let share_root = crate::troy_audit::local_smb::extract_smb_share_root(&req.path);
+                let is_share_root = share_root.as_deref().is_some_and(|root| {
+                    crate::troy_audit::types::paths_eq_case_aware(&req.path, root)
+                });
+                let dir = if is_share_root {
+                    req.path.clone()
+                } else {
+                    req.path
+                        .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
+                        .map(Path::to_path_buf)
+                        .unwrap_or_else(|| req.path.clone())
+                };
+                self.visible = true;
+                self.panels.active = Side::Local;
+                self.panels.local.pending_selection =
+                    Some(req.path.to_string_lossy().into_owned());
+                self.open_local_folder(dir);
+                true
+            }
+            AuditProtocol::Ssh | AuditProtocol::Sftp | AuditProtocol::Ftp => {
+                let remote = req.remote_path.trim();
+                if remote.is_empty() {
+                    return false;
+                }
+                let parent = remote
+                    .trim_end_matches('/')
+                    .rsplit_once('/')
+                    .map(|(dir, _)| if dir.is_empty() { "/" } else { dir })
+                    .unwrap_or("/");
+                self.visible = true;
+                self.panels.active = Side::Remote;
+                self.panels.remote.pending_selection = Some(remote.to_owned());
+                self.reveal_path = Some(remote.to_owned());
+                if self.connected {
+                    self.explorer_root = parent.to_owned();
+                    self.remote_edit = parent.to_owned();
+                }
+                true
+            }
+            AuditProtocol::S3 => false,
+        }
+    }
+}
+
+fn parse_smb_host_share(share_root: &Path) -> (String, String) {
+    let raw = share_root.to_string_lossy().replace('/', "\\");
+    if let Some(rest) = raw.strip_prefix("\\\\") {
+        let mut parts = rest.split('\\').filter(|s| !s.is_empty());
+        let host = parts.next().unwrap_or("smb").to_owned();
+        let share = parts.next().unwrap_or("share").to_owned();
+        return (host, share);
+    }
+    // Linux GVFS smb-share:server=HOST,share=SHARE
+    if let Some(idx) = raw.find("smb-share:") {
+        let meta = &raw[idx + "smb-share:".len()..];
+        let mut host = "smb".to_owned();
+        let mut share = "share".to_owned();
+        for kv in meta.split(',') {
+            if let Some(v) = kv.strip_prefix("server=") {
+                host = v.to_owned();
+            } else if let Some(v) = kv.strip_prefix("share=") {
+                share = v.to_owned();
+            }
+        }
+        return (host, share);
+    }
+    (
+        "smb".to_owned(),
+        share_root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("share")
+            .to_owned(),
+    )
+}
+
+impl Manager {
+
     pub(crate) fn show_conflict_card(&mut self, ui: &mut egui::Ui) {
         let Some(pending) = self.conflict_queue.front_mut() else {
             return;
@@ -4807,11 +5659,11 @@ impl Manager {
         } else {
             egui::Color32::from_rgb(20, 26, 30)
         };
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(fill)
             .stroke(egui::Stroke::new(1.0_f32, border))
-            .rounding(5.0)
-            .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.horizontal_wrapped(|ui| {
@@ -4932,11 +5784,11 @@ impl Manager {
         let mut reopen_id = None;
         let mut save_copy_id = None;
         let mut discard_id = None;
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(egui::Color32::from_rgb(24, 30, 34))
             .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(184, 138, 60)))
-            .rounding(5.0)
-            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+            .corner_radius(5.0)
+            .inner_margin(egui::Margin::symmetric(8, 6))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.strong(crate::tr_format!(
@@ -5042,6 +5894,7 @@ impl Manager {
         match side {
             Side::Local => self.local_copy(
                 entry.size.filter(|_| !entry.directory).unwrap_or(0),
+                entry.name.clone(),
                 move |copy| {
                 crate::file_ops::write_backup(&destination, |staged| {
                     crate::file_ops::copy_local_with_progress(
@@ -5155,7 +6008,7 @@ impl Manager {
                 let overwrite = self.transfer_options.overwrite;
                 let conflict_tx = self.worker_conflict_tx.clone();
                 let next_conflict_id = Arc::clone(&self.next_conflict_id);
-                self.local_copy(expected_bytes, move |copy| {
+                self.local_copy(expected_bytes, entry.name.clone(), move |copy| {
                     let mut destination = destination;
                     let same_path = destination == entry.path
                         || (Path::new(&destination).exists()
@@ -5617,12 +6470,25 @@ impl Manager {
             export.failed = true;
         }
         let prepare_requested = export.prepare_requested.load(Ordering::Acquire);
+        let export_batch_id = if prepare_requested && !export.pending.is_empty() {
+            Some(
+                export
+                    .jobs
+                    .first()
+                    .and_then(|first_id| self.jobs.iter().find(|j| j.id == *first_id))
+                    .and_then(|j| j.batch_id)
+                    .unwrap_or_else(|| self.alloc_conflict_batch_id()),
+            )
+        } else {
+            None
+        };
         while prepare_requested {
             let Some((operation, label)) = export.pending.pop_front() else {
                 break;
             };
             let id = self.next_job;
-            let job = Job::new(id, label.clone(), false, None);
+            let mut job = Job::new(id, label.clone(), false, None);
+            job.batch_id = export_batch_id;
             let Some(connection) = &self.connection else {
                 export.failed = true;
                 export.pending.clear();
@@ -5763,7 +6629,7 @@ impl Manager {
         let mut submit = false;
         let mut selected = None;
         crate::ui_dialogs::Window::new("msg.75b54c0607478fbf")
-            .id(egui::Id::new(("file-name-search", self.ui_namespace)))
+            .id(egui::Id::unique(("file-name-search", self.ui_namespace)))
             .open(&mut open)
             .collapsible(false)
             .default_size([700.0, 500.0])
@@ -5780,7 +6646,8 @@ impl Manager {
                         "msg.200f5bb9e4e65ab3"
                     });
                     let button_width = ui
-                        .fonts(|fonts| {
+                        .ctx()
+                        .fonts_mut(|fonts| {
                             fonts.layout_no_wrap(
                                 action.into(),
                                 egui::TextStyle::Button.resolve(ui.style()),
@@ -5790,7 +6657,7 @@ impl Manager {
                         .size()
                         .x
                         + 2.0 * ui.spacing().button_padding.x;
-                    let margin = egui::Margin::symmetric(4.0, 2.0);
+                    let margin = egui::Margin::symmetric(4, 2);
                     let full_width = ui.available_width() - margin.sum().x;
                     let inline_width = full_width - button_width - ui.spacing().item_spacing.x;
                     let query_width = if inline_width >= 80.0 {
@@ -6051,7 +6918,7 @@ impl Manager {
         let owner = self.panels.dialog_owner.unwrap_or(egui::ViewportId::ROOT);
         crate::ui_dialogs::Window::new_display(title)
             .open(&mut dialog_open)
-            .id(egui::Id::new(("file-operation-dialog", self.ui_namespace)))
+            .id(egui::Id::unique(("file-operation-dialog", self.ui_namespace)))
             .owner(owner)
             .collapsible(false)
             .modal(true)

@@ -123,8 +123,8 @@ impl Manager {
             ui.strong(crate::i18n::text("msg.9a8f7881125389e5"));
             
             
-            let filter_state_id = egui::Id::new("ssh-agent-identities-filter-state");
-            let filter_input_id = egui::Id::new("ssh-agent-identities-filter-input");
+            let filter_state_id = egui::Id::unique("ssh-agent-identities-filter-state");
+            let filter_input_id = egui::Id::unique("ssh-agent-identities-filter-input");
             let mut filter = ui
                 .ctx()
                 .data(|data| data.get_temp::<String>(filter_state_id))
@@ -434,7 +434,7 @@ impl Manager {
             {
                 broker.activate_owner(owner);
                 let request = crate::file_picker::Request {
-                    id: egui::Id::new("ssh-agent-key-picker"),
+                    id: egui::Id::unique("ssh-agent-key-picker"),
                     owner: viewport,
                     title: Some("msg.8cda72ac445d58f3"),
                     mode: crate::file_picker::Mode::OpenFile,

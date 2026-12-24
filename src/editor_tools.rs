@@ -53,18 +53,19 @@ fn retarget_layout(
     result.text = text.to_owned();
     result.sections.clear();
     for section in &job.sections {
-        let end = section.byte_range.end.min(prefix);
-        if section.byte_range.start < end {
+        let end = section.byte_range.end.0.min(prefix);
+        if section.byte_range.start.0 < end {
             let mut section = section.clone();
-            section.byte_range.end = end;
+            section.byte_range.end = egui::text::ByteIndex(end);
             result.sections.push(section);
         }
     }
     if prefix < new_end {
+        let probe = egui::text::ByteIndex(prefix.saturating_sub(1));
         let format = job
             .sections
             .iter()
-            .find(|section| section.byte_range.contains(&prefix.saturating_sub(1)))
+            .find(|section| section.byte_range.contains(&probe))
             .or(job.sections.first())
             .map(|section| section.format.clone())
             .unwrap_or_else(|| egui::TextFormat {
@@ -74,16 +75,17 @@ fn retarget_layout(
             });
         result.sections.push(egui::text::LayoutSection {
             leading_space: 0.,
-            byte_range: prefix..new_end,
+            wrap_indent: 0.,
+            byte_range: egui::text::ByteIndex(prefix)..egui::text::ByteIndex(new_end),
             format,
         });
     }
     for section in &job.sections {
-        let start = section.byte_range.start.max(old_end);
-        if start < section.byte_range.end {
+        let start = section.byte_range.start.0.max(old_end);
+        if start < section.byte_range.end.0 {
             let mut section = section.clone();
-            section.byte_range =
-                (start - old_end + new_end)..(section.byte_range.end - old_end + new_end);
+            section.byte_range = egui::text::ByteIndex(start - old_end + new_end)
+                ..egui::text::ByteIndex(section.byte_range.end.0 - old_end + new_end);
             result.sections.push(section);
         }
     }
@@ -769,24 +771,25 @@ fn ensure_selection_contrast(
     }
     let mut sections = Vec::with_capacity(job.sections.len() + 2);
     for section in &job.sections {
-        let s_start = section.byte_range.start;
-        let s_end = section.byte_range.end;
+        let s_start = section.byte_range.start.0;
+        let s_end = section.byte_range.end.0;
         if s_end <= selection.start || s_start >= selection.end {
             sections.push(section.clone());
             continue;
         }
         if s_start < selection.start {
             let mut before = section.clone();
-            before.byte_range = s_start..selection.start;
+            before.byte_range = egui::text::ByteIndex(s_start)..egui::text::ByteIndex(selection.start);
             sections.push(before);
         }
         let mut mid = section.clone();
-        mid.byte_range = s_start.max(selection.start)..s_end.min(selection.end);
+        mid.byte_range = egui::text::ByteIndex(s_start.max(selection.start))
+            ..egui::text::ByteIndex(s_end.min(selection.end));
         mid.format.color = contrasting_text_color(mid.format.color, selection_bg);
         sections.push(mid);
         if s_end > selection.end {
             let mut after = section.clone();
-            after.byte_range = selection.end..s_end;
+            after.byte_range = egui::text::ByteIndex(selection.end)..egui::text::ByteIndex(s_end);
             sections.push(after);
         }
     }
@@ -803,29 +806,30 @@ fn mark_matches(
     let mut sections = Vec::with_capacity(job.sections.len() + matches.len() * 2);
     let mut next = 0;
     for section in &job.sections {
-        let mut start = section.byte_range.start;
+        let mut start = section.byte_range.start.0;
+        let sec_end = section.byte_range.end.0;
         while next < matches.len() && matches[next].end <= start {
             next += 1;
         }
         let mut index = next;
-        while start < section.byte_range.end {
+        while start < sec_end {
             while index < matches.len() && matches[index].end <= start {
                 index += 1;
             }
             let found = matches.get(index);
             let highlighted = found.is_some_and(|range| range.start <= start && range.end > start);
-            let end = found.map_or(section.byte_range.end, |range| {
+            let end = found.map_or(sec_end, |range| {
                 if highlighted {
-                    range.end.min(section.byte_range.end)
+                    range.end.min(sec_end)
                 } else {
-                    range.start.min(section.byte_range.end)
+                    range.start.min(sec_end)
                 }
             });
             if end <= start {
                 break;
             }
             let mut part = section.clone();
-            part.byte_range = start..end;
+            part.byte_range = egui::text::ByteIndex(start)..egui::text::ByteIndex(end);
             if highlighted {
                 let is_active = active.is_some_and(|range| found == Some(range));
                 let bg = if is_active { active_color } else { color };
@@ -932,9 +936,9 @@ pub fn render_status_bar(
     let syntax = syntax_label(info.path, tools.language.as_deref());
     let eol = if info.crlf { "CRLF" } else { "LF" };
     let encoding = if info.utf8_bom { "UTF-8 BOM" } else { "UTF-8" };
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(ui.visuals().faint_bg_color)
-        .inner_margin(egui::Margin::symmetric(8.0, 2.0))
+        .inner_margin(egui::Margin::symmetric(8, 2))
         .show(ui, |ui| {
             ui.set_min_height(22.0);
             ui.horizontal(|ui| {
@@ -1899,9 +1903,9 @@ fn show_text_mode(
                                     .map(|i| format!("{i:>digits$}"))
                                     .collect::<Vec<_>>()
                                     .join("\n");
-                                egui::Frame::none()
+                                egui::Frame::NONE
                                     .fill(ui.visuals().faint_bg_color)
-                                    .inner_margin(egui::vec2(6.0, 4.0))
+                                    .inner_margin(egui::Margin::symmetric(6, 4))
                                     .show(ui, |ui| {
                                         ui.add(egui::Label::new(
                                             egui::RichText::new(numbers)
@@ -1911,7 +1915,9 @@ fn show_text_mode(
                                     });
                             }
                             let selection_for_contrast = tools.selection.clone();
-                            let mut layouter = |ui: &egui::Ui, value: &str, width: f32| {
+                            let mut layouter =
+                                |ui: &egui::Ui, value: &dyn egui::TextBuffer, width: f32| {
+                                    let value = value.as_str();
                                 let mut job = if value == before {
                                     let mut job = cached.clone();
                                     ensure_selection_contrast(
@@ -1929,7 +1935,7 @@ fn show_text_mode(
                                     )
                                 };
                                 job.wrap.max_width = if wrap { width } else { f32::INFINITY };
-                                ui.fonts(|fonts| fonts.layout_job(job))
+                                ui.ctx().fonts_mut(|fonts| fonts.layout_job(job))
                             };
                             let output = ui
                                 .add_enabled_ui(interactive, |ui| {
@@ -1972,7 +1978,7 @@ fn show_text_mode(
                                         )
                                         .clicked()
                                     {
-                                        ui.close_menu();
+                                        ui.close();
                                         output.response.request_focus();
                                         ui.ctx().send_viewport_cmd(cmd);
                                     }
@@ -1986,7 +1992,7 @@ fn show_text_mode(
                                     )
                                     .clicked()
                                 {
-                                    ui.close_menu();
+                                    ui.close();
                                     output.response.request_focus();
                                     if let Some(mut state) =
                                         egui::TextEdit::load_state(ui.ctx(), output.response.id)
@@ -2012,7 +2018,7 @@ fn show_text_mode(
                                         )
                                         .clicked()
                                     {
-                                        ui.close_menu();
+                                        ui.close();
                                         output.response.request_focus();
                                         context_toggle_comment = true;
                                     }
@@ -2032,15 +2038,15 @@ fn show_text_mode(
                             } else if scroll_to_selection {
                                 if let Some(cursor) = output
                                     .cursor_range
-                                    .or_else(|| output.state.cursor.range(&output.galley))
+                                    .or_else(|| output.state.cursor.char_range())
                                 {
                                     let primary = output
                                         .galley
-                                        .pos_from_cursor(&cursor.primary)
+                                        .pos_from_cursor(cursor.primary)
                                         .translate(output.galley_pos.to_vec2());
                                     let secondary = output
                                         .galley
-                                        .pos_from_cursor(&cursor.secondary)
+                                        .pos_from_cursor(cursor.secondary)
                                         .translate(output.galley_pos.to_vec2());
                                     let match_rect = primary.union(secondary);
                                     if !ui.clip_rect().contains_rect(match_rect) {
@@ -2064,9 +2070,8 @@ fn show_text_mode(
     ui.ctx()
         .data_mut(|data| data.insert_temp(id.with("editor-viewport"), editor_scroll.inner_rect));
     if let Some(cursor) = editor_scroll.inner.cursor_range {
-        let range = cursor.as_ccursor_range();
-        let start = range.primary.index.min(range.secondary.index);
-        let end = range.primary.index.max(range.secondary.index);
+        let start = cursor.primary.index.0.min(cursor.secondary.index.0);
+        let end = cursor.primary.index.0.max(cursor.secondary.index.0);
         tools.selection = byte_at(text, start)..byte_at(text, end);
     }
     if context_toggle_comment {
@@ -2093,7 +2098,7 @@ fn show_text_mode(
             (viewport.right() - bubble_w - 8.0).max(viewport.left() + 4.0),
             viewport.top() + 8.0,
         );
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().content_rect();
         let min_x = screen.left() + 4.0;
         let max_x = (screen.right() - bubble_w - 4.0).max(min_x);
         let min_y = screen.top() + 4.0;
@@ -2127,8 +2132,8 @@ fn show_text_mode(
                     }
                 }
                 let frame_resp = egui::Frame::popup(ui.style())
-                    .rounding(8.0)
-                    .inner_margin(egui::Margin::symmetric(10.0, 8.0))
+                    .corner_radius(8.0)
+                    .inner_margin(egui::Margin::symmetric(10, 8))
                     .show(ui, |ui| {
                         ui.set_max_width(max_bubble_w - 20.0);
                         let row_width = (max_bubble_w - 20.0).max(200.0);
@@ -2175,7 +2180,7 @@ fn show_text_mode(
                                 ui.ctx().data(|d| d.get_temp::<egui::Pos2>(find_paste_bubble_id))
                             {
                                 let paste_label = crate::i18n::text("msg.051272a3fc9579ce");
-                                let screen = ui.ctx().screen_rect();
+                                let screen = ui.ctx().content_rect();
                                 let est = egui::vec2(170.0, 32.0);
                                 let bpos =
                                     crate::ui_widgets::cursor_toast_position(bubble_pos, est, screen);
@@ -2186,7 +2191,7 @@ fn show_text_mode(
                                     .fixed_pos(bpos)
                                     .show(ui.ctx(), |ui| {
                                         egui::Frame::popup(ui.style())
-                                            .inner_margin(egui::Margin::same(6.0))
+                                            .inner_margin(egui::Margin::same(6))
                                             .show(ui, |ui| {
                                                 if ui.button(paste_label).clicked() {
                                                     find_input.request_focus();
@@ -2554,14 +2559,14 @@ fn show_text_mode(
             || m.has_focus(id.with("replacement"))
             || m.has_focus(id.with("goto"))
     });
-    let suppress_escape_id = egui::Id::new(("suppress-escape-close", ui.ctx().viewport_id()));
+    let suppress_escape_id = egui::Id::unique(("suppress-escape-close", ui.ctx().viewport_id()));
     ui.ctx().data_mut(|d| {
         d.insert_temp(
             suppress_escape_id,
             tools.search_open || find_or_goto_focused_after || goto_focus_requested,
         )
     });
-    let mut response = editor_scroll.inner.response;
+    let mut response = editor_scroll.inner.response.response;
     if refocus_editor {
         response.request_focus();
     }

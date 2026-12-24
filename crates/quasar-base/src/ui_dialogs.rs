@@ -813,8 +813,8 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
                     Input::KeyboardAndMouse::EnableWindow,
                     WindowsAndMessaging::{
                         GetWindowLongPtrW, SetWindowLongPtrW, SetWindowPos, GWLP_HWNDPARENT,
-                        GWL_EXSTYLE, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-                        SWP_NOZORDER, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
+                        GWL_EXSTYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+                        SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW,
                     },
                 };
                 let mut disabled_owners = std::collections::HashSet::<isize>::new();
@@ -887,17 +887,22 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
                                 }
                                 unsafe {
                                     let handle = child as _;
-                                    if GetWindowLongPtrW(handle, GWLP_HWNDPARENT) != root {
+                                    let owner_changed =
+                                        GetWindowLongPtrW(handle, GWLP_HWNDPARENT) != root;
+                                    if owner_changed {
                                         SetWindowLongPtrW(handle, GWLP_HWNDPARENT, root);
                                     }
                                     let style = GetWindowLongPtrW(handle, GWL_EXSTYLE);
                                     let desired =
                                         style & !((WS_EX_APPWINDOW | WS_EX_TOOLWINDOW) as isize);
-                                    if style != desired {
+                                    let style_changed = style != desired;
+                                    if style_changed {
                                         SetWindowLongPtrW(handle, GWL_EXSTYLE, desired);
+                                    }
+                                    if owner_changed || style_changed {
                                         SetWindowPos(
                                             handle,
-                                            std::ptr::null_mut(),
+                                            HWND_TOP,
                                             0,
                                             0,
                                             0,
@@ -905,7 +910,6 @@ fn native_mutations() -> &'static std::sync::mpsc::Sender<NativeMutation> {
                                             SWP_FRAMECHANGED
                                                 | SWP_NOMOVE
                                                 | SWP_NOSIZE
-                                                | SWP_NOZORDER
                                                 | SWP_NOACTIVATE,
                                         );
                                     }
@@ -971,10 +975,10 @@ impl Drop for ExternalModal {
 #[cfg(windows)]
 fn remember_native_parent(ctx: &Context, viewport: ViewportId, owner: ViewportId) {
     let owner = ctx
-        .data_mut(|data| data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", owner))))
+        .data_mut(|data| data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", owner))))
         .or_else(main_native_window);
     let handle = ctx.data_mut(|data| {
-        data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", viewport)))
+        data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", viewport)))
     });
     if let Some(handle) = handle.filter(|handle| own_window(*handle)) {
         let handle = handle as windows_sys::Win32::Foundation::HWND;
@@ -1031,7 +1035,7 @@ pub fn file_dialog_for(ctx: &Context, viewport: ViewportId) -> rfd::FileDialog {
 
 pub fn viewport_native_window(ctx: &Context, viewport: ViewportId) -> Option<isize> {
     ctx.data_mut(|data| {
-        data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", viewport)))
+        data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", viewport)))
     })
 }
 #[allow(dead_code)]
@@ -1101,7 +1105,7 @@ fn register_owner(ctx: &Context, viewport: ViewportId) {
     }
     ctx.data_mut(|data| {
         let mut registry = data
-            .get_temp::<OwnerRegistry>(Id::new(OWNER_REGISTRY))
+            .get_temp::<OwnerRegistry>(Id::unique(OWNER_REGISTRY))
             .unwrap_or_default();
         if !registry
             .windows
@@ -1116,7 +1120,7 @@ fn register_owner(ctx: &Context, viewport: ViewportId) {
                 .windows
                 .insert(viewport, (registry.next_generation, true));
         }
-        data.insert_temp(Id::new(OWNER_REGISTRY), registry);
+        data.insert_temp(Id::unique(OWNER_REGISTRY), registry);
     });
 }
 fn close_owner(ctx: &Context, viewport: ViewportId) {
@@ -1124,11 +1128,11 @@ fn close_owner(ctx: &Context, viewport: ViewportId) {
         return;
     }
     ctx.data_mut(|data| {
-        if let Some(mut registry) = data.get_temp::<OwnerRegistry>(Id::new(OWNER_REGISTRY)) {
+        if let Some(mut registry) = data.get_temp::<OwnerRegistry>(Id::unique(OWNER_REGISTRY)) {
             if let Some((_, live)) = registry.windows.get_mut(&viewport) {
                 *live = false;
             }
-            data.insert_temp(Id::new(OWNER_REGISTRY), registry);
+            data.insert_temp(Id::unique(OWNER_REGISTRY), registry);
         }
     });
 }
@@ -1140,7 +1144,7 @@ pub fn owner_identity(ctx: &Context, viewport: ViewportId) -> Option<OwnerIdenti
         });
     }
     ctx.data(|data| {
-        data.get_temp::<OwnerRegistry>(Id::new(OWNER_REGISTRY))
+        data.get_temp::<OwnerRegistry>(Id::unique(OWNER_REGISTRY))
             .and_then(|registry| registry.windows.get(&viewport).copied())
             .and_then(|(generation, live)| {
                 live.then_some(OwnerIdentity {
@@ -1160,8 +1164,8 @@ pub fn logical_viewport_alive(ctx: &Context, viewport: ViewportId) -> Option<boo
         return Some(true);
     }
     ctx.data(|data| {
-        let previous = data.get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-previous"));
-        let current = data.get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"));
+        let previous = data.get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-previous"));
+        let current = data.get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"));
         if current
             .as_ref()
             .is_some_and(|items| items.iter().any(|item| item.id == viewport))
@@ -1179,7 +1183,7 @@ pub fn logical_viewport_alive(ctx: &Context, viewport: ViewportId) -> Option<boo
 pub fn windows_menu(ui: &mut Ui) {
     let windows = ui
         .ctx()
-        .data_mut(|data| data.get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-previous")))
+        .data_mut(|data| data.get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-previous")))
         .unwrap_or_default();
     if windows.is_empty() {
         return;
@@ -1207,7 +1211,7 @@ pub fn windows_menu(ui: &mut Ui) {
                     
                     if focus.clicked() {
                         focus_tool_viewport(ui.ctx(), window.id);
-                        ui.close_menu();
+                        ui.close();
                     }
                     let close = crate::ui_widgets::icon_button(
                         ui,
@@ -1221,7 +1225,7 @@ pub fn windows_menu(ui: &mut Ui) {
                     if close.clicked() {
                         ui.ctx()
                             .send_viewport_cmd_to(window.id, egui::ViewportCommand::Close);
-                        ui.close_menu();
+                        ui.close();
                     }
                 });
             }
@@ -1235,7 +1239,7 @@ pub fn windows_menu(ui: &mut Ui) {
                         ui.ctx()
                             .send_viewport_cmd_to(*viewport, egui::ViewportCommand::Close);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
             }
         },
@@ -1252,13 +1256,13 @@ pub fn windows_menu(ui: &mut Ui) {
 pub fn suppress_escape_close(ctx: &Context) {
     let viewport = ctx.viewport_id();
     ctx.data_mut(|data| {
-        data.insert_temp(Id::new(("suppress-escape-close", viewport)), true);
+        data.insert_temp(Id::unique(("suppress-escape-close", viewport)), true);
     });
 }
 
 pub fn take_tool_command_palette_shortcut(ctx: &Context) -> bool {
     ctx.data_mut(|data| {
-        let key = Id::new("tool-command-palette-shortcut");
+        let key = Id::unique("tool-command-palette-shortcut");
         let requested = data.get_temp::<bool>(key).unwrap_or(false);
         if requested {
             data.remove::<bool>(key);
@@ -1274,8 +1278,8 @@ pub fn focus_first_field_if_new(ui: &egui::Ui, response: &egui::Response) {
     let viewport = ui.ctx().viewport_id();
     let active_dialog = ui
         .ctx()
-        .data(|data| data.get_temp::<Id>(Id::new(("dialog-active-id", viewport))));
-    let done_key = Id::new(("dialog-initial-focus-done", viewport, active_dialog));
+        .data(|data| data.get_temp::<Id>(Id::unique(("dialog-active-id", viewport))));
+    let done_key = Id::unique(("dialog-initial-focus-done", viewport, active_dialog));
     let done = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(done_key).unwrap_or(false));
@@ -1296,10 +1300,10 @@ fn detect_tool_command_palette_shortcut(ctx: &Context) {
     let vp = ctx.viewport_id();
     let (terminal_captured, rdp_captured) = ctx.data(|data| {
         let term = data
-            .get_temp::<bool>(Id::new(("codebase-terminal-keyboard-capture", vp)))
+            .get_temp::<bool>(Id::unique(("codebase-terminal-keyboard-capture", vp)))
             .unwrap_or(false);
         let rdp = data
-            .get_temp::<Option<u64>>(Id::new(("batat-rdp-capture", vp)))
+            .get_temp::<Option<u64>>(Id::unique(("batat-rdp-capture", vp)))
             .flatten()
             .is_some();
         (term, rdp)
@@ -1340,7 +1344,7 @@ fn detect_tool_command_palette_shortcut(ctx: &Context) {
     });
     if triggered {
         ctx.data_mut(|data| {
-            data.insert_temp(Id::new("tool-command-palette-shortcut"), true);
+            data.insert_temp(Id::unique("tool-command-palette-shortcut"), true);
         });
         ctx.request_repaint_of(ViewportId::ROOT);
     }
@@ -1348,8 +1352,8 @@ fn detect_tool_command_palette_shortcut(ctx: &Context) {
 
 fn clear_initial_focus_cycle(ctx: &Context, viewport: ViewportId, dialog_id: Id) {
     ctx.data_mut(|data| {
-        data.remove::<bool>(Id::new(("dialog-initial-focus-done", viewport, Some(dialog_id))));
-        data.remove::<bool>(Id::new((
+        data.remove::<bool>(Id::unique(("dialog-initial-focus-done", viewport, Some(dialog_id))));
+        data.remove::<bool>(Id::unique((
             "dialog-initial-focus-done",
             ViewportId::ROOT,
             Some(dialog_id),
@@ -1369,14 +1373,14 @@ impl Drop for FrameCompletion {
 fn surviving_owner(ctx: &Context, mut viewport: ViewportId) -> ViewportId {
     ctx.data(|data| {
         let live = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
             .unwrap_or_default();
         for _ in 0..32 {
             if viewport == ViewportId::ROOT || live.iter().any(|window| window.id == viewport) {
                 return viewport;
             }
             viewport = data
-                .get_temp::<ViewportId>(Id::new(("logical-window-owner", viewport)))
+                .get_temp::<ViewportId>(Id::unique(("logical-window-owner", viewport)))
                 .filter(|parent| *parent != viewport)
                 .unwrap_or(ViewportId::ROOT);
         }
@@ -1404,12 +1408,12 @@ fn default_automation_key(id: Id) -> String {
 fn current_window_instances(ctx: &Context) -> Vec<WindowInstance> {
     ctx.data(|data| {
         let next = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
             .unwrap_or_default();
         if !next.is_empty() {
             next
         } else {
-            data.get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-previous"))
+            data.get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-previous"))
                 .unwrap_or_default()
         }
     })
@@ -1513,20 +1517,20 @@ pub fn window_security_for_viewport(ctx: &Context, vp: ViewportId) -> WindowSecu
     }
     ctx.data(|data| {
         if let Some(class) =
-            data.get_temp::<WindowSecurityClass>(Id::new(("native-dialog-security-class", vp)))
+            data.get_temp::<WindowSecurityClass>(Id::unique(("native-dialog-security-class", vp)))
         {
             return class;
         }
         for list_key in ["logical-windows-next", "logical-windows-previous"] {
             if let Some(window) = data
-                .get_temp::<Vec<WindowInstance>>(Id::new(list_key))
+                .get_temp::<Vec<WindowInstance>>(Id::unique(list_key))
                 .and_then(|windows| windows.into_iter().find(|window| window.id == vp))
             {
                 return window.security_class;
             }
         }
         if data
-            .get_temp::<bool>(Id::new(("native-dialog-modal", vp)))
+            .get_temp::<bool>(Id::unique(("native-dialog-modal", vp)))
             .unwrap_or(false)
         {
             WindowSecurityClass::ProtectedConfirm
@@ -1547,14 +1551,14 @@ fn restore_modeless_owner_before_close(ctx: &Context, viewport: ViewportId) {
             return;
         }
         let owner_viewport = ctx
-            .data(|data| data.get_temp::<ViewportId>(Id::new(("logical-window-owner", viewport))))
+            .data(|data| data.get_temp::<ViewportId>(Id::unique(("logical-window-owner", viewport))))
             .unwrap_or(ViewportId::ROOT);
         let owner_viewport = surviving_owner(ctx, owner_viewport);
         let (closing, owner) = ctx.data_mut(|data| {
             let closing =
-                data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", viewport)));
+                data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", viewport)));
             let owner =
-                data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", owner_viewport)));
+                data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", owner_viewport)));
             (closing, owner)
         });
         let Some(closing) = closing.filter(|handle| own_window(*handle)) else {
@@ -1588,24 +1592,24 @@ fn restore_modeless_owner_before_close(ctx: &Context, viewport: ViewportId) {
 pub fn finish_frame(ctx: &Context) {
     ctx.data_mut(|data| {
         let current = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
             .unwrap_or_default();
-        if let Some(mut registry) = data.get_temp::<OwnerRegistry>(Id::new(OWNER_REGISTRY)) {
+        if let Some(mut registry) = data.get_temp::<OwnerRegistry>(Id::unique(OWNER_REGISTRY)) {
             for (viewport, (_, live)) in &mut registry.windows {
                 if !current.iter().any(|window| window.id == *viewport) {
                     *live = false;
-                    data.remove::<bool>(Id::new(("restore-fullscreen-before-close", *viewport)));
+                    data.remove::<bool>(Id::unique(("restore-fullscreen-before-close", *viewport)));
                 }
             }
-            data.insert_temp(Id::new(OWNER_REGISTRY), registry);
+            data.insert_temp(Id::unique(OWNER_REGISTRY), registry);
         }
     });
     let closed_tools = ctx.data_mut(|data| {
         let previous = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-previous"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-previous"))
             .unwrap_or_default();
         let current = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
             .unwrap_or_default();
         previous
             .into_iter()
@@ -1618,12 +1622,12 @@ pub fn finish_frame(ctx: &Context) {
     }
 
     let (closed, active) = ctx.data_mut(|data| {
-        let previous = data.get_temp::<ViewportId>(Id::new("modal-held-viewport"));
+        let previous = data.get_temp::<ViewportId>(Id::unique("modal-held-viewport"));
         let seen = data
-            .get_temp::<Vec<ViewportId>>(Id::new("modal-next-seen"))
+            .get_temp::<Vec<ViewportId>>(Id::unique("modal-next-seen"))
             .unwrap_or_default();
         let active = data
-            .get_temp::<ViewportId>(Id::new("modal-next-viewport"))
+            .get_temp::<ViewportId>(Id::unique("modal-next-viewport"))
             .filter(|id| seen.contains(id))
             .or_else(|| seen.last().copied());
         (previous.filter(|id| !seen.contains(id)), active)
@@ -1631,11 +1635,11 @@ pub fn finish_frame(ctx: &Context) {
     if active.is_none()
         && !external_modal_active()
         && ctx.data_mut(|data| {
-            data.get_temp::<bool>(Id::new("deferred-application-close"))
+            data.get_temp::<bool>(Id::unique("deferred-application-close"))
                 .unwrap_or(false)
         })
     {
-        ctx.data_mut(|data| data.insert_temp(Id::new("deferred-application-close"), false));
+        ctx.data_mut(|data| data.insert_temp(Id::unique("deferred-application-close"), false));
         close_application(ctx);
     }
     let Some(closed) = closed else {
@@ -1646,13 +1650,13 @@ pub fn finish_frame(ctx: &Context) {
     #[cfg(windows)]
     {
         let closed_owner_viewport = ctx.data_mut(|data| {
-            data.get_temp::<ViewportId>(Id::new(("logical-window-owner", closed)))
+            data.get_temp::<ViewportId>(Id::unique(("logical-window-owner", closed)))
         });
         if let Some(closed_owner_vp) = closed_owner_viewport {
             let root = main_native_window().unwrap_or(0);
             if let Some(closed_owner_hwnd) = ctx
                 .data_mut(|data| {
-                    data.get_temp::<isize>(Id::new((
+                    data.get_temp::<isize>(Id::unique((
                         "qzartec-native-viewport-hwnd",
                         closed_owner_vp,
                     )))
@@ -1682,19 +1686,19 @@ pub fn finish_frame(ctx: &Context) {
             WindowsAndMessaging::{GetForegroundWindow, SetForegroundWindow},
         };
         let closing = ctx.data_mut(|data| {
-            data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", closed)))
+            data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", closed)))
         });
         let owner_viewport = active
             .or_else(|| {
                 ctx.data_mut(|data| {
-                    data.get_temp::<ViewportId>(Id::new(("logical-window-owner", closed)))
+                    data.get_temp::<ViewportId>(Id::unique(("logical-window-owner", closed)))
                 })
             })
             .unwrap_or(ViewportId::ROOT);
         let owner_viewport = surviving_owner(ctx, owner_viewport);
         let owner = ctx
             .data_mut(|data| {
-                data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", owner_viewport)))
+                data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", owner_viewport)))
             })
             .or_else(main_native_window);
         if let Some(owner) = owner.filter(|handle| own_window(*handle)) {
@@ -1728,51 +1732,51 @@ pub fn begin_frame(ctx: &Context) {
     if ctx.input(|input| input.viewport().close_requested())
         && !modal_blocks_viewport(ctx, ctx.viewport_id())
         && !ctx.data_mut(|data| {
-            data.get_temp::<bool>(Id::new("approved-application-close"))
+            data.get_temp::<bool>(Id::unique("approved-application-close"))
                 .unwrap_or(false)
         })
     {
         ctx.data_mut(|data| {
             let next = data
-                .get_temp::<u64>(Id::new("application-exit-generation"))
+                .get_temp::<u64>(Id::unique("application-exit-generation"))
                 .unwrap_or(0)
                 .wrapping_add(1);
-            data.insert_temp(Id::new("application-exit-generation"), next);
+            data.insert_temp(Id::unique("application-exit-generation"), next);
         });
     }
     ctx.data_mut(|data| {
         let current = data
-            .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+            .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
             .unwrap_or_default();
-        data.insert_temp(Id::new("logical-windows-previous"), current);
+        data.insert_temp(Id::unique("logical-windows-previous"), current);
         data.insert_temp(
-            Id::new("logical-windows-next"),
+            Id::unique("logical-windows-next"),
             Vec::<WindowInstance>::new(),
         );
     });
     let held = ctx.data_mut(|data| {
-        let held = data.get_temp::<bool>(Id::new(MODAL_NEXT)).unwrap_or(false);
-        data.insert_temp(Id::new(MODAL_NEXT), false);
-        data.insert_temp(Id::new(MODAL_HELD), held);
+        let held = data.get_temp::<bool>(Id::unique(MODAL_NEXT)).unwrap_or(false);
+        data.insert_temp(Id::unique(MODAL_NEXT), false);
+        data.insert_temp(Id::unique(MODAL_HELD), held);
         let seen = data
-            .get_temp::<Vec<ViewportId>>(Id::new("modal-next-seen"))
+            .get_temp::<Vec<ViewportId>>(Id::unique("modal-next-seen"))
             .unwrap_or_default();
-        data.insert_temp(Id::new("modal-previous-seen"), seen.clone());
-        data.insert_temp(Id::new("modal-next-seen"), Vec::<ViewportId>::new());
+        data.insert_temp(Id::unique("modal-previous-seen"), seen.clone());
+        data.insert_temp(Id::unique("modal-next-seen"), Vec::<ViewportId>::new());
         let mut suspended = data
-            .get_temp::<Vec<ViewportId>>(Id::new("modal-suspended"))
+            .get_temp::<Vec<ViewportId>>(Id::unique("modal-suspended"))
             .unwrap_or_default();
         let active = data
-            .get_temp::<ViewportId>(Id::new("modal-next-viewport"))
+            .get_temp::<ViewportId>(Id::unique("modal-next-viewport"))
             .filter(|id| seen.contains(id))
             .or_else(|| suspended.iter().rev().copied().find(|id| seen.contains(id)))
             .or_else(|| seen.first().copied());
         suspended.retain(|id| seen.contains(id) && Some(*id) != active);
-        data.insert_temp(Id::new("modal-suspended"), suspended);
-        data.remove::<ViewportId>(Id::new("modal-next-viewport"));
-        data.remove::<ViewportId>(Id::new("modal-held-viewport"));
+        data.insert_temp(Id::unique("modal-suspended"), suspended);
+        data.remove::<ViewportId>(Id::unique("modal-next-viewport"));
+        data.remove::<ViewportId>(Id::unique("modal-held-viewport"));
         if let Some(active) = active {
-            data.insert_temp(Id::new("modal-held-viewport"), active);
+            data.insert_temp(Id::unique("modal-held-viewport"), active);
         }
         held
     });
@@ -1795,12 +1799,12 @@ pub fn begin_frame(ctx: &Context) {
     let _ = was_held;
     apply_native_enabled();
     let held = held || external_modal_active();
-    ctx.data_mut(|data| data.insert_temp(Id::new(MODAL_HELD), held));
+    ctx.data_mut(|data| data.insert_temp(Id::unique(MODAL_HELD), held));
     if held {
         #[cfg(not(windows))]
         {
             let active_modal =
-                ctx.data(|data| data.get_temp::<ViewportId>(Id::new("modal-held-viewport")));
+                ctx.data(|data| data.get_temp::<ViewportId>(Id::unique("modal-held-viewport")));
             let root_clicked = ctx.input(|input| input.pointer.any_pressed());
             if root_clicked {
                 if let Some(active) = active_modal {
@@ -1816,8 +1820,8 @@ pub fn begin_frame(ctx: &Context) {
                 }
             }
             if ctx.viewport_id() == ViewportId::ROOT {
-                let screen = ctx.screen_rect();
-                egui::Area::new(Id::new("quasar-linux-modal-scrim"))
+                let screen = ctx.content_rect();
+                egui::Area::new(Id::unique("quasar-linux-modal-scrim"))
                     .order(egui::Order::Foreground)
                     .fixed_pos(screen.min)
                     .interactable(false)
@@ -1833,9 +1837,9 @@ pub fn begin_frame(ctx: &Context) {
         if ctx.input(|input| input.viewport().close_requested()) {
             let approved = ctx.data_mut(|data| {
                 let approved = data
-                    .get_temp::<bool>(Id::new("approved-application-close"))
+                    .get_temp::<bool>(Id::unique("approved-application-close"))
                     .unwrap_or(false);
-                data.remove::<bool>(Id::new("approved-application-close"));
+                data.remove::<bool>(Id::unique("approved-application-close"));
                 approved
             });
             if !approved {
@@ -1870,17 +1874,17 @@ fn claim_modal_with_owner(
     apply_native_enabled();
     ctx.data_mut(|data| {
         let mut seen = data
-            .get_temp::<Vec<ViewportId>>(Id::new("modal-next-seen"))
+            .get_temp::<Vec<ViewportId>>(Id::unique("modal-next-seen"))
             .unwrap_or_default();
         if !seen.contains(&viewport) {
             seen.push(viewport);
         }
         let previous = data
-            .get_temp::<Vec<ViewportId>>(Id::new("modal-previous-seen"))
+            .get_temp::<Vec<ViewportId>>(Id::unique("modal-previous-seen"))
             .unwrap_or_default();
         let active = data
-            .get_temp::<ViewportId>(Id::new("modal-next-viewport"))
-            .or_else(|| data.get_temp::<ViewportId>(Id::new("modal-held-viewport")));
+            .get_temp::<ViewportId>(Id::unique("modal-next-viewport"))
+            .or_else(|| data.get_temp::<ViewportId>(Id::unique("modal-held-viewport")));
         let owned_by_active =
             owner.is_some() && owner == active && active.is_some_and(|id| id != viewport);
         let replacing = (confirmation || owned_by_active)
@@ -1888,49 +1892,49 @@ fn claim_modal_with_owner(
             && active.is_some_and(|id| id != viewport);
         if replacing {
             let mut suspended = data
-                .get_temp::<Vec<ViewportId>>(Id::new("modal-suspended"))
+                .get_temp::<Vec<ViewportId>>(Id::unique("modal-suspended"))
                 .unwrap_or_default();
             if let Some(parent) = active {
                 if !suspended.contains(&parent) {
                     suspended.push(parent);
                 }
             }
-            data.insert_temp(Id::new("modal-suspended"), suspended);
+            data.insert_temp(Id::unique("modal-suspended"), suspended);
         }
         let active = if active.is_none() || replacing {
             viewport
         } else {
             active.unwrap()
         };
-        data.insert_temp(Id::new("modal-next-seen"), seen);
-        data.insert_temp(Id::new("modal-next-viewport"), active);
-        data.insert_temp(Id::new(MODAL_NEXT), true);
+        data.insert_temp(Id::unique("modal-next-seen"), seen);
+        data.insert_temp(Id::unique("modal-next-viewport"), active);
+        data.insert_temp(Id::unique(MODAL_NEXT), true);
         active == viewport
     })
 }
 
 pub fn close_application(ctx: &Context) {
-    ctx.data_mut(|data| data.insert_temp(Id::new("approved-application-close"), true));
+    ctx.data_mut(|data| data.insert_temp(Id::unique("approved-application-close"), true));
     ctx.send_viewport_cmd_to(ViewportId::ROOT, egui::ViewportCommand::Close);
 }
 pub fn application_exit_generation(ctx: &Context) -> u64 {
     ctx.data_mut(|data| {
-        data.get_temp::<u64>(Id::new("application-exit-generation"))
+        data.get_temp::<u64>(Id::unique("application-exit-generation"))
             .unwrap_or(0)
     })
 }
 pub fn request_application_close(ctx: &Context) {
-    ctx.data_mut(|data| data.insert_temp(Id::new("deferred-application-close"), true));
+    ctx.data_mut(|data| data.insert_temp(Id::unique("deferred-application-close"), true));
     ctx.request_repaint();
 }
 pub fn cancel_application_close(ctx: &Context) {
     ctx.data_mut(|data| {
-        data.insert_temp(Id::new("deferred-application-close"), false);
+        data.insert_temp(Id::unique("deferred-application-close"), false);
         let next = data
-            .get_temp::<u64>(Id::new("application-exit-generation"))
+            .get_temp::<u64>(Id::unique("application-exit-generation"))
             .unwrap_or(0)
             .wrapping_add(1);
-        data.insert_temp(Id::new("application-exit-generation"), next);
+        data.insert_temp(Id::unique("application-exit-generation"), next);
     });
 }
 
@@ -1942,9 +1946,9 @@ pub fn can_finalize_application_close(ctx: &Context) -> bool {
         return false;
     }
     ctx.data(|data| {
-        !data.get_temp::<bool>(Id::new(MODAL_NEXT)).unwrap_or(false)
+        !data.get_temp::<bool>(Id::unique(MODAL_NEXT)).unwrap_or(false)
             && data
-                .get_temp::<Vec<ViewportId>>(Id::new("modal-next-seen"))
+                .get_temp::<Vec<ViewportId>>(Id::unique("modal-next-seen"))
                 .is_none_or(|seen| seen.is_empty())
     })
 }
@@ -1955,10 +1959,10 @@ pub fn modal_is_open(ctx: &Context) -> bool {
     }
     let current_viewport = ctx.viewport_id();
     ctx.data_mut(|data| {
-        let held = data.get_temp::<bool>(Id::new(MODAL_HELD)).unwrap_or(false);
+        let held = data.get_temp::<bool>(Id::unique(MODAL_HELD)).unwrap_or(false);
         let owner = data
-            .get_temp::<ViewportId>(Id::new("modal-next-viewport"))
-            .or_else(|| data.get_temp::<ViewportId>(Id::new("modal-held-viewport")));
+            .get_temp::<ViewportId>(Id::unique("modal-next-viewport"))
+            .or_else(|| data.get_temp::<ViewportId>(Id::unique("modal-held-viewport")));
         held && owner.is_none_or(|owner| owner != current_viewport)
     })
 }
@@ -1967,17 +1971,17 @@ pub fn modal_blocks_viewport(ctx: &Context, viewport: ViewportId) -> bool {
         return true;
     }
     ctx.data(|data| {
-        let active = data.get_temp::<bool>(Id::new(MODAL_NEXT)).unwrap_or(false)
-            || data.get_temp::<bool>(Id::new(MODAL_HELD)).unwrap_or(false);
+        let active = data.get_temp::<bool>(Id::unique(MODAL_NEXT)).unwrap_or(false)
+            || data.get_temp::<bool>(Id::unique(MODAL_HELD)).unwrap_or(false);
         let owner = data
-            .get_temp::<ViewportId>(Id::new("modal-next-viewport"))
-            .or_else(|| data.get_temp::<ViewportId>(Id::new("modal-held-viewport")));
+            .get_temp::<ViewportId>(Id::unique("modal-next-viewport"))
+            .or_else(|| data.get_temp::<ViewportId>(Id::unique("modal-held-viewport")));
         active && owner.is_none_or(|owner| owner != viewport)
     })
 }
 
 pub fn native_modal(ctx: &Context) -> bool {
-    let id = Id::new(("native-dialog-modal", ctx.viewport_id()));
+    let id = Id::unique(("native-dialog-modal", ctx.viewport_id()));
     ctx.data_mut(|data| data.get_temp::<bool>(id).unwrap_or(false))
 }
 
@@ -2012,6 +2016,7 @@ pub struct Window<'a> {
     body_scroll: bool,
     always_on_top: bool,
     owner_only: bool,
+    independent: bool,
     resizable: bool,
     enabled: bool,
     modal: bool,
@@ -2047,13 +2052,13 @@ fn native_scroll_body<R>(
 impl<'a> Window<'a> {
     pub fn new(title: impl Into<String>) -> Self {
         let title = title.into();
-        let id = Id::new(crate::i18n::legacy_window_title(&title));
+        let id = Id::unique(crate::i18n::legacy_window_title(&title));
         let title = crate::i18n::text(&title).to_owned();
         Self::with_title(title, id)
     }
     pub fn new_display(title: impl Into<String>) -> Self {
         let title = title.into();
-        let id = Id::new(&title);
+        let id = Id::unique(&title);
         Self::with_title(title, id)
     }
     fn with_title(title: String, id: Id) -> Self {
@@ -2068,6 +2073,7 @@ impl<'a> Window<'a> {
             body_scroll: true,
             always_on_top: false,
             owner_only: false,
+            independent: false,
             resizable: true,
             enabled: true,
             modal: false,
@@ -2083,9 +2089,16 @@ impl<'a> Window<'a> {
         self.always_on_top = enabled;
         self
     }
+    /// Marks this non-modal window as an independent top-level workspace window
+    /// (shown on the OS taskbar, can be hidden behind the main window or moved
+    /// across monitors freely). Modal dialogs always remain owned.
+    pub fn independent(mut self, enabled: bool) -> Self {
+        self.independent = enabled;
+        self
+    }
     pub fn cancel_deferred_fullscreen_close(&self, ctx: &Context) {
         let viewport = self.viewport_id();
-        let id = Id::new(("restore-fullscreen-before-close", viewport));
+        let id = Id::unique(("restore-fullscreen-before-close", viewport));
         let was_pending = ctx.data_mut(|data| {
             let pending = data.get_temp::<bool>(id).unwrap_or(false);
             data.remove::<bool>(id);
@@ -2212,7 +2225,7 @@ impl<'a> Window<'a> {
             return false;
         }
         if !self.modal
-            && !ctx.data(|data| data.get_temp::<bool>(Id::new(("native-dialog-modal", viewport))).unwrap_or(false))
+            && !ctx.data(|data| data.get_temp::<bool>(Id::unique(("native-dialog-modal", viewport))).unwrap_or(false))
             && !modal_blocks_viewport(ctx, ctx.viewport_id())
         {
             ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Close);
@@ -2224,7 +2237,7 @@ impl<'a> Window<'a> {
     pub fn pending_native_error(&self, ctx: &Context) -> Option<String> {
         let viewport = self.viewport_id();
         ctx.data(|data| {
-            data.get_temp::<String>(Id::new(("qzartec-native-viewport-error", viewport)))
+            data.get_temp::<String>(Id::unique(("qzartec-native-viewport-error", viewport)))
         })
     }
 
@@ -2238,7 +2251,7 @@ impl<'a> Window<'a> {
             let vp = self.viewport_id();
             clear_initial_focus_cycle(ctx, vp, self.id);
             ctx.data_mut(|data| {
-                data.remove::<WindowSecurityClass>(Id::new(("native-dialog-security-class", vp)));
+                data.remove::<WindowSecurityClass>(Id::unique(("native-dialog-security-class", vp)));
             });
             self.cancel_deferred_fullscreen_close(ctx);
             return None;
@@ -2246,7 +2259,7 @@ impl<'a> Window<'a> {
         let external_blocked = external_modal_active();
         let viewport = self.viewport_id();
         let failure = ctx.data_mut(|data| {
-            let id = Id::new(("qzartec-native-viewport-error", viewport));
+            let id = Id::unique(("qzartec-native-viewport-error", viewport));
             let failure = data.get_temp::<String>(id);
             data.remove::<String>(id);
             failure
@@ -2266,16 +2279,16 @@ impl<'a> Window<'a> {
         #[cfg(any(test, feature = "test-support"))]
         ctx.data_mut(|data| {
             data.insert_temp(
-                Id::new(("audit-window-policy", self.title.clone())),
+                Id::unique(("audit-window-policy", self.title.clone())),
                 (self.modal, self.is_topmost()),
             )
         });
         register_owner(ctx, viewport);
         let owner = self.owner.unwrap_or_else(|| ctx.viewport_id());
-        ctx.data_mut(|data| data.insert_temp(Id::new(("logical-window-owner", viewport)), owner));
+        ctx.data_mut(|data| data.insert_temp(Id::unique(("logical-window-owner", viewport)), owner));
         ctx.data_mut(|data| {
             let mut windows = data
-                .get_temp::<Vec<WindowInstance>>(Id::new("logical-windows-next"))
+                .get_temp::<Vec<WindowInstance>>(Id::unique("logical-windows-next"))
                 .unwrap_or_default();
             if !windows.iter().any(|window| window.id == viewport) {
                 windows.push(WindowInstance {
@@ -2287,7 +2300,7 @@ impl<'a> Window<'a> {
                     automation_key: self.automation_key.clone(),
                 });
             }
-            data.insert_temp(Id::new("logical-windows-next"), windows);
+            data.insert_temp(Id::unique("logical-windows-next"), windows);
         });
         let mut suspended_modal = false;
         let mut hidden = false;
@@ -2296,7 +2309,7 @@ impl<'a> Window<'a> {
             && !claim_modal_with_owner(ctx, viewport, self.confirmation, Some(owner))
         {
             let suspended = ctx.data_mut(|data| {
-                data.get_temp::<Vec<ViewportId>>(Id::new("modal-suspended"))
+                data.get_temp::<Vec<ViewportId>>(Id::unique("modal-suspended"))
                     .unwrap_or_default()
                     .contains(&viewport)
             });
@@ -2307,7 +2320,7 @@ impl<'a> Window<'a> {
             hidden = !cfg!(windows) || self.is_topmost();
         }
         let placement_key = format!("{:016x}", self.id.value());
-        let state_id = Id::new(("dialog-placement-state", self.id));
+        let state_id = Id::unique(("dialog-placement-state", self.id));
         let persist = !self.modal && !ctx.embed_viewports();
         let saved = if persist {
             load_placement_async(ctx, &placement_key);
@@ -2332,7 +2345,7 @@ impl<'a> Window<'a> {
             )
         });
         let root_work = if ctx.embed_viewports() {
-            ctx.screen_rect() * parent_scale
+            ctx.content_rect() * parent_scale
         } else {
             parent
                 .and_then(|rect| native_work_area(rect.center() * parent_scale))
@@ -2402,12 +2415,13 @@ impl<'a> Window<'a> {
             });
         let initial = state.initial;
         let builder_maximum = maximum.max(initial);
+        let is_independent = self.independent && !self.modal;
         let mut builder = egui::ViewportBuilder::default()
             .with_app_id(crate::LINUX_APP_ID)
             .with_icon(crate::window_icon())
             .with_title(&self.title)
             .with_decorations(true)
-            .with_taskbar(false)
+            .with_taskbar(is_independent)
             .with_visible(!hidden)
             .with_inner_size(initial)
             .with_min_inner_size(minimum.min(builder_maximum))
@@ -2422,7 +2436,7 @@ impl<'a> Window<'a> {
         }
         if !exists && parent.is_some() {
             ctx.data_mut(|data| {
-                data.remove::<bool>(Id::new(("restore-fullscreen-before-close", viewport)));
+                data.remove::<bool>(Id::unique(("restore-fullscreen-before-close", viewport)));
             });
             #[cfg(windows)]
             let placement_scale = unsafe {
@@ -2437,7 +2451,7 @@ impl<'a> Window<'a> {
         }
         #[cfg(target_os = "linux")]
         ctx.data_mut(|data| {
-            let id = Id::new(("quasar-wayland-modal-owner", viewport));
+            let id = Id::unique(("quasar-wayland-modal-owner", viewport));
             if self.modal {
                 data.insert_temp(id, owner);
             } else {
@@ -2446,11 +2460,76 @@ impl<'a> Window<'a> {
         });
         let mut contents = Some(contents);
         let mut result = None;
+        if ctx.embed_viewports() {
+            let modal_key = Id::unique(("native-dialog-modal", ctx.viewport_id()));
+            let security_key = Id::unique(("native-dialog-security-class", viewport));
+            ctx.data_mut(|data| {
+                data.insert_temp(modal_key, false);
+                data.insert_temp(security_key, self.security_class);
+            });
+            let embedded_enabled = self.enabled && !external_blocked;
+            if !self.modal && embedded_enabled {
+                detect_tool_command_palette_shortcut(ctx);
+            }
+            let suppress_key = Id::unique(("suppress-escape-close", ctx.viewport_id()));
+            let escape_suppressed = ctx.data_mut(|data| {
+                let suppressed = data.get_temp::<bool>(suppress_key).unwrap_or(false);
+                if suppressed && self.open.is_some() && embedded_enabled {
+                    data.insert_temp(suppress_key, false);
+                }
+                suppressed
+            });
+            if self.close_on_escape
+                && !escape_suppressed
+                && self.open.is_some()
+                && embedded_enabled
+                && ctx.input_mut(|input| {
+                    input.consume_key(egui::Modifiers::NONE, egui::Key::Escape)
+                })
+            {
+                open = false;
+            } else if let Some(contents) = contents.take() {
+                let active_key = Id::unique(("dialog-active-id", ctx.viewport_id()));
+                let prev_active = ctx.data_mut(|data| {
+                    let prev = data.get_temp::<Id>(active_key);
+                    data.insert_temp(active_key, self.id);
+                    prev
+                });
+                let embedded_size = if self.body_scroll && !self.fixed_height {
+                    egui::vec2(initial.x, maximum.y)
+                } else {
+                    initial
+                };
+                let window = egui::Window::new(&self.title)
+                    .id(self.id)
+                    .default_size(embedded_size)
+                    .max_size(maximum)
+                    .vscroll(self.body_scroll)
+                    .resizable(self.resizable)
+                    .enabled(embedded_enabled);
+                crate::ui_automation::begin_frame(ctx, &self.automation_key, self.security_class);
+                result = if self.open.is_some() {
+                    window.open(&mut open).show(ctx, contents)
+                } else {
+                    window.show(ctx, contents)
+                };
+                crate::ui_automation::end_frame(ctx);
+                ctx.data_mut(|data| {
+                    if let Some(prev) = prev_active {
+                        data.insert_temp(active_key, prev);
+                    } else {
+                        data.remove::<Id>(active_key);
+                    }
+                });
+            }
+        } else {
         #[cfg(any(test, feature = "test-support"))]
         if std::env::var_os("CODEBASE_QA_NATIVE_TRACE").is_some() {
             eprintln!("native immediate {} begin", self.title);
         }
-        ctx.show_viewport_immediate(viewport, builder, |ctx, class| {
+        ctx.show_viewport_immediate(viewport, builder, |vp_ui, class| {
+            let ctx = vp_ui.ctx().clone();
+            let ctx = &ctx;
             #[cfg(any(test, feature = "test-support"))]
             if std::env::var_os("CODEBASE_QA_NATIVE_TRACE").is_some() {
                 eprintln!("native callback {} begin", self.title);
@@ -2465,9 +2544,9 @@ impl<'a> Window<'a> {
             };
             #[cfg(any(test, feature = "test-support"))]
             qa_native_trace(&self.title, "contents taken");
-            let modal_key = Id::new(("native-dialog-modal", ctx.viewport_id()));
-            let security_key = Id::new(("native-dialog-security-class", viewport));
-            if class == egui::ViewportClass::Embedded {
+            let modal_key = Id::unique(("native-dialog-modal", ctx.viewport_id()));
+            let security_key = Id::unique(("native-dialog-security-class", viewport));
+            if class == egui::ViewportClass::EmbeddedWindow {
                 ctx.data_mut(|data| {
                     data.insert_temp(modal_key, false);
                     data.insert_temp(security_key, self.security_class);
@@ -2476,7 +2555,7 @@ impl<'a> Window<'a> {
                 if !self.modal && embedded_enabled {
                     detect_tool_command_palette_shortcut(ctx);
                 }
-                let suppress_key = Id::new(("suppress-escape-close", ctx.viewport_id()));
+                let suppress_key = Id::unique(("suppress-escape-close", ctx.viewport_id()));
                 let escape_suppressed = ctx.data_mut(|data| {
                     let suppressed = data.get_temp::<bool>(suppress_key).unwrap_or(false);
                     if suppressed && self.open.is_some() && embedded_enabled {
@@ -2495,7 +2574,7 @@ impl<'a> Window<'a> {
                     open = false;
                     return;
                 }
-                let active_key = Id::new(("dialog-active-id", ctx.viewport_id()));
+                let active_key = Id::unique(("dialog-active-id", ctx.viewport_id()));
                 let prev_active = ctx.data_mut(|data| {
                     let prev = data.get_temp::<Id>(active_key);
                     data.insert_temp(active_key, self.id);
@@ -2530,12 +2609,12 @@ impl<'a> Window<'a> {
                 return;
             }
             #[cfg(windows)]
-            if !suspended_modal {
+            if !suspended_modal && !is_independent {
                 remember_native_parent(ctx, viewport, owner);
                 if self.modal {
                     let native_owner = ctx
                         .data_mut(|data| {
-                            data.get_temp::<isize>(Id::new(("qzartec-native-viewport-hwnd", owner)))
+                            data.get_temp::<isize>(Id::unique(("qzartec-native-viewport-hwnd", owner)))
                         })
                         .or_else(main_native_window);
                     let root = main_native_window().unwrap_or(0);
@@ -2587,7 +2666,7 @@ impl<'a> Window<'a> {
             };
             let maximum = ((work.size() - reserved) / scale).max(Vec2::splat(1.));
             let adjust_geometry = normal && !native_window_dragging();
-            let current = inner.map_or_else(|| ctx.screen_rect().size(), |rect| rect.size());
+            let current = inner.map_or_else(|| ctx.content_rect().size(), |rect| rect.size());
             let zoom = ctx.zoom_factor();
             if adjust_geometry && current.is_finite() && current.x > 1. && current.y > 1. {
                 let size = current * zoom;
@@ -2618,8 +2697,8 @@ impl<'a> Window<'a> {
             qa_native_trace(&self.title, "geometry reads and commands complete");
             if self.modal && !suspended_modal {
                 ctx.data_mut(|data| {
-                    data.insert_temp(Id::new(MODAL_NEXT), true);
-                    data.insert_temp(Id::new("modal-next-viewport"), viewport);
+                    data.insert_temp(Id::unique(MODAL_NEXT), true);
+                    data.insert_temp(Id::unique("modal-next-viewport"), viewport);
                 });
             }
             let blocked = modal_blocks_viewport(ctx, viewport);
@@ -2638,11 +2717,11 @@ impl<'a> Window<'a> {
             #[cfg(any(test, feature = "test-support"))]
             ctx.data_mut(|data| {
                 data.insert_temp(
-                    Id::new(("native-dialog-expected-topmost", viewport)),
+                    Id::unique(("native-dialog-expected-topmost", viewport)),
                     self.is_topmost(),
                 )
             });
-            let suppress_key = Id::new(("suppress-escape-close", viewport));
+            let suppress_key = Id::unique(("suppress-escape-close", viewport));
             let escape_suppressed = ctx.data_mut(|data| {
                 let suppressed = data.get_temp::<bool>(suppress_key).unwrap_or(false);
                 if suppressed && self.open.is_some() && enabled {
@@ -2660,7 +2739,7 @@ impl<'a> Window<'a> {
                 && ctx
                     .input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
             let close_requested = ctx.input(|input| input.viewport().close_requested()) || escape_close;
-            let restore_id = Id::new(("restore-fullscreen-before-close", viewport));
+            let restore_id = Id::unique(("restore-fullscreen-before-close", viewport));
             let restoring = self.restore_fullscreen_before_close
                 && ctx.data(|data| data.get_temp::<bool>(restore_id).unwrap_or(false));
             if close_requested && blocked {
@@ -2695,46 +2774,46 @@ impl<'a> Window<'a> {
             );
             let mut measured = Vec2::ZERO;
             let footer_reserved = ctx.data(|data| {
-                data.get_temp::<f32>(Id::new(("dialog-footer-reserved", viewport)))
+                data.get_temp::<f32>(Id::unique(("dialog-footer-reserved", viewport)))
             });
             ctx.data_mut(|data| {
-                data.insert_temp(Id::new(("dialog-max-inner-width", viewport)), maximum.x);
-                data.remove::<f32>(Id::new(("dialog-action-width", viewport)));
-                data.insert_temp(Id::new(("dialog-footer-seen", viewport)), false);
-                data.remove::<egui::Rect>(Id::new(("dialog-footer-rect", viewport)));
+                data.insert_temp(Id::unique(("dialog-max-inner-width", viewport)), maximum.x);
+                data.remove::<f32>(Id::unique(("dialog-action-width", viewport)));
+                data.insert_temp(Id::unique(("dialog-footer-seen", viewport)), false);
+                data.remove::<egui::Rect>(Id::unique(("dialog-footer-rect", viewport)));
             });
             crate::ui_automation::begin_frame(ctx, &self.automation_key, self.security_class);
             if let Some(footer_height) = footer_reserved {
                 let clamped = footer_height
                     .max(crate::ui_widgets::CONTROL)
-                    .min((ctx.screen_rect().height() - 40.0).max(crate::ui_widgets::CONTROL));
-                egui::TopBottomPanel::bottom(Id::new(("native-dialog-footer-slot", self.id)))
+                    .min((ctx.content_rect().height() - 40.0).max(crate::ui_widgets::CONTROL));
+                egui::Panel::bottom(Id::unique(("native-dialog-footer-slot", self.id)))
                     .frame(
-                        egui::Frame::none()
-                            .fill(ctx.style().visuals.window_fill)
+                        egui::Frame::NONE
+                            .fill(ctx.global_style().visuals.window_fill)
                             .inner_margin(egui::Margin {
-                                left: 12.0,
-                                right: 12.0,
-                                top: 0.0,
-                                bottom: 12.0,
+                                left: 12,
+                                right: 12,
+                                top: 0,
+                                bottom: 12,
                             }),
                     )
                     .show_separator_line(false)
-                    .exact_height(clamped + 12.0)
-                    .show(ctx, |ui| {
+                    .exact_size(clamped + 12.0)
+                    .show(vp_ui, |ui| {
                         let slot = ui.max_rect();
                         ctx.data_mut(|data| {
-                            data.insert_temp(Id::new(("dialog-footer-rect", viewport)), slot);
+                            data.insert_temp(Id::unique(("dialog-footer-rect", viewport)), slot);
                         });
                     });
             }
             let response = egui::CentralPanel::default()
                 .frame(
-                    egui::Frame::none()
-                        .fill(ctx.style().visuals.window_fill)
-                        .inner_margin(12.0),
+                    egui::Frame::NONE
+                        .fill(ctx.global_style().visuals.window_fill)
+                        .inner_margin(12),
                 )
-                .show(ctx, |ui| {
+                .show(vp_ui, |ui| {
                     if !self.fixed_height {
                         let footer_h = footer_reserved.map_or(0.0, |h| h + 12.0);
                         ui.set_max_height((maximum.y - 24.0 - footer_h).max(40.0));
@@ -2751,7 +2830,7 @@ impl<'a> Window<'a> {
                         let render = |ui: &mut Ui| {
                             #[cfg(any(test, feature = "test-support"))]
                             qa_native_trace(&self.title, "entering user contents");
-                            let active_key = Id::new(("dialog-active-id", ui.ctx().viewport_id()));
+                            let active_key = Id::unique(("dialog-active-id", ui.ctx().viewport_id()));
                             ui.ctx()
                                 .data_mut(|data| data.insert_temp(active_key, self.id));
                             let response = ui.vertical(contents);
@@ -2771,12 +2850,12 @@ impl<'a> Window<'a> {
                 });
             crate::ui_automation::end_frame(ctx);
             let footer_seen = ctx.data(|data| {
-                data.get_temp::<bool>(Id::new(("dialog-footer-seen", viewport)))
+                data.get_temp::<bool>(Id::unique(("dialog-footer-seen", viewport)))
                     .unwrap_or(false)
             });
             if !footer_seen && footer_reserved.is_some() {
                 ctx.data_mut(|data| {
-                    data.remove::<f32>(Id::new(("dialog-footer-reserved", viewport)));
+                    data.remove::<f32>(Id::unique(("dialog-footer-reserved", viewport)));
                 });
             }
             crate::ui_widgets::show_notifications(ctx);
@@ -2788,11 +2867,11 @@ impl<'a> Window<'a> {
             qa_native_trace(&self.title, "QA capture returned");
             if adjust_geometry {
                 let action_width = ctx
-                    .data(|data| data.get_temp::<f32>(Id::new(("dialog-action-width", viewport))))
+                    .data(|data| data.get_temp::<f32>(Id::unique(("dialog-action-width", viewport))))
                     .unwrap_or(0.);
                 let footer_extra = if footer_seen && footer_reserved.is_some() {
                     ctx.data(|data| {
-                        data.get_temp::<f32>(Id::new(("dialog-footer-reserved", viewport)))
+                        data.get_temp::<f32>(Id::unique(("dialog-footer-reserved", viewport)))
                     })
                     .unwrap_or(crate::ui_widgets::CONTROL)
                         + 12.0
@@ -2841,13 +2920,14 @@ impl<'a> Window<'a> {
             #[cfg(any(test, feature = "test-support"))]
             qa_native_trace(&self.title, "native callback body returning");
         });
+        }
         #[cfg(any(test, feature = "test-support"))]
         qa_native_trace(&self.title, "show_viewport_immediate returned");
         if !open {
             clear_initial_focus_cycle(ctx, viewport, self.id);
             close_owner(ctx, viewport);
             ctx.data_mut(|data| {
-                data.remove::<WindowSecurityClass>(Id::new((
+                data.remove::<WindowSecurityClass>(Id::unique((
                     "native-dialog-security-class",
                     viewport,
                 )));
@@ -2889,18 +2969,25 @@ pub fn test_desktop_options(viewport: egui::ViewportBuilder) -> eframe::NativeOp
             return eframe::NativeOptions {
                 viewport,
                 renderer: eframe::Renderer::Glow,
-                hardware_acceleration: eframe::HardwareAcceleration::Preferred,
+                glow_options: eframe::egui_glow::GlowConfiguration {
+                    hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Preferred,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
         }
+        let mut setup = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        setup.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        setup.power_preference = eframe::wgpu::PowerPreference::LowPower;
         eframe::NativeOptions {
             viewport,
             renderer: eframe::Renderer::Wgpu,
-            hardware_acceleration: eframe::HardwareAcceleration::Preferred,
             wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-                supported_backends: eframe::wgpu::Backends::DX12,
-                power_preference: eframe::wgpu::PowerPreference::LowPower,
-                desired_maximum_frame_latency: Some(1),
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(setup),
+                surface: eframe::egui_wgpu::SurfaceConfig {
+                    desired_maximum_frame_latency: Some(1),
+                    ..eframe::egui_wgpu::SurfaceConfig::LOW_LATENCY
+                },
                 ..Default::default()
             },
             ..Default::default()

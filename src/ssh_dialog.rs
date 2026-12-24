@@ -32,18 +32,22 @@ pub(crate) fn smartcard_touch_window_title() -> &'static str {
     SMARTCARD_SIGN_IN_TITLE
 }
 
-pub(crate) fn smartcard_touch_card(ui: &mut egui::Ui, id_salt: impl std::hash::Hash, text: &str) -> bool {
+pub(crate) fn smartcard_touch_card(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    text: &str,
+) -> bool {
     let mut cancel = false;
     crate::ui_automation::begin_frame(
         ui.ctx(),
         "ssh.smartcard_touch",
         crate::ui_automation::WindowSecurityClass::AuthChallenge,
     );
-    let response = egui::Frame::none()
+    let response = egui::Frame::NONE
         .fill(TOUCH_FILL)
         .stroke(egui::Stroke::new(1.5_f32, TOUCH_ACCENT))
-        .rounding(egui::Rounding::same(6.0_f32))
-        .inner_margin(egui::Margin::same(12.0_f32))
+        .corner_radius(egui::CornerRadius::same(6))
+        .inner_margin(egui::Margin::same(12))
         .show(ui, |ui| {
             ui.set_min_width(ui.available_width());
             ui.horizontal(|ui| {
@@ -283,7 +287,7 @@ impl Dialog {
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.14b421ff5a5c6ce6"));
                     let _ = crate::ui_widgets::pasteable_singleline_with_id(
                         ui,
-                        egui::Id::new("ssh-changed-host-key-suffix"),
+                        egui::Id::unique("ssh-changed-host-key-suffix"),
                         egui::TextEdit::singleline(&mut key.confirm_suffix)
                             .desired_width(f32::INFINITY)
                             .char_limit(64)
@@ -799,7 +803,7 @@ pub(crate) fn show_profile_extensions(
         ui.add_enabled_ui(profile.tmux_auto_attach, |ui| {
             crate::ui_widgets::pasteable_singleline_with_id(
                 ui,
-                egui::Id::new("ssh-profile-tmux-session-name"),
+                egui::Id::unique("ssh-profile-tmux-session-name"),
                 egui::TextEdit::singleline(&mut profile.tmux_session_name)
                     .desired_width(f32::INFINITY)
                     .char_limit(64)
@@ -818,7 +822,7 @@ pub(crate) fn show_profile_extensions(
         crate::ui_widgets::field_label(ui, crate::i18n::text("msg.be3e636ed8980e91"));
         crate::ui_widgets::pasteable_singleline_with_id(
             ui,
-            egui::Id::new("ssh-profile-bind-interface"),
+            egui::Id::unique("ssh-profile-bind-interface"),
             egui::TextEdit::singleline(&mut profile.bind_interface)
                 .desired_width(f32::INFINITY)
                 .char_limit(64)
@@ -837,7 +841,7 @@ pub(crate) fn show_profile_extensions(
                 crate::ui_widgets::secret_text_edit_enabled(
                     ui,
                     ui.is_enabled(),
-                    egui::Id::new("ssh-profile-totp-secret"),
+                    egui::Id::unique("ssh-profile-totp-secret"),
                     None,
                     &mut *ppk_state.totp_secret,
                 )
@@ -951,7 +955,7 @@ pub(crate) fn show_profile_extensions(
                 crate::ui_widgets::field_label(ui, crate::i18n::text("msg.645ba66046ed439c"));
                 crate::ui_widgets::pasteable_singleline_with_id(
                     ui,
-                    egui::Id::new("ssh-profile-pf-bind"),
+                    egui::Id::unique("ssh-profile-pf-bind"),
                     egui::TextEdit::singleline(&mut draft.bind_addr)
                         .desired_width(f32::INFINITY)
                         .char_limit(128),
@@ -969,7 +973,7 @@ pub(crate) fn show_profile_extensions(
                     crate::ui_widgets::field_label(ui, crate::i18n::text("msg.e78099fadd716223"));
                     crate::ui_widgets::pasteable_singleline_with_id(
                         ui,
-                        egui::Id::new("ssh-profile-pf-remote-host"),
+                        egui::Id::unique("ssh-profile-pf-remote-host"),
                         egui::TextEdit::singleline(&mut draft.remote_host)
                             .desired_width(f32::INFINITY)
                             .char_limit(256),
@@ -1040,7 +1044,7 @@ pub(crate) fn show_profile_extensions(
                 crate::ui_widgets::secret_text_edit_enabled(
                     ui,
                     ui.is_enabled(),
-                    egui::Id::new("ssh-profile-ppk-passphrase"),
+                    egui::Id::unique("ssh-profile-ppk-passphrase"),
                     None,
                     &mut *ppk_state.passphrase,
                 );

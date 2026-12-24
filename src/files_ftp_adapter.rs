@@ -23,6 +23,14 @@ impl std::fmt::Display for FtpFailure {
     }
 }
 impl std::error::Error for FtpFailure {}
+pub(in crate::files) fn is_auth_tls_rejected(error: &anyhow::Error) -> bool {
+    ftp::is_auth_tls_rejected(error)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<FtpFailure>()
+                .is_some_and(|failure| ftp::is_auth_tls_rejected(&failure.0))
+        })
+}
 fn cancelled(stop: &AtomicBool, request: &sftp::Request) -> bool {
     stop.load(Ordering::Relaxed) || request.cancel.load(Ordering::Relaxed)
 }
@@ -231,6 +239,12 @@ fn action(
                     bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
                 }
                 bail!(crate::file_ops::LocalizedFileError("msg.646f87b15b1efb05"))
+            }
+            Ok(ftp::Event::Diagnostic(message)) => {
+                let _ = send.send(sftp::Event::Diagnostic {
+                    message,
+                    is_error: false,
+                });
             }
             Ok(ftp::Event::Ready | ftp::Event::Home(_)) => {}
             Err(mpsc::RecvTimeoutError::Timeout) => {}
@@ -816,20 +830,21 @@ fn execute(
 fn prompt_ftp_password(
     profile: &Profile,
     retry: bool,
+    retry_reason: Option<&str>,
     send: &sftp::EventSender,
     stop: &AtomicBool,
 ) -> Result<Zeroizing<String>> {
     let (answer, result) = mpsc::channel();
     let instructions = if retry {
         let retry_text = crate::i18n::text("msg.80fa428cb9f34ae4");
-        if profile.security == ftp::Security::Plain {
-            format!(
-                "{retry_text}\n{}",
-                crate::i18n::text("msg.51deb0a86ad07dd6")
-            )
-        } else {
-            retry_text.into()
+        let mut parts = vec![retry_text.to_owned()];
+        if let Some(reason) = retry_reason.map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(reason.to_owned());
         }
+        if profile.security == ftp::Security::Plain {
+            parts.push(crate::i18n::text("msg.51deb0a86ad07dd6").to_owned());
+        }
+        parts.join("\n")
     } else if profile.security == ftp::Security::Plain {
         crate::i18n::text("msg.51deb0a86ad07dd6").into()
     } else {
@@ -883,10 +898,17 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
         let mut work = || -> Result<()> {
             let mut auth_retries = 0usize;
             let mut retrying_auth = false;
+            let mut last_auth_reason: Option<String> = None;
             let (mut connection, home) = loop {
                 if password.is_empty() && (!ftp::is_anonymous_user(&profile.user) || retrying_auth)
                 {
-                    password = prompt_ftp_password(&profile, retrying_auth, &send, &stop)?;
+                    password = prompt_ftp_password(
+                        &profile,
+                        retrying_auth,
+                        last_auth_reason.as_deref(),
+                        &send,
+                        &stop,
+                    )?;
                 }
                 let mut connection = ftp::Connection::start_for_adapter(
                     profile.host.clone(),
@@ -910,12 +932,22 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                             previous_fingerprint,
                             answer,
                         }) => {
+                            let _ = send.send(sftp::Event::Diagnostic {
+                                message: format!("FTPS certificate verification requested for {host}"),
+                                is_error: false,
+                            });
                             send.send(sftp::Event::Trust {
                                 host,
                                 fingerprint,
                                 previous_fingerprint,
                                 answer,
                             })?;
+                        }
+                        Ok(ftp::Event::Diagnostic(message)) => {
+                            let _ = send.send(sftp::Event::Diagnostic {
+                                message,
+                                is_error: false,
+                            });
                         }
                         Ok(ftp::Event::Home(home)) | Ok(ftp::Event::Listed(home, _)) => {
                             break Ok(normalize_ftp_dir(&home));
@@ -940,6 +972,28 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     Err((detail, error)) => {
                         let is_530 = detail.as_ref().is_some_and(|e| ftp::is_auth_failure(e));
                         if is_530 && auth_retries < 8 && !stop.load(Ordering::Relaxed) {
+                            let server_reply = detail
+                                .as_ref()
+                                .and_then(|e| ftp::reply_detail(e))
+                                .map(|(code, text)| {
+                                    if text.is_empty() {
+                                        format!("FTP {code}")
+                                    } else {
+                                        format!("FTP {code}: {text}")
+                                    }
+                                });
+                            let _ = send.send(sftp::Event::Diagnostic {
+                                message: format!(
+                                    "FTP login rejected (attempt {}): {}",
+                                    auth_retries + 1,
+                                    server_reply.as_deref().unwrap_or(&error)
+                                ),
+                                is_error: true,
+                            });
+                            last_auth_reason = server_reply;
+                            let _ = send.send(sftp::Event::AuthRejected {
+                                profile: profile.ssh_profile(),
+                            });
                             auth_retries += 1;
                             retrying_auth = true;
                             password = Zeroizing::new(String::new());

@@ -3155,7 +3155,7 @@ impl Terminal {
         if outcome.refocus_terminal {
             ui.ctx().data_mut(|data| {
                 data.insert_temp(
-                    eframe::egui::Id::new("terminal-search-closed-refocus"),
+                    eframe::egui::Id::unique("terminal-search-closed-refocus"),
                     true,
                 );
             });

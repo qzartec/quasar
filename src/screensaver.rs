@@ -28,11 +28,12 @@ impl ScreenSaver {
 
     pub fn show(
         &mut self,
-        ctx: &egui::Context,
+        ui: &mut egui::Ui,
         idle_minutes: u16,
         reduced: bool,
         accent: Color32,
     ) -> bool {
+        let ctx = &ui.ctx().clone();
         let now = Instant::now();
         let (activity, focused, closing) = ctx.input(|input| {
             let activity = input.events.iter().any(|event| {
@@ -85,8 +86,8 @@ impl ScreenSaver {
             now.duration_since(started).as_secs_f32()
         };
         egui::CentralPanel::default()
-            .frame(egui::Frame::none())
-            .show(ctx, |ui| {
+            .frame(egui::Frame::NONE)
+            .show(ui, |ui| {
                 let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
                 draw(ui, rect, time, accent, reduced);
             });

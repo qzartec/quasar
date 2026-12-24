@@ -40,6 +40,7 @@ mod agent_settings_ui;
 
 
 mod terminal_agent_view;
+mod troy_audit;
 #[cfg_attr(not(test), allow(dead_code))]
 mod ui_qa_agent_bridge;
 
@@ -225,7 +226,7 @@ pub(crate) fn remote_sessions_menu(
     rdp: &mut crate::rdp::Manager,
     vnc: &mut crate::vnc::Manager,
 ) {
-    let confirm_key = egui::Id::new("remote-sessions-disconnect-all-confirm");
+    let confirm_key = egui::Id::unique("remote-sessions-disconnect-all-confirm");
     let rdp_live = rdp.live_count();
     let vnc_live = vnc.live_count();
     if rdp_live + vnc_live == 0 {
@@ -243,7 +244,7 @@ pub(crate) fn remote_sessions_menu(
         {
             rdp.visible = true;
             crate::rdp::Manager::focus_window(ui.ctx());
-            ui.close_menu();
+            ui.close();
         }
         let show_vnc = ui.add_enabled(
             vnc_live > 0,
@@ -253,14 +254,14 @@ pub(crate) fn remote_sessions_menu(
         if show_vnc.clicked() {
             vnc.visible = true;
             crate::vnc::Manager::focus_window(ui.ctx());
-            ui.close_menu();
+            ui.close();
         }
         ui.separator();
         let disconnect = ui.button(crate::i18n::text("msg.ae32037791c45ec1"));
         
         if disconnect.clicked() {
             ui.ctx().data_mut(|data| data.insert_temp(confirm_key, true));
-            ui.close_menu();
+            ui.close();
         }
     });
     
@@ -334,7 +335,7 @@ fn show_ssh_cpu_indicator(
         crate::i18n::text("msg.a40ebaf6c5aca323").to_owned()
     };
     let popup = ui.make_persistent_id(("ssh-cpu-graph-popup", tab_id));
-    let is_open = ui.memory(|memory| memory.is_popup_open(popup));
+    let is_open = egui::Popup::is_id_open(ui.ctx(), popup);
     let hint = format!("{cpu_label}\n{}", crate::i18n::text("msg.e9bbb60ab31dc195"));
 
     let label_hit = ui
@@ -356,8 +357,7 @@ fn show_ssh_cpu_indicator(
             } else {
                 egui::Color32::from_rgb(38, 56, 42)
             },
-        ),
-    );
+        ), egui::StrokeKind::Inside,);
     let graph = rect.shrink2(egui::vec2(3., 2.));
     if cpu.is_empty() {
         let mid_y = graph.bottom() - 1.5;
@@ -387,13 +387,13 @@ fn show_ssh_cpu_indicator(
 
     let toggle_clicked = hit.clicked() || label_hit.clicked();
     if toggle_clicked {
-        ui.memory_mut(|memory| memory.toggle_popup(popup));
+        egui::Popup::toggle_id(ui.ctx(), popup);
     }
-    if !ui.memory(|memory| memory.is_popup_open(popup)) {
+    if !egui::Popup::is_id_open(ui.ctx(), popup) {
         return;
     }
 
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let width = (screen.width() * 0.48)
         .clamp(280., 520.)
         .min((screen.width() - 12.).max(160.));
@@ -466,8 +466,7 @@ fn show_ssh_cpu_indicator(
                 painter.rect_stroke(
                     canvas_rect.shrink(0.5),
                     6.,
-                    egui::Stroke::new(1_f32, egui::Color32::from_rgb(44, 64, 48)),
-                );
+                    egui::Stroke::new(1_f32, egui::Color32::from_rgb(44, 64, 48)), egui::StrokeKind::Inside,);
 
                 let plot = egui::Rect::from_min_max(
                     egui::pos2(canvas_rect.left() + 40., canvas_rect.top() + 10.),
@@ -639,8 +638,7 @@ fn show_ssh_cpu_indicator(
                             painter.rect_stroke(
                                 box_rect,
                                 4.,
-                                egui::Stroke::new(1_f32, color.gamma_multiply(0.8)),
-                            );
+                                egui::Stroke::new(1_f32, color.gamma_multiply(0.8)), egui::StrokeKind::Inside,);
                             painter.galley(box_rect.min + pad, galley, color);
                         }
                     }
@@ -651,7 +649,7 @@ fn show_ssh_cpu_indicator(
     close |= !toggle_clicked && hit.clicked_elsewhere() && label_hit.clicked_elsewhere() && area.response.clicked_elsewhere();
     close |= ui.input(|input| input.key_pressed(egui::Key::Escape));
     if close {
-        ui.memory_mut(|memory| memory.close_popup());
+        egui::Popup::close_all(ui.ctx());
     }
 }
 
@@ -684,7 +682,7 @@ pub(crate) fn paint_ssh_top_frame_header(ui: &mut egui::Ui, header: &str) {
     let font = egui::FontId::proportional(11.5);
     let color = ui.visuals().weak_text_color();
     let line_stroke = ui.visuals().widgets.noninteractive.bg_stroke;
-    let row_h = (ui.fonts(|f| f.row_height(&font)) + 2.0).max(14.0);
+    let row_h = (ui.ctx().fonts_mut(|f| f.row_height(&font)) + 2.0).max(14.0);
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(available_w, row_h), egui::Sense::hover());
     let y = rect.center().y;
@@ -709,7 +707,7 @@ pub(crate) fn paint_ssh_top_frame_header(ui: &mut egui::Ui, header: &str) {
         break_anywhere: true,
         overflow_character: Some('…'),
     };
-    let galley = ui.fonts(|f| f.layout_job(job));
+    let galley = ui.ctx().fonts_mut(|f| f.layout_job(job));
     let text_w = galley.size().x.min(max_text_w);
     let text_right = rect.right() - right_pad;
     let text_left = (text_right - text_w).max(rect.left() + text_gap);
@@ -815,15 +813,15 @@ pub(crate) fn show_ssh_status_bar_contents(
             }
         } else {
             let popup = ui.make_persistent_id(("ssh-cpu-graph-popup", data.tab_id));
-            ui.memory_mut(|memory| {
-                if memory.is_popup_open(popup) {
-                    memory.close_popup();
-                }
-            });
+            if egui::Popup::is_id_open(ui.ctx(), popup) {
+                egui::Popup::close_id(ui.ctx(), popup);
+            }
         }
     });
     toggled
 }
+
+
 
 
 
@@ -870,32 +868,37 @@ fn block_on_wgpu_future<F: std::future::Future>(future: F) -> F::Output {
 
 #[cfg(windows)]
 fn create_warp_wgpu_setup(
-    wgpu_options: &eframe::egui_wgpu::WgpuConfiguration,
-) -> Option<eframe::WgpuSetup> {
-    let instance = std::sync::Arc::new(eframe::wgpu::Instance::new(
-        eframe::wgpu::InstanceDescriptor {
-            backends: eframe::wgpu::Backends::DX12,
-            ..Default::default()
-        },
-    ));
+    create_new: &eframe::egui_wgpu::WgpuSetupCreateNew,
+) -> Option<eframe::egui_wgpu::WgpuSetup> {
+    let instance = eframe::wgpu::Instance::new(eframe::wgpu::InstanceDescriptor {
+        backends: eframe::wgpu::Backends::DX12,
+        flags: eframe::wgpu::InstanceFlags::default(),
+        backend_options: eframe::wgpu::BackendOptions::default(),
+        memory_budget_thresholds: eframe::wgpu::MemoryBudgetThresholds::default(),
+        display: None,
+    });
     let adapter = block_on_wgpu_future(instance.request_adapter(
         &eframe::wgpu::RequestAdapterOptions {
             power_preference: eframe::wgpu::PowerPreference::LowPower,
             compatible_surface: None,
             force_fallback_adapter: true,
+            ..Default::default()
         },
-    ))?;
+    ))
+    .ok()?;
     if adapter.get_info().device_type != eframe::wgpu::DeviceType::Cpu {
         return None;
     }
-    let descriptor = (*wgpu_options.device_descriptor)(&adapter);
-    let (device, queue) = block_on_wgpu_future(adapter.request_device(&descriptor, None)).ok()?;
-    Some(eframe::WgpuSetup::Existing {
-        instance,
-        adapter: std::sync::Arc::new(adapter),
-        device: std::sync::Arc::new(device),
-        queue: std::sync::Arc::new(queue),
-    })
+    let descriptor = (*create_new.device_descriptor)(&adapter);
+    let (device, queue) = block_on_wgpu_future(adapter.request_device(&descriptor)).ok()?;
+    Some(eframe::egui_wgpu::WgpuSetup::Existing(
+        eframe::egui_wgpu::WgpuSetupExisting {
+            instance,
+            adapter,
+            device,
+            queue,
+        },
+    ))
 }
 
 fn desktop_options_with_graphics(
@@ -908,35 +911,45 @@ fn desktop_options_with_graphics(
             return eframe::NativeOptions {
                 viewport,
                 renderer: eframe::Renderer::Glow,
-                hardware_acceleration: if graphics_mode == theme::GraphicsMode::Software {
-                    eframe::HardwareAcceleration::Off
-                } else {
-                    eframe::HardwareAcceleration::Preferred
+                glow_options: eframe::egui_glow::GlowConfiguration {
+                    hardware_acceleration: if graphics_mode == theme::GraphicsMode::Software {
+                        eframe::egui_glow::HardwareAcceleration::Off
+                    } else {
+                        eframe::egui_glow::HardwareAcceleration::Preferred
+                    },
+                    ..Default::default()
                 },
                 ..Default::default()
             };
         }
         if graphics_mode == theme::GraphicsMode::Software {
-            let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
-                supported_backends: eframe::wgpu::Backends::DX12,
-                power_preference: eframe::wgpu::PowerPreference::LowPower,
-                desired_maximum_frame_latency: Some(1),
-                ..Default::default()
-            };
-            if let Some(wgpu_setup) = create_warp_wgpu_setup(&wgpu_options) {
+            let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+            create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+            create_new.power_preference = eframe::wgpu::PowerPreference::LowPower;
+            if let Some(wgpu_setup) = create_warp_wgpu_setup(&create_new) {
+                let wgpu_options = eframe::egui_wgpu::WgpuConfiguration {
+                    surface: eframe::SurfaceConfig::LOW_LATENCY,
+                    wgpu_setup,
+                    ..Default::default()
+                };
                 return eframe::NativeOptions {
                     viewport,
                     renderer: eframe::Renderer::Wgpu,
-                    hardware_acceleration: eframe::HardwareAcceleration::Off,
+                    glow_options: eframe::egui_glow::GlowConfiguration {
+                        hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Off,
+                        ..Default::default()
+                    },
                     wgpu_options,
-                    wgpu_setup,
                     ..Default::default()
                 };
             }
             return eframe::NativeOptions {
                 viewport,
                 renderer: eframe::Renderer::Glow,
-                hardware_acceleration: eframe::HardwareAcceleration::Off,
+                glow_options: eframe::egui_glow::GlowConfiguration {
+                    hardware_acceleration: eframe::egui_glow::HardwareAcceleration::Off,
+                    ..Default::default()
+                },
                 ..Default::default()
             };
         }
@@ -946,26 +959,30 @@ fn desktop_options_with_graphics(
                 eframe::wgpu::PowerPreference::LowPower
             }
         };
+        let mut create_new = eframe::egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+        create_new.instance_descriptor.backends = eframe::wgpu::Backends::DX12;
+        create_new.power_preference = power_preference;
         return eframe::NativeOptions {
             viewport,
             renderer: eframe::Renderer::Wgpu,
             wgpu_options: eframe::egui_wgpu::WgpuConfiguration {
-                supported_backends: eframe::wgpu::Backends::DX12,
-                power_preference,
-                desired_maximum_frame_latency: Some(1),
+                surface: eframe::SurfaceConfig::LOW_LATENCY,
+                wgpu_setup: eframe::egui_wgpu::WgpuSetup::CreateNew(create_new),
                 ..Default::default()
             },
-            wgpu_setup: eframe::WgpuSetup::CreateNew,
             ..Default::default()
         };
     }
     #[cfg(not(windows))]
     eframe::NativeOptions {
         viewport,
-        hardware_acceleration: if graphics_mode == theme::GraphicsMode::Software {
-            eframe::HardwareAcceleration::Off
-        } else {
-            eframe::HardwareAcceleration::Preferred
+        glow_options: eframe::egui_glow::GlowConfiguration {
+            hardware_acceleration: if graphics_mode == theme::GraphicsMode::Software {
+                eframe::egui_glow::HardwareAcceleration::Off
+            } else {
+                eframe::egui_glow::HardwareAcceleration::Preferred
+            },
+            ..Default::default()
         },
         ..Default::default()
     }
@@ -1535,6 +1552,7 @@ struct App {
     ftp: ftp_ui::Manager,
     network_shares: network_shares::Manager,
     s3: s3_browser::Browser,
+    troy_audit: troy_audit::window::TroyAuditWindow,
     wake: wake_on_lan::Manager,
     sockets: socket_view::Manager,
     scanner: network_scan::Manager,
@@ -1712,23 +1730,24 @@ enum NavigationRailRegion {
 }
 
 fn render_root_navigation_rail(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     mut contents: impl FnMut(&mut egui::Ui, NavigationRailRegion),
 ) {
-    egui::SidePanel::left("workspace-sidebar-tabs")
-        .exact_width(52.0)
+    
+    egui::Panel::left("workspace-sidebar-tabs")
+        .exact_size(52.0)
         .resizable(false)
-        .show(ctx, |ui| {
+        .show(ui, |ui| {
             
-            let footer = egui::TopBottomPanel::bottom("navigation-settings-footer")
-                .frame(egui::Frame::none().inner_margin(egui::Margin {
-                    left: 0.0,
-                    right: 0.0,
-                    top: 6.0,
-                    bottom: 2.0,
+            let footer = egui::Panel::bottom("navigation-settings-footer")
+                .frame(egui::Frame::NONE.inner_margin(egui::Margin {
+                    left: 0,
+                    right: 0,
+                    top: 6,
+                    bottom: 2,
                 }))
-                .exact_height(40.0)
-                .show_inside(ui, |ui| {
+                .exact_size(40.0)
+                .show(ui, |ui| {
                     let menu = ui_widgets::upward_icon_menu(
                         ui,
                         ui_widgets::Icon::Settings,
@@ -1740,8 +1759,8 @@ fn render_root_navigation_rail(
                     let _ = &menu;
                 });
             let body = egui::CentralPanel::default()
-                .frame(egui::Frame::none())
-                .show_inside(ui, |ui| {
+                .frame(egui::Frame::NONE)
+                .show(ui, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| contents(ui, NavigationRailRegion::Navigation))
@@ -1882,7 +1901,7 @@ impl App {
                 .clicked()
                 {
                     self.command_palette.open(ui.ctx());
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 let calculator_key = "msg.4dd4c346d55b7200";
@@ -1902,7 +1921,7 @@ impl App {
                         let id = self.editor.window_id();
                         open_window(ui.ctx(), &mut self.editor.visible, ui_dialogs::Window::new("msg.7ae4f502fdcd7830").id(id));
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 let images_item = navigation_menu::window_item(
                     ui, crate::i18n::text("msg.0a6258a5f30f27c8"), self.images.visible, true,
@@ -1917,7 +1936,7 @@ impl App {
                     } else {
                         self.images.choose_file(ui.ctx(), self.file_picker_broker.as_mut());
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 let policy = enterprise_policy::current();
@@ -1997,7 +2016,7 @@ impl App {
                         } else {
                             self.open_run_on_hosts_for_sessions(self.sessions.clone());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 if navigation_menu::window_item(
@@ -2013,7 +2032,7 @@ impl App {
                     } else {
                         self.known_hosts.open();
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
                 ui.separator();
                 if ui_widgets::tree_menu_item(
@@ -2025,7 +2044,7 @@ impl App {
                 .clicked()
                 {
                     self.open_workspace_sets_window(ui.ctx(), true);
-                    ui.close_menu();
+                    ui.close();
                 }
                 if navigation_menu::window_item(
                     ui,
@@ -2040,7 +2059,7 @@ impl App {
                     } else {
                         self.open_workspace_sets_window(ui.ctx(), false);
                     }
-                    ui.close_menu();
+                    ui.close();
                 }
             },
         );
@@ -2054,7 +2073,7 @@ impl App {
             crate::i18n::text("msg.19bb65cdf34ab271"),
             |ui| {
                 if self.add_connection_menu_items(ui, None) {
-                    ui.close_menu();
+                    ui.close();
                 }
             },
         );
@@ -2091,7 +2110,7 @@ impl App {
                 self.ftp.set_draft_group(g);
             }
             ui_dialogs::Window::new("msg.a4303f9e40ad0869")
-                .id(egui::Id::new("file-connection-editor"))
+                .id(egui::Id::unique("file-connection-editor"))
                 .focus_existing(ui.ctx());
             chosen = true;
         }
@@ -2175,7 +2194,7 @@ impl App {
                     ui.ctx(),
                     &mut self.winrm.open,
                     ui_dialogs::Window::new("msg.a84920d37bc8ffb1")
-                        .id(egui::Id::new("winrm-connect")),
+                        .id(egui::Id::unique("winrm-connect")),
                 );
                 chosen = true;
             }
@@ -2191,7 +2210,7 @@ impl App {
             ctx,
             &mut self.files.visible,
             ui_dialogs::Window::new("msg.39f4cacf5bc9a21c")
-                .id(egui::Id::new(files::MANAGER_WINDOW_ID)),
+                .id(egui::Id::unique(files::MANAGER_WINDOW_ID)),
         );
     }
 
@@ -2224,9 +2243,10 @@ impl App {
         }) && self.ssh_explorer_available()
     }
 
-    fn show_sessions_panel(&mut self, ctx: &egui::Context) {
+    fn show_sessions_panel(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         let explorer_open = self.ssh_explorer_open();
-        let total = ctx.available_rect().width();
+        let total = ui.available_width();
         let max_width = if explorer_open {
             (total * 0.30).clamp(128.0, 320.0)
         } else {
@@ -2234,18 +2254,18 @@ impl App {
         };
         if self.sessions_visible {
             ui_widgets::restore_side_panel(ctx, "sessions");
-            let panel = egui::SidePanel::left("sessions")
+            let panel = egui::Panel::left("sessions")
                 .frame(
-                    egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin {
-                        left: 8.,
-                        right: 5.,
-                        top: 8.,
-                        bottom: 8.,
+                    egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
+                        left: 8,
+                        right: 5,
+                        top: 8,
+                        bottom: 8,
                     }),
                 )
-                .default_width(244.0_f32.min(max_width))
-                .width_range(max_width.min(188.0)..=max_width)
-                .show(ctx, |ui| {
+                .default_size(244.0_f32.min(max_width))
+                .size_range(max_width.min(188.0)..=max_width)
+                .show(ui, |ui| {
                     self.saved_connections_contents(ui);
                 });
             ui_widgets::remember_side_panel(ctx, "sessions", panel.response.rect.width());
@@ -2253,8 +2273,8 @@ impl App {
         self.ssh_explorer_rect = None;
         self.ssh_ai_panel_rect = None;
         if explorer_open {
-            let screen_width = ctx.screen_rect().width();
-            let remaining = ctx.available_rect().width();
+            let screen_width = ctx.content_rect().width();
+            let remaining = ui.available_width();
             let explorer_max = (screen_width * 0.5)
                 .min((remaining - 120.0).max(168.0))
                 .max(168.0);
@@ -2265,7 +2285,7 @@ impl App {
                 .cloned();
             if let Some(profile) = active_profile.as_ref() {
                 let profile_key = ssh_view_zoom::profile_key(profile);
-                let last_key_id = egui::Id::new("ssh-explorer-width-profile");
+                let last_key_id = egui::Id::unique("ssh-explorer-width-profile");
                 let prev_key = ctx.data(|d| d.get_temp::<String>(last_key_id));
                 let dragging = ctx.input(|input| input.pointer.is_decidedly_dragging());
                 if !dragging && prev_key.as_deref() != Some(profile_key.as_str()) {
@@ -2280,18 +2300,18 @@ impl App {
             } else {
                 ui_widgets::restore_side_panel(ctx, "ssh-explorer");
             }
-            let explorer_panel = egui::SidePanel::left("ssh-explorer")
+            let explorer_panel = egui::Panel::left("ssh-explorer")
                 .frame(
-                    egui::Frame::side_top_panel(&ctx.style()).inner_margin(egui::Margin {
-                        left: 6.,
-                        right: 5.,
-                        top: 8.,
-                        bottom: 8.,
+                    egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(egui::Margin {
+                        left: 6,
+                        right: 5,
+                        top: 8,
+                        bottom: 8,
                     }),
                 )
-                .default_width(default_width)
-                .width_range(explorer_max.min(168.0)..=explorer_max)
-                .show(ctx, |ui| {
+                .default_size(default_width)
+                .size_range(explorer_max.min(168.0)..=explorer_max)
+                .show(ui, |ui| {
                     self.ssh_explorer_contents(ui);
                 });
             self.ssh_explorer_rect = Some(explorer_panel.response.rect);
@@ -2590,9 +2610,19 @@ impl App {
                     }
                     BookmarkEntry::Other(index) => {
                         let entry = &other_profiles[index];
-                        let rdp_endpoint = (entry.kind == saved_connections::Kind::Rdp)
-                            .then(|| self.rdp.saved_endpoint(entry.index))
-                            .flatten();
+                        let reachability_endpoint = match entry.kind {
+                            saved_connections::Kind::Ftp => self.ftp.saved_endpoint(entry.index),
+                            saved_connections::Kind::S3 => self.s3.saved_endpoint(entry.index),
+                            saved_connections::Kind::Rdp => self.rdp.saved_endpoint(entry.index),
+                            saved_connections::Kind::Vnc => self.vnc.saved_endpoint(entry.index),
+                            saved_connections::Kind::Ports => self.ports.saved_endpoint(entry.index),
+                            saved_connections::Kind::Smb | saved_connections::Kind::Nfs => {
+                                self.network_shares.saved_endpoint(entry.index)
+                            }
+                            saved_connections::Kind::Launcher | saved_connections::Kind::Tunnel => {
+                                None
+                            }
+                        };
                         let mut render_card = |ui: &mut egui::Ui| {
                             let mut card = if self.streamer_mode.enabled {
                                 let mut masked = entry.clone();
@@ -2627,7 +2657,7 @@ impl App {
                             }
                             card.response
                         };
-                        if let Some((host, port)) = rdp_endpoint {
+                        if let Some((host, port)) = reachability_endpoint {
                             ui.horizontal(|ui| {
                                 self.ssh_reachability.indicator_endpoint(ui, &host, port);
                                 render_card(ui)
@@ -2676,8 +2706,8 @@ impl App {
                     let mut close_popup = ui
                         .ctx()
                         .input(|i| i.key_pressed(egui::Key::Escape));
-                    let screen = ui.ctx().screen_rect();
-                    let popup_resp = egui::Area::new(egui::Id::new("saved-group-add-popup"))
+                    let screen = ui.ctx().content_rect();
+                    let popup_resp = egui::Area::new(egui::Id::unique("saved-group-add-popup"))
                         .order(egui::Order::Foreground)
                         .fixed_pos(anchor_rect.left_bottom() + egui::vec2(0.0, 2.0))
                         .constrain_to(screen.shrink(4.0))
@@ -2861,7 +2891,7 @@ impl App {
                                                 .clicked()
                                             {
                                                 launch = Some(profile.clone());
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                         });
                                     });
@@ -2878,7 +2908,7 @@ impl App {
                                 .clicked()
                             {
                                 shared_connect = Some(label);
-                                ui.close_menu();
+                                ui.close();
                             }
                         });
                     });
@@ -2962,16 +2992,19 @@ impl App {
             let label = crate::i18n::text(key);
             match item {
                 Setting::Appearance => {
-                    let shown = self.appearance.visible || self.appearance.setup_open();
+                    let shown = self.appearance.setup_open();
                     if navigation_menu::window_item(ui, label, shown, true).clicked() {
                         if shown {
-                            self.appearance.visible = false;
                             self.appearance.close_setup();
                         } else {
-                            self.appearance.open_settings();
-                            ui_dialogs::Window::new(key).focus_existing(ui.ctx());
+                            self.appearance.open_setup();
+                            if let Some(id) = self.appearance.setup_window_id() {
+                                ui_dialogs::Window::new(key)
+                                    .id(egui::Id::unique(id))
+                                    .focus_existing(ui.ctx());
+                            }
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Language => navigation_menu::language(ui),
@@ -2986,7 +3019,7 @@ impl App {
                             self.vault.open_settings();
                             ui_dialogs::Window::new(key).id(id).focus_existing(ui.ctx());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Keys => menu_window(
@@ -3000,7 +3033,7 @@ impl App {
                         } else {
                             self.known_hosts.open();
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::TrustedCerts => {
@@ -3011,7 +3044,7 @@ impl App {
                         } else {
                             self.cert_trust_ui.open_modal_all();
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Agent => menu_item(ui, key, &mut self.ssh_agent.visible),
@@ -3023,7 +3056,7 @@ impl App {
                         } else {
                             self.agent_settings_window.open(&self.agent_config);
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Proxy => menu_item(ui, key, &mut self.network_proxy.open),
@@ -3036,7 +3069,7 @@ impl App {
                         } else {
                             self.open_port_forwards_for_active_target(ui.ctx());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Storage => menu_item(ui, key, &mut self.storage_settings.visible),
@@ -3047,7 +3080,7 @@ impl App {
                     if policy.allow_ai_assistant {
                         menu_window(
                             ui, label, &mut self.ai.settings_visible,
-                            ui_dialogs::Window::new("msg.de885e7fab91760a").id(egui::Id::new("ai-settings")),
+                            ui_dialogs::Window::new("msg.de885e7fab91760a").id(egui::Id::unique("ai-settings")),
                         );
                     } else if !policy.hide_disabled_ui {
                         ui_widgets::tree_menu_item(ui, label, false)
@@ -3062,10 +3095,10 @@ impl App {
                         } else {
                             self.ai_agent_guide_window.open();
                             ui_dialogs::Window::new(agent_settings_ui::I18N_AI_AGENT_GUIDE_TITLE)
-                                .id(egui::Id::new(agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
+                                .id(egui::Id::unique(agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
                                 .focus_existing(ui.ctx());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Snippets => {
@@ -3076,7 +3109,7 @@ impl App {
                         } else {
                             self.open_snippets_for_active_target(ui.ctx());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::OutputTriggers => menu_item(ui, key, &mut self.output_triggers_visible),
@@ -3089,33 +3122,33 @@ impl App {
                         } else {
                             self.open_host_tools_for_active_target(ui.ctx());
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::AsciicastPlayer => menu_item(ui, key, &mut self.asciicast_player_visible),
                 Setting::SummonHotkey => {
                     if navigation_menu::window_item(ui, label, self.summon_hotkey_visible, true).clicked() {
                         self.summon_hotkey_visible = !self.summon_hotkey_visible;
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::StreamerMode => {
                     if navigation_menu::window_item(ui, label, self.streamer_mode.enabled, true).clicked() {
                         self.streamer_mode.enabled = !self.streamer_mode.enabled;
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Log => menu_item(ui, key, &mut self.connection_error_log.visible),
                 Setting::IncidentReport => {
                     if ui_widgets::tree_menu_item(ui, label, !self.tabs.is_empty()).clicked() {
                         self.build_and_open_incident_report(ui.ctx());
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::DiagnosticBundle => {
                     if ui_widgets::tree_menu_item(ui, label, true).clicked() {
                         self.export_diagnostic_bundle();
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::Notices => {
@@ -3125,7 +3158,7 @@ impl App {
                             if let Err(error) = open::that_detached(path) {
                                 self.error = crate::tr_format!("msg.8f85e72ad2abf9a6", error = error);
                             }
-                            ui.close_menu();
+                            ui.close();
                         }
                     } else {
                         ui_widgets::tree_menu_item(ui, label, false);
@@ -3145,7 +3178,7 @@ impl App {
                                 !ui_dialogs::modal_blocks_viewport(ui.ctx(), ui.ctx().viewport_id());
                             if ui_widgets::tree_menu_item(ui, label, enabled).clicked() {
                                 self.app_update.check_now(ui.ctx());
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     }
@@ -3187,7 +3220,7 @@ impl App {
                         } else {
                             self.open_remembered_decisions(ui.ctx(), None);
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
                 Setting::ResetClosePrompt => {
@@ -3196,7 +3229,7 @@ impl App {
                             Ok(()) => self.close_preference = None,
                             Err(error) => self.error = error.to_string(),
                         }
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             }
@@ -3366,7 +3399,7 @@ impl App {
         let mut escape = false;
         let mut selected_transform = self.pending_paste_transform;
         ui_dialogs::Window::new("msg.fda4b6faa284edd2")
-            .id(egui::Id::new("paste-guard-dialog"))
+            .id(egui::Id::unique("paste-guard-dialog"))
             .owner(owner_viewport)
             .open(&mut open)
             .modal(true)
@@ -3374,20 +3407,18 @@ impl App {
             .resizable(true)
             .default_size([560.0, 380.0])
             .show(ctx, |ui| {
-                if pending.is_prod {
-                    ui.ctx().input_mut(|input| {
-                        input.events.retain(|event| {
-                            !matches!(
-                                event,
-                                egui::Event::Key {
-                                    key: egui::Key::Enter,
-                                    repeat: true,
-                                    ..
-                                }
-                            )
-                        });
+                ui.ctx().input_mut(|input| {
+                    input.events.retain(|event| {
+                        !matches!(
+                            event,
+                            egui::Event::Key {
+                                key: egui::Key::Enter,
+                                repeat,
+                                ..
+                            } if pending.is_prod || *repeat
+                        )
                     });
-                }
+                });
                 escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
                 decision =
                     render_paste_guard_modal_body_with_mode(ui, &pending, &mut selected_transform);
@@ -3733,9 +3764,12 @@ impl App {
                 }
             }
             remembered_decisions::DecisionAction::OpenAppearanceTerminalSettings => {
-                self.appearance.open_terminal_input_settings();
-                ui_dialogs::Window::new(navigation_menu::Setting::Appearance.key())
-                    .focus_existing(ctx);
+                self.appearance.open_setup();
+                if let Some(id) = self.appearance.setup_window_id() {
+                    ui_dialogs::Window::new(navigation_menu::Setting::Appearance.key())
+                        .id(egui::Id::unique(id))
+                        .focus_existing(ctx);
+                }
             }
             remembered_decisions::DecisionAction::ResetTransferBatch(batch_id) => {
                 let _ = self.files.reset_conflict_batch_policy(batch_id);
@@ -3788,14 +3822,14 @@ impl App {
                         ctx,
                         &mut self.ai.settings_visible,
                         ui_dialogs::Window::new("msg.de885e7fab91760a")
-                            .id(egui::Id::new("ai-settings")),
+                            .id(egui::Id::unique("ai-settings")),
                     );
                 }
             }
             remembered_decisions::DecisionAction::OpenKnownHosts => {
                 self.known_hosts.open();
                 ui_dialogs::Window::new("msg.45c0ac83a98580ef")
-                    .id(egui::Id::new("known-hosts-manager"))
+                    .id(egui::Id::unique("known-hosts-manager"))
                     .focus_existing(ctx);
             }
             remembered_decisions::DecisionAction::ResetUpdateSuppression => {
@@ -3912,7 +3946,7 @@ impl App {
         let mut copy_only = false;
         let mut cancel = false;
         ui_dialogs::Window::new(title_key)
-            .id(egui::Id::new("terminal-link-confirm-dialog"))
+            .id(egui::Id::unique("terminal-link-confirm-dialog"))
             .owner(owner_viewport)
             .open(&mut open)
             .modal(true)
@@ -4052,7 +4086,7 @@ impl App {
         let mut cancel = false;
         let mut escape = false;
         ui_dialogs::Window::new("msg.2082eff66ecf9f69")
-            .id(egui::Id::new("prod-close-confirmation"))
+            .id(egui::Id::unique("prod-close-confirmation"))
             .open(&mut open)
             .modal(true)
             .collapsible(false)
@@ -4071,11 +4105,11 @@ impl App {
                     });
                 });
                 escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(Color32::from_rgb(86, 18, 18))
                     .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .corner_radius(4.0)
                     .show(ui, |ui| {
                         for header in &headers {
                             ui.add(
@@ -4123,7 +4157,7 @@ impl App {
         let mut cancel = false;
         let mut escape = false;
         ui_dialogs::Window::new("msg.d05b6283b10f7119")
-            .id(egui::Id::new("broadcast-prod-confirm"))
+            .id(egui::Id::unique("broadcast-prod-confirm"))
             .open(&mut open)
             .modal(true)
             .collapsible(false)
@@ -4142,11 +4176,11 @@ impl App {
                     });
                 });
                 escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(Color32::from_rgb(86, 18, 18))
                     .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .corner_radius(4.0)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
@@ -4201,7 +4235,7 @@ impl App {
         }
         let target_vp = if self.detached_tabs.contains(&tab_id) {
             ui_dialogs::Window::new_display("")
-                .id(egui::Id::new(("detached-terminal-window", tab_id)))
+                .id(egui::Id::unique(("detached-terminal-window", tab_id)))
                 .viewport_id()
         } else {
             self.selected = idx;
@@ -4452,7 +4486,7 @@ impl App {
                 let is_prod = self.tab_is_prod(&self.tabs[idx]);
                 let owner_viewport = if self.detached_tabs.contains(&target_id) {
                     ui_dialogs::Window::new_display("")
-                        .id(egui::Id::new(("detached-terminal-window", target_id)))
+                        .id(egui::Id::unique(("detached-terminal-window", target_id)))
                         .viewport_id()
                 } else {
                     egui::ViewportId::ROOT
@@ -4952,6 +4986,7 @@ impl App {
                             .and_then(|info| info.native_pixels_per_point)
                             .unwrap_or_else(|| ctx.pixels_per_point())
                     });
+                    self.agent_screenshot.set_repaint_ctx(ctx);
                     match self.agent_screenshot.request_screenshot(
                         call.id.clone(),
                         viewport_id,
@@ -5098,19 +5133,7 @@ impl App {
             );
         }
         if self.agent_screenshot.has_pending() {
-            let screenshot_events: Vec<(egui::ViewportId, std::sync::Arc<egui::ColorImage>)> =
-                ctx.input(|input| {
-                    input
-                        .events
-                        .iter()
-                        .filter_map(|event| match event {
-                            egui::Event::Screenshot { viewport_id, image } => {
-                                Some((*viewport_id, std::sync::Arc::clone(image)))
-                            }
-                            _ => None,
-                        })
-                        .collect()
-                });
+            let screenshot_events = self.agent_screenshot.drain_completed();
             for (viewport_id, image) in screenshot_events {
                 let mut current_sec = ui_dialogs::window_security_for_viewport(ctx, viewport_id);
                 if viewport_id == egui::ViewportId::ROOT
@@ -5273,7 +5296,7 @@ impl App {
         let _ = ui_automation::drain_outcomes(ctx);
         let nodes = ui_automation::snapshot_nodes_for_viewport(ctx, Some("root"));
         let sig = agent_screenshot::IdleDetector::compute_layout_signature(
-            ctx.screen_rect(),
+            ctx.content_rect(),
             &nodes,
         );
         let pending_work =
@@ -5766,7 +5789,7 @@ impl App {
                     .map(|dirs| dirs.home_dir().to_path_buf())
                     .unwrap_or_default();
                 let req = file_picker::Request {
-                    id: egui::Id::new("diagnostic-zip-save-picker"),
+                    id: egui::Id::unique("diagnostic-zip-save-picker"),
                     owner: egui::ViewportId::ROOT,
                     title: Some("msg.c605145f91a3c867"),
                     mode: file_picker::Mode::SaveFile,
@@ -5939,7 +5962,7 @@ impl App {
             ctx,
             &mut self.snippets_visible,
             ui_dialogs::Window::new("msg.1f438e719794e7a8")
-                .id(egui::Id::new("saved-snippets-window")),
+                .id(egui::Id::unique("saved-snippets-window")),
         );
     }
 
@@ -5990,13 +6013,1027 @@ impl App {
         };
         let _ = self.host_tools_state.open_for_target(target, sm);
         ui_dialogs::Window::new("msg.773a69332e58c610")
-            .id(egui::Id::new("host-tools-window"))
+            .id(egui::Id::unique("host-tools-window"))
             .focus_existing(ctx);
     }
 
     pub(crate) fn open_host_tools_for_active_target(&mut self, ctx: &egui::Context) {
         let active_id = self.attached_selected_terminal().map(|t| t.id);
         self.open_host_tools_for_tab(ctx, active_id);
+    }
+
+    fn build_troy_audit_target_for_tab(
+        &self,
+        tab_id: u64,
+    ) -> Option<troy_audit::types::AuditTarget> {
+        use troy_audit::types::{AuditAuthInput, AuditTarget, QuasarEndpoint};
+
+        let tab = self.tabs.iter().find(|t| t.id == tab_id)?;
+        let policy = enterprise_policy::current();
+        if let Some(profile) = tab.ssh_profile_for_navigation() {
+            if tab.ended || !tab.ssh_authenticated() || (!policy.allow_ssh && !policy.allow_sftp) {
+                return None;
+            }
+            let cwd = tab
+                .ssh_directory()
+                .map(|(_, _, dir)| dir)
+                .filter(|d| !d.trim().is_empty())
+                .unwrap_or("/")
+                .to_owned();
+            let key_path = (!profile.key.trim().is_empty())
+                .then(|| std::path::PathBuf::from(profile.key.trim()));
+            let endpoint = if policy.allow_ssh {
+                QuasarEndpoint::Ssh {
+                    profile_name: profile.name.clone(),
+                    host: profile.host.clone(),
+                    port: profile.port,
+                    username: profile.user.clone(),
+                    root_path: cwd.clone(),
+                    key_path: key_path.clone(),
+                    allow_exec: true,
+                }
+            } else {
+                QuasarEndpoint::Sftp {
+                    profile_name: profile.name.clone(),
+                    host: profile.host.clone(),
+                    port: profile.port,
+                    username: profile.user.clone(),
+                    root_path: cwd.clone(),
+                    key_path: key_path.clone(),
+                }
+            };
+            let mut target = AuditTarget::new(endpoint, cwd, self.streamer_mode.enabled);
+            target.live_ssh = self.files.terminal_scan_client(tab.id, profile);
+            let live_pw = self
+                .files
+                .terminal_password(tab.id)
+                .filter(|p| !p.is_empty())
+                .or_else(|| {
+                    let pw = self.files.login_password(profile);
+                    (!pw.is_empty()).then_some(pw)
+                });
+            let live_pp = {
+                let pp = self.files.login_passphrase(profile);
+                (!pp.is_empty()).then_some(pp)
+            };
+            if live_pw.is_some() || live_pp.is_some() {
+                target.auth = AuditAuthInput::SshSecrets {
+                    password: live_pw,
+                    passphrase: live_pp,
+                };
+            }
+            Some(target)
+        } else if tab.is_local_session() {
+            let cwd = tab
+                .local_cwd()
+                .map(std::path::Path::to_path_buf)
+                .or_else(|| std::env::current_dir().ok())
+                .unwrap_or_else(|| std::path::PathBuf::from("."));
+            let target_path = cwd.to_string_lossy().into_owned();
+            let endpoint = if let Some(share_root) =
+                troy_audit::local_smb::extract_smb_share_root(&cwd)
+            {
+                if !policy.allow_smb {
+                    return None;
+                }
+                let raw = share_root.to_string_lossy().replace('/', "\\");
+                let mut parts = raw
+                    .trim_start_matches('\\')
+                    .split('\\')
+                    .filter(|s| !s.is_empty());
+                let host = parts.next().unwrap_or("smb").to_owned();
+                let share = parts.next().unwrap_or("share").to_owned();
+                QuasarEndpoint::Smb {
+                    profile_name: format!("{host}/{share}"),
+                    share_root,
+                    mount_path: cwd,
+                    host,
+                    share,
+                    domain: None,
+                    username: None,
+                    is_active_lease: true,
+                }
+            } else {
+                QuasarEndpoint::Local { root_path: cwd }
+            };
+            Some(AuditTarget::new(
+                endpoint,
+                target_path,
+                self.streamer_mode.enabled,
+            ))
+        } else {
+            None
+        }
+    }
+
+    fn build_troy_catalog(&self) -> Vec<troy_audit::types::EndpointCatalogEntry> {
+        use troy_audit::destination_picker::{
+            catalog_entry_from_ftp, catalog_entry_from_s3, catalog_entry_from_smb,
+            catalog_entry_from_ssh_session,
+        };
+        use troy_audit::types::AuditProtocol;
+
+        let mut catalog = Vec::new();
+
+        // 1. Saved SSH sessions
+        let active_fm_ssh = self.files.active_ssh_profile();
+        for (idx, session) in self.sessions.iter().enumerate() {
+            let has_active = active_fm_ssh.is_some_and(|p| {
+                p.host.eq_ignore_ascii_case(&session.host)
+                    && p.port == session.port
+                    && p.user == session.user
+            }) || self.tabs.iter().any(|t| {
+                !t.ended
+                    && t.ssh_authenticated()
+                    && t.ssh_profile_for_navigation().is_some_and(|p| {
+                        p.host.eq_ignore_ascii_case(&session.host)
+                            && p.port == session.port
+                            && p.user == session.user
+                    })
+            });
+            let has_live_secret = !self.files.login_password(session).is_empty()
+                || !self.files.login_passphrase(session).is_empty();
+            catalog.push(catalog_entry_from_ssh_session(
+                format!("ssh-{idx}"),
+                session,
+                AuditProtocol::Ssh,
+                has_active,
+                has_live_secret,
+            ));
+        }
+
+        // 1b. Live ad-hoc / Quick-Connect SSH sessions (active tabs or File Manager) not in `self.sessions`
+        let mut live_ssh_idx = 0usize;
+        let mut push_live_ssh = |profile: &Session| {
+            let host = profile.host.trim();
+            if host.is_empty() {
+                return;
+            }
+            let already_listed = catalog.iter().any(|entry| match &entry.endpoint {
+                troy_audit::types::QuasarEndpoint::Ssh {
+                    host: h,
+                    port: p,
+                    username: u,
+                    ..
+                }
+                | troy_audit::types::QuasarEndpoint::Sftp {
+                    host: h,
+                    port: p,
+                    username: u,
+                    ..
+                } => h.eq_ignore_ascii_case(host) && *p == profile.port && *u == profile.user,
+                _ => false,
+            });
+            if !already_listed {
+                catalog.push(catalog_entry_from_ssh_session(
+                    format!("ssh-live-{live_ssh_idx}"),
+                    profile,
+                    AuditProtocol::Ssh,
+                    true,
+                    false,
+                ));
+                live_ssh_idx += 1;
+            }
+        };
+        if let Some(active) = active_fm_ssh {
+            push_live_ssh(active);
+        }
+        for tab in self.tabs.iter().filter(|t| !t.ended && t.ssh_authenticated()) {
+            if let Some(profile) = tab.ssh_profile_for_navigation() {
+                push_live_ssh(profile);
+            }
+        }
+
+        // 2. Saved FTP / SFTP profiles
+        for (idx, profile) in self.ftp.profiles.iter().enumerate() {
+            let default_path = if profile.initial_path.trim().is_empty() {
+                "/".to_owned()
+            } else {
+                profile.initial_path.trim().to_owned()
+            };
+            if profile.protocol == ftp_ui::Protocol::Sftp {
+                let ssh_prof = profile.ssh_profile();
+                let has_live_secret = !self.files.login_password(&ssh_prof).is_empty()
+                    || !self.files.login_passphrase(&ssh_prof).is_empty();
+                let mut entry = catalog_entry_from_ssh_session(
+                    format!("sftp-{idx}"),
+                    &ssh_prof,
+                    AuditProtocol::Sftp,
+                    false,
+                    has_live_secret,
+                );
+                entry.default_path = default_path;
+                catalog.push(entry);
+            } else {
+                let display_name = if profile.name.trim().is_empty() {
+                    format!("{}@{}:{}", profile.user.trim(), profile.host.trim(), profile.port)
+                } else {
+                    profile.name.clone()
+                };
+                catalog.push(catalog_entry_from_ftp(
+                    format!("ftp-{idx}"),
+                    display_name,
+                    profile.host.clone(),
+                    profile.port,
+                    profile.user.clone(),
+                    profile.security,
+                    default_path,
+                    false,
+                    false,
+                ));
+            }
+        }
+
+        // 3. Saved S3 profiles
+        for (idx, profile) in self.s3.transfer_profiles().iter().enumerate() {
+            let endpoint_url = (!profile.endpoint_url.trim().is_empty())
+                .then(|| profile.endpoint_url.trim().to_owned());
+            let has_active = self
+                .s3
+                .active_s3_auth_for_endpoint(
+                    endpoint_url.as_deref(),
+                    &profile.region,
+                    &profile.bucket,
+                )
+                .is_some();
+            let display_name = if profile.name.trim().is_empty() {
+                profile.bucket.clone()
+            } else {
+                profile.name.clone()
+            };
+            catalog.push(catalog_entry_from_s3(
+                format!("s3-{idx}"),
+                display_name,
+                endpoint_url,
+                profile.region.clone(),
+                profile.bucket.clone(),
+                String::new(),
+                profile.force_path_style,
+                has_active,
+                false,
+            ));
+        }
+
+        // 4. Saved SMB shares
+        for entry in self.network_shares.saved_entries() {
+            if entry.kind != saved_connections::Kind::Smb {
+                continue;
+            }
+            let unc = std::path::PathBuf::from(entry.detail.trim());
+            if unc.as_os_str().is_empty() {
+                continue;
+            }
+            let raw = entry.detail.trim().replace('/', "\\");
+            let mut parts = raw
+                .trim_start_matches('\\')
+                .split('\\')
+                .filter(|s| !s.is_empty());
+            let host = parts.next().unwrap_or("smb").to_owned();
+            let share = parts.next().unwrap_or("share").to_owned();
+            let is_connected = self.network_shares.is_saved_connected(entry.index);
+            let saved_prof = self.network_shares.profiles.get(entry.index);
+            let username = saved_prof
+                .map(|p| p.user.trim().to_owned())
+                .filter(|u| !u.is_empty());
+            let domain = saved_prof
+                .map(|p| p.domain.trim().to_owned())
+                .filter(|d| !d.is_empty());
+            catalog.push(catalog_entry_from_smb(
+                format!("smb-{}", entry.index),
+                entry.name.clone(),
+                unc.clone(),
+                unc,
+                host,
+                share,
+                domain,
+                username,
+                is_connected,
+                false,
+            ));
+        }
+
+        catalog
+    }
+
+    fn build_troy_resolvers(
+        &mut self,
+    ) -> (
+        troy_audit::destination_picker::SecretResolver,
+        troy_audit::window::SshSessionResolver,
+    ) {
+        use std::collections::HashMap;
+        use troy_audit::types::{AuditAuthInput, QuasarEndpoint};
+
+        type SshSecretPair = (
+            Option<zeroize::Zeroizing<String>>,
+            Option<zeroize::Zeroizing<String>>,
+        );
+
+        // Priority order: active File Manager SSH session -> live tabs -> ended tabs
+        // -> saved SSH sessions -> saved SFTP profiles.
+        let mut ssh_sessions: Vec<Session> = Vec::with_capacity(
+            1 + self.tabs.len() + self.sessions.len() + self.ftp.profiles.len(),
+        );
+        if let Some(active) = self.files.active_ssh_profile() {
+            ssh_sessions.push(active.clone());
+        }
+        for tab in self.tabs.iter().filter(|t| !t.ended) {
+            if let Some(profile) = tab.ssh_profile_for_navigation() {
+                ssh_sessions.push(profile.clone());
+            }
+        }
+        for tab in self.tabs.iter().filter(|t| t.ended) {
+            if let Some(profile) = tab.ssh_profile_for_navigation() {
+                ssh_sessions.push(profile.clone());
+            }
+        }
+        ssh_sessions.extend(self.sessions.iter().cloned());
+        for p in &self.ftp.profiles {
+            if p.protocol == ftp_ui::Protocol::Sftp {
+                ssh_sessions.push(p.ssh_profile());
+            }
+        }
+
+        let mut ssh_secrets_named: HashMap<(String, String, u16, String), SshSecretPair> =
+            HashMap::new();
+        let mut ssh_secrets_endpoint: HashMap<(String, u16, String), SshSecretPair> =
+            HashMap::new();
+        let merge_pair = |slot: &mut SshSecretPair,
+                          pw: Option<zeroize::Zeroizing<String>>,
+                          pp: Option<zeroize::Zeroizing<String>>| {
+            if slot.0.is_none() {
+                slot.0 = pw.filter(|s| !s.is_empty());
+            }
+            if slot.1.is_none() {
+                slot.1 = pp.filter(|s| !s.is_empty());
+            }
+        };
+
+        for tab in self
+            .tabs
+            .iter()
+            .filter(|t| !t.ended)
+            .chain(self.tabs.iter().filter(|t| t.ended))
+        {
+            if let Some(profile) = tab.ssh_profile_for_navigation() {
+                if let Some(pw) = self
+                    .files
+                    .terminal_password(tab.id)
+                    .filter(|p| !p.is_empty())
+                {
+                    let ep_key = (
+                        profile.host.to_ascii_lowercase(),
+                        profile.port,
+                        profile.user.clone(),
+                    );
+                    let pname = profile.name.trim();
+                    if !pname.is_empty() {
+                        merge_pair(
+                            ssh_secrets_named
+                                .entry((
+                                    pname.to_owned(),
+                                    ep_key.0.clone(),
+                                    ep_key.1,
+                                    ep_key.2.clone(),
+                                ))
+                                .or_default(),
+                            Some(pw.clone()),
+                            None,
+                        );
+                    }
+                    merge_pair(
+                        ssh_secrets_endpoint.entry(ep_key).or_default(),
+                        Some(pw),
+                        None,
+                    );
+                }
+            }
+        }
+
+        let vault_unlocked = self.vault.is_unlocked();
+        for s in &ssh_sessions {
+            let ep_key = (s.host.to_ascii_lowercase(), s.port, s.user.clone());
+            let pname = s.name.trim();
+            let lp = self.files.login_password(s);
+            let lpp = self.files.login_passphrase(s);
+            let mut pw = (!lp.is_empty()).then_some(lp);
+            let mut pp = (!lpp.is_empty()).then_some(lpp);
+            if vault_unlocked && (pw.is_none() || pp.is_none()) {
+                let (v_pw, v_pp) = self.resolve_vault_ssh_secrets(s);
+                if pw.is_none() {
+                    pw = v_pw;
+                }
+                if pp.is_none() {
+                    pp = v_pp;
+                }
+            }
+            if pw.is_some() || pp.is_some() {
+                if !pname.is_empty() {
+                    merge_pair(
+                        ssh_secrets_named
+                            .entry((
+                                pname.to_owned(),
+                                ep_key.0.clone(),
+                                ep_key.1,
+                                ep_key.2.clone(),
+                            ))
+                            .or_default(),
+                        pw.clone(),
+                        pp.clone(),
+                    );
+                }
+                merge_pair(ssh_secrets_endpoint.entry(ep_key).or_default(), pw, pp);
+            }
+        }
+
+        let mut ftp_secrets_named: HashMap<(String, String, u16, String), zeroize::Zeroizing<String>> =
+            HashMap::new();
+        let mut ftp_secrets_endpoint: HashMap<(String, u16, String), zeroize::Zeroizing<String>> =
+            HashMap::new();
+        if vault_unlocked {
+            let ftp_profiles: Vec<ftp_ui::Profile> = self
+                .ftp
+                .profiles
+                .iter()
+                .filter(|p| p.protocol != ftp_ui::Protocol::Sftp)
+                .cloned()
+                .collect();
+            for p in &ftp_profiles {
+                if let Some(pw) = self.resolve_vault_ftp_password(p) {
+                    let ep_key = (p.host.to_ascii_lowercase(), p.port, p.user.clone());
+                    let pname = p.name.trim();
+                    if !pname.is_empty() {
+                        ftp_secrets_named
+                            .entry((
+                                pname.to_owned(),
+                                ep_key.0.clone(),
+                                ep_key.1,
+                                ep_key.2.clone(),
+                            ))
+                            .or_insert_with(|| pw.clone());
+                    }
+                    ftp_secrets_endpoint.entry(ep_key).or_insert(pw);
+                }
+            }
+        }
+
+        let norm_s3_key = |endpoint_url: Option<&str>, region: &str, bucket: &str| {
+            let ep = endpoint_url
+                .map(|s| s.trim().trim_end_matches('/').to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
+            let reg = {
+                let r = region.trim();
+                if r.is_empty() {
+                    "us-east-1".to_string()
+                } else {
+                    r.to_ascii_lowercase()
+                }
+            };
+            (ep, reg, bucket.trim().to_owned())
+        };
+        let mut s3_secrets: HashMap<(Option<String>, String, String), AuditAuthInput> =
+            HashMap::new();
+        let s3_profiles: Vec<s3_browser::Profile> = self.s3.transfer_profiles().to_vec();
+        for profile in &s3_profiles {
+            let endpoint_url = (!profile.endpoint_url.trim().is_empty())
+                .then(|| profile.endpoint_url.trim().to_owned());
+            let map_key = norm_s3_key(endpoint_url.as_deref(), &profile.region, &profile.bucket);
+            if let Some(auth) = self.s3.active_s3_auth_for_endpoint(
+                endpoint_url.as_deref(),
+                &profile.region,
+                &profile.bucket,
+            ) {
+                s3_secrets.insert(map_key, auth);
+            } else if vault_unlocked {
+                if let Some(creds) = self.vault.resolve_key_now(&profile.credential_key()) {
+                    let ak = creds.passphrase.trim();
+                    if !ak.is_empty() && !creds.password.is_empty() {
+                        s3_secrets.insert(
+                            map_key,
+                            AuditAuthInput::S3Keys {
+                                access_key_id: ak.to_owned(),
+                                secret_access_key: zeroize::Zeroizing::new(creds.password.clone()),
+                                session_token: (!creds.gateway_password.is_empty()).then(|| {
+                                    zeroize::Zeroizing::new(creds.gateway_password.clone())
+                                }),
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let norm_smb_key = |p: &std::path::Path| -> String {
+            let s = p.to_string_lossy().replace('/', "\\");
+            let trimmed = s.trim().trim_end_matches('\\');
+            #[cfg(windows)]
+            {
+                trimmed.to_ascii_lowercase()
+            }
+            #[cfg(not(windows))]
+            {
+                trimmed.to_owned()
+            }
+        };
+        let mut smb_secrets: HashMap<String, AuditAuthInput> = HashMap::new();
+        if vault_unlocked {
+            let smb_entries = self.network_shares.saved_entries();
+            for entry in smb_entries {
+                if entry.kind != saved_connections::Kind::Smb {
+                    continue;
+                }
+                let Some(profile) = self.network_shares.profiles.get(entry.index).cloned() else {
+                    continue;
+                };
+                if profile.anonymous {
+                    continue;
+                }
+                let key = network_shares::Manager::profile_credential_key(&profile);
+                let legacy_key = network_shares::Manager::legacy_profile_credential_key(&profile);
+                let creds = self
+                    .vault
+                    .resolve_key_now(&key)
+                    .or_else(|| self.vault.resolve_key_now(&legacy_key));
+                if let Some(c) = creds {
+                    if !c.password.is_empty() {
+                        let share_key = norm_smb_key(std::path::Path::new(entry.detail.trim()));
+                        let domain = (!profile.domain.trim().is_empty())
+                            .then(|| profile.domain.trim().to_owned());
+                        smb_secrets.insert(
+                            share_key,
+                            AuditAuthInput::Credentials {
+                                username: profile.user.trim().to_owned(),
+                                password: zeroize::Zeroizing::new(c.password.clone()),
+                                domain,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+
+        let secret_resolver: troy_audit::destination_picker::SecretResolver =
+            std::sync::Arc::new(move |entry| match &entry.endpoint {
+                QuasarEndpoint::Ssh {
+                    profile_name,
+                    host,
+                    port,
+                    username,
+                    ..
+                }
+                | QuasarEndpoint::Sftp {
+                    profile_name,
+                    host,
+                    port,
+                    username,
+                    ..
+                } => {
+                    let ep_key = (host.to_ascii_lowercase(), *port, username.clone());
+                    let pname = profile_name.trim();
+                    let pair = (!pname.is_empty())
+                        .then(|| {
+                            ssh_secrets_named.get(&(
+                                pname.to_owned(),
+                                ep_key.0.clone(),
+                                ep_key.1,
+                                ep_key.2.clone(),
+                            ))
+                        })
+                        .flatten()
+                        .or_else(|| ssh_secrets_endpoint.get(&ep_key));
+                    pair.and_then(|(pw, pp)| {
+                        (pw.is_some() || pp.is_some()).then(|| AuditAuthInput::SshSecrets {
+                            password: pw.clone(),
+                            passphrase: pp.clone(),
+                        })
+                    })
+                }
+                QuasarEndpoint::Ftp {
+                    profile_name,
+                    host,
+                    port,
+                    username,
+                    ..
+                } => {
+                    let ep_key = (host.to_ascii_lowercase(), *port, username.clone());
+                    let pname = profile_name.trim();
+                    let pw = (!pname.is_empty())
+                        .then(|| {
+                            ftp_secrets_named.get(&(
+                                pname.to_owned(),
+                                ep_key.0.clone(),
+                                ep_key.1,
+                                ep_key.2.clone(),
+                            ))
+                        })
+                        .flatten()
+                        .or_else(|| ftp_secrets_endpoint.get(&ep_key));
+                    pw.cloned().map(AuditAuthInput::Password)
+                }
+                QuasarEndpoint::S3 {
+                    endpoint_url,
+                    region,
+                    bucket,
+                    ..
+                } => s3_secrets
+                    .get(&norm_s3_key(endpoint_url.as_deref(), region, bucket))
+                    .cloned(),
+                QuasarEndpoint::Smb { share_root, .. } => {
+                    smb_secrets.get(&norm_smb_key(share_root)).cloned()
+                }
+                QuasarEndpoint::Local { .. } => None,
+            });
+
+        let ssh_resolver: troy_audit::window::SshSessionResolver =
+            std::sync::Arc::new(move |endpoint| match endpoint {
+                QuasarEndpoint::Ssh {
+                    profile_name,
+                    host,
+                    port,
+                    username,
+                    ..
+                }
+                | QuasarEndpoint::Sftp {
+                    profile_name,
+                    host,
+                    port,
+                    username,
+                    ..
+                } => {
+                    let matches_endpoint = |s: &&Session| {
+                        s.host.eq_ignore_ascii_case(host)
+                            && s.port == *port
+                            && s.user == *username
+                    };
+                    let wanted = profile_name.trim();
+                    if !wanted.is_empty() {
+                        if let Some(exact) = ssh_sessions
+                            .iter()
+                            .find(|s| matches_endpoint(s) && s.name.trim() == wanted)
+                        {
+                            return Some(exact.clone());
+                        }
+                    }
+                    ssh_sessions.iter().find(matches_endpoint).cloned()
+                }
+                _ => None,
+            });
+
+        (secret_resolver, ssh_resolver)
+    }
+
+    fn resolve_vault_ssh_secrets(
+        &mut self,
+        session: &Session,
+    ) -> (
+        Option<zeroize::Zeroizing<String>>,
+        Option<zeroize::Zeroizing<String>>,
+    ) {
+        if !self.vault.is_unlocked() {
+            return (None, None);
+        }
+        let mut creds = self.vault.resolve_key_now(&vault::profile_key(session));
+        if creds.is_none() {
+            if let Some(cid) = session
+                .credential_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                if let Ok(found) = self
+                    .vault
+                    .resolve_named_credential_now(cid, &session.host, true)
+                {
+                    creds = found;
+                }
+            }
+        }
+        if creds.is_none() {
+            let matching_sftp = self
+                .ftp
+                .profiles
+                .iter()
+                .filter(|p| {
+                    p.protocol == ftp_ui::Protocol::Sftp
+                        && p.host.eq_ignore_ascii_case(&session.host)
+                        && p.port == session.port
+                        && p.user == session.user
+                })
+                .find(|p| !session.name.trim().is_empty() && p.name.trim() == session.name.trim())
+                .or_else(|| {
+                    self.ftp.profiles.iter().find(|p| {
+                        p.protocol == ftp_ui::Protocol::Sftp
+                            && p.host.eq_ignore_ascii_case(&session.host)
+                            && p.port == session.port
+                            && p.user == session.user
+                    })
+                })
+                .cloned();
+            if let Some(sftp_prof) = matching_sftp {
+                creds = self
+                    .vault
+                    .resolve_key_now(&sftp_prof.credential_key())
+                    .or_else(|| self.vault.resolve_key_now(&sftp_prof.legacy_credential_key()));
+            }
+        }
+        match creds {
+            Some(c) => (
+                (!c.password.is_empty()).then(|| zeroize::Zeroizing::new(c.password.clone())),
+                (!c.passphrase.is_empty()).then(|| zeroize::Zeroizing::new(c.passphrase.clone())),
+            ),
+            None => (None, None),
+        }
+    }
+
+    fn resolve_vault_ftp_password(
+        &mut self,
+        profile: &ftp_ui::Profile,
+    ) -> Option<zeroize::Zeroizing<String>> {
+        if !self.vault.is_unlocked() {
+            return None;
+        }
+        let mut creds = self
+            .vault
+            .resolve_key_now(&profile.credential_key())
+            .or_else(|| self.vault.resolve_key_now(&profile.legacy_credential_key()));
+        if creds.is_none() {
+            if let Some(cid) = profile
+                .credential_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+            {
+                if let Ok(found) = self
+                    .vault
+                    .resolve_named_credential_now(cid, &profile.host, true)
+                {
+                    creds = found;
+                }
+            }
+        }
+        creds.and_then(|c| {
+            (!c.password.is_empty()).then(|| zeroize::Zeroizing::new(c.password.clone()))
+        })
+    }
+
+    fn build_troy_ssh_transport_context(
+        &mut self,
+        target_session: Option<&Session>,
+    ) -> run_on_hosts::TransportContext {
+        let mut profiles = Vec::with_capacity(
+            self.sessions.len()
+                + self.tabs.len()
+                + self.ftp.profiles.len()
+                + usize::from(target_session.is_some())
+                + 1,
+        );
+        if let Some(session) = target_session {
+            profiles.push(session.clone());
+        }
+        if let Some(active) = self.files.active_ssh_profile() {
+            profiles.push(active.clone());
+        }
+        for tab in &self.tabs {
+            if let Some(profile) = tab.ssh_profile_for_navigation() {
+                profiles.push(profile.clone());
+            }
+        }
+        profiles.extend(self.sessions.iter().cloned());
+        for p in &self.ftp.profiles {
+            if p.protocol == ftp_ui::Protocol::Sftp {
+                profiles.push(p.ssh_profile());
+            }
+        }
+        self.build_ssh_transport_context(&profiles)
+    }
+
+    pub(crate) fn open_troy_audit_target(
+        &mut self,
+        ctx: &egui::Context,
+        mut target: troy_audit::types::AuditTarget,
+    ) {
+        use troy_audit::types::{AuditAuthInput, QuasarEndpoint};
+
+        target.streamer_mode = self.streamer_mode.enabled;
+        if self.streamer_mode.enabled {
+            target.source_scope = target.endpoint.masked_label();
+        }
+        let (secret_resolver, ssh_resolver) = self.build_troy_resolvers();
+        let resolved_ssh_session = ssh_resolver(&target.endpoint);
+
+        // Enrich SSH/SFTP target auth from live terminal passwords and unlocked Vault
+        // so password / passphrase / named credentials are always available for scanning.
+        if matches!(
+            target.endpoint,
+            QuasarEndpoint::Ssh { .. } | QuasarEndpoint::Sftp { .. }
+        ) {
+            let (mut cur_pw, mut cur_pp) = match &target.auth {
+                AuditAuthInput::SshSecrets {
+                    password,
+                    passphrase,
+                } => (
+                    password.as_ref().filter(|p| !p.is_empty()).cloned(),
+                    passphrase.as_ref().filter(|p| !p.is_empty()).cloned(),
+                ),
+                AuditAuthInput::Password(p) if !p.is_empty() => (Some(p.clone()), None),
+                AuditAuthInput::Passphrase(p) if !p.is_empty() => (None, Some(p.clone())),
+                _ => (None, None),
+            };
+            if let Some(ref session) = resolved_ssh_session {
+                if cur_pw.is_none() {
+                    let live = self
+                        .tabs
+                        .iter()
+                        .find_map(|t| {
+                            let p = t.ssh_profile_for_navigation()?;
+                            (p.host.eq_ignore_ascii_case(&session.host)
+                                && p.port == session.port
+                                && p.user == session.user
+                                && !session.name.trim().is_empty()
+                                && p.name.trim() == session.name.trim())
+                                .then(|| self.files.terminal_password(t.id))
+                                .flatten()
+                                .filter(|pw| !pw.is_empty())
+                        })
+                        .or_else(|| {
+                            self.tabs.iter().find_map(|t| {
+                                let p = t.ssh_profile_for_navigation()?;
+                                (p.host.eq_ignore_ascii_case(&session.host)
+                                    && p.port == session.port
+                                    && p.user == session.user)
+                                    .then(|| self.files.terminal_password(t.id))
+                                    .flatten()
+                                    .filter(|pw| !pw.is_empty())
+                            })
+                        });
+                    if let Some(pw) = live {
+                        cur_pw = Some(pw);
+                    } else {
+                        let lp = self.files.login_password(session);
+                        if !lp.is_empty() {
+                            cur_pw = Some(lp);
+                        }
+                    }
+                }
+                if cur_pp.is_none() {
+                    let lpp = self.files.login_passphrase(session);
+                    if !lpp.is_empty() {
+                        cur_pp = Some(lpp);
+                    }
+                }
+                if cur_pw.is_none() || cur_pp.is_none() {
+                    let (v_pw, v_pp) = self.resolve_vault_ssh_secrets(session);
+                    if cur_pw.is_none() {
+                        cur_pw = v_pw;
+                    }
+                    if cur_pp.is_none() {
+                        cur_pp = v_pp;
+                    }
+                }
+            }
+            if cur_pw.is_some() || cur_pp.is_some() {
+                target.auth = AuditAuthInput::SshSecrets {
+                    password: cur_pw,
+                    passphrase: cur_pp,
+                };
+            }
+        } else if let QuasarEndpoint::Ftp {
+            ref profile_name,
+            ref host,
+            port,
+            ref username,
+            ..
+        } = target.endpoint
+        {
+            if matches!(target.auth, AuditAuthInput::None) && self.vault.is_unlocked() {
+                let matched_ftp = self
+                    .ftp
+                    .profiles
+                    .iter()
+                    .filter(|p| {
+                        p.protocol != ftp_ui::Protocol::Sftp
+                            && p.host.eq_ignore_ascii_case(host)
+                            && p.port == port
+                            && p.user == *username
+                    })
+                    .find(|p| !profile_name.trim().is_empty() && p.name.trim() == profile_name.trim())
+                    .or_else(|| {
+                        self.ftp.profiles.iter().find(|p| {
+                            p.protocol != ftp_ui::Protocol::Sftp
+                                && p.host.eq_ignore_ascii_case(host)
+                                && p.port == port
+                                && p.user == *username
+                        })
+                    })
+                    .cloned();
+                if let Some(ftp_prof) = matched_ftp {
+                    if let Some(pw) = self.resolve_vault_ftp_password(&ftp_prof) {
+                        target.auth = AuditAuthInput::Password(pw);
+                    }
+                }
+            }
+        }
+
+        let secret_resolver: troy_audit::destination_picker::SecretResolver = {
+            let inner = secret_resolver;
+            let active_ep = target.endpoint.clone();
+            let active_auth = target.auth.clone();
+            std::sync::Arc::new(move |entry| {
+                inner(entry).or_else(|| {
+                    (!matches!(active_auth, AuditAuthInput::None)
+                        && entry.endpoint.same_endpoint(&active_ep))
+                    .then(|| active_auth.clone())
+                })
+            })
+        };
+
+        let mut catalog = self.build_troy_catalog();
+        if !matches!(target.endpoint, QuasarEndpoint::Local { .. })
+            && !catalog
+                .iter()
+                .any(|entry| entry.endpoint.same_endpoint(&target.endpoint))
+        {
+            let default_path = if target.endpoint.protocol().is_posix_remote() {
+                if target.target_path.trim().is_empty() {
+                    "/".to_owned()
+                } else {
+                    target.target_path.replace('\\', "/")
+                }
+            } else {
+                target.target_path.clone()
+            };
+            catalog.insert(
+                0,
+                troy_audit::types::EndpointCatalogEntry {
+                    id: "active-target".to_owned(),
+                    name: target.endpoint.display_label(),
+                    protocol: target.endpoint.protocol(),
+                    endpoint: target.endpoint.clone(),
+                    default_path,
+                    has_active_session: true,
+                    has_vault_secret: !matches!(target.auth, AuditAuthInput::None),
+                    requires_password_prompt: false,
+                    blocked_by_policy: None,
+                },
+            );
+        }
+        for entry in &mut catalog {
+            if !entry.has_active_session
+                && !entry.has_vault_secret
+                && secret_resolver(entry).is_some()
+            {
+                entry.has_vault_secret = true;
+                entry.requires_password_prompt = false;
+            }
+            if entry.requires_password_prompt
+                && matches!(
+                    entry.protocol,
+                    troy_audit::types::AuditProtocol::Ssh | troy_audit::types::AuditProtocol::Sftp
+                )
+                && ssh_resolver(&entry.endpoint)
+                    .is_some_and(|s| !s.key.trim().is_empty() || s.prefer_agent)
+            {
+                entry.requires_password_prompt = false;
+            }
+        }
+
+        let ssh_transport =
+            self.build_troy_ssh_transport_context(resolved_ssh_session.as_ref());
+        self.troy_audit.set_secret_resolver(Some(secret_resolver));
+        self.troy_audit.set_ssh_session_resolver(Some(ssh_resolver));
+        self.troy_audit.set_ssh_transport_context(ssh_transport);
+        self.troy_audit.set_streamer_config(self.streamer_mode);
+        self.troy_audit
+            .open_target(ctx, target, catalog, self.streamer_mode.enabled);
+    }
+
+    pub(crate) fn open_troy_audit_for_tab(&mut self, ctx: &egui::Context, tab_id: u64) {
+        if let Some(target) = self.build_troy_audit_target_for_tab(tab_id) {
+            self.open_troy_audit_target(ctx, target);
+        }
+    }
+
+    fn handle_troy_reveal_requests(&mut self, ctx: &egui::Context) {
+        use troy_audit::types::{AuditProtocol, QuasarEndpoint};
+
+        for req in self.troy_audit.drain_reveal_requests() {
+            match req.protocol {
+                AuditProtocol::S3 => {
+                    if let QuasarEndpoint::S3 { ref bucket, .. } = req.endpoint {
+                        let _ = self.s3.reveal_troy_s3_path(ctx, bucket, &req.remote_path);
+                    }
+                }
+                AuditProtocol::Local
+                | AuditProtocol::Smb
+                | AuditProtocol::Ssh
+                | AuditProtocol::Sftp
+                | AuditProtocol::Ftp => {
+                    if self.files.reveal_troy_path(&req) {
+                        ui_dialogs::Window::new(files::MANAGER_WINDOW_ID).focus_existing(ctx);
+                    }
+                }
+            }
+        }
     }
 
     fn build_port_forwards_target(
@@ -6031,7 +7068,7 @@ impl App {
         let target = tab_id.and_then(|id| self.build_port_forwards_target(id));
         self.port_forwards_state.open_for_target(target);
         ui_dialogs::Window::new("msg.2ff7e733d3b7c878")
-            .id(egui::Id::new("ssh-port-forwards-window"))
+            .id(egui::Id::unique("ssh-port-forwards-window"))
             .focus_existing(ctx);
     }
 
@@ -6133,7 +7170,7 @@ impl App {
         let mut open = true;
         let mut pending_action = None;
         ui_dialogs::Window::new("msg.1f438e719794e7a8")
-            .id(egui::Id::new("saved-snippets-window"))
+            .id(egui::Id::unique("saved-snippets-window"))
             .default_width(540.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -6385,7 +7422,7 @@ impl App {
         let mut chosen_target: Option<ssh_port_forward::PortForwardsTarget> = None;
         let streamer = self.streamer_mode;
         ui_dialogs::Window::new("msg.2ff7e733d3b7c878")
-            .id(egui::Id::new("ssh-port-forwards-window"))
+            .id(egui::Id::unique("ssh-port-forwards-window"))
             .default_width(580.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -6680,7 +7717,8 @@ impl App {
         let highlight = self.appearance.terminal_highlight();
         let wcag_min_contrast = self.appearance.wcag_min_contrast();
         ui_dialogs::Window::new("msg.25a2993b836f16a4")
-            .id(egui::Id::new("asciicast-player-window"))
+            .id(egui::Id::unique("asciicast-player-window"))
+            .independent(true)
             .default_size([720.0, 460.0])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -6760,8 +7798,8 @@ impl App {
                     if let Some(parser) = &self.asciicast_player_parser {
                         let screen = parser.screen();
                         let (rows, cols) = screen.size();
-                        let cell_w = ui.fonts(|f| f.glyph_width(&font, 'M')).max(4.0);
-                        let cell_h = (ui.fonts(|f| f.row_height(&font)).ceil() + 2.0).max(8.0);
+                        let cell_w = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'M')).max(4.0);
+                        let cell_h = (ui.ctx().fonts_mut(|f| f.row_height(&font)).ceil() + 2.0).max(8.0);
                         let desired = egui::vec2(
                             f32::from(cols.get()) * cell_w + terminal_paint::TERMINAL_LEFT_PADDING + 4.0,
                             f32::from(rows.get()) * cell_h + 4.0,
@@ -6813,7 +7851,7 @@ impl App {
                     .unwrap_or_default();
                 let is_save = request_save_cast;
                 let req = file_picker::Request {
-                    id: egui::Id::new(if is_save {
+                    id: egui::Id::unique(if is_save {
                         "asciicast-save-picker"
                     } else {
                         "asciicast-open-picker"
@@ -6855,7 +7893,7 @@ impl App {
         let mut apply_hotkey: Option<Option<tray::SummonHotkey>> = None;
         let supported = tray::summon_hotkey_supported_on_platform();
         ui_dialogs::Window::new("msg.fce323bebb78180d")
-            .id(egui::Id::new("summon-hotkey-window"))
+            .id(egui::Id::unique("summon-hotkey-window"))
             .default_width(440.0)
             .open(&mut open)
             .show(ctx, |ui| {
@@ -7061,7 +8099,7 @@ impl App {
         let mut chosen_target: Option<host_tools::HostToolsTarget> = None;
         let service_manager = self.host_tools_state.service_manager;
         ui_dialogs::Window::new("msg.773a69332e58c610")
-            .id(egui::Id::new("host-tools-window"))
+            .id(egui::Id::unique("host-tools-window"))
             .default_size([640.0, 440.0])
             .open(&mut open)
             .show(ctx, |ui| {
@@ -7082,7 +8120,7 @@ impl App {
                         if ui
                             .add_enabled(
                                 target_idx.is_some(),
-                                egui::SelectableLabel::new(
+                                egui::Button::selectable(
                                     self.host_tools_state.active_tab == tab,
                                     crate::i18n::text(label_key),
                                 ),
@@ -7301,7 +8339,7 @@ impl App {
                 "msg.773a69332e58c610"
             };
             ui_dialogs::Window::new(title_key)
-                .id(egui::Id::new("host-tools-mutation-confirm"))
+                .id(egui::Id::unique("host-tools-mutation-confirm"))
                 .modal(true)
                 .collapsible(false)
                 .resizable(false)
@@ -7320,11 +8358,11 @@ impl App {
                                 )
                             });
                         });
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(Color32::from_rgb(86, 18, 18))
                             .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .corner_radius(4.0)
                             .show(ui, |ui| {
                                 ui.colored_label(
                                     Color32::from_rgb(255, 220, 220),
@@ -7444,11 +8482,11 @@ impl App {
         let is_dirty = self.output_triggers_manager.is_dirty();
         let save_in_flight = self.output_triggers_manager.save_in_flight;
         let owner_vp = ui_dialogs::Window::new("msg.2e969c21c966bf28")
-            .id(egui::Id::new("output-triggers-window"))
+            .id(egui::Id::unique("output-triggers-window"))
             .viewport_id();
         ui_dialogs::Window::new("msg.2e969c21c966bf28")
-            .id(egui::Id::new("output-triggers-window"))
-            .default_size([620.0, 520.0])
+            .id(egui::Id::unique("output-triggers-window"))
+            .default_size([620.0, 600.0])
             .open(&mut open)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -7921,7 +8959,7 @@ impl App {
             let mut confirmed = false;
             let mut cancelled = false;
             ui_dialogs::Window::new("msg.be99b13612015a48")
-                .id(egui::Id::new("output-trigger-delete-confirm"))
+                .id(egui::Id::unique("output-trigger-delete-confirm"))
                 .owner(owner_vp)
                 .open(&mut modal_open)
                 .modal(true)
@@ -7968,7 +9006,7 @@ impl App {
             let mut confirmed = false;
             let mut cancelled = false;
             ui_dialogs::Window::new("msg.7bc83e1a4ec1b8d7")
-                .id(egui::Id::new("output-trigger-enable-cmd-confirm"))
+                .id(egui::Id::unique("output-trigger-enable-cmd-confirm"))
                 .owner(owner_vp)
                 .open(&mut modal_open)
                 .modal(true)
@@ -8237,7 +9275,7 @@ impl App {
     }
 
     fn terminal_input_id(tab: &Terminal) -> egui::Id {
-        egui::Id::new(("terminal-input", tab.id))
+        egui::Id::unique(("terminal-input", tab.id))
     }
 
     fn terminal_keyboard_active(&self, ctx: &egui::Context) -> bool {
@@ -8299,7 +9337,7 @@ impl App {
                         );
                         if reset || steps != 0.0 {
                             let view = ssh_view_zoom::View::Explorer;
-                            let default_size = egui::TextStyle::Body.resolve(&ctx.style()).size;
+                            let default_size = egui::TextStyle::Body.resolve(&ctx.global_style()).size;
                             let next = if reset {
                                 default_size
                             } else {
@@ -8323,7 +9361,7 @@ impl App {
                         );
                         if reset || steps != 0.0 {
                             let view = ssh_view_zoom::View::Ai;
-                            let default_size = egui::TextStyle::Body.resolve(&ctx.style()).size;
+                            let default_size = egui::TextStyle::Body.resolve(&ctx.global_style()).size;
                             let next = if reset {
                                 default_size
                             } else {
@@ -8342,7 +9380,7 @@ impl App {
         let Some(tab) = self.tabs.iter_mut().find(|tab| {
             let expected_vp = if detached_ids.contains(&tab.id) {
                 ui_dialogs::Window::new_display("")
-                    .id(egui::Id::new(("detached-terminal-window", tab.id)))
+                    .id(egui::Id::unique(("detached-terminal-window", tab.id)))
                     .viewport_id()
             } else {
                 egui::ViewportId::ROOT
@@ -8642,6 +9680,7 @@ impl App {
             ssh_agent: ssh_agent::Manager::default(),
             ssh_agent_tab: None,
             s3: s3_browser::Browser::default(),
+            troy_audit: troy_audit::window::TroyAuditWindow::new(),
             dialog: false,
             error,
             message_log: message_log::MessageLog::default(),
@@ -9136,9 +10175,17 @@ impl App {
                 return Err(error);
             }
         };
+        let log_name = profile.name.clone();
+        let log_endpoint = format!("{}@{}:{}", profile.user, profile.host, profile.port);
         let mut terminal = Terminal::from_io(profile.name.clone(), connection, None);
         terminal.set_encoding(profile.encoding)?;
         terminal.track_ssh_directory(profile);
+        self.connection_error_log.record_raw(
+            connection_error_log::Protocol::Ssh,
+            &log_name,
+            &log_endpoint,
+            "Connecting OpenSSH terminal session",
+        );
         Ok(terminal)
     }
 
@@ -9378,7 +10425,7 @@ impl App {
             let mut confirm = false;
             let mut decline = false;
             ui_dialogs::Window::new("msg.78dd73fcda60e0c2")
-                .id(egui::Id::new("ssh-profile-move-credentials"))
+                .id(egui::Id::unique("ssh-profile-move-credentials"))
                 .modal(true)
                 .open(&mut open)
                 .default_width(540.)
@@ -9468,7 +10515,7 @@ impl App {
         };
         broker.activate_owner(owner);
         let request = file_picker::Request {
-            id: egui::Id::new("ssh-profile-file-picker"),
+            id: egui::Id::unique("ssh-profile-file-picker"),
             owner: viewport,
             title: Some(title),
             mode,
@@ -9565,6 +10612,17 @@ impl App {
         terminal.set_highlight_config(self.highlight_config.clone());
         self.apply_terminal_defaults(&mut terminal);
         self.start_port_terminal_logging(&mut terminal);
+        if !terminal.is_cold() {
+            if let Some(workspace_tabs::Tab::Port(port_profile)) = terminal.workspace_tab() {
+                let (protocol, endpoint, summary) = port_profile.diagnostic_log_target();
+                self.connection_error_log.record_raw(
+                    protocol,
+                    &port_profile.name,
+                    &endpoint,
+                    &format!("Connecting {summary}"),
+                );
+            }
+        }
         let tab_id = terminal.id;
         let is_prod = self.tab_is_prod(&terminal);
         self.broadcast_groups.register_tab(tab_id, is_prod);
@@ -9580,6 +10638,17 @@ impl App {
         terminal.set_highlight_config(self.highlight_config.clone());
         self.apply_terminal_defaults(&mut terminal);
         self.start_port_terminal_logging(&mut terminal);
+        if !terminal.is_cold() {
+            if let Some(workspace_tabs::Tab::Port(port_profile)) = terminal.workspace_tab() {
+                let (protocol, endpoint, summary) = port_profile.diagnostic_log_target();
+                self.connection_error_log.record_raw(
+                    protocol,
+                    &port_profile.name,
+                    &endpoint,
+                    &format!("Connecting {summary}"),
+                );
+            }
+        }
         let tab_id = terminal.id;
         let is_prod = self.tab_is_prod(&terminal);
         self.broadcast_groups.register_tab(tab_id, is_prod);
@@ -10372,11 +11441,11 @@ impl App {
             self.workspace_sets_corrupt_error.is_some() || self.workspace_sets_worker.is_busy();
         let env_registry = self.appearance.env_registry().clone();
         let owner_vp = ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
-            .id(egui::Id::new("workspace-sets-window"))
+            .id(egui::Id::unique("workspace-sets-window"))
             .viewport_id();
 
         ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
-            .id(egui::Id::new("workspace-sets-window"))
+            .id(egui::Id::unique("workspace-sets-window"))
             .open(&mut open)
             .default_size([560.0, 440.0])
             .show(ctx, |ui| {
@@ -10411,7 +11480,8 @@ impl App {
                     ui_widgets::field_label(ui, crate::i18n::text("msg.c9eb348f52b2f5a5"));
                     let save_label = crate::i18n::text("msg.a8cc1bf91222485f");
                     let save_width = ui
-                        .fonts(|fonts| {
+                        .ctx()
+                        .fonts_mut(|fonts| {
                             fonts.layout_no_wrap(
                                 save_label.to_owned(),
                                 egui::TextStyle::Button.resolve(ui.style()),
@@ -10471,7 +11541,7 @@ impl App {
                             for (index, set) in self.workspace_sets.iter().enumerate() {
                                 ui.push_id(("workspace-set", index, &set.name), |ui| {
                                     egui::Frame::group(ui.style())
-                                        .inner_margin(8.0)
+                                        .inner_margin(8)
                                         .show(ui, |ui| {
                                             ui.set_width(ui.available_width());
                                             ui.horizontal_wrapped(|ui| {
@@ -10584,7 +11654,7 @@ impl App {
             let mut confirmed = false;
             let mut cancelled = false;
             ui_dialogs::Window::new("msg.5db87549827bde55")
-                .id(egui::Id::new("workspace-set-delete-confirmation"))
+                .id(egui::Id::unique("workspace-set-delete-confirmation"))
                 .owner(owner_vp)
                 .open(&mut confirm_open)
                 .modal(true)
@@ -10630,7 +11700,7 @@ impl App {
             let mut rename = false;
             let mut cancel = false;
             ui_dialogs::Window::new("msg.c20163fda1931290")
-                .id(egui::Id::new("workspace-set-collision-confirmation"))
+                .id(egui::Id::unique("workspace-set-collision-confirmation"))
                 .owner(owner_vp)
                 .open(&mut modal_open)
                 .modal(true)
@@ -10683,7 +11753,7 @@ impl App {
             let mut force_replace = false;
             let mut cancel = false;
             ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
-                .id(egui::Id::new("workspace-set-conflict-confirmation"))
+                .id(egui::Id::unique("workspace-set-conflict-confirmation"))
                 .owner(owner_vp)
                 .open(&mut modal_open)
                 .modal(true)
@@ -10805,16 +11875,12 @@ impl App {
         if let Some(analysis) = analysis {
             let owner_viewport = if is_detached {
                 ui_dialogs::Window::new_display("")
-                    .id(egui::Id::new(("detached-terminal-window", selected_id)))
+                    .id(egui::Id::unique(("detached-terminal-window", selected_id)))
                     .viewport_id()
             } else {
                 egui::ViewportId::ROOT
             };
-            self.pending_paste_transform = if analysis.trailing_break && analysis.lines == 1 {
-                paste_guard::PasteTransform::StripTrailingNewline
-            } else {
-                paste_guard::PasteTransform::AsIs
-            };
+            self.pending_paste_transform = paste_guard::PasteTransform::AsIs;
             self.pending_paste = Some(paste_guard::PendingPaste {
                 text,
                 analysis,
@@ -11772,7 +12838,8 @@ impl App {
             let mut open = true;
             let mut reattach = false;
             ui_dialogs::Window::new_display(title)
-                .id(egui::Id::new(("detached-terminal-window", tab_id)))
+                .id(egui::Id::unique(("detached-terminal-window", tab_id)))
+                .independent(true)
                 .default_size([960.0, 640.0])
                 .open(&mut open)
                 .show(ctx, |ui| {
@@ -11825,15 +12892,15 @@ impl App {
                     });
                     ui.separator();
                     if explorer_open {
-                        egui::SidePanel::left(egui::Id::new(("detached-ssh-explorer", tab_id)))
+                        egui::Panel::left(egui::Id::unique(("detached-ssh-explorer", tab_id)))
                             .resizable(true)
-                            .default_width(240.0)
-                            .show_inside(ui, |ui| {
+                            .default_size(240.0)
+                            .show(ui, |ui| {
                                 self.files.render_detached_ssh_explorer(ui, tab_id);
                             });
                     }
                     let mut detached_input = None;
-                    egui::CentralPanel::default().show_inside(ui, |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
                         if self.tabs.get(index).is_some_and(|t| self.tab_is_prod(t)) {
                             env_labels::paint_prod_top_stripe(ui.painter(), ui.max_rect());
                         }
@@ -11956,7 +13023,8 @@ impl App {
             let mut open = true;
             let mut reattach = false;
             ui_dialogs::Window::new_display(title)
-                .id(egui::Id::new(("detached-rdp-window", rdp_id)))
+                .id(egui::Id::unique(("detached-rdp-window", rdp_id)))
+                .independent(true)
                 .default_size([1120.0, 720.0])
                 .body_scroll(false)
                 .restore_fullscreen_before_close()
@@ -12161,8 +13229,8 @@ impl App {
             delete_rule: crate::i18n::text("msg.be99b13612015a48"),
         };
         ui_dialogs::Window::new("msg.8462cc50c43007c8")
-            .id(egui::Id::new("terminal-highlight-rules-editor"))
-            .default_size([560.0, 440.0])
+            .id(egui::Id::unique("terminal-highlight-rules-editor"))
+            .default_size([560.0, 540.0])
             .open(&mut open)
             .show(ctx, |ui| {
                 changed |= terminal_highlight::show_rules_editor(
@@ -12188,7 +13256,7 @@ impl App {
                         ) {
                             broker.activate_owner(owner);
                             let req = file_picker::Request {
-                                id: egui::Id::new("highlight-rules-export-picker"),
+                                id: egui::Id::unique("highlight-rules-export-picker"),
                                 owner: viewport,
                                 title: Some("msg.361d70696aab9702"),
                                 mode: file_picker::Mode::SaveFile,
@@ -12228,7 +13296,7 @@ impl App {
                         ) {
                             broker.activate_owner(owner);
                             let req = file_picker::Request {
-                                id: egui::Id::new("highlight-rules-import-picker"),
+                                id: egui::Id::unique("highlight-rules-import-picker"),
                                 owner: viewport,
                                 title: Some("msg.011008fbaa2d6945"),
                                 mode: file_picker::Mode::OpenFile,
@@ -12276,11 +13344,12 @@ impl App {
         }
     }
 
-    fn show_workspace_ui(&mut self, ctx: &egui::Context) -> bool {
-        let compact = ctx.screen_rect().width() < 850.;
+    fn show_workspace_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let ctx = &ui.ctx().clone();
+        let compact = ctx.content_rect().width() < 850.;
         let main_workspace_empty =
             self.attached_terminal_indices().is_empty() && self.attached_rdp_entries().is_empty();
-        egui::TopBottomPanel::top("brand").show(ctx, |ui| {
+        egui::Panel::top("brand").show(ui, |ui| {
             let (open_palette, revoke_agent) = render_main_window_header_full(
                 ui,
                 compact,
@@ -12302,7 +13371,7 @@ impl App {
         if !self.appearance.minimalist_mode()
             && !ui_dialogs::modal_is_open(ctx)
             && self.screensaver.show(
-                ctx,
+                ui,
                 self.appearance.screensaver_minutes(),
                 self.appearance.reduced_motion(),
                 self.appearance.accent(),
@@ -12313,13 +13382,13 @@ impl App {
             self.message_log.show(ctx);
             return false;
         }
-        let short_terminal = ctx.screen_rect().height() < 420. && !self.tabs.is_empty();
+        let short_terminal = ctx.content_rect().height() < 420. && !self.tabs.is_empty();
         let layout_focus = false;
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         self.app_update.dialogs(ctx);
         let mut cancel_restoration = false;
         if let Some(restore) = &self.restoring_tabs {
-            egui::TopBottomPanel::top("workspace-restoration-progress").show(ctx, |ui| {
+            egui::Panel::top("workspace-restoration-progress").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     let total = restore.opened.len();
                     let waiting = if restore.waiting.is_some() { 1 } else { 0 };
@@ -12328,7 +13397,7 @@ impl App {
                     ui.label(crate::tr_format!("msg.a696bad275095f70", opened = opened));
                     crate::motion::progress(
                         ui,
-                        egui::Id::new("workspace-restoration-progress-bar"),
+                        egui::Id::unique("workspace-restoration-progress-bar"),
                         processed as f32 / total.max(1) as f32,
                         format!("{processed} / {total}"),
                         restore.waiting.is_none(),
@@ -12354,7 +13423,7 @@ impl App {
                 self.workspace_tabs.report_restoration(restore.failures);
             }
         }
-        render_root_navigation_rail(ctx, |ui, region| match region {
+        render_root_navigation_rail(ui, |ui, region| match region {
             NavigationRailRegion::SettingsMenu => self.settings_menu_contents(ui),
             NavigationRailRegion::Navigation => self.navigation(ui),
         });
@@ -12385,7 +13454,7 @@ impl App {
         }
         let palette_owns_input = self.command_palette.is_open();
         self.show_command_palette(ctx);
-        self.show_sessions_panel(ctx);
+        self.show_sessions_panel(ui);
         while let Some(profile) = self.saved_ssh_queue.front() {
             let needs_vault_unlock = (profile.vault_certificate.is_some()
                 || (!profile.uses_openssh()
@@ -12414,7 +13483,7 @@ impl App {
             let mut confirmed = false;
             let mut cancel = false;
             ui_dialogs::Window::new("msg.3970fdcea77bba8c")
-                .id(egui::Id::new("saved-other-delete-confirmation"))
+                .id(egui::Id::unique("saved-other-delete-confirmation"))
                 .open(&mut open)
                 .modal(true)
                 .show(ctx, |ui| {
@@ -12430,11 +13499,11 @@ impl App {
                                 )
                             });
                         });
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(Color32::from_rgb(86, 18, 18))
                             .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .corner_radius(4.0)
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -12481,7 +13550,7 @@ impl App {
             let mut confirmed = false;
             let mut cancel = false;
             ui_dialogs::Window::new("msg.3970fdcea77bba8c")
-                .id(egui::Id::new("saved-ssh-delete-confirmation"))
+                .id(egui::Id::unique("saved-ssh-delete-confirmation"))
                 .open(&mut open)
                 .modal(true)
                 .show(ctx, |ui| {
@@ -12497,11 +13566,11 @@ impl App {
                                 )
                             });
                         });
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(Color32::from_rgb(86, 18, 18))
                             .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .corner_radius(4.0)
                             .show(ui, |ui| {
                                 ui.add(
                                     egui::Label::new(
@@ -12572,7 +13641,7 @@ impl App {
                 self.pending_saved_remove = None;
             }
         }
-        let stopped_recording = self.show_status_bar(ctx, compact, short_terminal);
+        let stopped_recording = self.show_status_bar(ui, compact, short_terminal);
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         self.app_update.show_banner_with_minimalist(
             ctx,
@@ -12585,14 +13654,14 @@ impl App {
         let mut start_macro = None;
         egui::CentralPanel::default()
             .frame(
-                egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin {
-                    left: 5.,
-                    right: 8.,
-                    top: 8.,
-                    bottom: 8.,
+                egui::Frame::central_panel(&ctx.global_style()).inner_margin(egui::Margin {
+                    left: 5,
+                    right: 8,
+                    top: 8,
+                    bottom: 8,
                 }),
             )
-            .show(ctx, |ui| {
+            .show(ui, |ui| {
                 let attached_terms = self.attached_terminal_indices();
                 let attached_rdp = self.attached_rdp_entries();
                 if attached_terms.is_empty() && attached_rdp.is_empty() {
@@ -12667,7 +13736,11 @@ impl App {
                             address: entry.address.clone(),
                             group: entry.group.clone(),
                             ping_host: if allow_ping && allowed {
-                                entry.ping_host.clone()
+                                self.other_saved_reachability_endpoint(entry)
+                                    .map(|(host, port)| {
+                                        matrix_servers::format_ping_endpoint(&host, port)
+                                    })
+                                    .or_else(|| entry.ping_host.clone())
                             } else {
                                 None
                             },
@@ -13677,8 +14750,7 @@ impl App {
                                 rect.shrink(1.0),
                                 4.0,
                                 Color32::from_rgb(16, 19, 24),
-                                egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 66)),
-                            );
+                                egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 66)), egui::StrokeKind::Inside,);
                             empty_pane.vertical_centered(|ui| {
                                 let avail_h = ui.available_height();
                                 ui.add_space(((avail_h - 44.0) * 0.5).max(8.0));
@@ -13751,8 +14823,9 @@ impl App {
         stopped_recording
     }
 
-    fn show_status_bar(&mut self, ctx: &egui::Context, compact: bool, short_terminal: bool) -> bool {
-        let footer = egui::TopBottomPanel::bottom("status").show(ctx, |ui| {
+    fn show_status_bar(&mut self, ui: &mut egui::Ui, compact: bool, short_terminal: bool) -> bool {
+        let ctx = &ui.ctx().clone();
+        let footer = egui::Panel::bottom("status").show(ui, |ui| {
             let mut stopped_recording = false;
             ui.horizontal_wrapped(|ui| {
                 if short_terminal {
@@ -13787,7 +14860,7 @@ impl App {
                 if self.multiple_live_terminals() {
                     let broadcast = ui.add(egui::Checkbox::new(
                         &mut self.broadcast,
-                        if ctx.screen_rect().width() < 450. || compact {
+                        if ctx.content_rect().width() < 450. || compact {
                             crate::i18n::text("msg.03132201881a55fb")
                         } else {
                             crate::i18n::text("msg.c69ff4ddbe7414b1")
@@ -13953,7 +15026,7 @@ impl App {
                     .clicked()
                 {
                     self.broadcast_groups.set_group(active_id, None);
-                    ui.close_menu();
+                    ui.close();
                 }
                 let mut groups = vec!["A".to_owned(), "B".to_owned(), "C".to_owned()];
                 for existing in self.broadcast_groups.all_groups() {
@@ -13967,7 +15040,7 @@ impl App {
                         .is_some_and(|g| g.eq_ignore_ascii_case(&group));
                     if ui.selectable_label(selected_group, &group).clicked() {
                         self.broadcast_groups.set_group(active_id, Some(&group));
-                        ui.close_menu();
+                        ui.close();
                     }
                 }
             });
@@ -14006,7 +15079,7 @@ impl App {
         let resize = ui_widgets::vertical_splitter(
             ui,
             grip,
-            ui.id().with(("ai-height-grip", id)),
+            ui.scope_id().with(("ai-height-grip", id)),
             &mut height,
             available.y,
             self.appearance.accent(),
@@ -14087,7 +15160,7 @@ impl App {
         let mut requested_export: Option<(u64, terminal_export::ExportKind)> = None;
         let mut requested_zmodem_pick: Option<(u64, zmodem::ZmodemDirection)> = None;
         let other_bubble_tab_live = ctx
-            .data(|data| data.get_temp::<(u64, egui::Pos2)>(egui::Id::new("terminal-paste-bubble-state")))
+            .data(|data| data.get_temp::<(u64, egui::Pos2)>(egui::Id::unique("terminal-paste-bubble-state")))
             .is_some_and(|(bid, _)| {
                 self.tabs
                     .iter()
@@ -14137,7 +15210,7 @@ impl App {
                         crate::i18n::text("msg.36b4c0b07f08c596"),
                     )
                     .clicked();
-                    let cold_input_free = !ctx.wants_keyboard_input()
+                    let cold_input_free = !ctx.egui_wants_keyboard_input()
                         || ctx.memory(|m| m.has_focus(Self::terminal_input_id(tab)));
                     let r_pressed = !ui_dialogs::modal_is_open(&ctx)
                         && !self.command_palette.is_open()
@@ -14258,7 +15331,7 @@ impl App {
                         ] {
                             if ui.button(crate::i18n::text(label_key)).clicked() {
                                 requested_export = Some((tab.id, kind));
-                                ui.close_menu();
+                                ui.close();
                             }
                         }
                     },
@@ -14346,6 +15419,7 @@ impl App {
         let mut open_snippets_for_tab: Option<u64> = None;
         let mut toggle_port_forwards_for_tab: Option<u64> = None;
         let mut toggle_host_tools_for_tab: Option<u64> = None;
+        let mut open_disk_auditor_for_tab: Option<u64> = None;
         for toolbar_action in toolbar_actions {
             match toolbar_action {
                 terminal_toolbar::ToolbarAction::OpenSnippets => {
@@ -14359,6 +15433,9 @@ impl App {
                 }
                 terminal_toolbar::ToolbarAction::OpenHostTools => {
                     toggle_host_tools_for_tab = Some(tab.id);
+                }
+                terminal_toolbar::ToolbarAction::OpenDiskAuditor => {
+                    open_disk_auditor_for_tab = Some(tab.id);
                 }
                 terminal_toolbar::ToolbarAction::ToggleAsciicast => {
                     if tab.is_asciicast_recording() {
@@ -14419,10 +15496,10 @@ impl App {
                 accent: self.appearance.accent(),
                 monitoring_enabled: self.appearance.ssh_monitoring_enabled(),
             };
-            egui::TopBottomPanel::bottom(egui::Id::new(("ssh-status", tab.id)))
+            egui::Panel::bottom(egui::Id::unique(("ssh-status", tab.id)))
                 .frame(egui::Frame::side_top_panel(ui.style()).fill(egui::Color32::from_gray(42)))
                 .show_separator_line(true)
-                .show_inside(ui, |ui| {
+                .show(ui, |ui| {
                     ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(210));
                     toggled_ssh_monitoring = show_ssh_status_bar_contents(ui, &status_data);
                 });
@@ -14455,9 +15532,9 @@ impl App {
         } else {
             self.terminal_fonts.font(font_size)
         };
-        let cell_width = ui.fonts(|f| f.glyph_width(&font, 'M'));
+        let cell_width = ui.ctx().fonts_mut(|f| f.glyph_width(&font, 'M'));
         let cell_height =
-            ((ui.fonts(|fonts| fonts.row_height(&font)).ceil() + 2.0) * self.appearance.line_height_scale()).max(4.0);
+            ((ui.ctx().fonts_mut(|fonts| fonts.row_height(&font)).ceil() + 2.0) * self.appearance.line_height_scale()).max(4.0);
         let available = ui.available_size().max(egui::Vec2::ZERO);
         let left_padding = terminal_paint::TERMINAL_LEFT_PADDING;
         let horizontal_padding = left_padding + 2.0;
@@ -14470,7 +15547,7 @@ impl App {
         let (rows, cols) = tab.actual_size();
         let search_scroll = tab.take_search_scroll_request();
         let input_revision = tab.input_revision();
-        let input_scroll_id = egui::Id::new(("terminal-canvas-input-revision", tab.id));
+        let input_scroll_id = egui::Id::unique(("terminal-canvas-input-revision", tab.id));
         let input_changed = ctx.data_mut(|data| {
             let previous = data.get_temp::<u64>(input_scroll_id);
             data.insert_temp(input_scroll_id, input_revision);
@@ -14480,7 +15557,7 @@ impl App {
         let canvas_output = egui::ScrollArea::both()
             .id_salt(("terminal-canvas", tab.id))
             .auto_shrink([false, false])
-            .drag_to_scroll(false)
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
             .animated(false)
             .show_viewport(ui, |ui, viewport| {
         let canvas_size = egui::vec2(
@@ -14551,7 +15628,7 @@ impl App {
                 || canvas_size.y <= viewport.height()
                     && !(modifiers.shift && canvas_size.x > viewport.width()))
         {
-            let scroll = ctx.input(|i| i.raw_scroll_delta.y);
+            let scroll = ctx.input(|i| i.smooth_scroll_delta.y);
             if scroll.abs() > 0.0 {
                 tab.scroll(if scroll > 0.0 { 3 } else { -3 });
                 ctx.input_mut(|input| input.smooth_scroll_delta.y = 0.0);
@@ -14725,7 +15802,7 @@ impl App {
         } else {
             None
         };
-        let ctx_fold_id = egui::Id::new(("terminal-ctx-fold-target", tab.id));
+        let ctx_fold_id = egui::Id::unique(("terminal-ctx-fold-target", tab.id));
         if local_mouse && !connect_screen_active && response.secondary_clicked() {
             let fold_target = response.interact_pointer_pos().and_then(|pos| {
                 if let Some(start_abs_row) = terminal_paint::hit_test_fold_target(&paint_hits, pos)
@@ -14795,7 +15872,7 @@ impl App {
                 ));
             }
             let badge_font = egui::FontId::proportional(12.0);
-            let galley = ui.fonts(|f| f.layout_no_wrap(badge, badge_font, Color32::WHITE));
+            let galley = ui.ctx().fonts_mut(|f| f.layout_no_wrap(badge, badge_font, Color32::WHITE));
             let pill_size = galley.size() + egui::vec2(14.0, 6.0);
             let pill_pos = egui::pos2(
                 visible_rect.left() + 6.0,
@@ -14810,8 +15887,7 @@ impl App {
             painter.rect_stroke(
                 pill_rect,
                 4.0,
-                egui::Stroke::new(1.0_f32, self.appearance.accent()),
-            );
+                egui::Stroke::new(1.0_f32, self.appearance.accent()), egui::StrokeKind::Inside,);
             painter.galley(pill_rect.min + egui::vec2(7.0, 3.0), galley, Color32::WHITE);
         }
         if let Some(hovered) = &hovered_link {
@@ -14824,8 +15900,7 @@ impl App {
                 painter.rect_stroke(
                     rect.shrink(1.0),
                     4.0,
-                    egui::Stroke::new(2.0_f32, self.appearance.accent().gamma_multiply(opacity)),
-                );
+                    egui::Stroke::new(2.0_f32, self.appearance.accent().gamma_multiply(opacity)), egui::StrokeKind::Inside,);
             }
         }
         let (cursor_row, cursor_col) = screen.cursor_position();
@@ -14866,7 +15941,7 @@ impl App {
                     layout_english: terminal_paint::is_english_keyboard_layout(&ctx, focused),
                     idle_for,
                     time: ctx.input(|input| input.time),
-                    smooth_id: Some(egui::Id::new(("quasar-smooth-cursor", tab.id))),
+                    smooth_id: Some(egui::Id::unique(("quasar-smooth-cursor", tab.id))),
                 },
             );
         }
@@ -14881,7 +15956,7 @@ impl App {
                     (cursor_rect.bottom() + 2.0).min((visible_rect.bottom() - 160.0).max(visible_rect.top())),
                 );
                 let mut picked_completion_idx: Option<usize> = None;
-                egui::Area::new(egui::Id::new(("terminal-completion-popup", tab.id)))
+                egui::Area::new(egui::Id::unique(("terminal-completion-popup", tab.id)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(popup_pos)
                     .show(&ctx, |ui| {
@@ -14930,7 +16005,7 @@ impl App {
                     i.raw
                         .dropped_files
                         .iter()
-                        .filter_map(|f| f.path.clone())
+                        .map(|f| f.path().to_path_buf())
                         .collect()
                 });
                 if !dropped.is_empty() {
@@ -14970,7 +16045,12 @@ impl App {
             );
             let ime_cursor_rect = egui::Rect::from_min_size(ime_position, ime_size);
             ctx.output_mut(|output| {
-                output.ime = Some(egui::output::IMEOutput { rect: visible_rect, cursor_rect: ime_cursor_rect })
+                output.ime = Some(egui::output::IMEOutput {
+                    purpose: egui::IMEPurpose::Normal,
+                    rect: visible_rect,
+                    cursor_rect: ime_cursor_rect,
+                    should_interrupt_composition: false,
+                })
             });
             tab.ime.paint(
                 &painter,
@@ -15040,7 +16120,7 @@ impl App {
         let vault_may_exist = self.vault.may_have_vault();
         let ctx_menu_open = ctx
             .data(|d| {
-                d.get_temp::<SshContextMenuState>(egui::Id::new((
+                d.get_temp::<SshContextMenuState>(egui::Id::unique((
                     "ssh-terminal-context-menu",
                     terminal_id,
                 )))
@@ -15049,7 +16129,7 @@ impl App {
         let ctx_menu_active = local_mouse && (ctx_menu_open || response.secondary_clicked());
         let quick_menu_state = if is_ssh_tab {
             ctx.data(|d| {
-                d.get_temp::<SshQuickMenuState>(egui::Id::new(("ssh-quick-menu", terminal_id)))
+                d.get_temp::<SshQuickMenuState>(egui::Id::unique(("ssh-quick-menu", terminal_id)))
             })
         } else {
             None
@@ -15305,7 +16385,7 @@ impl App {
                 }
             }
         }
-        let bubble_state_id = egui::Id::new("terminal-paste-bubble-state");
+        let bubble_state_id = egui::Id::unique("terminal-paste-bubble-state");
         let mut opened_bubble_this_frame = false;
         if tab.ssh_host().is_some()
             && !tab.ended
@@ -15327,21 +16407,21 @@ impl App {
             } else if tab.ended || tab.compatibility.line_mode {
                 ctx.data_mut(|data| data.remove::<(u64, egui::Pos2)>(bubble_state_id));
             } else {
-                let screen = ctx.screen_rect();
+                let screen = ctx.content_rect();
                 let label = crate::i18n::text("msg.051272a3fc9579ce");
-                let font_id = egui::TextStyle::Button.resolve(&ctx.style());
-                let galley = ctx.fonts(|fonts| {
+                let font_id = egui::TextStyle::Button.resolve(&ctx.global_style());
+                let galley = ctx.fonts_mut(|fonts| {
                     fonts.layout_no_wrap(label.to_owned(), font_id, egui::Color32::WHITE)
                 });
                 let est_size = galley.size() + egui::vec2(28.0, 20.0);
                 let pos = ui_widgets::cursor_toast_position(bubble_pos, est_size, screen);
                 let mut pasted = false;
-                let area_resp = egui::Area::new(egui::Id::new(("terminal-paste-bubble", terminal_id)))
+                let area_resp = egui::Area::new(egui::Id::unique(("terminal-paste-bubble", terminal_id)))
                     .order(egui::Order::Foreground)
                     .fixed_pos(pos)
                     .show(&ctx, |ui| {
                         egui::Frame::popup(ui.style())
-                            .inner_margin(6.0)
+                            .inner_margin(6)
                             .show(ui, |ui| {
                                 if ui.button(label).clicked() {
                                     pasted = true;
@@ -15472,6 +16552,9 @@ impl App {
             } else {
                 self.open_host_tools_for_tab(&ctx, Some(tab_id));
             }
+        }
+        if let Some(tab_id) = open_disk_auditor_for_tab {
+            self.open_troy_audit_for_tab(&ctx, tab_id);
         }
         if requested_async_paste_preview {
             let broadcast = !self.detached_tabs.contains(&target_tab_id)
@@ -15626,7 +16709,7 @@ impl App {
                 }
                 return;
             }
-            let paste_id = egui::Id::new(("terminal-explicit-paste", tab_id));
+            let paste_id = egui::Id::unique(("terminal-explicit-paste", tab_id));
             let requested = ctx
                 .data_mut(|data| data.get_temp::<f64>(paste_id))
                 .is_some_and(|time| ctx.input(|i| i.time) - time < 2.);
@@ -15775,7 +16858,7 @@ impl App {
                         let broadcast =
                             !is_detached && self.broadcast && self.multiple_live_terminals();
                         let preview_id =
-                            egui::Id::new(("terminal-explicit-paste-preview", tab_id));
+                            egui::Id::unique(("terminal-explicit-paste-preview", tab_id));
                         let now = ctx.input(|i| i.time);
                         let force_preview = ctx.data_mut(|data| {
                             let hit = data
@@ -15884,7 +16967,7 @@ impl eframe::App for App {
         let Some(tab) = self.tabs.iter().find(|tab| {
             let expected_vp = if detached_ids.contains(&tab.id) {
                 ui_dialogs::Window::new_display("")
-                    .id(egui::Id::new(("detached-terminal-window", tab.id)))
+                    .id(egui::Id::unique(("detached-terminal-window", tab.id)))
                     .viewport_id()
             } else {
                 egui::ViewportId::ROOT
@@ -15934,8 +17017,8 @@ impl eframe::App for App {
         self.ssh_font_zoom(ctx, input);
     }
 
-    fn update(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
-        self.update_ui(ctx);
+    fn ui(&mut self, ui: &mut egui::Ui, _: &mut eframe::Frame) {
+        self.update_ui(ui);
     }
 }
 
@@ -16318,12 +17401,12 @@ impl App {
                             let now_time = ctx.input(|i| i.time);
                             ctx.data_mut(|data| {
                                 data.insert_temp(
-                                    egui::Id::new(("terminal-explicit-paste", tab_id)),
+                                    egui::Id::unique(("terminal-explicit-paste", tab_id)),
                                     now_time,
                                 );
                                 if force_preview {
                                     data.insert_temp(
-                                        egui::Id::new(("terminal-explicit-paste-preview", tab_id)),
+                                        egui::Id::unique(("terminal-explicit-paste-preview", tab_id)),
                                         now_time,
                                     );
                                 }
@@ -16428,7 +17511,8 @@ impl App {
         terminal::sync_shell_proxy_export(self.appearance.shell_proxy_export());
     }
 
-    fn update_ui(&mut self, ctx: &egui::Context) {
+    fn update_ui(&mut self, ui: &mut egui::Ui) {
+        let ctx = &ui.ctx().clone();
         self.agent_ctx = Some(ctx.clone());
         let agent_policy_now = enterprise_policy::current();
         self.agent_policy_cache = agent_policy_now.clone();
@@ -16446,7 +17530,7 @@ impl App {
         if ctx.viewport_id() == egui::ViewportId::ROOT && self.root_window_fit.settle(ctx) {
             ctx.input(|input| {
                 self.root_window_state.observe(
-                    input.viewport(), input.screen_rect().size(), input.pixels_per_point(),
+                    input.viewport(), input.content_rect().size(), input.pixels_per_point(),
                 );
             });
         }
@@ -16477,6 +17561,21 @@ impl App {
                         }
                     }
                     for endpoint in self.rdp.reachability_endpoints() {
+                        seen.insert(endpoint);
+                    }
+                    for endpoint in self.ftp.reachability_endpoints() {
+                        seen.insert(endpoint);
+                    }
+                    for endpoint in self.s3.reachability_endpoints() {
+                        seen.insert(endpoint);
+                    }
+                    for endpoint in self.vnc.reachability_endpoints() {
+                        seen.insert(endpoint);
+                    }
+                    for endpoint in self.ports.reachability_endpoints() {
+                        seen.insert(endpoint);
+                    }
+                    for endpoint in self.network_shares.reachability_endpoints() {
                         seen.insert(endpoint);
                     }
                 }
@@ -16526,7 +17625,7 @@ impl App {
         group_choices.remove("");
         ctx.data_mut(|data| {
             data.insert_temp(
-                egui::Id::new("saved-connection-group-choices"),
+                egui::Id::unique("saved-connection-group-choices"),
                 group_choices.into_iter().collect::<Vec<_>>(),
             )
         });
@@ -16679,6 +17778,7 @@ impl App {
                 || self.files.has_active_connection()
                 || self.network_shares.has_active_connection()
                 || self.s3.has_active_connection()
+                || self.troy_audit.has_active_tasks()
                 || !self.ssh_preflights.is_empty()
                 || !self.saved_launch_queue.is_empty(),
             self.appearance.minimalist_mode(),
@@ -16695,7 +17795,7 @@ impl App {
             let mut cancel = false;
             let has_tray = self.tray.is_some() && tray::supports_hide_to_tray();
             ui_dialogs::Window::new("msg.631e5fffb9f18e7a")
-                .id(egui::Id::new("application-exit-confirmation"))
+                .id(egui::Id::unique("application-exit-confirmation"))
                 .default_width(360.)
                 .modal_min_width(360.)
                 .open(&mut open)
@@ -16714,11 +17814,11 @@ impl App {
                                 )
                             });
                         });
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(Color32::from_rgb(86, 18, 18))
                             .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                            .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                            .rounding(4.0)
+                            .inner_margin(egui::Margin::symmetric(8, 6))
+                            .corner_radius(4.0)
                             .show(ui, |ui| {
                                 for header in &prod_headers {
                                     ui.add(
@@ -17062,7 +18162,7 @@ impl App {
                     .is_some_and(|ms| ms.tab_ids.contains(&tab.id));
             let is_focused_active = if is_detached {
                 let vp_id = ui_dialogs::Window::new_display("")
-                    .id(egui::Id::new(("detached-terminal-window", tab.id)))
+                    .id(egui::Id::unique(("detached-terminal-window", tab.id)))
                     .viewport_id();
                 ctx.input(|i| {
                     i.raw
@@ -17399,6 +18499,16 @@ impl App {
                             connection_error_log::Protocol::Ssh,
                             &profile.name,
                             &terminal_directory::format_host_port(&profile.host, profile.port),
+                            &error,
+                        );
+                    } else if let Some(workspace_tabs::Tab::Port(port_profile)) =
+                        tab.workspace_tab()
+                    {
+                        let (protocol, endpoint, _) = port_profile.diagnostic_log_target();
+                        self.connection_error_log.record(
+                            protocol,
+                            &port_profile.name,
+                            &endpoint,
                             &error,
                         );
                     }
@@ -17807,7 +18917,7 @@ impl App {
         if let Some(action) = self.files.take_markdown_action() {
             self.handle_markdown_action(ctx, action);
         }
-        self.terminal_fonts.poll_in_appearance(ctx, self.appearance.visible);
+        self.terminal_fonts.poll_in_appearance(ctx, false);
         self.key_generator.poll();
         if let Some(cid) = self.key_generator.take_deploy_rejected_credential_id() {
             self.vault.mark_rejected(&cid);
@@ -18286,7 +19396,7 @@ impl App {
         let root_visible = !minimized && !self.hide_to_tray_pending;
         let any_detached_term_visible = self.detached_tabs.iter().any(|&id| {
             let vp_id = ui_dialogs::Window::new_display("")
-                .id(egui::Id::new(("detached-terminal-window", id)))
+                .id(egui::Id::unique(("detached-terminal-window", id)))
                 .viewport_id();
             ctx.input(|i| {
                 i.raw
@@ -18303,7 +19413,7 @@ impl App {
                 return false;
             }
             let vp_id = ui_dialogs::Window::new_display("")
-                .id(egui::Id::new(("detached-rdp-window", id)))
+                .id(egui::Id::unique(("detached-rdp-window", id)))
                 .viewport_id();
             let vp_minimized = ctx.input(|i| {
                 i.raw
@@ -18323,7 +19433,7 @@ impl App {
         if !(self.appearance.minimalist_mode() && !busy_activity) {
             ctx.request_repaint_after(std::time::Duration::from_millis(repaint_ms));
         }
-        let rdp_fullscreen = self.rdp.show_fullscreen_tab(ctx, self.active_rdp_tab, |viewport, id| {
+        let rdp_fullscreen = self.rdp.show_fullscreen_tab(ui, self.active_rdp_tab, |viewport, id| {
             if let Err(error) =
                 self.macros.handle_hotkeys(viewport, None, Some(macros::Target::Rdp(id)))
             {
@@ -18336,7 +19446,7 @@ impl App {
         let stopped_recording = if rdp_fullscreen {
             false
         } else {
-            self.show_workspace_ui(ctx)
+            self.show_workspace_ui(ui)
         };
         if let Some(id) = self.pending_close {
             let mut decision = self.skip_tab_close_confirmation.then_some(true);
@@ -18344,7 +19454,7 @@ impl App {
             let mut open_decisions_from_tab_close = false;
             let remaining_after_current = self.pending_close_queue.len();
             let mut remember = ctx.data_mut(|data| {
-                data.get_temp::<bool>(egui::Id::new(("remember-terminal-tab-close", id)))
+                data.get_temp::<bool>(egui::Id::unique(("remember-terminal-tab-close", id)))
                     .unwrap_or(false)
             });
             let mut dialog_open = true;
@@ -18403,7 +19513,7 @@ impl App {
                 decision = Some(false);
             }
             ctx.data_mut(|data| {
-                let key = egui::Id::new(("remember-terminal-tab-close", id));
+                let key = egui::Id::unique(("remember-terminal-tab-close", id));
                 if decision.is_some() {
                     data.remove::<bool>(key);
                 } else {
@@ -18451,7 +19561,7 @@ impl App {
             let mut decision = None;
             ui_dialogs::Window::new("msg.066b17c8fca8cf0c")
                 .open(&mut open)
-                .id(egui::Id::new("rename-tab-dialog"))
+                .id(egui::Id::unique("rename-tab-dialog"))
                 .collapsible(false)
                 .modal(true)
                 .resizable(false)
@@ -18667,6 +19777,19 @@ impl App {
         self.s3.process_vault(&mut self.vault);
         self.s3
             .show_with_broker(ctx, self.file_picker_broker.as_mut());
+        if let Some(target) = self.files.take_pending_troy_audit(ctx) {
+            self.open_troy_audit_target(ctx, target);
+        }
+        if let Some(target) = self.s3.take_pending_troy_audit() {
+            self.open_troy_audit_target(ctx, target);
+        }
+        if self.troy_audit.is_open() {
+            self.troy_audit.set_streamer_config(self.streamer_mode);
+            self.troy_audit.show(ctx);
+            self.handle_troy_reveal_requests(ctx);
+        } else {
+            self.troy_audit.poll_background(ctx);
+        }
         self.network_shares.show(ctx);
         if let Some(path) = self.network_shares.take_open_path() {
             let label = self.pending_network_share_label.take();
@@ -18860,7 +19983,7 @@ impl App {
         if let Some(snapshot) = self.workspace_tabs.show(ctx, can_restore) {
             self.reopen_tabs(snapshot);
         }
-        let startup_vault = egui::Id::new("startup-vault-unlock-reviewed");
+        let startup_vault = egui::Id::unique("startup-vault-unlock-reviewed");
         if !ctx.data(|data| data.get_temp::<bool>(startup_vault).unwrap_or(false))
             && (self.vault.needs_unlock() || self.vault.is_unlocked())
         {
@@ -18870,7 +19993,7 @@ impl App {
             ctx.data_mut(|data| data.insert_temp(startup_vault, true));
         }
         self.show_profile_move_offer(ctx);
-        let profile_editor_id = egui::Id::new("ssh-profile-editor");
+        let profile_editor_id = egui::Id::unique("ssh-profile-editor");
         self.rdp.update_vault_owner(ctx, &self.vault);
         let vault_owner =
             (self.dialog && self.draft_certificate_unlock.is_some() && !self.vault.is_unlocked())
@@ -18944,10 +20067,9 @@ impl App {
                     .mark_failed(cancelled_target, "cancelled".to_owned());
             }
         }
-        let appearance_was_visible = self.appearance.visible;
-        self.appearance
-            .show_settings(ctx, self.file_picker_broker.as_mut(), &mut self.terminal_fonts);
-        if appearance_was_visible || self.appearance.visible {
+        let appearance_was_open = self.appearance.setup_open();
+        self.appearance.show_settings(ctx);
+        if appearance_was_open || self.appearance.setup_open() {
             self.sync_env_registries();
         }
         self.update_terminal_keyboard_capture(ctx);
@@ -19097,9 +20219,9 @@ impl App {
                             .map(str::to_owned);
                         ui_widgets::resizable_columns(ui, "ssh-profile-settings", 2, |panels| {
                         let ui = &mut panels[0];
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .inner_margin(egui::Margin {
-                                right: 12.0,
+                                right: 12,
                                 ..Default::default()
                             })
                             .show(ui, |ui| {
@@ -19242,7 +20364,7 @@ impl App {
                             self.pick_ssh_profile_file(ui, SshProfileFile::LogFolder);
                         }
                         egui::Frame::group(ui.style())
-                            .inner_margin(10.0)
+                            .inner_margin(10)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.strong(crate::i18n::text("msg.e4749fa13b9c4803"));
@@ -19437,7 +20559,7 @@ impl App {
                                 );
                             });
                         egui::Frame::group(ui.style())
-                            .inner_margin(12.0)
+                            .inner_margin(12)
                             .show(ui, |ui| {
                                 ui.set_width(ui.available_width());
                                 ui.heading(crate::i18n::text("msg.c7ac9a340921ab21"));
@@ -19881,6 +21003,7 @@ impl App {
         self.network_shares
             .collect_errors(&mut self.connection_error_log);
         self.files.collect_errors(&mut self.connection_error_log);
+        self.troy_audit.collect_errors(&mut self.connection_error_log);
         #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
         self.app_update.collect_logs(&mut self.connection_error_log);
         self.connection_error_log.show(ctx);
@@ -19891,7 +21014,7 @@ impl App {
                 .iter()
                 .map(|(name, endpoint, _)| format!("Connecting to {name} ({endpoint})..."))
                 .collect();
-            egui::Area::new(egui::Id::new("ssh-connecting-log-overlay"))
+            egui::Area::new(egui::Id::unique("ssh-connecting-log-overlay"))
                 .order(egui::Order::Foreground)
                 .interactable(false)
                 .anchor(egui::Align2::RIGHT_BOTTOM, egui::vec2(-16.0, -32.0))
@@ -19919,7 +21042,7 @@ impl App {
             if guide_action.open_agent_settings {
                 self.agent_settings_window.open(&self.agent_config);
                 ui_dialogs::Window::new(agent_settings_ui::I18N_AGENT_WINDOW_TITLE)
-                    .id(egui::Id::new(agent_settings_ui::AGENT_SETTINGS_WINDOW_KEY))
+                    .id(egui::Id::unique(agent_settings_ui::AGENT_SETTINGS_WINDOW_KEY))
                     .focus_existing(ctx);
             }
         }
@@ -19994,14 +21117,14 @@ fn paint_ssh_connect_screen(
         );
     }
     let full_text = text_lines.join("\n");
-    ui.allocate_new_ui(
+    ui.scope_builder(
         egui::UiBuilder::new()
             .max_rect(inner)
             .layout(egui::Layout::top_down(egui::Align::LEFT)),
         |ui| {
             ui.set_clip_rect(inner);
             egui::ScrollArea::vertical()
-                .id_salt(ui.id().with("ssh-connect-log-scroll"))
+                .id_salt(ui.scope_id().with("ssh-connect-log-scroll"))
                 .stick_to_bottom(true)
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
@@ -20024,7 +21147,7 @@ fn paint_ssh_connect_screen(
                             )
                             .clicked()
                         {
-                            ui.close_menu();
+                            ui.close();
                             crate::ui_widgets::copy_text_with_toast(ui.ctx(), full_text.clone());
                         }
                     });
@@ -20088,7 +21211,7 @@ fn copyable_small(ui: &mut egui::Ui, display: &str, copy_value: &str) {
             .clicked()
         {
             ui_widgets::copy_text_with_toast(ui.ctx(), copy_value.to_owned());
-            ui.close_menu();
+            ui.close();
         }
     });
 }
@@ -20193,7 +21316,7 @@ fn show_ssh_terminal_context_menu_with_osc133(
     fold_action: Option<(usize, bool)>,
     caps: TerminalMenuCaps,
 ) -> Option<SshContextAction> {
-    let state_id = egui::Id::new(("ssh-terminal-context-menu", terminal_id));
+    let state_id = egui::Id::unique(("ssh-terminal-context-menu", terminal_id));
     let mut state = ctx.data(|d| d.get_temp::<SshContextMenuState>(state_id));
     let mut opened_this_frame = false;
 
@@ -20217,7 +21340,7 @@ fn show_ssh_terminal_context_menu_with_osc133(
         return None;
     };
 
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let max_menu_width = (screen.width() - 24.0).max(220.0);
     let mut main_items: Vec<(&str, &str)> = vec![
         (i18n::text("msg.1ecddf40bfeb28ab"), "Ctrl+Shift+C"),
@@ -20275,10 +21398,10 @@ fn show_ssh_terminal_context_menu_with_osc133(
     let mut pwd_btn_rect: Option<egui::Rect> = None;
     let mut row_h = 28.0_f32;
     let mut hovered_other_main_item = false;
-    let menu_frame = ui_widgets::menu_popup_frame(&ctx.style());
+    let menu_frame = ui_widgets::menu_popup_frame(&ctx.global_style());
     let menu_frame_margin = menu_frame.total_margin().sum();
 
-    let main_area_id = egui::Id::new(("ssh-terminal-context-main", terminal_id));
+    let main_area_id = egui::Id::unique(("ssh-terminal-context-main", terminal_id));
     let main_area = egui::Area::new(main_area_id)
         .kind(egui::UiKind::Menu)
         .order(egui::Order::Foreground)
@@ -20527,7 +21650,7 @@ fn show_ssh_terminal_context_menu_with_osc133(
                 row_h,
                 menu_frame_margin,
             );
-            let sub_area_id = egui::Id::new(("ssh-passwords-submenu-area", terminal_id));
+            let sub_area_id = egui::Id::unique(("ssh-passwords-submenu-area", terminal_id));
             let sub_area = egui::Area::new(sub_area_id)
                 .kind(egui::UiKind::Menu)
                 .order(egui::Order::Foreground)
@@ -20967,7 +22090,7 @@ fn show_ssh_quick_menu_with_options(
     const HIST_WIDTH: f32 = 340.0;
     let hold_seconds = f64::from(hold_ms.clamp(0, 1500)) / 1000.0;
 
-    let state_id = egui::Id::new(("ssh-quick-menu", terminal_id));
+    let state_id = egui::Id::unique(("ssh-quick-menu", terminal_id));
     let mut state = ctx
         .data(|d| d.get_temp::<SshQuickMenuState>(state_id))
         .unwrap_or_default();
@@ -20975,7 +22098,7 @@ fn show_ssh_quick_menu_with_options(
 
     let modal_open = ui_dialogs::modal_is_open(ctx);
     let context_menu_open = ctx
-        .data(|d| d.get_temp::<SshContextMenuState>(egui::Id::new(("ssh-terminal-context-menu", terminal_id))))
+        .data(|d| d.get_temp::<SshContextMenuState>(egui::Id::unique(("ssh-terminal-context-menu", terminal_id))))
         .is_some();
 
     if modal_open || context_menu_open || !can_write_ssh {
@@ -21018,9 +22141,24 @@ fn show_ssh_quick_menu_with_options(
         key_enter,
         key_esc,
     ) = ctx.input(|i| {
+        let is_quick_menu_modifier_key = |key: egui::Key, physical_key: Option<egui::Key>| {
+            let k = physical_key.unwrap_or(key);
+            matches!(
+                k,
+                egui::Key::ShiftLeft
+                    | egui::Key::ShiftRight
+                    | egui::Key::AltLeft
+                    | egui::Key::AltRight
+            )
+        };
         let other_input = i.events.iter().any(|ev| match ev {
-            egui::Event::Key { pressed: true, .. }
-            | egui::Event::Text(_)
+            egui::Event::Key {
+                key,
+                physical_key,
+                pressed: true,
+                ..
+            } => !is_quick_menu_modifier_key(*key, *physical_key),
+            egui::Event::Text(_)
             | egui::Event::Paste(_)
             | egui::Event::PointerButton { pressed: true, .. } => true,
             _ => false,
@@ -21032,6 +22170,9 @@ fn show_ssh_quick_menu_with_options(
                 pressed: true,
                 ..
             } => {
+                if is_quick_menu_modifier_key(*key, *physical_key) {
+                    return false;
+                }
                 let k = physical_key.unwrap_or(*key);
                 !matches!(
                     k,
@@ -21241,8 +22382,8 @@ fn show_ssh_quick_menu_with_options(
     }
 
     result.active = true;
-    let screen = ctx.screen_rect();
-    let frame_margin = egui::Frame::menu(&ctx.style()).total_margin().sum();
+    let screen = ctx.content_rect();
+    let frame_margin = egui::Frame::menu(&ctx.global_style()).total_margin().sum();
     let mut close_menu = false;
     let mut selection_moved = false;
 
@@ -21312,7 +22453,7 @@ fn show_ssh_quick_menu_with_options(
                 row_h,
                 frame_margin,
             );
-            let area_id = egui::Id::new(("ssh-quick-passwords-area", terminal_id));
+            let area_id = egui::Id::unique(("ssh-quick-passwords-area", terminal_id));
             let area = egui::Area::new(area_id)
                 .kind(egui::UiKind::Menu)
                 .order(egui::Order::Foreground)
@@ -21489,7 +22630,7 @@ fn show_ssh_quick_menu_with_options(
             if show_badges && (vault_unlocked || !vault_may_exist) && !saved_passwords.is_empty() {
                 paint_ssh_quick_menu_hint_bubble(
                     ctx,
-                    egui::Id::new(("ssh-quick-passwords-hint", terminal_id)),
+                    egui::Id::unique(("ssh-quick-passwords-hint", terminal_id)),
                     area.response.rect,
                     screen,
                     accent,
@@ -21552,7 +22693,7 @@ fn show_ssh_quick_menu_with_options(
                 row_h,
                 frame_margin,
             );
-            let area_id = egui::Id::new(("ssh-quick-history-area", terminal_id));
+            let area_id = egui::Id::unique(("ssh-quick-history-area", terminal_id));
             let area = egui::Area::new(area_id)
                 .kind(egui::UiKind::Menu)
                 .order(egui::Order::Foreground)
@@ -21657,7 +22798,7 @@ fn show_ssh_quick_menu_with_options(
             if show_badges && !history_entries.is_empty() {
                 paint_ssh_quick_menu_hint_bubble(
                     ctx,
-                    egui::Id::new(("ssh-quick-history-hint", terminal_id)),
+                    egui::Id::unique(("ssh-quick-history-hint", terminal_id)),
                     area.response.rect,
                     screen,
                     accent,
@@ -21718,8 +22859,8 @@ fn paint_ssh_quick_menu_hint_bubble(
         None => max_w,
     };
     let text_wrap = (wrap_w - 20.0).max(96.0);
-    let font_id = egui::TextStyle::Body.resolve(&ctx.style());
-    let est_size = ctx.fonts(|fonts| {
+    let font_id = egui::TextStyle::Body.resolve(&ctx.global_style());
+    let est_size = ctx.fonts_mut(|fonts| {
         let galley = fonts.layout(
             text.to_owned(),
             font_id,
@@ -21761,8 +22902,8 @@ fn paint_ssh_quick_menu_hint_bubble(
             let frame = egui::Frame::popup(ui.style())
                 .fill(fill)
                 .stroke(egui::Stroke::new(1.25_f32, accent))
-                .rounding(egui::Rounding::same(8.0))
-                .inner_margin(egui::Margin::symmetric(10.0, 7.0));
+                .corner_radius(egui::CornerRadius::same(8))
+                .inner_margin(egui::Margin::symmetric(10, 7));
             let resp = frame.show(ui, |ui| {
                 ui.set_max_width(text_wrap);
                 ui.label(
@@ -21884,11 +23025,11 @@ pub(crate) fn render_paste_guard_modal_body_with_mode(
 ) -> Option<PasteGuardDecision> {
     let mut decision = None;
     if pending.is_prod {
-        egui::Frame::none()
+        egui::Frame::NONE
             .fill(Color32::from_rgb(86, 18, 18))
             .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
-            .rounding(4.0)
+            .inner_margin(egui::Margin::symmetric(8, 5))
+            .corner_radius(4.0)
             .show(ui, |ui| {
                 ui.add(
                     egui::Label::new(
@@ -21948,11 +23089,11 @@ pub(crate) fn render_paste_guard_modal_body_with_mode(
         mode = active_preview.transform.label()
     ));
     let preview_height = (ui.available_height() - 48.0).clamp(64.0, 200.0);
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(Color32::from_rgb(14, 18, 15))
         .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(44, 62, 48)))
-        .inner_margin(6.0)
-        .rounding(4.0)
+        .inner_margin(6)
+        .corner_radius(4.0)
         .show(ui, |ui| {
             egui::ScrollArea::vertical()
                 .id_salt("paste-guard-preview")
@@ -21967,29 +23108,60 @@ pub(crate) fn render_paste_guard_modal_body_with_mode(
                     );
                 });
         });
+    let mut other_action_focused = false;
     ui_widgets::dialog_actions(ui, |ui| {
-        if ui
-            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
-            .clicked()
-        {
+        let cancel_btn = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
+        if cancel_btn.clicked() {
             decision = Some(PasteGuardDecision::Cancel);
         }
-        if ui
-            .button(crate::i18n::text("msg.2fb82b2e61cda48f"))
-            .clicked()
-        {
+        let single_btn = ui.button(crate::i18n::text("msg.2fb82b2e61cda48f"));
+        if single_btn.clicked() {
             decision = Some(PasteGuardDecision::PasteCollapsedSingleLine);
         }
-        if ui
-            .button(crate::i18n::text("msg.54131af4916b2ea0"))
-            .clicked()
-        {
+        let no_trail_btn = ui.button(crate::i18n::text("msg.54131af4916b2ea0"));
+        if no_trail_btn.clicked() {
             decision = Some(PasteGuardDecision::PasteWithoutTrailingNewline);
         }
-        if ui_widgets::primary_action(ui, crate::i18n::text("msg.8d476ba473b27ae1")).clicked() {
+        let as_is_btn = ui_widgets::primary_action(ui, crate::i18n::text("msg.8d476ba473b27ae1"));
+        if !pending.is_prod {
+            ui_dialogs::focus_first_field_if_new(ui, &as_is_btn);
+        }
+        if as_is_btn.clicked() {
             decision = Some(PasteGuardDecision::PasteAsIs);
         }
+        other_action_focused =
+            cancel_btn.has_focus() || single_btn.has_focus() || no_trail_btn.has_focus();
     });
+    if decision.is_none()
+        && !pending.is_prod
+        && !other_action_focused
+        && !egui::Popup::is_any_open(ui.ctx())
+        && ui.input_mut(|input| {
+            let mut matched = false;
+            input.events.retain(|event| {
+                if !matched
+                    && matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::Enter,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } if modifiers.is_none()
+                    )
+                {
+                    matched = true;
+                    false
+                } else {
+                    true
+                }
+            });
+            matched
+        })
+    {
+        decision = Some(PasteGuardDecision::PasteAsIs);
+    }
     decision
 }
 
@@ -22047,7 +23219,7 @@ impl App {
             let can_save = !dialog.hint.trim().is_empty() && !dialog.password.is_empty();
             ui_dialogs::Window::new("msg.530a6da18bdace0b")
                 .open(&mut open)
-                .id(egui::Id::new("ssh-password-create-dialog"))
+                .id(egui::Id::unique("ssh-password-create-dialog"))
                 .default_width(380.0)
                 .modal_min_width(360.0)
                 .collapsible(false)
@@ -22206,7 +23378,7 @@ impl App {
                         if !was_unlocked {
                             ui_widgets::notify(
                                 ctx,
-                                egui::Id::new("ssh-term-pwd-unlock-needed"),
+                                egui::Id::unique("ssh-term-pwd-unlock-needed"),
                                 i18n::text("msg.db0eb6e3ad0c31ca"),
                             );
                         }
@@ -22224,7 +23396,7 @@ impl App {
             let mut decision = None;
             ui_dialogs::Window::new("msg.c6f400e19032609b")
                 .open(&mut open)
-                .id(egui::Id::new("ssh-password-delete-dialog"))
+                .id(egui::Id::unique("ssh-password-delete-dialog"))
                 .default_width(360.0)
                 .modal_min_width(340.0)
                 .collapsible(false)
@@ -22280,6 +23452,22 @@ impl App {
         entries.extend(self.network_shares.saved_entries());
         entries
     }
+    fn other_saved_reachability_endpoint(
+        &self,
+        entry: &saved_connections::Entry,
+    ) -> Option<(String, u16)> {
+        match entry.kind {
+            saved_connections::Kind::Ftp => self.ftp.saved_endpoint(entry.index),
+            saved_connections::Kind::S3 => self.s3.saved_endpoint(entry.index),
+            saved_connections::Kind::Rdp => self.rdp.saved_endpoint(entry.index),
+            saved_connections::Kind::Vnc => self.vnc.saved_endpoint(entry.index),
+            saved_connections::Kind::Ports => self.ports.saved_endpoint(entry.index),
+            saved_connections::Kind::Smb | saved_connections::Kind::Nfs => {
+                self.network_shares.saved_endpoint(entry.index)
+            }
+            saved_connections::Kind::Launcher | saved_connections::Kind::Tunnel => None,
+        }
+    }
     fn open_saved_editor(
         &mut self,
         entry: &saved_connections::Entry,
@@ -22291,7 +23479,7 @@ impl App {
         use saved_connections::Kind;
         self.edit_other_saved(entry)?;
         match entry.kind {
-            Kind::Ftp => ui_dialogs::focus_existing_dialog(ctx, egui::Id::new("file-connection-editor")),
+            Kind::Ftp => ui_dialogs::focus_existing_dialog(ctx, egui::Id::unique("file-connection-editor")),
             Kind::S3 => ui_dialogs::Window::new("msg.1b651a3d59685c51").focus_existing(ctx),
             Kind::Rdp => self.rdp.open_connection_form(ctx),
             Kind::Vnc => {
@@ -22780,7 +23968,7 @@ impl agent_dispatch::AgentHost for App {
         }
         let owner_viewport = if self.detached_tabs.contains(&tab_id) {
             ui_dialogs::Window::new_display("")
-                .id(egui::Id::new(("detached-terminal-window", tab_id)))
+                .id(egui::Id::unique(("detached-terminal-window", tab_id)))
                 .viewport_id()
         } else {
             egui::ViewportId::ROOT
@@ -23270,11 +24458,11 @@ fn render_main_window_header_full(
                 .sense(egui::Sense::click_and_drag()),
         );
         if elevated {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(Color32::from_rgb(120, 28, 28))
                 .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(235, 92, 92)))
-                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .corner_radius(4.0)
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(i18n::text("msg.65caeea4f25d2415"))
@@ -23285,11 +24473,11 @@ fn render_main_window_header_full(
                 });
         }
         if streamer_active {
-            egui::Frame::none()
+            egui::Frame::NONE
                 .fill(Color32::from_rgb(48, 36, 92))
                 .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(155, 128, 245)))
-                .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                .rounding(4.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .corner_radius(4.0)
                 .show(ui, |ui| {
                     ui.label(
                         RichText::new(i18n::text("msg.4c4eeedd863ca700"))
@@ -23424,7 +24612,7 @@ fn handle_frameless_resize(ctx: &egui::Context, active: bool) -> bool {
     if !active {
         return false;
     }
-    let screen = ctx.screen_rect();
+    let screen = ctx.content_rect();
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return false;
     };
@@ -23460,7 +24648,7 @@ fn ssh_algorithm_picker(
     tip: &str,
 ) {
     type Choices = std::sync::Arc<std::sync::Mutex<Option<Result<Vec<String>, String>>>>;
-    let id = egui::Id::new(("ssh-supported-algorithms", query));
+    let id = egui::Id::unique(("ssh-supported-algorithms", query));
     let choices = ui
         .ctx()
         .data(|data| data.get_temp::<Choices>(id))

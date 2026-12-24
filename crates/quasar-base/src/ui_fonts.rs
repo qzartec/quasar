@@ -13,11 +13,14 @@ pub fn definitions() -> FontDefinitions {
     let mut definitions = FontDefinitions::default();
     definitions.font_data.insert(
         FALLBACK.to_owned(),
-        FontData::from_static(include_bytes!("../../../assets/fonts/DejaVuSans.ttf")),
+        std::sync::Arc::new(FontData::from_static(include_bytes!(
+            "../../../assets/fonts/DejaVuSans.ttf"
+        ))),
     );
-    definitions
-        .font_data
-        .insert(CJK.to_owned(), FontData::from_static(CJK_BYTES));
+    definitions.font_data.insert(
+        CJK.to_owned(),
+        std::sync::Arc::new(FontData::from_static(CJK_BYTES)),
+    );
     definitions.families.insert(
         FontFamily::Proportional,
         vec![FALLBACK.to_owned(), CJK.to_owned()],

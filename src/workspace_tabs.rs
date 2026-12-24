@@ -2738,7 +2738,7 @@ impl Manager {
         let mut open = true;
         let mut decision = None;
         crate::ui_dialogs::Window::new("msg.c9b0bd770ac34691")
-            .id(egui::Id::new((
+            .id(egui::Id::unique((
                 "workspace-shutdown-review",
                 self.shutdown_serial,
             )))

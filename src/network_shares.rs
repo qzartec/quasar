@@ -63,9 +63,9 @@ pub(crate) struct Profile {
     pub(crate) host: String,
     share: String,
     pub(crate) user: String,
-    domain: String,
+    pub(crate) domain: String,
     drive: String,
-    anonymous: bool,
+    pub(crate) anonymous: bool,
     security: Security,
     hard: bool,
     timeout: u16,
@@ -850,6 +850,7 @@ pub(crate) struct Manager {
     pending_key_migration: Option<PendingKeyMigration>,
     pending_legacy_migration: Option<PendingKeyMigration>,
     pending_logged_errors: VecDeque<LoggedShareError>,
+    pending_lifecycle_logs: VecDeque<LoggedShareError>,
 }
 impl Manager {
     pub(crate) fn has_active_connection(&self) -> bool {
@@ -1072,11 +1073,19 @@ impl Manager {
     }
 
     pub(crate) fn focus_form(ctx: &egui::Context) {
-        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(Self::WINDOW_ID));
+        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::unique(Self::WINDOW_ID));
     }
 
     pub(crate) fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
         use crate::connection_error_log::Protocol as Log;
+        while let Some(item) = self.pending_lifecycle_logs.pop_front() {
+            let protocol = if item.protocol == Protocol::Nfs {
+                Log::Nfs
+            } else {
+                Log::Smb
+            };
+            journal.record_raw(protocol, &item.profile, &item.endpoint, &item.details);
+        }
         while let Some(item) = self.pending_logged_errors.pop_front() {
             let protocol = if item.protocol == Protocol::Nfs {
                 Log::Nfs
@@ -1084,6 +1093,27 @@ impl Manager {
                 Log::Smb
             };
             journal.record(protocol, &item.profile, &item.endpoint, &item.details);
+        }
+    }
+
+    fn record_lifecycle(&mut self, profile: &Profile, details: String) {
+        if details.trim().is_empty() || profile.host.trim().is_empty() {
+            return;
+        }
+        let name = if profile.name.trim().is_empty() {
+            profile.host.trim().to_owned()
+        } else {
+            profile.name.trim().to_owned()
+        };
+        let endpoint = format!("{}/{}", profile.host.trim(), profile.share.trim());
+        self.pending_lifecycle_logs.push_back(LoggedShareError {
+            protocol: profile.protocol,
+            profile: name,
+            endpoint,
+            details,
+        });
+        while self.pending_lifecycle_logs.len() > 64 {
+            self.pending_lifecycle_logs.pop_front();
         }
     }
 
@@ -1144,10 +1174,11 @@ impl Manager {
             pending_key_migration: None,
             pending_legacy_migration: None,
             pending_logged_errors: VecDeque::new(),
+            pending_lifecycle_logs: VecDeque::new(),
         }
     }
 
-    fn profile_credential_key(profile: &Profile) -> String {
+    pub(crate) fn profile_credential_key(profile: &Profile) -> String {
         let host = profile
             .canonical_host()
             .unwrap_or_else(|| profile.host.trim().trim_matches(['[', ']']))
@@ -1160,7 +1191,7 @@ impl Manager {
         crate::saved_connections::credential_key("smb", (host, profile.account(), share))
     }
 
-    fn legacy_profile_credential_key(profile: &Profile) -> String {
+    pub(crate) fn legacy_profile_credential_key(profile: &Profile) -> String {
         crate::saved_connections::credential_key(
             "smb",
             (
@@ -1587,6 +1618,62 @@ impl Manager {
             .collect()
     }
 
+    fn profile_reachability_endpoint(profile: &Profile) -> Option<(String, u16)> {
+        let raw = profile.host.trim().trim_start_matches(['\\', '/']);
+        if raw.is_empty() {
+            return None;
+        }
+        let default_port = match profile.protocol {
+            Protocol::Smb => 445,
+            Protocol::Nfs => 2049,
+        };
+        let host_part = raw.split(['\\', '/']).next().unwrap_or("").trim();
+        if host_part.is_empty() {
+            return None;
+        }
+        if let Some(after_bracket) = host_part.strip_prefix('[') {
+            if let Some((host, tail)) = after_bracket.split_once(']') {
+                let host = host.trim();
+                if host.is_empty() {
+                    return None;
+                }
+                let port = tail
+                    .strip_prefix(':')
+                    .and_then(|p| p.trim().parse::<u16>().ok())
+                    .filter(|&p| p != 0)
+                    .unwrap_or(default_port);
+                return Some((host.to_owned(), port));
+            }
+        }
+        if host_part.bytes().filter(|&b| b == b':').count() == 1 {
+            if let Some((host, port_str)) = host_part.rsplit_once(':') {
+                let host = host.trim();
+                if !host.is_empty() {
+                    if let Ok(port) = port_str.trim().parse::<u16>() {
+                        return Some((
+                            host.to_owned(),
+                            if port != 0 { port } else { default_port },
+                        ));
+                    }
+                }
+            }
+        }
+        Some((host_part.to_owned(), default_port))
+    }
+
+    pub(crate) fn saved_endpoint(&self, index: usize) -> Option<(String, u16)> {
+        self.profiles
+            .get(index)
+            .and_then(Self::profile_reachability_endpoint)
+    }
+
+    pub(crate) fn reachability_endpoints(&self) -> Vec<(String, u16)> {
+        self.profiles
+            .iter()
+            .filter_map(Self::profile_reachability_endpoint)
+            .collect()
+    }
+
     pub fn edit_saved(&mut self, entry: &crate::saved_connections::Entry) -> Result<()> {
         self.credentials = Default::default();
         ensure!(self.pending.is_none(), ShareText("msg.021fc68cb9c9fcd8"));
@@ -1787,6 +1874,15 @@ impl Manager {
         #[cfg(not(any(windows, target_os = "linux")))]
         let _ = can_reuse;
         let profile = self.draft.clone();
+        self.record_lifecycle(
+            &profile,
+            format!(
+                "Connecting {} share {}/{}",
+                profile.protocol.label(),
+                profile.host.trim(),
+                profile.share.trim()
+            ),
+        );
         let worker_profile = profile.clone();
         let password = if self.draft.anonymous {
             self.password.zeroize();
@@ -1937,6 +2033,10 @@ impl Manager {
         }
         match worker_result.result {
             Ok(ConnectOutcome::New(connection)) => {
+                self.record_lifecycle(
+                    &connection.profile,
+                    format!("Connected {} share", connection.profile.protocol.label()),
+                );
                 self.ready_profile = Some(connection.profile.clone());
                 self.ready = Some(Ready::New(connection));
                 self.open_requested = true;
@@ -1945,6 +2045,13 @@ impl Manager {
                 self.status = Some(ShareStatus::Phrase("msg.105fe2f786c38e99"));
             }
             Ok(ConnectOutcome::Reused(path)) => {
+                self.record_lifecycle(
+                    &worker_result.attempted,
+                    format!(
+                        "Reused active {} share connection",
+                        worker_result.attempted.protocol.label()
+                    ),
+                );
                 self.ready_profile = Some(worker_result.attempted);
                 self.ready = Some(Ready::Existing(path));
                 self.open_requested = true;
@@ -2308,7 +2415,7 @@ impl Manager {
             "msg.b559ce32964ab249",
             self.draft.protocol.label()
         ))
-        .id(egui::Id::new(Self::WINDOW_ID))
+        .id(egui::Id::unique(Self::WINDOW_ID))
         .owner_modal(true)
         .open(&mut open)
         .default_width(if self.draft.protocol == Protocol::Smb {

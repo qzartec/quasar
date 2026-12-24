@@ -6,6 +6,17 @@ pub const PANEL_SPLITTER_PADDING: f32 = 5.0;
 pub const PANEL_SPLITTER_GAP: f32 = GAP + 2.0 * PANEL_SPLITTER_PADDING;
 pub const BUTTON_BORDER: egui::Color32 = egui::Color32::from_rgb(37, 69, 42);
 
+#[cfg(any(test, feature = "test-support"))]
+pub fn run_test_frame(
+    ctx: &egui::Context,
+    new_input: egui::RawInput,
+    run_ui: impl FnMut(&mut egui::Ui),
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(new_input, run_ui);
+    output.textures_delta.clear();
+    output
+}
+
 static REPAINT_CTX: std::sync::OnceLock<std::sync::Mutex<Option<egui::Context>>> =
     std::sync::OnceLock::new();
 
@@ -113,7 +124,7 @@ const NOTICE_SECONDS: f64 = 3.0;
 pub fn error_notification(ui: &mut Ui, text: impl AsRef<str>) {
     let caller = std::panic::Location::caller();
     let source = ui
-        .id()
+        .scope_id()
         .with((caller.file(), caller.line(), caller.column()));
     notify(ui.ctx(), source, text.as_ref());
 }
@@ -123,7 +134,7 @@ pub fn notify(ctx: &egui::Context, source: egui::Id, text: &str) {
     let viewport = ctx.viewport_id();
     ctx.data_mut(|data| {
         let state =
-            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::unique("app-notifications"));
         let key = (viewport, source);
         if text.trim().is_empty() {
             state.seen.remove(&key);
@@ -183,7 +194,7 @@ pub fn cursor_toast_with_fade(
     duration_secs: f64,
 ) {
     let pos = cursor_pos.or_else(|| ctx.input(|i| i.pointer.latest_pos().or(i.pointer.interact_pos())));
-    let pos = pos.unwrap_or_else(|| ctx.screen_rect().center());
+    let pos = pos.unwrap_or_else(|| ctx.content_rect().center());
     success_message_at_with_options(ctx, key.to_owned(), Some(pos), duration_secs, true);
 }
 
@@ -191,7 +202,7 @@ pub fn cursor_toast_with_fade(
 pub fn cursor_toast_active(ctx: &egui::Context, key: &'static str) -> bool {
     let viewport = ctx.viewport_id();
     ctx.data(|data| {
-        data.get_temp::<Notifications>(egui::Id::new("app-notifications"))
+        data.get_temp::<Notifications>(egui::Id::unique("app-notifications"))
             .is_some_and(|state| {
                 state
                     .active
@@ -217,7 +228,7 @@ fn success_message_at_with_options(
     let duration = duration_secs.max(0.5);
     ctx.data_mut(|data| {
         let state =
-            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::unique("app-notifications"));
         if let Some(existing) = state
             .active
             .iter_mut()
@@ -277,10 +288,16 @@ pub fn show_notifications(ctx: &egui::Context) {
         success_notification(ctx, key);
     }
 
-    let already_copied = ctx.output(|o| !o.copied_text.is_empty());
-    let pending_label_copy_id = egui::Id::new("pending-label-copy-toast");
-    let has_label_selection =
-        egui::text_selection::LabelSelectionState::load(ctx).has_selection();
+    let already_copied = ctx.output(|o| {
+        o.commands
+            .iter()
+            .any(|cmd| matches!(cmd, egui::OutputCommand::CopyText(text) if !text.is_empty()))
+    });
+    let pending_label_copy_id = egui::Id::unique("pending-label-copy-toast");
+    let has_label_selection = ctx
+        .plugin::<egui::text_selection::LabelSelectionState>()
+        .lock()
+        .has_selection();
     let dragged_release = ctx.input(|i| {
         i.pointer.primary_released()
             && i.pointer
@@ -314,7 +331,7 @@ pub fn show_notifications(ctx: &egui::Context) {
     let viewport = ctx.viewport_id();
     let notices = ctx.data_mut(|data| {
         let state =
-            data.get_temp_mut_or_default::<Notifications>(egui::Id::new("app-notifications"));
+            data.get_temp_mut_or_default::<Notifications>(egui::Id::unique("app-notifications"));
         state.active.retain(|item| item.until > now);
         state
             .active
@@ -330,12 +347,12 @@ pub fn show_notifications(ctx: &egui::Context) {
         notices.into_iter().partition(|item| item.cursor_pos.is_some());
 
     if !corner_notices.is_empty() {
-        egui::Area::new(egui::Id::new("app-notification-overlay"))
+        egui::Area::new(egui::Id::unique("app-notification-overlay"))
             .order(egui::Order::Tooltip)
             .anchor(egui::Align2::RIGHT_TOP, [-12., 12.])
             .interactable(false)
             .show(ctx, |ui| {
-                ui.set_max_width((ctx.screen_rect().width() - 24.).clamp(80., 480.));
+                ui.set_max_width((ctx.content_rect().width() - 24.).clamp(80., 480.));
                 for item in &corner_notices {
                     egui::Frame::popup(ui.style())
                         .inner_margin(10.)
@@ -384,15 +401,15 @@ pub fn show_notifications(ctx: &egui::Context) {
                 1.0_f32
             };
             let text_color = egui::Color32::LIGHT_GREEN.gamma_multiply(alpha);
-            let screen = ctx.screen_rect();
+            let screen = ctx.content_rect();
             let max_w = (screen.width() - 24.0).clamp(80.0, 360.0);
-            let font = egui::TextStyle::Body.resolve(&ctx.style());
-            let galley = ctx.fonts(|fonts| {
+            let font = egui::TextStyle::Body.resolve(&ctx.global_style());
+            let galley = ctx.fonts_mut(|fonts| {
                 fonts.layout(visible.to_owned(), font, text_color, max_w - 20.0)
             });
             let box_size = galley.size() + egui::vec2(22.0, 22.0);
             let pos = cursor_toast_position(pointer, box_size, screen);
-            egui::Area::new(egui::Id::new("app-cursor-notification-overlay"))
+            egui::Area::new(egui::Id::unique("app-cursor-notification-overlay"))
                 .order(egui::Order::Tooltip)
                 .fixed_pos(pos)
                 .interactable(false)
@@ -455,11 +472,11 @@ pub fn editor_save_badge(ui: &mut Ui, saving: bool, saved_at: Option<f64>) {
     let fill = egui::Color32::from_rgba_unmultiplied(0, 0, 0, (235.0 * alpha).round() as u8);
     let fg = color.gamma_multiply(alpha);
     let border = fg.gamma_multiply(0.55);
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(fill)
         .stroke(egui::Stroke::new(1.0_f32, border))
-        .rounding(5.0)
-        .inner_margin(egui::Margin::symmetric(8.0, 3.0))
+        .corner_radius(5.0)
+        .inner_margin(egui::Margin::symmetric(8, 3))
         .show(ui, |ui| {
             ui.label(egui::RichText::new(text).color(fg).strong());
         });
@@ -470,7 +487,7 @@ pub fn notification_active(ctx: &egui::Context, text: &str) -> bool {
     let now = ctx.input(|input| input.time);
     let viewport_id = ctx.viewport_id();
     ctx.data(|data| {
-        data.get_temp::<Notifications>(egui::Id::new("app-notifications"))
+        data.get_temp::<Notifications>(egui::Id::unique("app-notifications"))
             .is_some_and(|state| {
                 state.active.iter().any(|item| {
                     item.viewport == viewport_id && item.message == text && item.until > now
@@ -512,10 +529,12 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &
             )
         {
             *checked = !*checked;
-            response.fake_primary_click = true;
+            response
+                .flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
             response.mark_changed();
             response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::Checkbox, true, *checked, label)
+                egui::WidgetInfo::selected(egui::Role::CheckBox, true, *checked, label)
             });
         }
         return response;
@@ -531,7 +550,13 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &
         let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
         let visuals = ui.style().interact(&response);
         let (mark, square) = ui.spacing().icon_rectangles(rect);
-        ui.painter().rect(square, visuals.rounding, visuals.bg_fill, visuals.bg_stroke);
+        ui.painter().rect(
+            square,
+            visuals.corner_radius,
+            visuals.bg_fill,
+            visuals.bg_stroke,
+            egui::StrokeKind::Inside,
+        );
         if *checked {
             ui.painter().add(egui::Shape::line(
                 vec![egui::pos2(mark.left(), mark.center().y), mark.center_bottom(), mark.right_top()],
@@ -540,7 +565,7 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, checked: &mut bool, label: &
         }
         let text_pos = egui::pos2(rect.left() + inset, rect.center().y - galley.size().y * 0.5);
         ui.painter().galley(text_pos, galley, visuals.text_color());
-        response.widget_info(|| egui::WidgetInfo::selected(egui::WidgetType::Checkbox, false, *checked, label));
+        response.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, false, *checked, label));
         let auto_id = crate::ui_automation::register_node(
             ui.ctx(),
             None,
@@ -589,10 +614,12 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetT
             effective,
         );
     if invoked && effective {
-        response.fake_primary_click = true;
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
     if !effective || invoked {
-        response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, &label_text));
+        response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, effective, &label_text));
     }
     response
 }
@@ -629,7 +656,9 @@ pub fn selectable_value_enabled<Value: PartialEq>(
                 true,
             );
         if invoked {
-            response.fake_primary_click = true;
+            response
+                .flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
         let mut new_selected = selected;
         if response.clicked() && *current_value != selected_value {
@@ -639,7 +668,7 @@ pub fn selectable_value_enabled<Value: PartialEq>(
         }
         if invoked {
             response.widget_info(|| {
-                egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, new_selected, &label_text)
+                egui::WidgetInfo::selected(egui::Role::RadioButton, true, new_selected, &label_text)
             });
         }
         return response;
@@ -654,9 +683,10 @@ pub fn selectable_value_enabled<Value: PartialEq>(
         if selected {
             ui.painter().rect(
                 rect,
-                visuals.rounding,
+                visuals.corner_radius,
                 visuals.weak_bg_fill,
                 visuals.bg_stroke,
+                egui::StrokeKind::Inside,
             );
         }
         let text_pos = egui::pos2(
@@ -665,7 +695,7 @@ pub fn selectable_value_enabled<Value: PartialEq>(
         );
         ui.painter().galley(text_pos, galley, visuals.text_color());
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, false, selected, &label_text)
+            egui::WidgetInfo::selected(egui::Role::RadioButton, false, selected, &label_text)
         });
         let auto_id = crate::ui_automation::register_node(
             ui.ctx(),
@@ -698,7 +728,7 @@ pub fn text_edit_enabled<'a>(
 ) -> Response {
     let effective = enabled && ui.is_enabled();
     let id = ui.next_auto_id();
-    let auto_id_key = egui::Id::new(("text-edit-auto-id", id));
+    let auto_id_key = egui::Id::unique(("text-edit-auto-id", id));
     let mut orig_events: Option<Vec<egui::Event>> = None;
     if effective && (crate::ui_automation::is_collection_active(ui.ctx()) || cfg!(test)) {
         if let Some(prev_auto_id) = ui.ctx().data(|d| d.get_temp::<String>(auto_id_key)) {
@@ -907,7 +937,7 @@ fn restore_singleline_cursor_and_focus(
 }
 
 fn prepare_singleline_paste_events(ui: &Ui, id: egui::Id, masked: bool) {
-    let approved_key = egui::Id::new(SINGLELINE_PASTE_APPROVED_KEY);
+    let approved_key = egui::Id::unique(SINGLELINE_PASTE_APPROVED_KEY);
     let approved = ui.ctx().data_mut(|data| {
         let matches = data
             .get_temp::<ApprovedSinglelinePaste>(approved_key)
@@ -961,14 +991,14 @@ fn prepare_singleline_paste_events(ui: &Ui, id: egui::Id, masked: bool) {
             saved_cursor,
         };
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(SINGLELINE_PASTE_PENDING_KEY), pending);
+            data.insert_temp(egui::Id::unique(SINGLELINE_PASTE_PENDING_KEY), pending);
         });
         ui.ctx().request_repaint();
     }
 }
 
 fn show_singleline_paste_picker(ui: &Ui, id: egui::Id) {
-    let pending_key = egui::Id::new(SINGLELINE_PASTE_PENDING_KEY);
+    let pending_key = egui::Id::unique(SINGLELINE_PASTE_PENDING_KEY);
     let viewport_id = ui.ctx().viewport_id();
     let mut pending = match ui.ctx().data(|data| {
         data.get_temp::<PendingSinglelinePaste>(pending_key)
@@ -987,7 +1017,7 @@ fn show_singleline_paste_picker(ui: &Ui, id: egui::Id) {
     let mut cancel = false;
 
     egui::Window::new(crate::i18n::text("msg.69bd1217fc522f4c"))
-        .id(egui::Id::new(("singleline-paste-picker-modal", id)))
+        .id(egui::Id::unique(("singleline-paste-picker-modal", id)))
         .open(&mut open)
         .collapsible(false)
         .resizable(false)
@@ -1029,11 +1059,11 @@ fn show_singleline_paste_picker(ui: &Ui, id: egui::Id) {
                 if let Some(selected_line) = pending.lines.get(pending.selected) {
                     ui.add_space(6.0);
                     ui.small(crate::i18n::text("msg.e193d2bb223e0b9f"));
-                    egui::Frame::none()
+                    egui::Frame::NONE
                         .fill(egui::Color32::from_rgb(14, 18, 15))
                         .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(44, 62, 48)))
                         .inner_margin(6.0)
-                        .rounding(4.0)
+                        .corner_radius(4.0)
                         .show(ui, |ui| {
                             ui.add(
                                 egui::Label::new(
@@ -1079,7 +1109,7 @@ fn show_singleline_paste_picker(ui: &Ui, id: egui::Id) {
             data.remove_temp::<PendingSinglelinePaste>(pending_key);
             if let Some(line) = pending.lines.get(idx).cloned() {
                 data.insert_temp(
-                    egui::Id::new(SINGLELINE_PASTE_APPROVED_KEY),
+                    egui::Id::unique(SINGLELINE_PASTE_APPROVED_KEY),
                     ApprovedSinglelinePaste {
                         target_id: id,
                         text: line,
@@ -1114,7 +1144,7 @@ fn sanitize_multiline_paste(pasted: &mut String) {
 
 fn apply_pending_text_edit_undo(ui: &Ui, id: egui::Id) {
     let pending = ui.ctx().data_mut(|data| {
-        data.remove_temp::<bool>(egui::Id::new(("text-edit-pending-undo", id)))
+        data.remove_temp::<bool>(egui::Id::unique(("text-edit-pending-undo", id)))
             .unwrap_or(false)
     });
     if pending && ui.memory(|memory| memory.has_focus(id)) {
@@ -1252,10 +1282,10 @@ const ACTIVE_SPLIT_SECTOR_RECTS_KEY: &str = "quasar-active-split-sector-rects";
 pub fn set_active_split_sector_rects(ctx: &egui::Context, rects: &[egui::Rect]) {
     ctx.data_mut(|data| {
         if rects.is_empty() {
-            data.remove_temp::<Vec<egui::Rect>>(egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY));
+            data.remove_temp::<Vec<egui::Rect>>(egui::Id::unique(ACTIVE_SPLIT_SECTOR_RECTS_KEY));
         } else {
             data.insert_temp(
-                egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY),
+                egui::Id::unique(ACTIVE_SPLIT_SECTOR_RECTS_KEY),
                 rects.to_vec(),
             );
         }
@@ -1264,7 +1294,7 @@ pub fn set_active_split_sector_rects(ctx: &egui::Context, rects: &[egui::Rect]) 
 
 fn active_split_sector_rects(ctx: &egui::Context) -> Vec<egui::Rect> {
     ctx.data(|data| {
-        data.get_temp::<Vec<egui::Rect>>(egui::Id::new(ACTIVE_SPLIT_SECTOR_RECTS_KEY))
+        data.get_temp::<Vec<egui::Rect>>(egui::Id::unique(ACTIVE_SPLIT_SECTOR_RECTS_KEY))
             .unwrap_or_default()
     })
 }
@@ -1727,7 +1757,7 @@ pub fn command_button(
     enabled: bool,
 ) -> egui::Response {
     let response = icon_button(ui, icon, label, selected, enabled);
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
     reveal_focused(ui, &response);
     response.on_disabled_hover_text(label)
 }
@@ -1740,7 +1770,7 @@ pub fn command_menu<R>(
 ) -> egui::InnerResponse<Option<R>> {
     let menu = icon_menu(ui, icon, label, contents);
     menu.response
-        .widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+        .widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
     reveal_focused(ui, &menu.response);
     menu
 }
@@ -1791,6 +1821,7 @@ pub fn take_font_zoom_with_reset_for(
                 unit,
                 delta,
                 modifiers,
+                ..
             } if wheel && ctrl(modifiers) && delta.y != 0.0_f32 => {
                 zoom_key = false;
                 match unit {
@@ -1906,8 +1937,9 @@ pub fn secret_text_edit_enabled(
         }
         ui.painter().rect_stroke(
             output.response.rect,
-            ui.visuals().widgets.inactive.rounding,
+            ui.visuals().widgets.inactive.corner_radius,
             egui::Stroke::new(if focused { 1.5_f32 } else { 1.25_f32 }, border_color),
+            egui::StrokeKind::Inside,
         );
         output.state.clear_undoer();
         if text.is_empty() {
@@ -1926,7 +1958,7 @@ pub fn secret_text_edit_enabled(
         );
         show_singleline_paste_picker(ui, id);
         register_secret_input(ui.ctx(), &output.response, "secret.singleline", true);
-        output.response
+        output.response.response
     } else {
         if text.is_empty() {
             clear_secret_text_edit_state(ui.ctx(), id);
@@ -1954,7 +1986,7 @@ pub fn secret_multiline_edit_enabled(
     text: &mut String,
 ) -> Response {
     ui.ctx()
-        .data_mut(|data| data.insert_temp(egui::Id::new(("multiline-text-edit", id)), true));
+        .data_mut(|data| data.insert_temp(egui::Id::unique(("multiline-text-edit", id)), true));
     let effective = enabled && ui.is_enabled();
     if effective {
         let focused = ui.memory(|memory| memory.has_focus(id));
@@ -1994,8 +2026,9 @@ pub fn secret_multiline_edit_enabled(
             .inner;
         ui.painter().rect_stroke(
             output.response.rect,
-            ui.visuals().widgets.inactive.rounding,
+            ui.visuals().widgets.inactive.corner_radius,
             egui::Stroke::new(if focused { 1.5_f32 } else { 1.25_f32 }, border_color),
+            egui::StrokeKind::Inside,
         );
         output.state.clear_undoer();
         if text.is_empty() {
@@ -2013,7 +2046,7 @@ pub fn secret_multiline_edit_enabled(
             },
         );
         register_secret_input(ui.ctx(), &output.response, "secret.multiline", true);
-        output.response
+        output.response.response
     } else {
         if text.is_empty() {
             clear_secret_text_edit_state(ui.ctx(), id);
@@ -2082,7 +2115,7 @@ pub fn drag_value_enabled<Num: egui::emath::Numeric>(
                     [box_w, 28.],
                     egui::TextEdit::singleline(&mut display)
                         .interactive(false)
-                        .horizontal_align(egui::Align::Center)
+                        .align(egui::Align2::CENTER_CENTER)
                         .desired_width(f32::INFINITY),
                 )
             })
@@ -2129,7 +2162,7 @@ pub fn drag_value_enabled<Num: egui::emath::Numeric>(
         [box_w, 28.],
         egui::TextEdit::singleline(&mut buf)
             .id(id)
-            .horizontal_align(egui::Align::Center)
+            .align(egui::Align2::CENTER_CENTER)
             .desired_width(f32::INFINITY),
     );
     if stepped {
@@ -2172,8 +2205,8 @@ pub fn drag_value_enabled<Num: egui::emath::Numeric>(
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), id) {
                 let len = buf.chars().count();
                 if let Some(range) = state.cursor.char_range() {
-                    let p = range.primary.index.min(len);
-                    let s = range.secondary.index.min(len);
+                    let p = range.primary.index.0.min(len);
+                    let s = range.secondary.index.0.min(len);
                     state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
                         egui::text::CCursor::new(s),
                         egui::text::CCursor::new(p),
@@ -2202,7 +2235,7 @@ pub fn drag_value_enabled<Num: egui::emath::Numeric>(
 pub fn combo_box_enabled<R>(
     ui: &mut Ui,
     enabled: bool,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     width: Option<f32>,
     wrap: bool,
     selected_text: impl Into<egui::WidgetText>,
@@ -2234,7 +2267,13 @@ pub fn combo_box_enabled<R>(
             };
             let (rect, response) = ui.allocate_exact_size(egui::vec2(actual_w, height), Sense::hover());
             let visuals = ui.style().interact(&response);
-            ui.painter().rect(rect, visuals.rounding, visuals.bg_fill, visuals.bg_stroke);
+            ui.painter().rect(
+                rect,
+                visuals.corner_radius,
+                visuals.bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
             let text_pos = egui::pos2(
                 rect.left() + ui.spacing().button_padding.x,
                 rect.center().y - galley.size().y * 0.5,
@@ -2251,7 +2290,7 @@ pub fn combo_box_enabled<R>(
                 visuals.fg_stroke,
             ));
             response.widget_info(|| {
-                egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, false, &label_text)
+                egui::WidgetInfo::labeled(egui::Role::ComboBox, false, &label_text)
             });
             response
         })
@@ -2277,9 +2316,11 @@ pub fn combo_box_enabled<R>(
         )
         && effective
     {
-        response.fake_primary_click = true;
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::ComboBox, true, &label_text)
+            egui::WidgetInfo::labeled(egui::Role::ComboBox, true, &label_text)
         });
     }
     response
@@ -2549,7 +2590,7 @@ fn save_panel_preference(ctx: &egui::Context, key: &str, widths: Vec<f32>) {
 
 pub fn restore_side_panel(ctx: &egui::Context, id: &str) {
     let key = format!("sidebar-{id}");
-    let done = egui::Id::new((&key, "restored-gen"));
+    let done = egui::Id::unique((&key, "restored-gen"));
     if ctx.input(|input| input.pointer.is_decidedly_dragging()) {
         return;
     }
@@ -2563,13 +2604,13 @@ pub fn restore_side_panel(ctx: &egui::Context, id: &str) {
         .copied()
         .filter(|v| v.is_finite() && *v >= 32.)
     {
-        let panel_id = egui::Id::new(id);
+        let panel_id = egui::Id::unique(id);
         let mut rect = egui::containers::panel::PanelState::load(ctx, panel_id)
-            .map(|state| state.rect)
-            .unwrap_or(ctx.screen_rect());
-        rect.max.x = rect.min.x + width.min(ctx.screen_rect().width() * 0.8);
+            .map(|state| state.outer_rect)
+            .unwrap_or(ctx.content_rect());
+        rect.max.x = rect.min.x + width.min(ctx.content_rect().width() * 0.8);
         ctx.data_mut(|data| {
-            data.insert_persisted(panel_id, egui::containers::panel::PanelState { rect });
+            data.insert_persisted(panel_id, egui::containers::panel::PanelState { outer_rect: rect });
             data.insert_temp(done, Some(value.generation));
         });
     }
@@ -2578,13 +2619,13 @@ pub fn set_side_panel_width(ctx: &egui::Context, id: &str, width: f32) {
     if !width.is_finite() || width < 32. {
         return;
     }
-    let panel_id = egui::Id::new(id);
+    let panel_id = egui::Id::unique(id);
     let mut rect = egui::containers::panel::PanelState::load(ctx, panel_id)
-        .map(|state| state.rect)
-        .unwrap_or(ctx.screen_rect());
-    rect.max.x = rect.min.x + width.min(ctx.screen_rect().width() * 0.8);
+        .map(|state| state.outer_rect)
+        .unwrap_or(ctx.content_rect());
+    rect.max.x = rect.min.x + width.min(ctx.content_rect().width() * 0.8);
     ctx.data_mut(|data| {
-        data.insert_persisted(panel_id, egui::containers::panel::PanelState { rect });
+        data.insert_persisted(panel_id, egui::containers::panel::PanelState { outer_rect: rect });
     });
 }
 pub fn remember_side_panel(ctx: &egui::Context, id: &str, width: f32) {
@@ -2636,11 +2677,8 @@ pub fn resizable_pair(ui: &mut Ui, key: &str, area: egui::Rect, stacked: bool) -
     let response = ui
         .interact(
             divider,
-            ui.id().with(&key),
-            Sense {
-                focusable: false,
-                ..Sense::click_and_drag()
-            },
+            ui.scope_id().with(&key),
+            Sense::CLICK | Sense::DRAG,
         )
         .on_hover_cursor(if stacked {
             egui::CursorIcon::ResizeVertical
@@ -2745,10 +2783,7 @@ fn multi_split_divider(
         .interact(
             hit_rect,
             divider_id,
-            Sense {
-                focusable: false,
-                ..Sense::click_and_drag()
-            },
+            Sense::CLICK | Sense::DRAG,
         )
         .on_hover_cursor(if stacked {
             egui::CursorIcon::ResizeVertical
@@ -2833,8 +2868,8 @@ pub fn resizable_multi_split(
     if area.width() <= 0.0 || area.height() <= 0.0 {
         return (Vec::new(), false);
     }
-    let primary_id = ui.id().with((id, "primary"));
-    let secondary_id = ui.id().with((id, "secondary"));
+    let primary_id = ui.scope_id().with((id, "primary"));
+    let secondary_id = ui.scope_id().with((id, "secondary"));
     match layout {
         SplitLayout::Auto | SplitLayout::SideBySide | SplitLayout::Stacked => {
             let stacked = layout == SplitLayout::Stacked
@@ -2969,11 +3004,11 @@ pub fn resizable_columns_with_defaults<R>(
         }
     }
     let origin = ui.cursor().min;
-    let height_id = ui.id().with((&key, "panel-height"));
+    let height_id = ui.scope_id().with((&key, "panel-height"));
     let previous_height = ui
         .ctx()
         .data(|data| data.get_temp::<f32>(height_id))
-        .unwrap_or(ui.available_height().min(ui.ctx().screen_rect().height()))
+        .unwrap_or(ui.available_height().min(ui.ctx().content_rect().height()))
         .max(CONTROL);
     let mut x = origin.x;
     let mut changed = false;
@@ -2988,8 +3023,8 @@ pub fn resizable_columns_with_defaults<R>(
         let response = ui
             .interact(
                 rect,
-                ui.id().with((&key, index)),
-                Sense { focusable: false, ..Sense::click_and_drag() },
+                ui.scope_id().with((&key, index)),
+                Sense::CLICK | Sense::DRAG,
             )
             .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
         if response.dragged() {
@@ -3080,7 +3115,7 @@ pub fn resizable_columns_with_defaults<R>(
     #[cfg(any(test, feature = "test-support"))]
     ui.ctx().data_mut(|data| {
         data.insert_temp(
-            egui::Id::new(("qa-panel-divider-lines", &key)),
+            egui::Id::unique(("qa-panel-divider-lines", &key)),
             std::mem::take(&mut separator_lines),
         )
     });
@@ -3110,6 +3145,7 @@ pub fn reveal_focused_child(ui: &Ui) {
 #[derive(Clone, Copy, Debug)]
 pub enum Icon {
     Compare,
+    DiskAuditor,
     Vault,
     NewConnection,
     DualPane,
@@ -3215,6 +3251,7 @@ fn split_layout_automation_key(layout: SplitLayout) -> &'static str {
 fn icon_automation_key(icon: Icon) -> &'static str {
     match icon {
         Icon::Compare => "icon.compare",
+        Icon::DiskAuditor => "icon.disk_auditor",
         Icon::Vault => "icon.vault",
         Icon::NewConnection => "icon.new_connection",
         Icon::DualPane => "icon.dual_pane",
@@ -3319,7 +3356,7 @@ fn sized_icon_button_inner(
         let (rect, mut response) = ui.allocate_exact_size(egui::Vec2::splat(size), sense);
         #[cfg(any(test, feature = "test-support"))]
         if matches!(icon, Icon::Stop) {
-            let key = egui::Id::new(("qa-visible-stop-icons", ui.ctx().viewport_id()));
+            let key = egui::Id::unique(("qa-visible-stop-icons", ui.ctx().viewport_id()));
             let frame = ui.input(|input| input.time.to_bits());
             let visible = ui.is_rect_visible(rect);
             ui.ctx().data_mut(|data| {
@@ -3337,11 +3374,20 @@ fn sized_icon_button_inner(
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact_selectable(&response, selected);
             let background = rect.shrink(1.5);
-            ui.painter()
-                .rect(background, 5.0, visuals.weak_bg_fill, visuals.bg_stroke);
+            ui.painter().rect(
+                background,
+                5.0,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
             if response.has_focus() {
-                ui.painter()
-                    .rect_stroke(background, 5.0, ui.visuals().selection.stroke);
+                ui.painter().rect_stroke(
+                    background,
+                    5.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
             }
             let icon_rect = rect
                 .shrink(size * (0.25 - 0.07 * pulse))
@@ -3379,10 +3425,12 @@ fn sized_icon_button_inner(
             )
             && effective
         {
-            response.fake_primary_click = true;
+            response
+                .flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
         response.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, effective, selected, tip)
+            egui::WidgetInfo::selected(egui::Role::Button, effective, selected, tip)
         });
         response.on_hover_text(tip)
     })
@@ -3407,11 +3455,20 @@ pub fn labeled_icon_button(
         if ui.is_rect_visible(rect) {
             let visuals = ui.style().interact(&response);
             let background = rect.shrink(1.5);
-            ui.painter()
-                .rect(background, 5.0, visuals.weak_bg_fill, visuals.bg_stroke);
+            ui.painter().rect(
+                background,
+                5.0,
+                visuals.weak_bg_fill,
+                visuals.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
             if response.has_focus() {
-                ui.painter()
-                    .rect_stroke(background, 5.0, ui.visuals().selection.stroke);
+                ui.painter().rect_stroke(
+                    background,
+                    5.0,
+                    ui.visuals().selection.stroke,
+                    egui::StrokeKind::Inside,
+                );
             }
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 1.5 + CONTROL / 2., rect.center().y),
@@ -3444,10 +3501,12 @@ pub fn labeled_icon_button(
             )
             && effective
         {
-            response.fake_primary_click = true;
+            response
+                .flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, label)
+            egui::WidgetInfo::labeled(egui::Role::Button, effective, label)
         });
         response.on_hover_text(label)
     })
@@ -3467,7 +3526,7 @@ struct UpwardMenuState {
 const UPWARD_MENU_CURRENT_KEY: &str = "quasar-upward-menu-current";
 
 pub fn close_upward_menu(ctx: &egui::Context) {
-    let current = ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
+    let current = ctx.data(|data| data.get_temp::<egui::Id>(egui::Id::unique(UPWARD_MENU_CURRENT_KEY)));
     if let Some(popup) = current {
         ctx.data_mut(|data| {
             let mut state = data.get_temp::<UpwardMenuState>(popup).unwrap_or_default();
@@ -3480,21 +3539,21 @@ pub fn close_upward_menu(ctx: &egui::Context) {
 pub fn menu_popup_frame(style: &egui::Style) -> egui::Frame {
     egui::Frame::popup(style)
         .inner_margin(egui::Margin {
-            left: 6.0,
-            right: 6.0,
-            top: 6.0,
-            bottom: 8.0,
+            left: 6,
+            right: 6,
+            top: 6,
+            bottom: 8,
         })
-        .outer_margin(egui::Margin::same(4.0))
+        .outer_margin(egui::Margin::same(4))
 }
 
 pub fn configure_singleline_menu(ui: &mut Ui) {
     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     ui.style_mut().spacing.menu_margin = egui::Margin {
-        left: 6.0,
-        right: 6.0,
-        top: 6.0,
-        bottom: 8.0,
+        left: 6,
+        right: 6,
+        top: 6,
+        bottom: 8,
     };
 }
 
@@ -3536,12 +3595,12 @@ pub fn measure_ctx_menu_width(
     min_width: f32,
     max_width: f32,
 ) -> f32 {
-    let style = ctx.style();
+    let style = ctx.global_style();
     let font = egui::TextStyle::Button.resolve(&style);
     let small_font = egui::TextStyle::Small.resolve(&style);
     let color = style.visuals.text_color();
     let mut widest = min_width;
-    ctx.fonts(|fonts| {
+    ctx.fonts_mut(|fonts| {
         for &(label, shortcut) in items {
             let label_w = fonts
                 .layout_no_wrap(label.to_owned(), font.clone(), color)
@@ -3564,15 +3623,15 @@ pub fn measure_ctx_menu_width(
 
 pub fn upward_submenu_with_width(
     ui: &mut Ui,
-    id_salt: impl std::hash::Hash,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
     label: &str,
     sub_min_width: f32,
     contents: impl FnOnce(&mut Ui),
 ) -> Response {
     let popup = ui
         .ctx()
-        .data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
-    let sub_id = ui.id().with(id_salt);
+        .data(|data| data.get_temp::<egui::Id>(egui::Id::unique(UPWARD_MENU_CURRENT_KEY)));
+    let sub_id = ui.scope_id().with(id_salt);
     let state = popup
         .and_then(|id| ui.ctx().data(|data| data.get_temp::<UpwardMenuState>(id)))
         .unwrap_or_default();
@@ -3593,7 +3652,7 @@ pub fn upward_submenu_with_width(
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(desired_width, height), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), is_open, label)
+        egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), is_open, label)
     });
 
     if ui.is_rect_visible(rect) {
@@ -3604,7 +3663,7 @@ pub fn upward_submenu_with_width(
         };
         if response.hovered() || response.has_focus() || is_open {
             ui.painter()
-                .rect_filled(rect, visuals.rounding, visuals.weak_bg_fill);
+                .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
         }
 
         let amount = ui.ctx().animate_bool_with_time(
@@ -3681,9 +3740,7 @@ pub fn upward_submenu_with_width(
         && ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::Enter));
     let close_key = is_open && ui.input(|i| i.key_pressed(egui::Key::ArrowLeft));
 
-    let scrolling = ui.input(|i| {
-        i.raw_scroll_delta.length_sq() > 0.0 || i.smooth_scroll_delta.length_sq() > 0.0
-    });
+    let scrolling = ui.input(|i| i.smooth_scroll_delta.length_sq() > 0.0);
     let hovered = response.hovered();
     let clicked = response.clicked();
     let mut now_open = is_open;
@@ -3715,7 +3772,7 @@ pub fn upward_submenu_with_width(
     }
 
     if now_open {
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().content_rect();
         let max_sub = (screen.width() - 24.0).max(180.0);
         let sub_width = sub_min_width.clamp(180.0, max_sub);
         let parent_right = if state.parent_right > rect.right() {
@@ -3795,8 +3852,8 @@ pub fn upward_icon_menu<R>(
     ui.ctx().data_mut(|data| data.insert_temp(popup, state.clone()));
 
     let inner = state.open.then(|| {
-        let nested = ui.memory(|memory| memory.any_popup_open());
-        let screen = ui.ctx().screen_rect();
+        let nested = egui::Popup::is_any_open(ui.ctx());
+        let screen = ui.ctx().content_rect();
         let max_popup_width = (screen.width() - 16.).max(180.);
         let available_above = (response.rect.top() - screen.top() - 12.).max(64.);
         let popup_bounds = egui::Rect::from_min_max(
@@ -3805,9 +3862,9 @@ pub fn upward_icon_menu<R>(
         );
         let prev_current = ui
             .ctx()
-            .data(|data| data.get_temp::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY)));
+            .data(|data| data.get_temp::<egui::Id>(egui::Id::unique(UPWARD_MENU_CURRENT_KEY)));
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(UPWARD_MENU_CURRENT_KEY), popup);
+            data.insert_temp(egui::Id::unique(UPWARD_MENU_CURRENT_KEY), popup);
         });
         let area = egui::Area::new(popup)
             .order(egui::Order::Foreground)
@@ -3824,9 +3881,9 @@ pub fn upward_icon_menu<R>(
             });
         ui.ctx().data_mut(|data| {
             if let Some(prev) = prev_current {
-                data.insert_temp(egui::Id::new(UPWARD_MENU_CURRENT_KEY), prev);
+                data.insert_temp(egui::Id::unique(UPWARD_MENU_CURRENT_KEY), prev);
             } else {
-                data.remove::<egui::Id>(egui::Id::new(UPWARD_MENU_CURRENT_KEY));
+                data.remove::<egui::Id>(egui::Id::unique(UPWARD_MENU_CURRENT_KEY));
             }
         });
 
@@ -3889,8 +3946,6 @@ pub fn sized_icon_menu<R>(
     size: f32,
     contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
-    let bar_id = ui.id();
-    let mut bar_state = egui::menu::BarState::load(ui.ctx(), bar_id);
     let response = sized_icon_button_inner(
         ui,
         icon,
@@ -3901,13 +3956,12 @@ pub fn sized_icon_menu<R>(
         0.,
         crate::ui_automation::UiRole::MenuButton,
     );
-    let inner = bar_state
-        .bar_menu(&response, |ui| {
+    let inner = egui::Popup::menu(&response)
+        .show(|ui| {
             configure_singleline_menu(ui);
             contents(ui)
         })
         .map(|menu| menu.inner);
-    bar_state.store(ui.ctx(), bar_id);
     egui::InnerResponse::new(inner, response)
 }
 
@@ -3932,10 +3986,10 @@ pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 response.request_focus();
                 ui.ctx().data_mut(|data| {
-                    data.insert_temp(egui::Id::new(("text-edit-pending-undo", response.id)), true);
+                    data.insert_temp(egui::Id::unique(("text-edit-pending-undo", response.id)), true);
                 });
                 ui.ctx().request_repaint();
             }
@@ -3950,7 +4004,7 @@ pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 response.request_focus();
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCut);
             }
@@ -3962,7 +4016,7 @@ pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
                 )
                 .clicked()
             {
-                ui.close_menu();
+                ui.close();
                 response.request_focus();
                 ui.ctx().send_viewport_cmd(egui::ViewportCommand::RequestCopy);
             }
@@ -3975,7 +4029,7 @@ pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
             )
             .clicked()
         {
-            ui.close_menu();
+            ui.close();
             response.request_focus();
             ui.ctx()
                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
@@ -3989,7 +4043,7 @@ pub fn text_edit_context_menu_ex(response: &Response, caps: TextMenuCaps) {
             )
             .clicked()
         {
-            ui.close_menu();
+            ui.close();
             response.request_focus();
             if let Some(mut state) = egui::TextEdit::load_state(ui.ctx(), response.id) {
                 state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
@@ -4029,7 +4083,7 @@ pub fn pasteable_singleline_with_id(
     let caps = text_menu_caps_from_output(&output, ui.is_enabled());
     text_edit_context_menu_ex(&output.response, caps);
     show_singleline_paste_picker(ui, id);
-    output.response
+    output.response.response
 }
 
 pub fn pasteable_singleline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
@@ -4046,7 +4100,7 @@ pub fn pasteable_multiline_with_id(
     field: egui::TextEdit<'_>,
 ) -> Response {
     ui.ctx()
-        .data_mut(|data| data.insert_temp(egui::Id::new(("multiline-text-edit", id)), true));
+        .data_mut(|data| data.insert_temp(egui::Id::unique(("multiline-text-edit", id)), true));
     apply_pending_text_edit_undo(ui, id);
     if ui.memory(|memory| memory.has_focus(id)) {
         ui.input_mut(|input| {
@@ -4060,7 +4114,7 @@ pub fn pasteable_multiline_with_id(
     let output = field.id(id).show(ui);
     let caps = text_menu_caps_from_output(&output, ui.is_enabled());
     text_edit_context_menu_ex(&output.response, caps);
-    output.response
+    output.response.response
 }
 
 pub fn pasteable_multiline(ui: &mut Ui, field: egui::TextEdit<'_>) -> Response {
@@ -4086,7 +4140,7 @@ pub fn pasteable_readonly_multiline(ui: &mut Ui, field: egui::TextEdit<'_>) -> R
             can_undo: false,
         },
     );
-    output.response
+    output.response.response
 }
 
 pub fn copyable_monospace(ui: &mut Ui, text: &str) -> Response {
@@ -4100,7 +4154,7 @@ pub fn copyable_monospace(ui: &mut Ui, text: &str) -> Response {
                 .clicked()
             {
                 copy_text_with_toast(ui.ctx(), text.to_owned());
-                ui.close_menu();
+                ui.close();
             }
         });
         if !text.is_empty()
@@ -4132,7 +4186,7 @@ pub fn copyable_table_cell(ui: &mut Ui, full_text: &str, display_text: &str) -> 
             .clicked()
         {
             copy_text_with_toast(ui.ctx(), full_text.to_owned());
-            ui.close_menu();
+            ui.close();
         }
     });
     response
@@ -4234,7 +4288,7 @@ impl ListCursorState {
                 self.index = Some(count - 1);
             }
         }
-        if ui.memory(|memory| memory.any_popup_open()) {
+        if egui::Popup::is_any_open(ui.ctx()) {
             return ListKeyAction::None;
         }
         let text_edit_focused = ui
@@ -4338,10 +4392,7 @@ pub fn vertical_splitter(
                 ((rect.height() - GAP) * 0.5).clamp(0., PANEL_SPLITTER_PADDING),
             )),
             id,
-            Sense {
-                focusable: false,
-                ..Sense::drag()
-            },
+            Sense::DRAG,
         )
         .on_hover_cursor(egui::CursorIcon::ResizeVertical)
         .on_hover_text(crate::i18n::text("msg.5dd1d9ae4b71efe9"));
@@ -4425,24 +4476,23 @@ pub fn tab_picker(
 ) -> Option<usize> {
     let id = ui.make_persistent_id("open-tab-search");
     let tip = crate::i18n::text("msg.84520e055a5ad339");
-    let open = ui.memory(|m| m.is_popup_open(id));
+    let open = egui::Popup::is_id_open(ui.ctx(), id);
     let button = icon_button(ui, Icon::Search, tip, open, true);
     let request = ui.make_persistent_id("open-tab-search-request");
     if ui
         .data_mut(|d| d.remove_temp::<bool>(request))
         .unwrap_or(false)
     {
-        ui.memory_mut(|m| m.open_popup(id));
+        egui::Popup::open_id(ui.ctx(), id);
     } else if button.clicked() {
-        ui.memory_mut(|m| m.toggle_popup(id));
+        egui::Popup::toggle_id(ui.ctx(), id);
     }
-    egui::popup_below_widget(
-        ui,
-        id,
-        &button,
-        egui::popup::PopupCloseBehavior::CloseOnClickOutside,
-        |ui| {
-            ui.set_width(760.0_f32.min(ui.ctx().screen_rect().width() - 16.).max(1.));
+    egui::Popup::from_response(&button)
+        .id(id)
+        .open_memory(None)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_width(760.0_f32.min(ui.ctx().content_rect().width() - 16.).max(1.));
             let cursor_id = id.with("cursor");
             let mut query = if open {
                 ui.data(|d| d.get_temp::<String>(id)).unwrap_or_default()
@@ -4466,7 +4516,7 @@ pub fn tab_picker(
             let escape_pressed =
                 ui.input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::Escape));
             if escape_pressed {
-                ui.memory_mut(|m| m.close_popup());
+                egui::Popup::close_id(ui.ctx(), id);
                 return None;
             }
             let input = pasteable_singleline_with_id(
@@ -4504,7 +4554,7 @@ pub fn tab_picker(
                 })
                 .collect::<Vec<_>>();
             let width = 760.0_f32
-                .min(ui.ctx().screen_rect().width() - 16.)
+                .min(ui.ctx().content_rect().width() - 16.)
                 .max(1.);
             let columns = ((width / 195.) as usize).clamp(1, 3).max(1);
             if matches.is_empty() {
@@ -4562,14 +4612,14 @@ pub fn tab_picker(
             };
             let stable_rows = tabs.len().div_ceil(columns);
             let body_height = (stable_rows as f32 * 60.)
-                .min((ui.ctx().screen_rect().height() * 0.5).min(380.))
+                .min((ui.ctx().content_rect().height() * 0.5).min(380.))
                 .max(70.);
             let (body, _) =
                 ui.allocate_exact_size(egui::vec2(width, body_height), Sense::hover());
             ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("tab-picker-body-height"), body.height())
+                data.insert_temp(egui::Id::unique("tab-picker-body-height"), body.height())
             });
-            ui.allocate_new_ui(egui::UiBuilder::new().max_rect(body), |ui| {
+            ui.scope_builder(egui::UiBuilder::new().max_rect(body), |ui| {
                 if matches.is_empty() {
                     ui.label(crate::i18n::text("msg.74ebc564da570583"));
                     return;
@@ -4627,6 +4677,7 @@ pub fn tab_picker(
                                         } else {
                                             visuals.bg_stroke
                                         },
+                                        egui::StrokeKind::Inside,
                                     );
                                     let motion = if reduced_motion {
                                         0.
@@ -4679,12 +4730,12 @@ pub fn tab_picker(
                 );
             });
             if choice.is_some() {
-                ui.memory_mut(|m| m.close_popup());
+                egui::Popup::close_id(ui.ctx(), id);
             }
             choice
         },
     )
-    .flatten()
+    .and_then(|r| r.inner)
 }
 
 
@@ -4875,7 +4926,7 @@ pub fn tab_strip_with_split(
     let max_offset = (total - width).max(0.0);
     *offset = offset.clamp(0.0, max_offset);
     let selected_id = tabs.get(selected).map(|tab| tab.0);
-    let id = ui.id().with("visible-terminal-tab");
+    let id = ui.scope_id().with("visible-terminal-tab");
     let previous = ui.ctx().data_mut(|data| {
         let old = data.get_temp::<Option<u64>>(id).flatten();
         data.insert_temp(id, selected_id);
@@ -4917,13 +4968,8 @@ pub fn tab_strip_with_split(
                 let strip_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 36.0));
                 if overflow && ui.rect_contains_pointer(strip_rect) {
                     let wheel = ui.input(|input| {
-                        let raw = input.raw_scroll_delta;
                         let smooth = input.smooth_scroll_delta;
-                        if raw.x.abs() > 0.01 {
-                            0.0
-                        } else if raw.y.abs() > 0.01 {
-                            raw.y
-                        } else if smooth.x.abs() <= 0.01 {
+                        if smooth.x.abs() <= 0.01 {
                             smooth.y
                         } else {
                             0.0
@@ -4933,19 +4979,19 @@ pub fn tab_strip_with_split(
                         *offset = (*offset - wheel).clamp(0.0, max_offset);
                     }
                 }
-                let drag_key = ui.id().with("terminal-tab-drag");
+                let drag_key = ui.scope_id().with("terminal-tab-drag");
                 let mut dragging = ui
                     .ctx()
                     .data(|data| data.get_temp::<Option<usize>>(drag_key).flatten())
                     .filter(|&idx| idx < tabs.len());
-                let long_press_key = ui.id().with("terminal-tab-long-press");
+                let long_press_key = ui.scope_id().with("terminal-tab-long-press");
                 let mut long_press = ui
                     .ctx()
                     .data(|data| data.get_temp::<Option<TabLongPressState>>(long_press_key).flatten())
                     .filter(|lp| {
                         lp.tab_index < tabs.len() && tabs[lp.tab_index].0 == lp.tab_id
                     });
-                let snap_popup_key = ui.id().with("terminal-tab-split-snap-popup");
+                let snap_popup_key = ui.scope_id().with("terminal-tab-split-snap-popup");
                 let mut snap_popup = ui
                     .ctx()
                     .data(|data| data.get_temp::<Option<SplitSnapPopupState>>(snap_popup_key).flatten())
@@ -5098,7 +5144,9 @@ pub fn tab_strip_with_split(
                                     {
                                         action.close = Some(index);
                                     }
-                                    response.context_menu(|ui| {
+                                    egui::Popup::context_menu(&response)
+                                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                        .show(|ui| {
                                         configure_singleline_menu(ui);
                                         let can_manage = supports_terminal_actions
                                             .get(index)
@@ -5110,14 +5158,14 @@ pub fn tab_strip_with_split(
                                                 .clicked()
                                             {
                                                 action.connect = Some(index);
-                                                ui.close_menu();
+                                                ui.close();
                                             }
                                         } else if ui
                                             .button(crate::i18n::text("msg.dd8dcdb10a840eae"))
                                             .clicked()
                                         {
                                             action.disconnect = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5129,14 +5177,14 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.duplicate_tab = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .button(crate::i18n::text("msg.97ad9275535df287"))
                                             .clicked()
                                         {
                                             action.detach = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         let split_menu_key = if active_split.is_some() {
                                             "msg.87cd63ae8c6cbff5"
@@ -5159,7 +5207,7 @@ pub fn tab_strip_with_split(
                                             long_press = None;
                                             dragging = None;
                                             opened_snap_from_menu = true;
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if active_split.is_some()
                                             && ui
@@ -5173,7 +5221,7 @@ pub fn tab_strip_with_split(
                                         {
                                             action.reset_split = true;
                                             snap_popup = None;
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         let host_copy_ok = can_copy_host
@@ -5194,7 +5242,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.copy_host = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5206,7 +5254,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.copy_ssh_command = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         let pin_key = if is_pinned {
@@ -5222,7 +5270,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.toggle_pin = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5235,7 +5283,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.reopen_closed = true;
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         ui.separator();
                                         if ui
@@ -5248,7 +5296,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.rename = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5261,7 +5309,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.close = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5273,7 +5321,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.close_others = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if ui
                                             .add_enabled(
@@ -5285,7 +5333,7 @@ pub fn tab_strip_with_split(
                                             .clicked()
                                         {
                                             action.close_right = Some(index);
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                         if has_ended
                                             && ui
@@ -5293,14 +5341,14 @@ pub fn tab_strip_with_split(
                                                 .clicked()
                                         {
                                             action.close_ended = true;
-                                            ui.close_menu();
+                                            ui.close();
                                         }
                                     });
                                 });
                             }
                         });
                     });
-                *offset = output.state.offset.x;
+                *offset = output.state.clamped_offset().x;
                 if let Some(from_idx) = dragging {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         dragging = None;
@@ -5326,17 +5374,18 @@ pub fn tab_strip_with_split(
                             let target_rect = sector_rects[target_slot];
                             let fg = ui.ctx().layer_painter(egui::LayerId::new(
                                 egui::Order::Foreground,
-                                ui.id().with("split-drag-drop-overlay"),
+                                ui.scope_id().with("split-drag-drop-overlay"),
                             ));
                             fg.rect(
                                 target_rect.shrink(2.0),
                                 5.0,
                                 SPLIT_TAB_BORDER_COLOR.gamma_multiply(0.20),
                                 Stroke::new(2.5_f32, SPLIT_TAB_BORDER_COLOR),
+                                egui::StrokeKind::Inside,
                             );
                             if let Some((_, drag_title)) = tabs.get(from_idx) {
                                 let pill_font = egui::TextStyle::Button.resolve(ui.style());
-                                let galley = ui.fonts(|f| {
+                                let galley = ui.fonts_mut(|f| {
                                     f.layout_no_wrap(
                                         drag_title.clone(),
                                         pill_font,
@@ -5344,7 +5393,7 @@ pub fn tab_strip_with_split(
                                     )
                                 });
                                 let pill_size = galley.size() + egui::vec2(16.0, 10.0);
-                                let screen = ui.ctx().screen_rect();
+                                let screen = ui.ctx().content_rect();
                                 let pill_pos = egui::pos2(
                                     (pointer_pos.x + 12.0).clamp(
                                         screen.left() + 4.0,
@@ -5363,6 +5412,7 @@ pub fn tab_strip_with_split(
                                     5.0,
                                     egui::Color32::from_rgba_unmultiplied(18, 22, 28, 235),
                                     Stroke::new(1.5_f32, SPLIT_TAB_BORDER_COLOR),
+                                    egui::StrokeKind::Inside,
                                 );
                                 fg.galley(
                                     pill_rect.min + egui::vec2(8.0, 5.0),
@@ -5422,7 +5472,7 @@ pub fn tab_strip_with_split(
                 #[cfg(any(test, feature = "test-support"))]
                 if let Some(first) = tab_rects.first().copied() {
                     ui.ctx()
-                        .data_mut(|data| data.insert_temp(egui::Id::new("qa-first-tab-rect"), first));
+                        .data_mut(|data| data.insert_temp(egui::Id::unique("qa-first-tab-rect"), first));
                 }
                 if let Some(mut popup) = snap_popup {
                     if let Some(rect) = tab_rects.get(popup.tab_index).copied() {
@@ -5432,7 +5482,7 @@ pub fn tab_strip_with_split(
                     let primary_released = ui.input(|i| i.pointer.primary_released());
                     let any_pressed = ui.input(|i| i.pointer.any_pressed());
                     let accent = ui.visuals().selection.stroke.color;
-                    let screen = ui.ctx().screen_rect();
+                    let screen = ui.ctx().content_rect();
                     let popup_pos = egui::pos2(
                         popup.anchor_rect.left().clamp(screen.left() + 6.0, (screen.right() - 240.0).max(screen.left() + 6.0)),
                         (popup.anchor_rect.bottom() + 4.0).clamp(screen.top() + 6.0, (screen.bottom() - 160.0).max(screen.top() + 6.0)),
@@ -5457,6 +5507,7 @@ pub fn tab_strip_with_split(
                                         6.0,
                                         egui::Color32::from_rgb(24, 28, 34),
                                         Stroke::new(1.0_f32, egui::Color32::from_rgb(60, 68, 78)),
+                                        egui::StrokeKind::Inside,
                                     );
                                     let sectors = split_layout_preview_rects(
                                         card_rect.shrink(6.0),
@@ -5476,7 +5527,7 @@ pub fn tab_strip_with_split(
                                         ));
                                         let mut resp = ui.interact(
                                             sector_rect,
-                                            ui.id().with(("split-snap-active-slot", slot)),
+                                            ui.scope_id().with(("split-snap-active-slot", slot)),
                                             Sense::click(),
                                         );
                                         let hovered = resp.hovered()
@@ -5501,7 +5552,13 @@ pub fn tab_strip_with_split(
                                                 Stroke::new(1.0_f32, egui::Color32::from_rgb(76, 86, 98)),
                                             )
                                         };
-                                        ui.painter().rect(sector_rect, 4.0, fill, stroke);
+                                        ui.painter().rect(
+                                            sector_rect,
+                                            4.0,
+                                            fill,
+                                            stroke,
+                                            egui::StrokeKind::Inside,
+                                        );
                                         let label_text = occupant.map(str::to_owned).unwrap_or_else(
                                             || crate::tr_format!("msg.353b5d239cf6637f", number = slot + 1),
                                         );
@@ -5529,11 +5586,13 @@ pub fn tab_strip_with_split(
                                                 true,
                                             )
                                         {
-                                            resp.fake_primary_click = true;
+                                            resp.flags.insert(
+                                                egui::response::Flags::FAKE_PRIMARY_CLICKED,
+                                            );
                                         }
                                         resp.widget_info(|| {
                                             egui::WidgetInfo::selected(
-                                                egui::WidgetType::Button,
+                                                egui::Role::Button,
                                                 true,
                                                 occupant.is_some(),
                                                 &label_text,
@@ -5558,7 +5617,7 @@ pub fn tab_strip_with_split(
                                             break_anywhere: true,
                                             overflow_character: Some('…'),
                                         };
-                                        let galley = ui.fonts(|f| f.layout_job(job));
+                                        let galley = ui.fonts_mut(|f| f.layout_job(job));
                                         let text_pos = egui::pos2(
                                             inner.center().x - galley.size().x * 0.5,
                                             inner.center().y - galley.size().y * 0.5,
@@ -5607,6 +5666,7 @@ pub fn tab_strip_with_split(
                                                         1.0_f32,
                                                         egui::Color32::from_rgb(56, 64, 74),
                                                     ),
+                                                    egui::StrokeKind::Inside,
                                                 );
                                                 let sectors = split_layout_preview_rects(
                                                     card_rect.shrink(4.0),
@@ -5623,7 +5683,7 @@ pub fn tab_strip_with_split(
                                                         .push((layout, ratio, slot, sector_rect));
                                                     let mut resp = ui.interact(
                                                         sector_rect,
-                                                        ui.id().with((
+                                                        ui.scope_id().with((
                                                             "split-snap-preset",
                                                             preset_idx,
                                                             slot,
@@ -5659,11 +5719,13 @@ pub fn tab_strip_with_split(
                                                             true,
                                                         )
                                                     {
-                                                        resp.fake_primary_click = true;
+                                                        resp.flags.insert(
+                                                            egui::response::Flags::FAKE_PRIMARY_CLICKED,
+                                                        );
                                                     }
                                                     resp.widget_info(|| {
                                                         egui::WidgetInfo::labeled(
-                                                            egui::WidgetType::Button,
+                                                            egui::Role::Button,
                                                             true,
                                                             &sector_label,
                                                         )
@@ -5688,8 +5750,13 @@ pub fn tab_strip_with_split(
                                                             ),
                                                         )
                                                     };
-                                                    ui.painter()
-                                                        .rect(sector_rect, 3.0, fill, stroke);
+                                                    ui.painter().rect(
+                                                        sector_rect,
+                                                        3.0,
+                                                        fill,
+                                                        stroke,
+                                                        egui::StrokeKind::Inside,
+                                                    );
                                                     if hovered {
                                                         ui.ctx().set_cursor_icon(
                                                             egui::CursorIcon::PointingHand,
@@ -5722,9 +5789,9 @@ pub fn tab_strip_with_split(
                     let popup_rect = area_resp.response.rect;
                     #[cfg(any(test, feature = "test-support"))]
                     ui.ctx().data_mut(|data| {
-                        data.insert_temp(egui::Id::new("qa-split-snap-popup-rect"), popup_rect);
+                        data.insert_temp(egui::Id::unique("qa-split-snap-popup-rect"), popup_rect);
                         data.insert_temp(
-                            egui::Id::new("qa-split-snap-sector-rects"),
+                            egui::Id::unique("qa-split-snap-sector-rects"),
                             qa_sector_rects,
                         );
                     });
@@ -5839,18 +5906,20 @@ pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             effective,
         );
     if invoked && effective {
-        response.fake_primary_click = true;
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
     if !effective || invoked {
         response.widget_info(|| {
-            egui::WidgetInfo::labeled(egui::WidgetType::Button, effective, label)
+            egui::WidgetInfo::labeled(egui::Role::Button, effective, label)
         });
     }
     response
 }
 
 pub fn modal_enter_pressed(ui: &egui::Ui) -> bool {
-    if ui.memory(|memory| memory.any_popup_open()) {
+    if egui::Popup::is_any_open(ui.ctx()) {
         return false;
     }
     if let Some(focused) = ui.memory(|memory| memory.focused()) {
@@ -5859,7 +5928,7 @@ pub fn modal_enter_pressed(ui: &egui::Ui) -> bool {
             return false;
         }
         let is_multiline = ui.ctx().data(|data| {
-            data.get_temp::<bool>(egui::Id::new(("multiline-text-edit", focused)))
+            data.get_temp::<bool>(egui::Id::unique(("multiline-text-edit", focused)))
                 .unwrap_or(false)
         });
         if is_multiline {
@@ -5942,7 +6011,7 @@ pub fn profile_save_button_with_hover(
     }
     #[cfg(any(test, feature = "test-support"))]
     ui.ctx().data_mut(|data| {
-        let key = egui::Id::new("qa-save-button-rects");
+        let key = egui::Id::unique("qa-save-button-rects");
         let mut rects = data
             .get_temp::<Vec<(egui::Id, egui::Rect, bool, egui::Rect)>>(key)
             .unwrap_or_default();
@@ -5958,27 +6027,27 @@ pub fn profile_save_button_with_hover(
 }
 
 fn action_wrap(ui: &Ui) -> bool {
-    if ui.available_width() + 40. < ui.ctx().screen_rect().width() {
+    if ui.available_width() + 40. < ui.ctx().content_rect().width() {
         return true;
     }
     let viewport_id = ui.ctx().viewport_id();
     let maximum = ui.ctx().data(|data| {
-        data.get_temp::<f32>(egui::Id::new((
+        data.get_temp::<f32>(egui::Id::unique((
             "dialog-max-inner-width",
             viewport_id,
         )))
     });
-    maximum.is_none_or(|maximum| ui.ctx().screen_rect().width() >= maximum - 2.)
+    maximum.is_none_or(|maximum| ui.ctx().content_rect().width() >= maximum - 2.)
 }
 
 fn remember_action_width(ui: &Ui, rect: egui::Rect) {
-    let screen = ui.ctx().screen_rect();
+    let screen = ui.ctx().content_rect();
     let overflow = screen.left() + 12. - rect.left();
     if overflow <= 1. {
         return;
     }
     let width = screen.width() + overflow;
-    let key = egui::Id::new(("dialog-action-width", ui.ctx().viewport_id()));
+    let key = egui::Id::unique(("dialog-action-width", ui.ctx().viewport_id()));
     ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<f32>(key).unwrap_or(0.);
         data.insert_temp(key, previous.max(width));
@@ -6001,20 +6070,21 @@ fn run_rtl_focus_ordered<R>(
     let mut exit_guard: Option<egui::Id> = None;
     if ordered.len() >= 2 {
         let focused = row_ui.ctx().memory(|memory| memory.focused());
+        let layer_id = row_ui.layer_id();
         if let Some(pos) = focused.and_then(|id| ordered.iter().position(|item| *item == id)) {
             if tab_pressed && !shift {
                 let cur = ordered[pos];
                 if pos + 1 < ordered.len() {
                     let next = ordered[pos + 1];
                     row_ui.ctx().memory_mut(|memory| {
-                        memory.interested_in_focus(cur);
-                        memory.interested_in_focus(next);
+                        memory.interested_in_focus(cur, layer_id);
+                        memory.interested_in_focus(next, layer_id);
                     });
                 } else {
                     let sentinel = focus_key.with("rtl-focus-exit");
                     row_ui.ctx().memory_mut(|memory| {
-                        memory.interested_in_focus(cur);
-                        memory.interested_in_focus(sentinel);
+                        memory.interested_in_focus(cur, layer_id);
+                        memory.interested_in_focus(sentinel, layer_id);
                     });
                     exit_guard = Some(sentinel);
                 }
@@ -6023,19 +6093,19 @@ fn run_rtl_focus_ordered<R>(
                 if pos > 0 {
                     let prev = ordered[pos - 1];
                     row_ui.ctx().memory_mut(|memory| {
-                        memory.interested_in_focus(prev);
-                        memory.interested_in_focus(cur);
+                        memory.interested_in_focus(prev, layer_id);
+                        memory.interested_in_focus(cur, layer_id);
                     });
                 } else {
                     row_ui.ctx().memory_mut(|memory| {
-                        memory.interested_in_focus(cur);
+                        memory.interested_in_focus(cur, layer_id);
                     });
                 }
                 row_ui.ctx().request_repaint();
             }
         } else if tab_pressed && !shift {
             row_ui.ctx().memory_mut(|memory| {
-                memory.interested_in_focus(ordered[0]);
+                memory.interested_in_focus(ordered[0], layer_id);
             });
         }
     }
@@ -6046,20 +6116,21 @@ fn run_rtl_focus_ordered<R>(
             .memory_mut(|memory| memory.surrender_focus(sentinel));
     } else if !tab_pressed {
         if let Some(&last) = ordered.last() {
+            let layer_id = row_ui.layer_id();
             row_ui
                 .ctx()
-                .memory_mut(|memory| memory.interested_in_focus(last));
+                .memory_mut(|memory| memory.interested_in_focus(last, layer_id));
         }
     }
     let end_id = row_ui.next_auto_id();
     let mut items: Vec<(i32, i32, egui::Id)> = Vec::new();
     for k in 0..32u64 {
-        let candidate = egui::Id::new(base_salt.wrapping_add(k));
+        let candidate = egui::Id::unique(base_salt.wrapping_add(k));
         if candidate == end_id {
             break;
         }
         if let Some(resp) = row_ui.ctx().read_response(candidate) {
-            if resp.enabled() && resp.sense.focusable {
+            if resp.enabled() && resp.sense.is_focusable() {
                 items.push((
                     resp.rect.top().round() as i32,
                     resp.rect.left().round() as i32,
@@ -6113,13 +6184,13 @@ pub fn snapshot_recovery_actions_with_label(
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx().data_mut(|d| {
             d.insert_temp(
-                egui::Id::new("audit-recovery-rects"),
+                egui::Id::unique("audit-recovery-rects"),
                 vec![create.rect, read.rect],
             )
         });
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx()
-            .data_mut(|d| d.insert_temp(egui::Id::new("audit-recovery-clip"), ui.clip_rect()));
+            .data_mut(|d| d.insert_temp(egui::Id::unique("audit-recovery-clip"), ui.clip_rect()));
     });
     action
 }
@@ -6140,7 +6211,7 @@ pub fn application_exit_actions(ui: &mut Ui) -> (bool, bool) {
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx().data_mut(|data| {
             data.insert_temp(
-                egui::Id::new("application-exit-action-rects"),
+                egui::Id::unique("application-exit-action-rects"),
                 (back.rect, action.rect),
             )
         });
@@ -6183,7 +6254,7 @@ fn action_row<R>(
 ) -> egui::InnerResponse<R> {
     if bottom {
         let viewport = ui.ctx().viewport_id();
-        let screen = ui.ctx().screen_rect();
+        let screen = ui.ctx().content_rect();
         let id = ui.next_auto_id().with("dialog-footer");
         let height_key = id.with(viewport);
         let mut state = ui
@@ -6199,10 +6270,10 @@ fn action_row<R>(
             state.retries = 0;
         }
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("dialog-footer-seen", viewport)), true);
+            data.insert_temp(egui::Id::unique(("dialog-footer-seen", viewport)), true);
         });
         let slot_rect = ui.ctx().data(|data| {
-            data.get_temp::<egui::Rect>(egui::Id::new(("dialog-footer-rect", viewport)))
+            data.get_temp::<egui::Rect>(egui::Id::unique(("dialog-footer-rect", viewport)))
         });
         let (rect, layer_order, height) = if let Some(slot) = slot_rect {
             (slot, egui::Order::Middle, slot.height())
@@ -6218,9 +6289,9 @@ fn action_row<R>(
         let layout = egui::Layout::right_to_left(egui::Align::Min).with_main_wrap(action_wrap(ui));
         let mut footer = egui::Ui::new(
             ui.ctx().clone(),
-            egui::LayerId::new(layer_order, id),
             id,
             egui::UiBuilder::new()
+                .layer_id(egui::LayerId::new(layer_order, id))
                 .max_rect(rect)
                 .style(ui.style().clone())
                 .layout(layout),
@@ -6232,7 +6303,7 @@ fn action_row<R>(
         footer
             .painter()
             .rect_filled(rect.expand(6.), 0., ui.visuals().window_fill);
-        footer.interact(rect, id.with("background"), egui::Sense { focusable: false, ..egui::Sense::click() });
+        footer.interact(rect, id.with("background"), egui::Sense::CLICK);
         let base_salt = id.with("auto").value();
         let inner = run_rtl_focus_ordered(&mut footer, id, base_salt, contents);
         remember_action_width(&footer, footer.min_rect());
@@ -6241,7 +6312,7 @@ fn action_row<R>(
             response: footer.response(),
         };
         let needed = footer.min_rect().height().max(CONTROL);
-        let reserved_key = egui::Id::new(("dialog-footer-reserved", viewport));
+        let reserved_key = egui::Id::unique(("dialog-footer-reserved", viewport));
         let prev_reserved = ui.ctx().data(|data| data.get_temp::<f32>(reserved_key));
         let needs_slot_init = slot_rect.is_none() && prev_reserved.is_none();
         let height_delta = (needed - height).abs();
@@ -6265,7 +6336,7 @@ fn action_row<R>(
         }
         #[cfg(any(test, feature = "test-support"))]
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new(("qa-dialog-footer-rect", viewport)), rect);
+            data.insert_temp(egui::Id::unique(("qa-dialog-footer-rect", viewport)), rect);
         });
         response
     } else {
@@ -6349,7 +6420,7 @@ fn plaque_with_env(
         egui::pos2(close_rect.left() - 2.0, rect.bottom()),
     );
     let pin_resp = pin_rect.map(|r| {
-        let mut pr = ui.interact(r, ui.id().with("pin"), Sense::click());
+        let mut pr = ui.interact(r, ui.scope_id().with("pin"), Sense::click());
         let pin_label = crate::i18n::text(if pinned {
             "msg.9fb423fbc9181142"
         } else {
@@ -6374,16 +6445,17 @@ fn plaque_with_env(
                 true,
             )
         {
-            pr.fake_primary_click = true;
+            pr.flags
+                .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
         }
         pr.widget_info(|| {
-            egui::WidgetInfo::selected(egui::WidgetType::Button, true, pinned, pin_label)
+            egui::WidgetInfo::selected(egui::Role::Button, true, pinned, pin_label)
         });
         pr.on_hover_text(pin_label)
     });
     let mut response = ui.interact(
         title_rect,
-        ui.id().with("select"),
+        ui.scope_id().with("select"),
         if show_pin {
             Sense::click_and_drag()
         } else {
@@ -6418,17 +6490,19 @@ fn plaque_with_env(
             true,
         )
     {
-        response.fake_primary_click = true;
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, true, selected, title)
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, title)
     });
     let close_enabled = !pinned;
     let mut close = if close_enabled {
-        ui.interact(close_rect, ui.id().with("close"), Sense::click())
+        ui.interact(close_rect, ui.scope_id().with("close"), Sense::click())
     } else {
         ui.add_enabled_ui(false, |ui| {
-            ui.interact(close_rect, ui.id().with("close"), Sense::hover())
+            ui.interact(close_rect, ui.scope_id().with("close"), Sense::hover())
         })
         .inner
     };
@@ -6452,10 +6526,12 @@ fn plaque_with_env(
         )
         && close_enabled
     {
-        close.fake_primary_click = true;
+        close
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
     close.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::WidgetType::Button, close_enabled, tip)
+        egui::WidgetInfo::labeled(egui::Role::Button, close_enabled, tip)
     });
     let close = close.on_hover_text(tip);
     let visuals = ui.style().interact_selectable(&response, selected);
@@ -6504,7 +6580,7 @@ fn plaque_with_env(
     } else {
         (visuals.weak_bg_fill, visuals.bg_stroke, visuals.text_color())
     };
-    if selected && !pulse_green {
+    if selected && !pulse_green && !ended {
         fill = ACTIVE_TAB_BG_COLOR;
     }
     if in_split && !pulse_green {
@@ -6513,11 +6589,23 @@ fn plaque_with_env(
             SPLIT_TAB_BORDER_COLOR,
         );
     }
-    ui.painter().rect(rect.shrink(1.0), 5.0, fill, stroke);
+    ui.painter().rect(
+        rect.shrink(1.0),
+        5.0,
+        fill,
+        stroke,
+        egui::StrokeKind::Inside,
+    );
     if let (Some(r), Some(pr)) = (pin_rect, &pin_resp) {
         if pr.hovered() {
             let pvis = ui.style().interact(pr);
-            ui.painter().rect(r.shrink(1.0), 4.0, pvis.weak_bg_fill, pvis.bg_stroke);
+            ui.painter().rect(
+                r.shrink(1.0),
+                4.0,
+                pvis.weak_bg_fill,
+                pvis.bg_stroke,
+                egui::StrokeKind::Inside,
+            );
         }
         let pin_color = if pinned {
             egui::Color32::from_rgb(245, 168, 72)
@@ -6557,6 +6645,7 @@ fn plaque_with_env(
             4.0,
             close_visuals.weak_bg_fill,
             close_visuals.bg_stroke,
+            egui::StrokeKind::Inside,
         );
     }
     let close_stroke = if pinned {
@@ -6614,10 +6703,12 @@ pub fn icon_label_elided(
         )
         && effective
     {
-        response.fake_primary_click = true;
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
     }
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, effective, selected, text)
+        egui::WidgetInfo::selected(egui::Role::Button, effective, selected, text)
     });
     let visuals = ui.style().interact_selectable(&response, selected);
     let painter = ui.painter_at(rect.shrink(0.5));
@@ -6627,6 +6718,7 @@ pub fn icon_label_elided(
             4.0,
             visuals.weak_bg_fill,
             visuals.bg_stroke,
+            egui::StrokeKind::Inside,
         );
     }
     let icon_rect = egui::Rect::from_min_size(
@@ -6646,7 +6738,7 @@ pub fn icon_label_elided(
         break_anywhere: true,
         overflow_character: Some('…'),
     };
-    let galley = ui.fonts(|fonts| fonts.layout_job(job));
+    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
     let elided = galley.elided;
     painter.galley(
         egui::pos2(rect.left() + 30.0, rect.center().y - galley.size().y * 0.5),
@@ -6670,6 +6762,7 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             egui::Rect::from_min_max(p(left, top), p(right, bottom)),
             1.0,
             Stroke::new(1.5_f32, stroke.color),
+            egui::StrokeKind::Inside,
         )
     };
     match icon {
@@ -6748,6 +6841,48 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
                 .circle_stroke(p(8., 8.), rect.width() * 0.43, stroke);
             line(&[(8., 3.), (8., 8.), (12., 10.)]);
         }
+        Icon::DiskAuditor => {
+            static TROY_ICON_PNG: &[u8] = include_bytes!("../assets/troy-app-icon.png");
+            let key = egui::Id::unique("quasar_troy_app_icon_tex");
+            let cached = ui
+                .ctx()
+                .data(|d| d.get_temp::<egui::TextureHandle>(key).map(|h| h.id()));
+            let tex_id = if let Some(id) = cached {
+                Some(id)
+            } else if let Ok(img) = image::load_from_memory(TROY_ICON_PNG) {
+                let rgba = img.to_rgba8();
+                let size = [rgba.width() as usize, rgba.height() as usize];
+                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
+                let handle = ui.ctx().load_texture(
+                    "quasar_troy_app_icon",
+                    color_image,
+                    egui::TextureOptions::LINEAR,
+                );
+                let id = handle.id();
+                ui.ctx().data_mut(|d| d.insert_temp(key, handle));
+                Some(id)
+            } else {
+                None
+            };
+            if let Some(tex_id) = tex_id {
+                let tint = if ui.is_enabled() {
+                    egui::Color32::WHITE
+                } else {
+                    egui::Color32::from_white_alpha(105)
+                };
+                let icon_rect = rect.expand(2.0);
+                ui.painter().image(
+                    tex_id,
+                    icon_rect,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    tint,
+                );
+            } else {
+                let ring_stroke = Stroke::new(1.5_f32, stroke.color);
+                ui.painter()
+                    .circle_stroke(p(8., 8.), rect.width() * 0.44, ring_stroke);
+            }
+        }
 
         Icon::SplitTerminals => {
             box_at(0., 2., 7., 14.);
@@ -6783,6 +6918,7 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
                 egui::Rect::from_min_max(p(4.0, 1.0), p(9.0, 3.6)),
                 1.0,
                 stroke,
+                egui::StrokeKind::Inside,
             );
             ui.painter().add(egui::Shape::closed_line(
                 vec![
@@ -7207,7 +7343,7 @@ pub fn tree_menu_item_selected_with_shortcut(
     }
     let response = ui.add_enabled(enabled, button);
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, response.enabled(), selected, label)
+        egui::WidgetInfo::selected(egui::Role::Button, response.enabled(), selected, label)
     });
     let amount = ui.ctx().animate_bool_with_time(
         response.id.with("tree-dot"),

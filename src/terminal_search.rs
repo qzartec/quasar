@@ -459,7 +459,7 @@ impl Search {
             };
         }
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::new("terminal-search-rendered-open"), true);
+            data.insert_temp(egui::Id::unique("terminal-search-rendered-open"), true);
         });
         let mut async_jump = self.poll_async_and_jump(parser, size);
         let mut action = None;
@@ -496,7 +496,7 @@ impl Search {
         let avail = (ui.available_width() - 1.0).max(24.0);
         let bar_width = ui
             .ctx()
-            .data(|data| data.get_temp::<f32>(egui::Id::new("terminal-search-target-width")))
+            .data(|data| data.get_temp::<f32>(egui::Id::unique("terminal-search-target-width")))
             .map_or(avail, |target| target.min(avail));
         ui.allocate_ui_with_layout(
             egui::vec2(bar_width, CONTROL),
@@ -564,7 +564,7 @@ impl Search {
                 }
                 regex_btn.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
+                        egui::Role::CheckBox,
                         true,
                         self.regex_mode,
                         ".*",
@@ -585,7 +585,7 @@ impl Search {
                 }
                 exact.widget_info(|| {
                     egui::WidgetInfo::selected(
-                        egui::WidgetType::Checkbox,
+                        egui::Role::CheckBox,
                         true,
                         self.exact,
                         exact_label,
@@ -603,7 +603,7 @@ impl Search {
                         .char_limit(256)
                         .desired_width(field_width)
                         .min_size(egui::vec2(0., CONTROL))
-                        .vertical_align(egui::Align::Center),
+                        .align(egui::Align2::LEFT_CENTER),
                 );
                 crate::ui_widgets::reveal_focused(ui, &input);
                 
@@ -668,8 +668,8 @@ impl Search {
         if close_requested {
             self.close();
             ui.ctx().data_mut(|data| {
-                data.insert_temp(egui::Id::new("terminal-search-closed-refocus"), true);
-                data.insert_temp(egui::Id::new("terminal-search-rendered-open"), false);
+                data.insert_temp(egui::Id::unique("terminal-search-closed-refocus"), true);
+                data.insert_temp(egui::Id::unique("terminal-search-rendered-open"), false);
             });
             return SearchOutcome {
                 range: None,

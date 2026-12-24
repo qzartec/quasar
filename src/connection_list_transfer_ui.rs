@@ -521,7 +521,7 @@ impl Manager {
                             if vault_imported == Some(false) {
                                 ui_widgets::notify(
                                     ctx,
-                                    egui::Id::new("transfer-vault-already-exists"),
+                                    egui::Id::unique("transfer-vault-already-exists"),
                                     text("msg.0746624455ec0a45"),
                                 );
                             }
@@ -567,7 +567,7 @@ const GROUP_LIST_MAX_HEIGHT: f32 = 200.0;
 fn clamp_dialog_content_width(ctx: &egui::Context, ui: &mut egui::Ui, default_width: f32) {
     let target = (default_width - 24.0).max(200.0);
     let max_width = if ctx.embed_viewports() {
-        target.min((ctx.screen_rect().width() - 32.0).max(180.0))
+        target.min((ctx.content_rect().width() - 32.0).max(180.0))
     } else {
         target.min(ui.available_width())
     };
@@ -587,7 +587,7 @@ fn show_password(
     let factors_required = vault.transfer_factors_required();
     let waiting = password.pending.is_some();
     Window::new("msg.6c0a6e5863e8c257")
-        .id(egui::Id::new("saved-list-master-password"))
+        .id(egui::Id::unique("saved-list-master-password"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
@@ -616,7 +616,7 @@ fn show_password(
                     let response = ui_widgets::secret_text_edit_enabled(
                         ui,
                         !waiting,
-                        egui::Id::new("saved-list-master-password-input"),
+                        egui::Id::unique("saved-list-master-password-input"),
                         None,
                         &mut *password.value,
                     );
@@ -688,7 +688,7 @@ fn show_confirm_no_vault(ctx: &egui::Context) -> Option<bool> {
     let mut cancel = false;
     let mut accept = false;
     Window::new("msg.89cb7b26d8e90d9d")
-        .id(egui::Id::new("saved-list-confirm-no-vault"))
+        .id(egui::Id::unique("saved-list-confirm-no-vault"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
@@ -752,7 +752,7 @@ fn show_groups(
     let mut action = GroupsAction::Continue;
     let allow_export = crate::enterprise_policy::current().allow_connection_export;
     Window::new("msg.855490106f945d2b")
-        .id(egui::Id::new("saved-list-export-groups"))
+        .id(egui::Id::unique("saved-list-export-groups"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
@@ -762,7 +762,7 @@ fn show_groups(
         .show(ctx, |ui| {
             clamp_dialog_content_width(ctx, ui, 540.0);
             let available_body = (if ctx.embed_viewports() {
-                ctx.screen_rect().height() - 162.0
+                ctx.content_rect().height() - 162.0
             } else {
                 ctx.input(|input| input.viewport().monitor_size.map(|size| size.y))
                     .unwrap_or(720.0)
@@ -777,17 +777,17 @@ fn show_groups(
                                  selected: &mut BTreeSet<String>,
                                  include_vault: &mut bool| {
                 let notice_margin = if compact {
-                    egui::Margin::symmetric(6.0, 2.0)
+                    egui::Margin::symmetric(6, 2)
                 } else {
-                    egui::Margin::symmetric(8.0, 6.0)
+                    egui::Margin::symmetric(8, 6)
                 };
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(ui.visuals().faint_bg_color)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
-                    .rounding(egui::Rounding::same(6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
                     .inner_margin(notice_margin)
                     .show(ui, |ui| {
                         ui.set_min_width(ui.available_width());
@@ -844,14 +844,14 @@ fn show_groups(
                         ui.spacing_mut().item_spacing.y = body_spacing;
                         ui.spacing_mut().interact_size.y = 18.0;
                         render_header(ui, selected, include_vault);
-                        egui::Frame::none()
+                        egui::Frame::NONE
                             .fill(ui.visuals().extreme_bg_color)
                             .stroke(egui::Stroke::new(
                                 1.0_f32,
                                 ui.visuals().widgets.noninteractive.bg_stroke.color,
                             ))
-                            .rounding(egui::Rounding::same(6.0))
-                            .inner_margin(egui::Margin::symmetric(6.0, 2.0))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(6, 2))
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width());
                                 render_group_checkboxes(ui, groups, selected, true);
@@ -863,14 +863,14 @@ fn show_groups(
                 let used_above = (ui.cursor().top() - top_y).max(0.0);
                 let list_max_height = (available_body - used_above - 16.0)
                     .clamp(44.0, GROUP_LIST_MAX_HEIGHT);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("saved-list-export-groups-scroll")
@@ -955,7 +955,7 @@ fn show_import_source(
         .then_some(default_ssh_config)
         .flatten();
     Window::new("msg.dd03d1ff8eff2d89")
-        .id(egui::Id::new("saved-list-import-source"))
+        .id(egui::Id::unique("saved-list-import-source"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
@@ -1049,7 +1049,7 @@ fn show_import_preview(
         preview.profiles.len()
     };
     Window::new("msg.dd03d1ff8eff2d89")
-        .id(egui::Id::new("saved-list-import-preview"))
+        .id(egui::Id::unique("saved-list-import-preview"))
         .open(&mut open)
         .owner_modal(true)
         .resizable(false)
@@ -1059,7 +1059,7 @@ fn show_import_preview(
         .show(ctx, |ui| {
             clamp_dialog_content_width(ctx, ui, 520.0);
             let available_body = (if ctx.embed_viewports() {
-                ctx.screen_rect().height() - 168.0
+                ctx.content_rect().height() - 168.0
             } else {
                 ctx.input(|input| input.viewport().monitor_size.map(|size| size.y))
                     .unwrap_or(720.0)
@@ -1126,14 +1126,14 @@ fn show_import_preview(
                     }
                 });
                 let host_list_h = (available_body - 140.0).clamp(54.0, 150.0);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("saved-list-import-preview-openssh-hosts")
@@ -1193,14 +1193,14 @@ fn show_import_preview(
             }
             if !preview.warnings.is_empty() || !preview.skipped.is_empty() {
                 let max_h = (available_body - 110.0).clamp(54.0, 180.0);
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(ui.visuals().extreme_bg_color)
                     .stroke(egui::Stroke::new(
                         1.0_f32,
                         ui.visuals().widgets.noninteractive.bg_stroke.color,
                     ))
-                    .rounding(egui::Rounding::same(6.0))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .corner_radius(egui::CornerRadius::same(6))
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         egui::ScrollArea::vertical()
                             .id_salt("saved-list-import-preview-skipped")
@@ -1336,7 +1336,7 @@ fn start_picker(ctx: &egui::Context, broker: Option<&mut Broker>, work: Work) ->
     };
     broker.activate_owner(owner);
     let request = Request {
-        id: egui::Id::new("saved-list-file-picker"),
+        id: egui::Id::unique("saved-list-file-picker"),
         owner: viewport,
         title: Some(if export {
             "msg.6161f66e6d023f8a"

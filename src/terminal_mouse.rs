@@ -193,7 +193,7 @@ impl Mouse {
                     egui::Event::MouseWheel {
                         unit,
                         delta,
-                        modifiers,
+                        modifiers, ..
                     } if view.hovered && !modifiers.shift => {
                         let Some(position) =
                             pointer.filter(|&position| view.rect.contains(position))

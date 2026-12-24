@@ -2,6 +2,9 @@ use super::*;
 use crate::terminal_io::{self, Control, Event as TerminalEvent};
 use std::{collections::VecDeque, io::ErrorKind, sync::mpsc::TrySendError};
 
+#[path = "ssh_live_scan.rs"]
+pub(crate) mod live_scan;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkspaceMode {
     Interactive,
@@ -1994,9 +1997,10 @@ impl Worker<'_> {
         &mut self,
         receive: &Receiver<Request>,
         terminal: &mut Port,
+        scan: &mut live_scan::Pump,
     ) -> Result<()> {
         match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            self.serve_workspace_inner(receive, terminal)
+            self.serve_workspace_inner(receive, terminal, scan)
         })) {
             Ok(result) => result,
             Err(payload) => {
@@ -2016,6 +2020,7 @@ impl Worker<'_> {
         &mut self,
         receive: &Receiver<Request>,
         terminal: &mut Port,
+        scan: &mut live_scan::Pump,
     ) -> Result<()> {
         use crate::ssh_options::Browser;
         let mut transport = self.connect(false, false)?;
@@ -2472,7 +2477,8 @@ impl Worker<'_> {
                         crate::ui_widgets::wake_ui();
                     }
                 }
-                let request = if had_more_data || forward_active {
+                let scan_progress = scan.tick(Some(&transport.session));
+                let request = if had_more_data || forward_active || scan_progress {
                     match receive.try_recv() {
                         Ok(request) => request,
                         Err(mpsc::TryRecvError::Empty) => continue,

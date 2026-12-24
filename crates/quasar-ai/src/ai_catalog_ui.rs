@@ -238,7 +238,7 @@ impl Manager {
         let mut export = false;
         let mut owner = ctx.viewport_id();
         crate::ui_dialogs::Window::new("msg.472972d7c031c4be")
-            .id(egui::Id::new("ai-catalog-review"))
+            .id(egui::Id::unique("ai-catalog-review"))
             .open(&mut open)
             .default_size([960., 540.])
             .show(ctx, |ui| {
@@ -406,7 +406,7 @@ impl Manager {
         if self.consent {
             let mut consent_open = true;
             crate::ui_dialogs::Window::new("msg.d3ec19e21f05061e")
-                .id(egui::Id::new("ai-catalog-network-consent"))
+                .id(egui::Id::unique("ai-catalog-network-consent"))
                 .owner(owner)
                 .open(&mut consent_open)
                 .modal(true)
@@ -450,7 +450,7 @@ impl Manager {
                 {
                     broker.activate_owner(identity);
                     let request = crate::file_picker::Request {
-                        id: egui::Id::new("ai-catalog-diff-picker"),
+                        id: egui::Id::unique("ai-catalog-diff-picker"),
                         owner,
                         title: None,
                         mode: crate::file_picker::Mode::SaveFile,
@@ -549,7 +549,7 @@ fn render_json(ui: &mut egui::Ui, value: Option<&serde_json::Value>, depth: usiz
     }
 }
 fn json_page(ui: &mut egui::Ui, count: usize) -> std::ops::Range<usize> {
-    let id = ui.id().with("catalog-json-page");
+    let id = ui.scope_id().with("catalog-json-page");
     let pages = count.div_ceil(100).max(1);
     let mut page = ui
         .ctx()

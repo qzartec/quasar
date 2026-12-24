@@ -462,7 +462,7 @@ fn header_cells(
             egui::pos2(x + rect.width() * part, rect.bottom()),
         );
         x = cell.right();
-        let resp = ui.interact(cell, ui.id().with(("socket-col-hdr", col as usize)), egui::Sense::click());
+        let resp = ui.interact(cell, ui.scope_id().with(("socket-col-hdr", col as usize)), egui::Sense::click());
         if resp.hovered() {
             ui.painter()
                 .rect_filled(cell, 0., ui.visuals().widgets.hovered.weak_bg_fill);

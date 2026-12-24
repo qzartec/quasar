@@ -292,6 +292,7 @@ struct Client {
     recording_full: bool,
     paused: bool,
     live_jpeg_quality: Option<u8>,
+    pending_lifecycle_logs: Vec<String>,
 }
 
 impl Client {
@@ -353,6 +354,7 @@ impl Client {
             recording_full: false,
             paused: false,
             live_jpeg_quality: profile.jpeg_quality,
+            pending_lifecycle_logs: Vec::new(),
             ssh_gateway: profile
                 .ssh
                 .as_ref()
@@ -383,6 +385,15 @@ impl Client {
         self.connected = false;
         self.paused = false;
         self.live_jpeg_quality = self.profile.jpeg_quality;
+        let transport = if self.ssh_gateway.is_some() {
+            "SSH tunnel"
+        } else {
+            "RFB/VeNCrypt"
+        };
+        self.pending_lifecycle_logs.push(format!(
+            "Connecting VNC to {} ({transport})",
+            self.endpoint
+        ));
         self.error.clear();
         self.error_fatal = false;
         self.error_phrase = None;
@@ -480,6 +491,9 @@ impl Client {
                     self.connected = true;
                     self.width = width;
                     self.height = height;
+                    self.pending_lifecycle_logs.push(format!(
+                        "Connected VNC ({width}x{height}, encrypted={encrypted})"
+                    ));
                     self.status = VncStatus::Connected {
                         name,
                         authentication,
@@ -571,12 +585,16 @@ impl Client {
                     }
                 }
                 Event::Disconnected => {
+                    let was_connected = self.connected;
                     self.pending_error_detail = None;
                     self.ssh_dialog.clear();
                     self.certificate = None;
                     self.connection = None;
                     self.connected = false;
                     self.paused = false;
+                    if was_connected {
+                        self.pending_lifecycle_logs.push("Disconnected VNC".into());
+                    }
                     self.held.clear();
                     self.pending_key_releases.clear();
                     self.pending_pointer_release = None;
@@ -909,7 +927,7 @@ impl Client {
                 });
                 self.pointer(x, y, buttons);
                 if response.hovered() {
-                    let scroll = ctx.input(|i| i.raw_scroll_delta);
+                    let scroll = ctx.input(|i| i.smooth_scroll_delta);
                     for (active, mask) in [
                         (scroll.y > 0.0, 8),
                         (scroll.y < 0.0, 16),
@@ -1008,7 +1026,7 @@ impl Client {
             "msg.fbecea717670723c",
             self.name
         ))
-        .id(egui::Id::new(("vnc-certificate", self.id)))
+        .id(egui::Id::unique(("vnc-certificate", self.id)))
         .open(&mut open)
         .collapsible(false)
         .modal(true)
@@ -1118,7 +1136,7 @@ impl Client {
                 if crate::ui_widgets::secret_text_edit_enabled(
                     ui,
                     true,
-                    egui::Id::new(("vnc-client-password", self.id)),
+                    egui::Id::unique(("vnc-client-password", self.id)),
                     None,
                     &mut *self.password,
                 )
@@ -1357,7 +1375,7 @@ impl Client {
         };
         egui::ScrollArea::both()
             .id_salt(("vnc-screen", self.id))
-            .drag_to_scroll(false)
+            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 let (rect, response) =
@@ -1646,7 +1664,7 @@ impl Manager {
                 self.clipboard_notice = Some("msg.6683018c690be8e1");
                 crate::ui_widgets::notify(
                     ctx,
-                    egui::Id::new("vnc-clipboard-notice"),
+                    egui::Id::unique("vnc-clipboard-notice"),
                     crate::i18n::text("msg.6683018c690be8e1"),
                 );
                 return;
@@ -1691,7 +1709,7 @@ impl Manager {
             self.clipboard_notice = Some("msg.6683018c690be8e1");
             crate::ui_widgets::notify(
                 ctx,
-                egui::Id::new("vnc-clipboard-notice"),
+                egui::Id::unique("vnc-clipboard-notice"),
                 crate::i18n::text("msg.6683018c690be8e1"),
             );
             return;
@@ -1710,7 +1728,7 @@ impl Manager {
                         self.clipboard_notice = Some("msg.68fd9d14f117d352");
                         crate::ui_widgets::notify(
                             ctx,
-                            egui::Id::new("vnc-clipboard-notice"),
+                            egui::Id::unique("vnc-clipboard-notice"),
                             crate::i18n::text("msg.68fd9d14f117d352"),
                         );
                     } else if let Some(client) = self
@@ -1728,7 +1746,7 @@ impl Manager {
                 self.clipboard_notice = Some("msg.68fd9d14f117d352");
                 crate::ui_widgets::notify(
                     ctx,
-                    egui::Id::new("vnc-clipboard-notice"),
+                    egui::Id::unique("vnc-clipboard-notice"),
                     crate::i18n::text("msg.68fd9d14f117d352"),
                 );
             }
@@ -1737,7 +1755,7 @@ impl Manager {
                 self.clipboard_notice = Some("msg.6683018c690be8e1");
                 crate::ui_widgets::notify(
                     ctx,
-                    egui::Id::new("vnc-clipboard-notice"),
+                    egui::Id::unique("vnc-clipboard-notice"),
                     crate::i18n::text("msg.6683018c690be8e1"),
                 );
             }
@@ -1829,6 +1847,36 @@ impl Manager {
             workspace_dirty: false,
             workspace_snapshot,
         }
+    }
+
+    fn profile_reachability_endpoint(profile: &Profile) -> Option<(String, u16)> {
+        if let Some(ssh) = &profile.ssh {
+            let host = ssh.host.trim();
+            if host.is_empty() || !ssh.jump.trim().is_empty() || ssh.file_proxy.is_some() {
+                return None;
+            }
+            let port = if ssh.port == 0 { 22 } else { ssh.port };
+            return Some((host.to_owned(), port));
+        }
+        let host = profile.host.trim();
+        if host.is_empty() {
+            return None;
+        }
+        let port = if profile.port == 0 { 5900 } else { profile.port };
+        Some((host.to_owned(), port))
+    }
+
+    pub(crate) fn saved_endpoint(&self, index: usize) -> Option<(String, u16)> {
+        self.profiles
+            .get(index)
+            .and_then(Self::profile_reachability_endpoint)
+    }
+
+    pub(crate) fn reachability_endpoints(&self) -> Vec<(String, u16)> {
+        self.profiles
+            .iter()
+            .filter_map(Self::profile_reachability_endpoint)
+            .collect()
     }
 
     pub(crate) fn saved_entry_cert_targets(
@@ -2000,7 +2048,7 @@ impl Manager {
         let top = screen.top();
         let center = screen.center().x;
         let (time, pointer) = ctx.input(|input| (input.time, input.pointer.hover_pos()));
-        let id = egui::Id::new(("vnc-fullscreen-toolbar", client_id));
+        let id = egui::Id::unique(("vnc-fullscreen-toolbar", client_id));
         let grip = egui::Area::new(id.with("grip"))
             .order(egui::Order::Foreground)
             .movable(false)
@@ -2014,7 +2062,7 @@ impl Manager {
             })
             .inner;
         let over_grip = pointer.is_some_and(|pos| grip.rect.contains(pos));
-        let popup_open = ctx.memory(|memory| memory.any_popup_open());
+        let popup_open = egui::Popup::is_any_open(ctx);
         let previous = ctx.memory(|memory| memory.area_rect(id));
         if over_grip
             || popup_open
@@ -2138,9 +2186,12 @@ impl Manager {
         )
     }
 
-    pub(crate) fn collect_errors(&self, journal: &mut crate::connection_error_log::Journal) {
+    pub(crate) fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
         use crate::connection_error_log::Protocol;
-        for client in &self.clients {
+        for client in &mut self.clients {
+            for entry in client.pending_lifecycle_logs.drain(..) {
+                journal.record_raw(Protocol::Vnc, &client.name, &client.endpoint, &entry);
+            }
             journal.observe(
                 Protocol::Vnc,
                 client.id,
@@ -2410,7 +2461,7 @@ impl Manager {
         let mut cancel = false;
         let mut escape = false;
         crate::ui_dialogs::Window::new("msg.2082eff66ecf9f69")
-            .id(egui::Id::new("vnc-prod-close-confirmation"))
+            .id(egui::Id::unique("vnc-prod-close-confirmation"))
             .open(&mut open)
             .modal(true)
             .collapsible(false)
@@ -2429,11 +2480,11 @@ impl Manager {
                     });
                 });
                 escape |= ui.ctx().input(|i| i.key_pressed(egui::Key::Escape));
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(Color32::from_rgb(86, 18, 18))
                     .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-                    .rounding(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
+                    .corner_radius(4.0)
                     .show(ui, |ui| {
                         ui.add(
                             egui::Label::new(
@@ -2570,6 +2621,7 @@ impl Manager {
             self.set_fullscreen(ctx, false);
         }
         let window = crate::ui_dialogs::Window::new(Self::WINDOW_TITLE)
+            .independent(true)
             .close_on_escape(false)
             .owner_modal(!self.fullscreen && form_open && !self.workspace_snapshot.is_blocked())
             .body_scroll(!self.fullscreen)
@@ -2770,7 +2822,7 @@ impl Manager {
                             if crate::ui_widgets::secret_text_edit_enabled(
                                 ui,
                                 true,
-                                egui::Id::new(Self::PASSWORD_INPUT_ID),
+                                egui::Id::unique(Self::PASSWORD_INPUT_ID),
                                 None,
                                 &mut self.password,
                             )
@@ -3252,7 +3304,7 @@ impl Manager {
                     "msg.f899a5e73529601a",
                     client.name
                 ))
-                .id(egui::Id::new(("vnc-ssh-dialog", client.id)))
+                .id(egui::Id::unique(("vnc-ssh-dialog", client.id)))
                 .open(&mut auth_open)
                 .collapsible(false)
                 .modal(true)

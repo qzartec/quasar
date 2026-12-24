@@ -230,11 +230,11 @@ pub(in crate::files) fn profile_needs_openssh_sftp(profile: &Session) -> bool {
 }
 
 pub(in crate::files) fn render_prod_warning_banner(ui: &mut egui::Ui, header: &str) {
-    egui::Frame::none()
+    egui::Frame::NONE
         .fill(Color32::from_rgb(86, 18, 18))
         .stroke(egui::Stroke::new(1.5_f32, Color32::from_rgb(220, 68, 68)))
-        .inner_margin(egui::Margin::symmetric(8.0, 6.0))
-        .rounding(4.0)
+        .inner_margin(egui::Margin::symmetric(8, 6))
+        .corner_radius(4.0)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.add(
@@ -537,16 +537,62 @@ fn auth_vault_key(
     }
     Some(profile_legacy)
 }
+fn parse_auth_host_port(raw: &str) -> Option<(String, u16)> {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, tail) = rest.split_once("]:")?;
+        let port = tail.parse::<u16>().ok()?;
+        return Some((host.trim().to_ascii_lowercase(), port));
+    }
+    let (host, port_str) = trimmed.rsplit_once(':')?;
+    let port = port_str.parse::<u16>().ok()?;
+    Some((host.trim().trim_matches(['[', ']']).to_ascii_lowercase(), port))
+}
+
+fn auth_host_matches_profile(auth_host: &str, profile: &Session, ftp_mode: bool) -> bool {
+    if auth_host == format!("{}:{}", profile.host, profile.port) {
+        return true;
+    }
+    let Some((auth_h, auth_p)) = parse_auth_host_port(auth_host) else {
+        return false;
+    };
+    let prof_h = profile.host.trim().trim_matches(['[', ']']).to_ascii_lowercase();
+    if auth_h == prof_h && auth_p == profile.port {
+        return true;
+    }
+    if !ftp_mode && profile.jump.trim().is_empty() {
+        let resolved = crate::ssh_config::lookup(profile.host.trim().trim_matches(['[', ']']));
+        let eff_host = resolved
+            .hostname
+            .as_deref()
+            .filter(|h| !h.is_empty() && !h.starts_with('-'))
+            .unwrap_or(profile.host.trim())
+            .trim()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        let eff_port = if profile.port == 22 || profile.port == 0 {
+            resolved.port.filter(|&p| p > 0).unwrap_or(profile.port)
+        } else {
+            profile.port
+        };
+        if auth_h == eff_host && auth_p == eff_port {
+            return true;
+        }
+    }
+    false
+}
+
 fn auth_vault_key_for_host(
     active_profile: Option<&Session>,
     credential_scope: Option<&str>,
     legacy_credential_scope: Option<&str>,
+    ftp_mode: bool,
     auth_host: &str,
     username: &str,
     vault: &vault::Manager,
 ) -> Option<String> {
     if let Some(profile) = active_profile {
-        if auth_host == format!("{}:{}", profile.host, profile.port) {
+        if auth_host_matches_profile(auth_host, profile, ftp_mode) {
             return auth_vault_key(
                 Some(profile),
                 credential_scope,
@@ -568,17 +614,91 @@ fn auth_vault_key_for_host(
     vault.has_key(&key).then_some(key)
 }
 
+fn resolve_auth_store_target(
+    active_profile: Option<&Session>,
+    credential_scope: Option<&str>,
+    ftp_mode: bool,
+    encrypted_transport: bool,
+    auth_host: &str,
+    username: &str,
+    vault: &mut vault::Manager,
+) -> Option<(String, String)> {
+    if let Some(profile) = active_profile {
+        if auth_host_matches_profile(auth_host, profile, ftp_mode) {
+            let same_user = username == profile.user;
+            if let Some(cid) = profile
+                .credential_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+            {
+                vault.ensure_named_credentials_loaded();
+                if let Some(meta) = vault.named_credential(cid).cloned() {
+                    let user_allowed = same_user
+                        || profile.user.is_empty()
+                        || meta.username.is_empty()
+                        || meta.username == username;
+                    let named_key = vault::named_credential_key(cid);
+                    let integrity_ok = !vault.is_unlocked()
+                        || (vault.has_key(&named_key)
+                            && vault.named_credential_integrity_ok(&meta));
+                    if user_allowed
+                        && meta.allows_target(&profile.host, encrypted_transport)
+                        && integrity_ok
+                    {
+                        return Some((named_key, meta.label));
+                    }
+                }
+            }
+            let label = crate::tr_format!(
+                "msg.7b4da790bd535a1c",
+                profile.name,
+                username,
+                profile.host
+            );
+            if same_user {
+                let key = credential_scope
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| vault::profile_key(profile));
+                return Some((key, label));
+            }
+            let mut requested = profile.clone();
+            requested.user = username.to_owned();
+            return Some((vault::profile_key(&requested), label));
+        }
+        if let Some(hop_key) = auth_vault_key_for_host(
+            Some(profile),
+            credential_scope,
+            None,
+            ftp_mode,
+            auth_host,
+            username,
+            vault,
+        ) {
+            return Some((hop_key, format!("{username}@{auth_host}")));
+        }
+        return None;
+    }
+    credential_scope.map(|scope| {
+        (
+            scope.to_owned(),
+            crate::i18n::text("msg.e4d9656cf0492122").into(),
+        )
+    })
+}
+
 fn request_auth_vault_secret(
     active_profile: Option<&Session>,
     credential_scope: Option<&str>,
     legacy_credential_scope: Option<&str>,
+    ftp_mode: bool,
     encrypted_transport: bool,
     auth_host: &str,
     username: &str,
     vault: &mut vault::Manager,
 ) -> std::result::Result<bool, vault::NamedCredentialDeny> {
     if let Some(profile) = active_profile {
-        let is_target_host = auth_host == format!("{}:{}", profile.host, profile.port);
+        let is_target_host = auth_host_matches_profile(auth_host, profile, ftp_mode);
         if is_target_host {
             if let Some(cid) = profile
                 .credential_id
@@ -601,6 +721,7 @@ fn request_auth_vault_secret(
         active_profile,
         credential_scope,
         legacy_credential_scope,
+        ftp_mode,
         auth_host,
         username,
         vault,
@@ -1016,6 +1137,13 @@ struct SavedRemote {
     error: String,
     saved_credentials: bool,
     credential_profile: Option<String>,
+    credential_scope: Option<String>,
+    legacy_credential_scope: Option<String>,
+    pending_vault_store: Option<PendingVaultStore>,
+    ready_vault_store: Option<PendingVaultStore>,
+    vault_auto_submitted: Option<sftp::AuthSource>,
+    vault_auto_rejected_password: bool,
+    vault_auto_rejected_passphrase: bool,
     used_named_credential: Option<String>,
     is_openssh_sftp: bool,
     smartcard_touch: Option<String>,
@@ -1036,6 +1164,8 @@ pub struct Manager {
     ui_namespace: &'static str,
     ftp_mode: bool,
     ftp_encrypted: bool,
+    ftp_security: crate::ftp::Security,
+    ftp_auth_tls_rejected: bool,
     is_openssh_sftp: bool,
     verify_transfer_checksum: Arc<AtomicBool>,
     credential_scope: Option<String>,
@@ -1046,6 +1176,9 @@ pub struct Manager {
     pending_initial_path: Option<String>,
     pending_vault_store: Option<PendingVaultStore>,
     ready_vault_store: Option<PendingVaultStore>,
+    vault_auto_submitted: Option<sftp::AuthSource>,
+    vault_auto_rejected_password: bool,
+    vault_auto_rejected_passphrase: bool,
     auth_cancelled_tabs: Vec<u64>,
     panels: panel::State,
     local_editor: crate::text_editor::Editor,
@@ -1122,7 +1255,7 @@ pub struct Manager {
     error_detail: Option<(String, FileError)>,
     pending_failures: std::collections::HashMap<u64, Arc<anyhow::Error>>,
     pending_connection_failure: Option<Arc<anyhow::Error>>,
-    pending_connection_errors: Vec<(crate::connection_error_log::Protocol, String, String, String)>,
+    pending_connection_errors: Vec<(crate::connection_error_log::Protocol, String, String, String, bool)>,
     pending_notice: Option<(sftp::NoticeKind, Arc<anyhow::Error>, String)>,
     pending_resolved_connect_method: Option<(Session, crate::ssh_options::ConnectMethod)>,
     status: FileStatus,
@@ -1350,6 +1483,8 @@ impl Manager {
             ui_namespace: "files-main",
             ftp_mode: false,
             ftp_encrypted: false,
+            ftp_security: crate::ftp::Security::Plain,
+            ftp_auth_tls_rejected: false,
             is_openssh_sftp: false,
             verify_transfer_checksum: Arc::new(AtomicBool::new(false)),
             credential_scope: None,
@@ -1360,6 +1495,9 @@ impl Manager {
             pending_initial_path: None,
             pending_vault_store: None,
             ready_vault_store: None,
+            vault_auto_submitted: None,
+            vault_auto_rejected_password: false,
+            vault_auto_rejected_passphrase: false,
             auth_cancelled_tabs: Vec::new(),
             panels: Default::default(),
             local_editor: crate::text_editor::Editor::for_files(),
@@ -1570,6 +1708,13 @@ impl Manager {
                         error: std::mem::take(&mut self.error),
                         saved_credentials: self.saved_credentials,
                         credential_profile: self.credential_profile.take(),
+                        credential_scope: self.credential_scope.take(),
+                        legacy_credential_scope: self.legacy_credential_scope.take(),
+                        pending_vault_store: self.pending_vault_store.take(),
+                        ready_vault_store: self.ready_vault_store.take(),
+                        vault_auto_submitted: self.vault_auto_submitted.take(),
+                        vault_auto_rejected_password: self.vault_auto_rejected_password,
+                        vault_auto_rejected_passphrase: self.vault_auto_rejected_passphrase,
                         used_named_credential: self.active_used_named_credential.take(),
                         is_openssh_sftp: self.is_openssh_sftp,
                         smartcard_touch: self.smartcard_touch.take(),
@@ -1602,8 +1747,13 @@ impl Manager {
         self.editor.password.zeroize();
         self.saved_credentials = false;
         self.credential_profile = None;
+        self.credential_scope = None;
+        self.legacy_credential_scope = None;
         self.pending_vault_store = None;
         self.ready_vault_store = None;
+        self.vault_auto_submitted = None;
+        self.vault_auto_rejected_password = false;
+        self.vault_auto_rejected_passphrase = false;
         self.smartcard_touch = None;
     }
 
@@ -1628,6 +1778,19 @@ impl Manager {
         self.start_ssh_terminal_with_options(profile, socket, password, allow_openssh_fallback)
     }
 
+    pub(crate) fn terminal_scan_client(
+        &self,
+        tab_id: u64,
+        profile: &Session,
+    ) -> Option<sftp::live_scan::Client> {
+        let connection = if self.active_terminal == Some(tab_id) {
+            self.connection.as_ref()?
+        } else {
+            &self.parked.get(&tab_id)?.connection
+        };
+        connection.scan_client(profile)
+    }
+
     pub fn terminal_password(&self, tab_id: u64) -> Option<Zeroizing<String>> {
         self.terminal_passwords.get(&tab_id).cloned()
     }
@@ -1649,12 +1812,49 @@ impl Manager {
     }
 
     pub fn collect_errors(&mut self, journal: &mut crate::connection_error_log::Journal) {
-        for (protocol, name, endpoint, error) in self.pending_connection_errors.drain(..) {
-            journal.record(protocol, &name, &endpoint, &error);
+        for (protocol, name, endpoint, details, is_error) in self.pending_connection_errors.drain(..) {
+            if is_error {
+                journal.record(protocol, &name, &endpoint, &details);
+            } else {
+                journal.record_raw(protocol, &name, &endpoint, &details);
+            }
         }
         if let Some(commander) = &mut self.commander {
             commander.collect_errors(journal);
         }
+    }
+
+    fn connection_log_identity(&self) -> (crate::connection_error_log::Protocol, String, String) {
+        let protocol = if self.ftp_mode {
+            crate::connection_error_log::Protocol::Ftp
+        } else if self
+            .active_terminal
+            .is_some_and(|tab| self.native_terminals.contains(&tab))
+        {
+            crate::connection_error_log::Protocol::Ssh
+        } else {
+            crate::connection_error_log::Protocol::Sftp
+        };
+        let (name, endpoint) = self
+            .active_profile
+            .as_ref()
+            .map(|p| {
+                (
+                    p.name.clone(),
+                    format!("{}@{}:{}", p.user, p.host, p.port),
+                )
+            })
+            .unwrap_or_else(|| (String::new(), String::new()));
+        (protocol, name, endpoint)
+    }
+
+    pub(in crate::files) fn push_connection_log(&mut self, is_error: bool, details: String) {
+        if details.trim().is_empty() {
+            return;
+        }
+        let (protocol, name, endpoint) = self.connection_log_identity();
+        self.pending_connection_errors
+            .push((protocol, name, endpoint, details, is_error));
     }
 
     pub fn duplicate_native_ssh(
@@ -1716,10 +1916,15 @@ impl Manager {
         self.transport_endpoint = Some(Endpoint::from_profile(&profile));
         self.configure_ssh_browser(&profile);
         self.credential_scope = Some(vault::profile_key(&profile));
+        self.legacy_credential_scope = None;
+        self.vault_auto_submitted = None;
+        self.vault_auto_rejected_password = false;
+        self.vault_auto_rejected_passphrase = false;
         self.active_profile = Some(profile);
         self.connecting = true;
         self.status = FileStatus::Phrase("msg.32a0382277defca4");
         self.error.clear();
+        self.push_connection_log(false, "Connecting SSH session".into());
         Ok(terminal)
     }
 
@@ -1774,7 +1979,15 @@ impl Manager {
         };
         self.connection = Some(saved.connection);
         self.transport_endpoint = saved.transport_endpoint;
-        self.credential_scope = Some(vault::profile_key(&saved.profile));
+        self.credential_scope = saved
+            .credential_scope
+            .or_else(|| Some(vault::profile_key(&saved.profile)));
+        self.legacy_credential_scope = saved.legacy_credential_scope;
+        self.pending_vault_store = saved.pending_vault_store;
+        self.ready_vault_store = saved.ready_vault_store;
+        self.vault_auto_submitted = saved.vault_auto_submitted;
+        self.vault_auto_rejected_password = saved.vault_auto_rejected_password;
+        self.vault_auto_rejected_passphrase = saved.vault_auto_rejected_passphrase;
         self.active_profile = Some(saved.profile);
         self.connected = saved.connected;
         self.compatibility = saved.compatibility;
@@ -1891,6 +2104,8 @@ impl Manager {
             }
             self.active_terminal = Some(tab);
             self.active_profile = Some(profile.clone());
+            self.credential_scope = Some(vault::profile_key(profile));
+            self.legacy_credential_scope = None;
             self.transport_endpoint = Some(Endpoint::from_profile(profile));
             self.connected = false;
             self.connecting = false;
@@ -1909,12 +2124,15 @@ impl Manager {
             }
             self.active_terminal = Some(tab);
             self.active_profile = Some(profile.clone());
+            self.credential_scope = Some(vault::profile_key(profile));
+            self.legacy_credential_scope = None;
             self.transport_endpoint = Some(Endpoint::from_profile(profile));
             self.connected = false;
             self.connecting = false;
             self.status = FileStatus::Phrase("msg.4a4d396ebc14c5de");
             return;
         }
+        let session_scope = vault::profile_key(profile);
         let needs_openssh_sftp = profile_needs_openssh_sftp(profile);
         if needs_openssh_sftp {
             let explorer_profile = profile.explorer_profile();
@@ -1947,6 +2165,11 @@ impl Manager {
             }
             self.active_terminal = Some(tab);
             self.active_profile = Some(explorer_profile.as_ref().clone());
+            self.credential_scope = Some(session_scope);
+            self.legacy_credential_scope = None;
+            self.vault_auto_submitted = None;
+            self.vault_auto_rejected_password = false;
+            self.vault_auto_rejected_passphrase = false;
             self.transport_endpoint = Some(endpoint.clone());
             self.auto_profile = Some((tab, endpoint, explorer_profile.options.browser));
             self.configure_ssh_browser(explorer_profile.as_ref());
@@ -2004,6 +2227,11 @@ impl Manager {
             .unwrap_or(self.profile);
         self.active_terminal = Some(tab);
         self.active_profile = Some(profile.as_ref().clone());
+        self.credential_scope = Some(session_scope);
+        self.legacy_credential_scope = None;
+        self.vault_auto_submitted = None;
+        self.vault_auto_rejected_password = false;
+        self.vault_auto_rejected_passphrase = false;
         self.transport_endpoint = Some(endpoint.clone());
         self.auto_profile = Some((tab, endpoint, profile.options.browser));
         self.configure_ssh_browser(profile.as_ref());
@@ -2341,6 +2569,13 @@ impl Manager {
                 error: String::new(),
                 saved_credentials: false,
                 credential_profile: None,
+                credential_scope: Some(vault::profile_key(profile)),
+                legacy_credential_scope: None,
+                pending_vault_store: None,
+                ready_vault_store: None,
+                vault_auto_submitted: None,
+                vault_auto_rejected_password: false,
+                vault_auto_rejected_passphrase: false,
                 used_named_credential: None,
                 is_openssh_sftp: needs_openssh_sftp,
                 smartcard_touch: None,
@@ -2424,6 +2659,30 @@ impl Manager {
             std::mem::replace(&mut self.saved_credentials, saved.saved_credentials);
         let orig_credential_profile =
             std::mem::replace(&mut self.credential_profile, saved.credential_profile);
+        let orig_credential_scope = std::mem::replace(
+            &mut self.credential_scope,
+            saved.credential_scope.or_else(|| {
+                self.active_profile.as_ref().map(vault::profile_key)
+            }),
+        );
+        let orig_legacy_credential_scope = std::mem::replace(
+            &mut self.legacy_credential_scope,
+            saved.legacy_credential_scope,
+        );
+        let orig_pending_vault_store =
+            std::mem::replace(&mut self.pending_vault_store, saved.pending_vault_store);
+        let orig_ready_vault_store =
+            std::mem::replace(&mut self.ready_vault_store, saved.ready_vault_store);
+        let orig_vault_auto_submitted =
+            std::mem::replace(&mut self.vault_auto_submitted, saved.vault_auto_submitted);
+        let orig_vault_auto_rejected_password = std::mem::replace(
+            &mut self.vault_auto_rejected_password,
+            saved.vault_auto_rejected_password,
+        );
+        let orig_vault_auto_rejected_passphrase = std::mem::replace(
+            &mut self.vault_auto_rejected_passphrase,
+            saved.vault_auto_rejected_passphrase,
+        );
         let orig_used_named =
             std::mem::replace(&mut self.active_used_named_credential, saved.used_named_credential);
         let orig_is_openssh = std::mem::replace(&mut self.is_openssh_sftp, saved.is_openssh_sftp);
@@ -2477,6 +2736,26 @@ impl Manager {
             std::mem::replace(&mut self.saved_credentials, orig_saved_credentials);
         let slot_credential_profile =
             std::mem::replace(&mut self.credential_profile, orig_credential_profile);
+        let slot_credential_scope =
+            std::mem::replace(&mut self.credential_scope, orig_credential_scope);
+        let slot_legacy_credential_scope = std::mem::replace(
+            &mut self.legacy_credential_scope,
+            orig_legacy_credential_scope,
+        );
+        let slot_pending_vault_store =
+            std::mem::replace(&mut self.pending_vault_store, orig_pending_vault_store);
+        let slot_ready_vault_store =
+            std::mem::replace(&mut self.ready_vault_store, orig_ready_vault_store);
+        let slot_vault_auto_submitted =
+            std::mem::replace(&mut self.vault_auto_submitted, orig_vault_auto_submitted);
+        let slot_vault_auto_rejected_password = std::mem::replace(
+            &mut self.vault_auto_rejected_password,
+            orig_vault_auto_rejected_password,
+        );
+        let slot_vault_auto_rejected_passphrase = std::mem::replace(
+            &mut self.vault_auto_rejected_passphrase,
+            orig_vault_auto_rejected_passphrase,
+        );
         let slot_used_named =
             std::mem::replace(&mut self.active_used_named_credential, orig_used_named);
         let slot_is_openssh = std::mem::replace(&mut self.is_openssh_sftp, orig_is_openssh);
@@ -2521,6 +2800,13 @@ impl Manager {
                     error: slot_error,
                     saved_credentials: slot_saved_credentials,
                     credential_profile: slot_credential_profile,
+                    credential_scope: slot_credential_scope,
+                    legacy_credential_scope: slot_legacy_credential_scope,
+                    pending_vault_store: slot_pending_vault_store,
+                    ready_vault_store: slot_ready_vault_store,
+                    vault_auto_submitted: slot_vault_auto_submitted,
+                    vault_auto_rejected_password: slot_vault_auto_rejected_password,
+                    vault_auto_rejected_passphrase: slot_vault_auto_rejected_passphrase,
                     used_named_credential: slot_used_named,
                     is_openssh_sftp: slot_is_openssh,
                     smartcard_touch: slot_smartcard_touch,
@@ -2571,7 +2857,7 @@ impl Manager {
         }
         let editor_viewport = egui::ViewportId::from_hash_of((
             "codebase-dialog",
-            egui::Id::new(("ssh-text-editor", self.ui_namespace)),
+            egui::Id::unique(("ssh-text-editor", self.ui_namespace)),
         ));
         let busy = self.editor.saving.is_some();
         let read_only = self.editor.read_only;
@@ -2588,7 +2874,7 @@ impl Manager {
             self.editor.path,
             if modified { " *" } else { "" }
         ))
-        .id(egui::Id::new(("ssh-text-editor", self.ui_namespace)))
+        .id(egui::Id::unique(("ssh-text-editor", self.ui_namespace)))
         .open(&mut open)
         .close_on_escape(false)
         .default_size([crate::text_editor::initial_width(ctx), 600.0])
@@ -2615,11 +2901,11 @@ impl Manager {
                 }
             });
             if read_only {
-                egui::Frame::none()
+                egui::Frame::NONE
                     .fill(egui::Color32::from_rgb(56, 44, 18))
                     .stroke(egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(176, 134, 48)))
-                    .rounding(4.0)
-                    .inner_margin(egui::Margin::symmetric(8.0, 6.0))
+                    .corner_radius(4.0)
+                    .inner_margin(egui::Margin::symmetric(8, 6))
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ui.add(
@@ -2630,7 +2916,7 @@ impl Manager {
                         );
                     });
             }
-            let document_id = egui::Id::new((
+            let document_id = egui::Id::unique((
                 "ssh-editor-document",
                 self.ui_namespace,
                 &self.editor.path,
@@ -2719,7 +3005,7 @@ impl Manager {
                 crate::text_editor::ReaderMode::Edit | crate::text_editor::ReaderMode::LargeLog => {
                     let viewport_id = ui.ctx().viewport_id();
                     let has_structural_footer = ui.ctx().data(|data| {
-                        data.get_temp::<egui::Rect>(egui::Id::new((
+                        data.get_temp::<egui::Rect>(egui::Id::unique((
                             "dialog-footer-rect",
                             viewport_id,
                         )))
@@ -2821,7 +3107,7 @@ impl Manager {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.5c091f8ea6b0f854")
                 .open(&mut dialog_open)
-                .id(egui::Id::new((
+                .id(egui::Id::unique((
                     "remote-file-save-confirmation",
                     self.ui_namespace,
                 )))
@@ -3030,7 +3316,7 @@ impl Manager {
             let mut confirmation_open = true;
             let mut escape_cancel = false;
             crate::ui_dialogs::Window::new("msg.7a0a4baef2a4b3b5")
-                .id(egui::Id::new(("remote-file-exit", self.ui_namespace)))
+                .id(egui::Id::unique(("remote-file-exit", self.ui_namespace)))
                 .open(&mut confirmation_open)
                 .owner(editor_viewport)
                 .collapsible(false)
@@ -3076,7 +3362,7 @@ impl Manager {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.136a3a98b9be3f97")
                 .open(&mut dialog_open)
-                .id(egui::Id::new(("remote-file-close", self.ui_namespace)))
+                .id(egui::Id::unique(("remote-file-close", self.ui_namespace)))
                 .owner(editor_viewport)
                 .collapsible(false)
                 .modal(true)
@@ -4159,6 +4445,9 @@ impl Manager {
         self.conflict_policies.clear();
         self.pending_vault_store = None;
         self.ready_vault_store = None;
+        self.vault_auto_submitted = None;
+        self.vault_auto_rejected_password = false;
+        self.vault_auto_rejected_passphrase = false;
         self.followed = None;
         self.follow_request = None;
         self.sync_terminal_on_list = None;
@@ -4319,13 +4608,12 @@ impl Manager {
                         source,
                         host,
                         username,
-                        instructions,
+                        mut instructions,
                         prompts,
                         answer,
                     } => {
                         let rejected_cid = self.parked.get_mut(&tab_id).and_then(|saved| {
-                            let target_host = format!("{}:{}", saved.profile.host, saved.profile.port);
-                            if host == target_host {
+                            if auth_host_matches_profile(&host, &saved.profile, false) {
                                 saved.used_named_credential.take()
                             } else {
                                 None
@@ -4335,6 +4623,37 @@ impl Manager {
                             self.record_rejected_credential(&cid);
                         }
                         if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            let target_matches =
+                                auth_host_matches_profile(&host, &saved.profile, false);
+                            if target_matches {
+                                if let Some(prev) = saved.vault_auto_submitted.take() {
+                                    if prev == sftp::AuthSource::PrivateKey
+                                        && source == sftp::AuthSource::PrivateKey
+                                    {
+                                        saved.vault_auto_rejected_passphrase = true;
+                                    } else if matches!(
+                                        prev,
+                                        sftp::AuthSource::Password | sftp::AuthSource::Server
+                                    ) && matches!(
+                                        source,
+                                        sftp::AuthSource::Password | sftp::AuthSource::Server
+                                    ) {
+                                        saved.vault_auto_rejected_password = true;
+                                    }
+                                }
+                            }
+                            let auto_rejected = target_matches
+                                && ((source == sftp::AuthSource::PrivateKey
+                                    && saved.vault_auto_rejected_passphrase)
+                                    || (matches!(
+                                        source,
+                                        sftp::AuthSource::Password | sftp::AuthSource::Server
+                                    ) && saved.vault_auto_rejected_password));
+                            if auto_rejected && instructions.trim().is_empty() {
+                                instructions =
+                                    crate::i18n::text("msg.80fa428cb9f34ae4").to_owned();
+                            }
+                            saved.pending_vault_store = None;
                             saved.status = FileStatus::Phrase(Authentication::status_phrase(source));
                             saved.smartcard_touch = None;
                             let responses = (0..prompts.len())
@@ -4349,7 +4668,8 @@ impl Manager {
                                 prompts,
                                 responses,
                                 answer,
-                                saved_requested: source == sftp::AuthSource::SmartCardPin,
+                                saved_requested: source == sftp::AuthSource::SmartCardPin
+                                    || auto_rejected,
                                 vault_unlock_epoch: None,
                                 vault_fetching: false,
                                 confirm_username: false,
@@ -4357,10 +4677,11 @@ impl Manager {
                         }
                     }
                     Event::AuthRejected { profile } => {
-                        let used = self
-                            .parked
-                            .get_mut(&tab_id)
-                            .and_then(|saved| saved.used_named_credential.take());
+                        let used = self.parked.get_mut(&tab_id).and_then(|saved| {
+                            saved.vault_auto_submitted = None;
+                            saved.vault_auto_rejected_password = true;
+                            saved.used_named_credential.take()
+                        });
                         if let Some(cid) = profile.credential_id.as_deref().or(used.as_deref()) {
                             self.record_rejected_credential(cid);
                         }
@@ -4368,12 +4689,32 @@ impl Manager {
                     Event::PasswordAccepted { profile, password } => {
                         if let Some(saved) = self.parked.get_mut(&tab_id) {
                             saved.used_named_credential = None;
+                            saved.vault_auto_submitted = None;
+                            saved.vault_auto_rejected_password = false;
+                            if let Some(pending) = saved.pending_vault_store.take() {
+                                saved.ready_vault_store = Some(pending);
+                            }
                         }
                         let matches = self.parked.get(&tab_id).is_some_and(|saved| {
                             vault::profile_key(&saved.profile) == vault::profile_key(&profile)
+                                || auth_host_matches_profile(
+                                    &format!("{}:{}", profile.host, profile.port),
+                                    &saved.profile,
+                                    false,
+                                )
                         });
                         if matches {
                             self.terminal_passwords.insert(tab_id, password);
+                        }
+                    }
+                    Event::PassphraseAccepted => {
+                        if let Some(saved) = self.parked.get_mut(&tab_id) {
+                            saved.used_named_credential = None;
+                            saved.vault_auto_submitted = None;
+                            saved.vault_auto_rejected_passphrase = false;
+                            if let Some(pending) = saved.pending_vault_store.take() {
+                                saved.ready_vault_store = Some(pending);
+                            }
                         }
                     }
                     Event::ConnectMethodResolved(method) => {
@@ -4389,6 +4730,12 @@ impl Manager {
                             saved.connecting = false;
                             saved.smartcard_touch = None;
                             saved.used_named_credential = None;
+                            saved.vault_auto_submitted = None;
+                            saved.vault_auto_rejected_password = false;
+                            saved.vault_auto_rejected_passphrase = false;
+                            if let Some(pending) = saved.pending_vault_store.take() {
+                                saved.ready_vault_store = Some(pending);
+                            }
                             saved.status = FileStatus::External(format!(
                                 "SSH · {}@{}:{}",
                                 saved.profile.user, saved.profile.host, saved.profile.port
@@ -4664,6 +5011,9 @@ impl Manager {
                             saved.challenge = None;
                             saved.authentication = None;
                             saved.smartcard_touch = None;
+                            saved.pending_vault_store = None;
+                            saved.ready_vault_store = None;
+                            saved.vault_auto_submitted = None;
                             while let Some(mut pending) = saved.parked_conflicts.pop_front() {
                                 pending.cancel();
                             }
@@ -4683,6 +5033,9 @@ impl Manager {
                             saved.challenge = None;
                             saved.authentication = None;
                             saved.smartcard_touch = None;
+                            saved.pending_vault_store = None;
+                            saved.ready_vault_store = None;
+                            saved.vault_auto_submitted = None;
                             while let Some(mut pending) = saved.parked_conflicts.pop_front() {
                                 pending.cancel();
                             }
@@ -4705,6 +5058,26 @@ impl Manager {
                             self.editor.admin_attempt_sent = false;
                             self.editor.admin_error.clear();
                             self.set_file_error_phrase("msg.f60fc92b2f4245b3");
+                        }
+                    }
+                    Event::Diagnostic { message, is_error } => {
+                        if let Some(saved) = self.parked.get(&tab_id) {
+                            let protocol = if self.native_terminals.contains(&tab_id) {
+                                crate::connection_error_log::Protocol::Ssh
+                            } else {
+                                crate::connection_error_log::Protocol::Sftp
+                            };
+                            let endpoint = format!(
+                                "{}@{}:{}",
+                                saved.profile.user, saved.profile.host, saved.profile.port
+                            );
+                            self.pending_connection_errors.push((
+                                protocol,
+                                saved.profile.name.clone(),
+                                endpoint,
+                                message,
+                                is_error,
+                            ));
                         }
                     }
                     Event::SmartCardTouch(message) => {
@@ -4761,17 +5134,42 @@ impl Manager {
                     source,
                     host,
                     username,
-                    instructions,
+                    mut instructions,
                     prompts,
                     answer,
                 } => {
                     let target_matches = self.active_profile.as_ref().is_some_and(|profile| {
-                        host == format!("{}:{}", profile.host, profile.port)
+                        auth_host_matches_profile(&host, profile, self.ftp_mode)
                     });
                     if target_matches {
                         if let Some(cid) = self.active_used_named_credential.take() {
                             self.record_rejected_credential(&cid);
                         }
+                        if let Some(prev) = self.vault_auto_submitted.take() {
+                            if prev == sftp::AuthSource::PrivateKey
+                                && source == sftp::AuthSource::PrivateKey
+                            {
+                                self.vault_auto_rejected_passphrase = true;
+                            } else if matches!(
+                                prev,
+                                sftp::AuthSource::Password | sftp::AuthSource::Server
+                            ) && matches!(
+                                source,
+                                sftp::AuthSource::Password | sftp::AuthSource::Server
+                            ) {
+                                self.vault_auto_rejected_password = true;
+                            }
+                        }
+                    }
+                    let auto_rejected = target_matches
+                        && ((source == sftp::AuthSource::PrivateKey
+                            && self.vault_auto_rejected_passphrase)
+                            || (matches!(
+                                source,
+                                sftp::AuthSource::Password | sftp::AuthSource::Server
+                            ) && self.vault_auto_rejected_password));
+                    if auto_rejected && instructions.trim().is_empty() {
+                        instructions = crate::i18n::text("msg.80fa428cb9f34ae4").to_owned();
                     }
                     self.pending_vault_store = None;
                     self.smartcard_touch = None;
@@ -4789,7 +5187,7 @@ impl Manager {
                         prompts,
                         responses,
                         answer,
-                        saved_requested: source == sftp::AuthSource::SmartCardPin,
+                        saved_requested: source == sftp::AuthSource::SmartCardPin || auto_rejected,
                         vault_unlock_epoch: None,
                         vault_fetching: false,
                         confirm_username: false,
@@ -4797,22 +5195,70 @@ impl Manager {
                 }
                 Event::AuthRejected { profile } => {
                     let used = self.active_used_named_credential.take();
+                    self.vault_auto_submitted = None;
+                    self.vault_auto_rejected_password = true;
+                    if !self.ftp_mode {
+                        self.push_connection_log(
+                            true,
+                            format!(
+                                "Authentication rejected by {}:{}",
+                                profile.host, profile.port
+                            ),
+                        );
+                    }
+                    let rejected_key = vault::profile_key(&profile);
+                    let named_key = profile
+                        .credential_id
+                        .as_deref()
+                        .or(used.as_deref())
+                        .map(str::trim)
+                        .filter(|id| !id.is_empty())
+                        .map(vault::named_credential_key);
+                    if self.login_secret.as_ref().is_some_and(|(stored, _)| {
+                        stored == &rejected_key
+                            || self.credential_scope.as_deref() == Some(stored.as_str())
+                            || named_key.as_deref() == Some(stored.as_str())
+                    }) {
+                        self.login_secret = None;
+                    }
                     if let Some(cid) = profile.credential_id.as_deref().or(used.as_deref()) {
                         self.record_rejected_credential(cid);
                     }
                 }
                 Event::PasswordAccepted { profile, password } => {
                     self.active_used_named_credential = None;
+                    self.vault_auto_submitted = None;
+                    self.vault_auto_rejected_password = false;
                     if let Some(pending) = self.pending_vault_store.take() {
                         self.ready_vault_store = Some(pending);
                     }
                     let same_endpoint = self.active_profile.as_ref().is_some_and(|active| {
                         vault::profile_key(active) == vault::profile_key(&profile)
+                            || auth_host_matches_profile(
+                                &format!("{}:{}", profile.host, profile.port),
+                                active,
+                                self.ftp_mode,
+                            )
                     });
                     if same_endpoint {
+                        if let Some(scope) = self
+                            .credential_scope
+                            .clone()
+                            .or_else(|| self.active_profile.as_ref().map(vault::profile_key))
+                        {
+                            self.login_secret = Some((scope, password.clone()));
+                        }
                         if let Some(tab) = self.active_terminal {
                             self.terminal_passwords.insert(tab, password);
                         }
+                    }
+                }
+                Event::PassphraseAccepted => {
+                    self.active_used_named_credential = None;
+                    self.vault_auto_submitted = None;
+                    self.vault_auto_rejected_passphrase = false;
+                    if let Some(pending) = self.pending_vault_store.take() {
+                        self.ready_vault_store = Some(pending);
                     }
                 }
                 Event::ConnectMethodResolved(method) => {
@@ -4825,11 +5271,16 @@ impl Manager {
                 Event::Connected { home } => {
                     self.connected = true;
                     self.connecting = false;
+                    self.ftp_auth_tls_rejected = false;
                     self.smartcard_touch = None;
                     self.active_used_named_credential = None;
+                    self.vault_auto_submitted = None;
+                    self.vault_auto_rejected_password = false;
+                    self.vault_auto_rejected_passphrase = false;
                     if let Some(pending) = self.pending_vault_store.take() {
                         self.ready_vault_store = Some(pending);
                     }
+                    self.push_connection_log(false, format!("Connected (home: {home})"));
                     let protocol = if self.active_terminal.is_some() {
                         "SSH"
                     } else if self.ftp_mode {
@@ -5126,6 +5577,12 @@ impl Manager {
                     self.pending_failures.insert(id, error);
                 }
                 Event::ConnectionFailureDetail(error) => {
+                    if self.ftp_mode
+                        && self.ftp_security == crate::ftp::Security::Explicit
+                        && ftp_adapter::is_auth_tls_rejected(&error)
+                    {
+                        self.ftp_auth_tls_rejected = true;
+                    }
                     self.pending_connection_failure = Some(error);
                 }
                 Event::NoticeDetail {
@@ -5349,27 +5806,12 @@ impl Manager {
                     self.smartcard_touch = None;
                     self.pending_vault_store = None;
                     self.ready_vault_store = None;
+                    self.vault_auto_submitted = None;
                     let is_native_terminal = self
                         .active_terminal
                         .is_some_and(|tab| self.native_terminals.contains(&tab));
                     if !is_native_terminal {
-                        let protocol = if self.ftp_mode {
-                            crate::connection_error_log::Protocol::Ftp
-                        } else {
-                            crate::connection_error_log::Protocol::Sftp
-                        };
-                        let (name, endpoint) = self
-                            .active_profile
-                            .as_ref()
-                            .map(|p| {
-                                (
-                                    p.name.clone(),
-                                    format!("{}@{}:{}", p.user, p.host, p.port),
-                                )
-                            })
-                            .unwrap_or_else(|| (String::new(), String::new()));
-                        self.pending_connection_errors
-                            .push((protocol, name, endpoint, message.clone()));
+                        self.push_connection_log(true, message.clone());
                     }
                     self.error = message;
                     self.error_phrase = None;
@@ -5392,11 +5834,20 @@ impl Manager {
                         FileStatus::External(message)
                     };
                 }
+                Event::Diagnostic { message, is_error } => {
+                    self.push_connection_log(is_error, message);
+                }
                 Event::Disconnected => {
                     let failed = matches!(&self.status, FileStatus::Phrase("msg.119f4ad16eeb9188"));
+                    let was_connected = self.connected;
+                    let tls_rejected = self.ftp_auth_tls_rejected;
                     self.disconnect();
                     if failed {
                         self.status = FileStatus::Phrase("msg.119f4ad16eeb9188");
+                        self.ftp_auth_tls_rejected = tls_rejected;
+                    }
+                    if was_connected {
+                        self.push_connection_log(false, "Disconnected".into());
                     }
                 }
                 Event::SmartCardTouch(message) => {
@@ -5448,8 +5899,7 @@ impl Manager {
             if !auth.accepts_password() || auth.is_retry() {
                 continue;
             }
-            let is_target_host =
-                auth.host == format!("{}:{}", saved.profile.host, saved.profile.port);
+            let is_target_host = auth_host_matches_profile(&auth.host, &saved.profile, false);
             let named_match = is_target_host
                 && saved
                     .profile
@@ -5461,7 +5911,9 @@ impl Manager {
             } else if is_target_host {
                 let mut requested = saved.profile.clone();
                 requested.user = auth.username.clone();
-                vault::profile_key(&requested) == key
+                saved.credential_scope.as_deref() == Some(key)
+                    || saved.legacy_credential_scope.as_deref() == Some(key)
+                    || vault::profile_key(&requested) == key
             } else if let Some((h, p_str)) = auth.host.rsplit_once(':') {
                 p_str.parse::<u16>().ok().is_some_and(|port| {
                     let hop = Session {
@@ -5490,6 +5942,9 @@ impl Manager {
                         if named_match {
                             saved.used_named_credential = saved.profile.credential_id.clone();
                         }
+                        if is_target_host {
+                            saved.vault_auto_submitted = Some(authentication.source);
+                        }
                         let _ = authentication
                             .answer
                             .send(Some(vec![Zeroizing::new(secret)]));
@@ -5499,7 +5954,7 @@ impl Manager {
             }
         }
         if let (Some(profile), Some(auth)) = (&self.active_profile, &mut self.authentication) {
-            let is_target_host = auth.host == format!("{}:{}", profile.host, profile.port);
+            let is_target_host = auth_host_matches_profile(&auth.host, profile, self.ftp_mode);
             let named_match = is_target_host
                 && profile
                     .credential_id
@@ -5532,7 +5987,11 @@ impl Manager {
                 let secret_field = if auth.source == sftp::AuthSource::PrivateKey {
                     if !credentials.passphrase.is_empty() {
                         &mut credentials.passphrase
-                    } else if self.credential_scope.is_some() {
+                    } else if self
+                        .credential_scope
+                        .as_deref()
+                        .is_some_and(|scope| scope.starts_with("sftp:") || scope.starts_with("ftp:"))
+                    {
                         &mut credentials.password
                     } else {
                         &mut credentials.passphrase
@@ -5554,6 +6013,7 @@ impl Manager {
                         if main_matches {
                             self.saved_credentials = true;
                             self.credential_profile = Some(key.to_owned());
+                            self.vault_auto_submitted = Some(authentication.source);
                         }
                         if named_cid.is_some() {
                             self.active_used_named_credential = named_cid;
@@ -5580,7 +6040,7 @@ impl Manager {
         if let (Some(profile), Some(authentication)) = (&self.active_profile, &mut self.authentication)
         {
             let is_target_host =
-                authentication.host == format!("{}:{}", profile.host, profile.port);
+                auth_host_matches_profile(&authentication.host, profile, self.ftp_mode);
             let named_match = is_target_host
                 && profile
                     .credential_id
@@ -5635,6 +6095,40 @@ impl Manager {
             self.saved_credentials = true;
             self.credential_profile = Some(key.to_owned());
         }
+    }
+
+    pub(crate) fn active_ssh_profile(&self) -> Option<&Session> {
+        (!self.ftp_mode)
+            .then_some(self.active_profile.as_ref())
+            .flatten()
+    }
+
+    pub(crate) fn login_passphrase(&self, profile: &Session) -> Zeroizing<String> {
+        let key = vault::profile_key(profile);
+        let named_key = profile
+            .credential_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|cid| !cid.is_empty())
+            .map(vault::named_credential_key);
+        if self.saved_credentials
+            && (self.credential_profile.as_deref() == Some(key.as_str())
+                || (named_key.is_some() && self.credential_profile == named_key))
+            && !self.passphrase.is_empty()
+        {
+            return Zeroizing::new(self.passphrase.clone());
+        }
+        if !self.ftp_mode
+            && self.active_profile.as_ref().is_some_and(|active| {
+                active.host.eq_ignore_ascii_case(&profile.host)
+                    && active.port == profile.port
+                    && active.user == profile.user
+            })
+            && !self.passphrase.is_empty()
+        {
+            return Zeroizing::new(self.passphrase.clone());
+        }
+        Zeroizing::new(String::new())
     }
 
     pub(crate) fn login_password(&self, profile: &Session) -> Zeroizing<String> {
@@ -5722,7 +6216,7 @@ impl Manager {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.682d5af35b5433c0")
                 .open(&mut dialog_open)
-                .id(egui::Id::new("ssh-password-consent"))
+                .id(egui::Id::unique("ssh-password-consent"))
                 .collapsible(false)
                 .modal(true)
                 .resizable(true)
@@ -5775,7 +6269,7 @@ impl Manager {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.d8f6f8f02a55145d")
                 .open(&mut dialog_open)
-                .id(egui::Id::new(("workspace-ssh-auth", self.ui_namespace, self.active_terminal)))
+                .id(egui::Id::unique(("workspace-ssh-auth", self.ui_namespace, self.active_terminal)))
                 .security_class(crate::ui_automation::WindowSecurityClass::AuthChallenge)
                 .collapsible(false)
                 .owner_modal(true)
@@ -5811,7 +6305,7 @@ impl Manager {
             let mut dialog_open = true;
             crate::ui_dialogs::Window::new("msg.d8f6f8f02a55145d")
                 .open(&mut dialog_open)
-                .id(egui::Id::new(("workspace-ssh-auth", self.ui_namespace, Some(tab_id))))
+                .id(egui::Id::unique(("workspace-ssh-auth", self.ui_namespace, Some(tab_id))))
                 .collapsible(false)
                 .owner_modal(true)
                 .resizable(true)
@@ -5844,7 +6338,8 @@ impl Manager {
         }
         let mut open = true;
         crate::ui_dialogs::Window::new("msg.39f4cacf5bc9a21c")
-            .id(egui::Id::new(MANAGER_WINDOW_ID))
+            .id(egui::Id::unique(MANAGER_WINDOW_ID))
+            .independent(true)
             .open(&mut open)
             .default_size([1000.0, 700.0])
             .resizable(true)
@@ -5901,7 +6396,7 @@ impl Manager {
                 let namespace = self.ui_namespace;
                 crate::ui_dialogs::Window::new(crate::ssh_dialog::smartcard_touch_window_title())
                     .open(&mut touch_open)
-                    .id(egui::Id::new(("workspace-ssh-touch", namespace, self.active_terminal)))
+                    .id(egui::Id::unique(("workspace-ssh-touch", namespace, self.active_terminal)))
                     .collapsible(false)
                     .owner_modal(true)
                     .resizable(false)
@@ -5934,7 +6429,7 @@ impl Manager {
             let namespace = self.ui_namespace;
             crate::ui_dialogs::Window::new(crate::ssh_dialog::smartcard_touch_window_title())
                 .open(&mut touch_open)
-                .id(egui::Id::new(("workspace-ssh-touch", namespace, Some(tab_id))))
+                .id(egui::Id::unique(("workspace-ssh-touch", namespace, Some(tab_id))))
                 .collapsible(false)
                 .owner_modal(true)
                 .resizable(false)
@@ -5995,6 +6490,21 @@ impl Manager {
             };
             let _ = vault.request_store(store.key, store.label, credentials);
         }
+        for saved in self.parked.values_mut() {
+            if let Some(mut store) = saved.ready_vault_store.take() {
+                let secret = std::mem::take(&mut *store.secret);
+                let credentials = if store.is_passphrase {
+                    crate::vault::Credentials {
+                        password: String::new(),
+                        passphrase: secret,
+                        gateway_password: String::new(),
+                    }
+                } else {
+                    crate::vault::Credentials::password_only(secret)
+                };
+                let _ = vault.request_store(store.key, store.label, credentials);
+            }
+        }
         let encrypted_transport = !self.ftp_mode || self.ftp_encrypted;
         let mut denied_message = None;
         if let (Some(profile), Some(authentication)) =
@@ -6010,6 +6520,7 @@ impl Manager {
                         Some(profile),
                         self.credential_scope.as_deref(),
                         self.legacy_credential_scope.as_deref(),
+                        self.ftp_mode,
                         encrypted_transport,
                         &authentication.host,
                         &authentication.username,
@@ -6051,6 +6562,7 @@ impl Manager {
                         self.active_profile.as_ref(),
                         self.credential_scope.as_deref(),
                         self.legacy_credential_scope.as_deref(),
+                        self.ftp_mode,
                         encrypted_transport,
                         &authentication.host,
                         &authentication.username,
@@ -6101,8 +6613,12 @@ impl Manager {
                     if vault.is_unlocked() {
                         match request_auth_vault_secret(
                             Some(&saved.profile),
-                            saved.credential_profile.as_deref(),
-                            None,
+                            saved
+                                .credential_scope
+                                .as_deref()
+                                .or(saved.credential_profile.as_deref()),
+                            saved.legacy_credential_scope.as_deref(),
+                            false,
                             true,
                             &authentication.host,
                             &authentication.username,
@@ -6143,8 +6659,12 @@ impl Manager {
                         authentication.vault_unlock_epoch = None;
                         match request_auth_vault_secret(
                             Some(&saved.profile),
-                            saved.credential_profile.as_deref(),
-                            None,
+                            saved
+                                .credential_scope
+                                .as_deref()
+                                .or(saved.credential_profile.as_deref()),
+                            saved.legacy_credential_scope.as_deref(),
+                            false,
                             true,
                             &authentication.host,
                             &authentication.username,
@@ -6212,7 +6732,7 @@ impl Manager {
                         );
                         let _field = crate::ui_widgets::pasteable_singleline_with_id(
                             ui,
-                            egui::Id::new((
+                            egui::Id::unique((
                                 "files-changed-host-key-suffix",
                                 self.ui_namespace,
                             )),
@@ -6307,6 +6827,7 @@ impl Manager {
                     self.active_profile.as_ref(),
                     self.credential_scope.as_deref(),
                     self.legacy_credential_scope.as_deref(),
+                    self.ftp_mode,
                     encrypted_transport,
                     &authentication.host,
                     &authentication.username,
@@ -6334,7 +6855,7 @@ impl Manager {
                 self.active_profile.as_ref().is_some_and(|profile| {
                     vault::profile_key(profile) == *key
                         && profile.user == authentication.username
-                        && authentication.host == format!("{}:{}", profile.host, profile.port)
+                        && auth_host_matches_profile(&authentication.host, profile, self.ftp_mode)
                 })
             }) {
                 if let Some((_, password)) = self.auth_prefill.take() {
@@ -6347,7 +6868,7 @@ impl Manager {
         }
         let identity_editable = self.active_terminal.is_some()
             && self.active_profile.as_ref().is_some_and(|profile| {
-                authentication.host == format!("{}:{}", profile.host, profile.port)
+                auth_host_matches_profile(&authentication.host, profile, self.ftp_mode)
             });
         let mut submitted = None;
         let mut update_identity = false;
@@ -6360,7 +6881,20 @@ impl Manager {
         );
         let auth_rect = ui
             .group(|ui| {
-            let title = crate::i18n::text(crate::ssh_dialog::auth_title_key(authentication.source));
+            let title_key = if self.ftp_mode {
+                "msg.90422b97e0f8e197"
+            } else if authentication.source == sftp::AuthSource::Password
+                && self.active_terminal.is_none()
+                && self
+                    .credential_scope
+                    .as_deref()
+                    .is_some_and(|scope| scope.starts_with("sftp:"))
+            {
+                "msg.382acbd13aa013bb"
+            } else {
+                crate::ssh_dialog::auth_title_key(authentication.source)
+            };
+            let title = crate::i18n::text(title_key);
             ui.strong(format!("{title} · {}", authentication.host));
             if authentication.source == sftp::AuthSource::Password {
                 ui.horizontal(|ui| {
@@ -6461,6 +6995,7 @@ impl Manager {
                                                 self.active_profile.as_ref(),
                                                 self.credential_scope.as_deref(),
                                                 self.legacy_credential_scope.as_deref(),
+                                                self.ftp_mode,
                                                 encrypted_transport,
                                                 &authentication.host,
                                                 &authentication.username,
@@ -6626,35 +7161,17 @@ impl Manager {
                     && is_saveable_password_prompt
                     && authentication.responses.len() == 1
                 {
-                    let target_matches = self.active_profile.as_ref().is_some_and(|p| {
-                        authentication.host == format!("{}:{}", p.host, p.port)
-                    });
-                    let store_key = if target_matches {
-                        self.credential_scope
-                            .clone()
-                            .or_else(|| self.active_profile.as_ref().map(vault::profile_key))
-                    } else if self.active_profile.is_none() {
-                        self.credential_scope.clone()
-                    } else {
-                        None
-                    };
-                    if let Some(key) = store_key {
+                    if let Some((key, label)) = resolve_auth_store_target(
+                        self.active_profile.as_ref(),
+                        self.credential_scope.as_deref(),
+                        self.ftp_mode,
+                        encrypted_transport,
+                        &authentication.host,
+                        &authentication.username,
+                        vault,
+                    ) {
                         let secret = authentication.responses[0].clone();
                         if !secret.is_empty() {
-                            let label = self
-                                .active_profile
-                                .as_ref()
-                                .map(|p| {
-                                    crate::tr_format!(
-                                        "msg.7b4da790bd535a1c",
-                                        p.name,
-                                        p.user,
-                                        p.host
-                                    )
-                                })
-                                .unwrap_or_else(|| {
-                                    crate::i18n::text("msg.e4d9656cf0492122").into()
-                                });
                             self.pending_vault_store = Some(PendingVaultStore {
                                 key,
                                 label,
@@ -7792,7 +8309,7 @@ impl Manager {
         };
         crate::ui_dialogs::Window::new(title_key)
             .open(&mut open)
-            .id(egui::Id::new(("external-edit-conflict", self.ui_namespace)))
+            .id(egui::Id::unique(("external-edit-conflict", self.ui_namespace)))
             .collapsible(false)
             .modal(true)
             .resizable(false)
@@ -8165,7 +8682,7 @@ impl Manager {
             .is_some_and(|lease| lease.sudo_failed);
         crate::ui_dialogs::Window::new("msg.d3a69e5a9932a95c")
             .open(&mut open)
-            .id(egui::Id::new(("sftp-sudo-dialog", self.ui_namespace)))
+            .id(egui::Id::unique(("sftp-sudo-dialog", self.ui_namespace)))
             .collapsible(false)
             .modal(true)
             .resizable(false)
@@ -8493,7 +9010,7 @@ fn directory_row_elided(
         if current {
             let rect = response.rect.shrink(0.75);
             ui.painter()
-                .rect_stroke(rect, 3.0, egui::Stroke::new(1.5_f32, accent));
+                .rect_stroke(rect, 3.0, egui::Stroke::new(1.5_f32, accent), egui::StrokeKind::Inside);
             ui.painter().line_segment(
                 [
                     egui::pos2(rect.left() + 1.5, rect.top() + 2.0),

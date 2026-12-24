@@ -1900,7 +1900,7 @@ impl Manager {
     }
 
     pub(crate) fn focus_trace(ctx: &egui::Context) {
-        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::new(Self::TRACE_WINDOW_ID));
+        crate::ui_dialogs::focus_existing_dialog(ctx, egui::Id::unique(Self::TRACE_WINDOW_ID));
     }
 
     fn set_network_error(&mut self, error: anyhow::Error) {
@@ -1990,7 +1990,7 @@ impl Manager {
             } else {
                 self.open_ping("");
             }
-            ui.close_menu();
+            ui.close();
         }
     }
 
@@ -2037,7 +2037,7 @@ impl Manager {
                 self.open_trace(map);
                 Self::focus_trace(ui.ctx());
             }
-            ui.close_menu();
+            ui.close();
         }
     }
     fn load_subnets(&mut self) {
@@ -2710,6 +2710,7 @@ impl Manager {
             }
             let mut open = true;
             crate::ui_dialogs::Window::new("msg.ad8b443d19becb9a")
+                .independent(true)
                 .open(&mut open)
                 .default_size([1350., 800.])
                 .show(ctx, |ui| {
@@ -2719,11 +2720,15 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.24ee71c3e41eb1bb"),
                             );
-                            crate::ui_widgets::pasteable_singleline_with_id(
-                                ui,
-                                ui.make_persistent_id("topology-cidr-input"),
-                                topology_cidr_input(&mut self.cidr, ui.available_width()),
-                            );
+                            ui.scope(|ui| {
+                                ui.visuals_mut().weak_text_color =
+                                    Some(egui::Color32::from_rgb(92, 96, 98));
+                                crate::ui_widgets::pasteable_singleline_with_id(
+                                    ui,
+                                    ui.make_persistent_id("topology-cidr-input"),
+                                    topology_cidr_input(&mut self.cidr, ui.available_width()),
+                                );
+                            });
                         });
                         let render_interfaces = |this: &mut Self, ui: &mut egui::Ui| {
                             ui.add_enabled_ui(this.cidr.trim().is_empty(), |ui| {
@@ -2937,6 +2942,7 @@ impl Manager {
             let mut open = true;
             let mut native_actions = Vec::new();
             crate::ui_dialogs::Window::new("msg.571bde60049e9756")
+                .independent(true)
                 .open(&mut open)
                 .default_size([1350., 800.])
                 .body_scroll(false)
@@ -3042,6 +3048,7 @@ impl Manager {
         if self.ping_visible {
             let mut open = true;
             crate::ui_dialogs::Window::new("msg.906055e56391a936")
+                .independent(true)
                 .open(&mut open)
                 .default_size([850., 500.])
                 .body_scroll(false)
@@ -3059,7 +3066,7 @@ impl Manager {
             } else {
                 crate::i18n::text("msg.5e472e4e9f363779")
             })
-            .id(egui::Id::new(Self::TRACE_WINDOW_ID))
+            .id(egui::Id::unique(Self::TRACE_WINDOW_ID))
             .open(&mut open)
             .default_size([1050., 750.])
             .body_scroll(false)
