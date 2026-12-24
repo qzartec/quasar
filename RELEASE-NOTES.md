@@ -1,28 +1,256 @@
 # QUASAR Terminal — Release Notes
 
-## 6.42.0-1.fc45
+## 6.43.0-1.fc45
 
-Brings opt-in four-level AI agent UI control over local MCP, CLI, AT-SPI2, and redacted Set-of-Mark screenshots to Fedora 45 (GNOME/Wayland), adds a unified Settings AI submenu with a self-contained guide, refines active-tab and SSH frame visuals, and fixes Settings submenu freezes, multibyte Ctrl shortcut crashes, SSH Ctrl+C and arrow-key reliability, and Wayland layout-probe stability.
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
 
-### New Features
-- **Four-Level AI Agent Control (MCP, CLI & IPC)**: Adds opt-in, fail-closed external agent control via `quasar-terminal mcp` (stdio JSON-RPC 2.0 server with 23 tools and 4 resources) and `quasar-terminal ctl` (14 subcommands) over an owner-only Unix domain socket (`SO_PEERCRED`) with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
-- **Native Accessibility & Redacted Set-of-Mark Screenshots**: Publishes locale-independent `automation_id` controls via AccessKit to Linux AT-SPI2 across all 6 interface languages, supports `OSC 133` command block inspection and prompt-wait synchronization, and provides on-demand `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC canvases while opaquely redacting secret fields.
-- **Built-in AI UI Actions & Direct Remote File Open**: Allows the optional SSH AI Assistant to propose policy-validated UI actions — including opening a remote file directly into the built-in editor (read/open only, manual save), opening SSH Explorer at a path, managing split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit user confirmation.
-- **Unified Settings AI Submenu & Self-Contained Guide**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under **Settings -> AI**, installs `AI-AGENT-GUIDE.md` and `llms.txt` under `%{_docdir}/quasar-terminal/`, and exposes `quasar-terminal mcp --guide` and `quasar://guide/quickstart`.
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup with descriptive naming, verified Move, or Delete across **Local, SMB, SSH, SFTP, FTP/FTPS, and S3** directly inside QUASAR. Launch it anytime via the full-color **Troy Disk Auditor** button on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+- **[feat] Unified Appearance Setup Wizard & Interactive Glyph Swarm**: Replaces the legacy Appearance window with the unified interactive setup wizard directly from the Appearance menu, featuring a live language-selection glyph swarm that tracks the cursor and orbits hovered language cards.
 
 ### Interface
-- **Light-Green Active Tab & SSH Frame Identity**: Applies a subtle light-green fill across the entire active workspace tab while preserving split, activity, and environment borders, and displays the SSH connection's group, name, and IP address on the top-right terminal frame border (with streamer-mode masking and clean truncation on narrow split panes).
-- **Denser Quasar Polar Jet Streams**: Increases polar jet particle density, balances both poles evenly, tightens the jet cone, and adds layered additive amber/white-gold jet beams on the welcome screen quasar.
+- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
+- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes across all six interface languages.
+- **Single Batch Transfer Task & Green Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and displays a highlighted green **DONE. Close** button once all tasks finish cleanly.
+- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (Error Logs, Settings, Password Vault, forms) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can hide behind the main window and restore on re-click.
+- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog (preserving `[PROD]` safeguards).
+- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy while keeping secret-protection checks and automatic-mode restrictions enforced.
 
-### Security
-- **Strict Vault, Auth & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode by default, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+### Bug Fixes & Performance
+- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP password loops when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds a one-click **Connect without encryption (FTP)** retry button, and displays protocol-accurate **FTP/FTPS** or **SFTP** auth dialog titles.
+- **Immediate Secret-Free Error Logs**: Wires immediate connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all 10 connection types without leaking credentials.
+- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after authentication retries.
+- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals on `egui 0.38.1` and filters standalone modifier keys from terminal input.
+- **Engine Upgrade (`egui`/`eframe 0.38.1`) & GNOME Wayland CSD Stability**: Upgrades the full workspace GUI stack and eliminates Wayland CSD window shrink drift on reopen.
+- Synchronized with Windows `6.43.0.1` from the same source tree.
+
+## 6.43.0.1
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup with descriptive naming, verified Move, or Delete across **Local, SMB, SSH, SFTP, FTP/FTPS, and S3** directly inside QUASAR. Launch it anytime via the full-color **Troy Disk Auditor** button on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+- **[feat] Unified Appearance Setup Wizard & Interactive Glyph Swarm**: Replaces the legacy Appearance window with the unified interactive setup wizard directly from the Appearance menu, featuring a live language-selection glyph swarm that tracks the cursor and orbits hovered language cards.
+
+### Interface
+- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
+- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes across all six interface languages.
+- **Single Batch Transfer Task & Green Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and displays a highlighted green **DONE. Close** button once all tasks finish cleanly.
+- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (Error Logs, Settings, Password Vault, forms) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can hide behind the main window and restore on re-click.
+- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog (preserving `[PROD]` safeguards).
+- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy while keeping secret-protection checks and automatic-mode restrictions enforced.
+
+### Bug Fixes & Performance
+- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP password loops when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds a one-click **Connect without encryption (FTP)** retry button, and displays protocol-accurate **FTP/FTPS** or **SFTP** auth dialog titles.
+- **Immediate Secret-Free Error Logs**: Wires immediate connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all 10 connection types without leaking credentials.
+- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after authentication retries.
+- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals on `egui 0.38.1` and filters standalone modifier keys from terminal input.
+- **Engine Upgrade (`egui`/`eframe 0.38.1`, `wgpu 30.0.2`)**: Upgrades the full workspace GUI stack and adds pooled remote transports and live SSH session scanning for Troy Disk Auditor.
+
+## 6.42.1.9
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, or Delete across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 without leaving QUASAR. Open it from the color **Troy Disk Auditor** toolbar button in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Interface
+- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
+- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes, displaying localized file types across all six languages.
+- **Single Batch Transfer Task & Clear Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and replaces the header clear button with a highlighted green **DONE. Close** button once all tasks finish cleanly.
+- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (such as Error Logs, Settings, and Vault) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can freely hide behind the main window and restore on re-click.
+- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy so users can explicitly approve running scripts when needed while keeping secret-protection checks and automatic-mode restrictions enforced.
 
 ### Bug Fixes
-- **Settings Submenu Click Freeze**: Fixes an indefinite UI freeze when clicking second-block Settings submenu headers (**Security and access**, **Network and protocols**, **Terminal tools**, **Data and diagnostics**, and **AI**) caused by re-entering `egui::Context` locks inside a `data_mut` closure, and removes nested viewport-ID read locks inside `Context::data` closures.
-- **Terminal Ctrl Shortcut Crash on Multibyte UTF-8 Rows**: Fixes a UTF-8 character-boundary crash in plain-text URL detection (`plain_urls_in_text`) triggered when holding `Ctrl` (for example during `Ctrl+X` or `Ctrl+Q` in local or remote editors) while hovering over terminal lines containing multibyte characters.
-- **SSH Ctrl+C Stability & Arrow-Key Reliability**: Hardens terminal selection and `vt100` / BiDi cell bounds against resize-induced crashes on `Ctrl+C`, upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available, clears stale application-cursor (`DECCKM`) mode on prompt return, and resets stuck keyboard modifiers on window focus loss so arrow keys do not print literal escape sequences.
-- **Wayland Layout Probe & Accessibility Focus Hardening**: Skips background X11 keyboard-layout probing in Wayland sessions unless X11 is explicitly requested, initializes `libX11` thread safety once on X11 sessions, and sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
-- Synchronized with Windows `6.42.0.1` from the same source tree.
+- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals after the `egui 0.38.1` upgrade and filters standalone modifier keys from terminal input handling.
+
+## 6.42.1-9.fc45
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, or Delete across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 without leaving QUASAR. Open it from the color **Troy Disk Auditor** toolbar button in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Interface
+- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
+- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes, displaying localized file types across all six languages.
+- **Single Batch Transfer Task & Clear Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and replaces the header clear button with a highlighted green **DONE. Close** button once all tasks finish cleanly.
+- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (such as Error Logs, Settings, and Vault) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can freely hide behind the main window and restore on re-click.
+- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy so users can explicitly approve running scripts when needed while keeping secret-protection checks and automatic-mode restrictions enforced.
+
+### Bug Fixes
+- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals after the `egui 0.38.1` upgrade and filters standalone modifier keys from terminal input handling.
+- Synchronized with Windows `6.42.1.9` from the same source tree.
+
+## 6.42.1.8
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, or Delete across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 without leaving QUASAR. Open it from the color **Troy Disk Auditor** toolbar button in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Interface
+- **Color Troy Disk Auditor Toolbar Icon**: Replaces the monochrome Disk Auditor toolbar glyph with the full-color Troy application icon across all supported toolbars.
+- **Backup Remote Directory Navigation**: Displays the current remote directory with one-click parent navigation (`↑`) at the top of the Troy Disk Auditor backup destination folder tree, honoring Streamer Mode masking and POSIX, Windows, and UNC paths.
+
+### Improvements & Bug Fixes
+- **Live SSH Session Scanning & Remote Protocol Stability**: Adds live SSH session scan pumping for Troy Disk Auditor and refines SSH/SFTP, FTP/FTPS, and local/SMB audit adapters, file panel integration, and FTP/SFTP profile handling.
+
+## 6.42.1-8.fc45
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup, verified Move, or Delete across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 without leaving QUASAR. Open it from the color **Troy Disk Auditor** toolbar button in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Interface
+- **Color Troy Disk Auditor Toolbar Icon**: Replaces the monochrome Disk Auditor toolbar glyph with the full-color Troy application icon across all supported toolbars.
+- **Backup Remote Directory Navigation**: Displays the current remote directory with one-click parent navigation (`↑`) at the top of the Troy Disk Auditor backup destination folder tree, honoring Streamer Mode masking and POSIX, Windows, and UNC paths.
+
+### Improvements & Bug Fixes
+- **Live SSH Session Scanning & Remote Protocol Stability**: Adds live SSH session scan pumping for Troy Disk Auditor and refines SSH/SFTP, FTP/FTPS, and local/SMB audit adapters, file panel integration, and FTP/SFTP profile handling.
+- Synchronized with Windows `6.42.1.8` from the same source tree.
+
+## 6.42.1.7
+
+Fixes plain FTP connections when a server rejects Explicit FTPS, wires immediate secret-free connection logging into Error Logs across all connection types, fixes saving updated passwords to the encrypted Password Vault after authentication retries, and makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog.
+
+### Bug Fixes
+- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP connections looping on password prompts when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds an explicit one-click **Connect without encryption (FTP)** retry option, and displays protocol-accurate **FTP/FTPS** or **SFTP** authentication dialog titles instead of **SSH**.
+- **Immediate Connection & Error Diagnostics Logging**: Wires immediate, secret-free connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all connection types (SSH, SFTP, FTP/FTPS, S3, SMB, NFS, RDP, VNC, Telnet, Serial, and Troy Disk Auditor).
+- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after an authentication retry so subsequent launches automatically use the newly saved password instead of prompting again.
+
+### Interface
+- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog.
+
+## 6.42.1-7.fc45
+
+Fedora 45 x86_64 (GNOME/Wayland) release synchronized with Windows `6.42.1.7`, fixing plain FTP connections when a server rejects Explicit FTPS, wiring immediate secret-free connection logging into Error Logs across all connection types, fixing Password Vault password updates after authentication retries, and making **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog.
+
+### Bug Fixes
+- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP connections looping on password prompts when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds an explicit one-click **Connect without encryption (FTP)** retry option, and displays protocol-accurate **FTP/FTPS** or **SFTP** authentication dialog titles instead of **SSH**.
+- **Immediate Connection & Error Diagnostics Logging**: Wires immediate, secret-free connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all connection types (SSH, SFTP, FTP/FTPS, S3, SMB, NFS, RDP, VNC, Telnet, Serial, and Troy Disk Auditor).
+- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after an authentication retry so subsequent launches automatically use the newly saved password instead of prompting again.
+
+### Interface
+- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog.
+- Synchronized with Windows `6.42.1.7` from the same source tree.
+
+## 6.42.1.6
+
+Fixes Troy Disk Auditor backup destination selection, remote-to-local backup validation, and UI freeze or close-hang issues, and names new backup archives and folders after the selected items.
+
+### Bug Fixes
+- **Troy Disk Auditor Backup Destination Dropdown**: Fixes backup destination connection dropdown behavior when running Troy Disk Auditor from SSH sessions.
+- **Remote-to-Local Backup Path Validation**: Fixes false infinite-recursion validation errors on Linux when backing up remote SSH, SFTP, FTP/FTPS, or S3 folders to a local directory.
+- **Non-Blocking UI & Clean Window Close**: Eliminates intermittent Troy Disk Auditor UI freezes and window close hangs by removing UI-thread network waits and detaching worker teardown on close.
+
+### Interface
+- **Descriptive Backup Naming**: Names Troy Disk Auditor backups after the selected file or folder (`<Name>_TroyBackup_<date>_<time>.zip`, or comma-separated names when under 100 characters, falling back to `TroyBackup_<date>_<time>.zip`).
+
+## 6.42.1-6.fc45
+
+Fedora 45 x86_64 (GNOME/Wayland) release synchronized with Windows `6.42.1.6`, fixing Troy Disk Auditor backup destination selection, remote-to-local backup validation, and UI freeze or close-hang issues, and naming new backup archives and folders after the selected items.
+
+### Bug Fixes
+- **Troy Disk Auditor Backup Destination Dropdown**: Fixes backup destination connection dropdown behavior when running Troy Disk Auditor from SSH sessions.
+- **Remote-to-Local Backup Path Validation**: Fixes false infinite-recursion validation errors on Linux when backing up remote SSH, SFTP, FTP/FTPS, or S3 folders to a local directory.
+- **Non-Blocking UI & Clean Window Close**: Eliminates intermittent Troy Disk Auditor UI freezes and window close hangs by removing UI-thread network waits and detaching worker teardown on close.
+
+### Interface
+- **Descriptive Backup Naming**: Names Troy Disk Auditor backups after the selected file or folder (`<Name>_TroyBackup_<date>_<time>.zip`, or comma-separated names when under 100 characters, falling back to `TroyBackup_<date>_<time>.zip`).
+- Synchronized with Windows `6.42.1.6` from the same source tree.
+
+## 6.42.1.5
+
+Unifies the Appearance menu with the interactive first-launch setup wizard (including the live language-selection glyph swarm), removes the legacy Appearance window, restores exact Troy Disk Auditor sunburst legend layout and colors across all themes and DPI scales, and improves remote scanning performance and stability across SSH/SFTP, FTP/FTPS, S3, and SMB connections.
+
+### Interface
+- **Unified Appearance Setup Wizard**: Replaces the legacy Appearance window with the interactive first-launch setup wizard directly from the Appearance menu, bringing together language selection with the interactive glyph swarm and appearance customization in a single modern flow.
+- **Troy Disk Auditor Sunburst Legend Parity**: Aligns the embedded sunburst map legend with the original Troy vertical layout and category colors across all themes and `75%–175%` DPI scales, with full 6-language localization for volume usage labels and context actions.
+
+### Performance
+- **Remote Connection Performance & Stability**: Improves scanning throughput, connection resilience, and error recovery across remote SSH/SFTP, FTP/FTPS, S3, and SMB targets in Troy Disk Auditor.
+
+## 6.42.1-5.fc45
+
+Fedora 45 x86_64 (GNOME/Wayland) release synchronized with Windows `6.42.1.5`, unifying the Appearance menu with the interactive first-launch setup wizard and live language-picker glyph swarm, restoring exact Troy Disk Auditor sunburst legend layout and colors, and improving remote scanning performance, startup reliability, credential handling, and POSIX path formatting across SSH/SFTP, FTP/FTPS, S3, and SMB connections across all six interface languages at 75%–175% scaling.
+
+### Interface
+- **Unified Appearance Setup Wizard & Interactive Glyph Swarm**: Replaces the legacy Appearance window with the interactive first-launch setup wizard directly from the Appearance menu, featuring a live glyph swarm that follows the cursor and orbits around hovered language cards.
+- **Troy Disk Auditor Sunburst Legend Parity & Adaptive Layout**: Aligns the embedded sunburst map legend with the original Troy vertical layout and category colors across all themes and `75%–175%` DPI scales, shortens button and badge labels across all 6 interface languages (English, Russian, German, Spanish, French, and Simplified Chinese), and makes toolbars, scanning actions, the Collector dock, sidebar controls, the owner filter, and backup dialogs dynamically size and wrap cleanly without text clipping or layout distortion.
+
+### Performance
+- **Remote Connection Performance & Stability**: Improves scanning throughput, connection resilience, and error recovery across remote SSH/SFTP, FTP/FTPS, S3, and SMB targets in Troy Disk Auditor.
+
+### Bug Fixes
+- **Troy Disk Auditor SSH/SFTP Scan Startup**: Fixes Troy Disk Auditor failing to start SSH and SFTP scans from SSH Explorer by adding a hybrid native SSH2 and OpenSSH transport with saved and Password Vault credentials, key/passphrase, system SSH agent, `known_hosts`, and proxy support, safe remote path and home-directory resolution, and working **Rescan** recovery after scan errors.
+- **Troy Disk Auditor FTP/FTPS Scan Startup & Proxy Routing**: Fixes authenticated FTP/FTPS scan startup from the File Manager, preserves Implicit FTPS (port 990), adds HTTP/SOCKS proxy routing, normalizes root and remote paths safely, and reports connection errors cleanly.
+- **Troy Disk Auditor S3 & SMB Reliability**: Prevents cross-account S3 credential reuse, adds region-redirect handling for post-scan S3 actions, fixes bucket-prefix stripping, enables credentials for unmounted saved SMB backup targets, and fixes destination browser error caching.
+- **Consistent Remote POSIX Path Formatting**: Ensures SSH, SFTP, FTP/FTPS, and S3 paths consistently use forward slashes (`/`) across scan paths, breadcrumbs, the sidebar, the Collector, Quick Preview, and backup dialogs.
+- Synchronized with Windows `6.42.1.5` from the same source tree.
+
+## 6.42.1.4
+
+Replaces the static language-selection background grid with an interactive glyph swarm that tracks the cursor and orbits around hovered language cards.
+
+### Interface
+- **Interactive Language-Picker Glyph Swarm**: Replaces the static language-selection background grid with a live glyph swarm that follows the mouse cursor and clings to and orbits around the hovered language card.
+
+## 6.42.1.3
+
+Fixes remote POSIX path separator formatting in Troy Disk Auditor on Windows so SSH, SFTP, FTP/FTPS, and S3 paths consistently display forward slashes.
+
+### Bug Fixes
+- **Troy Disk Auditor Remote POSIX Path Formatting**: Fixes remote POSIX path formatting in Troy Disk Auditor on Windows so SSH, SFTP, FTP/FTPS, and S3 paths consistently use forward slashes (`/`) instead of mixed backslashes (`\`) across scan paths, breadcrumbs, the sidebar, the Collector, Quick Preview, and backup dialogs.
+
+## 6.42.1-3.fc45
+
+Fedora 45 x86_64 (GNOME/Wayland) release synchronized with Windows `6.42.1.3`, fixing Troy Disk Auditor remote scan startup, credential handling, and POSIX path formatting across SSH/SFTP, FTP/FTPS, S3, and SMB connections, and refining localized labels and responsive layout sizing across all six interface languages at 75%–175% scaling.
+
+### Bug Fixes
+- **Troy Disk Auditor SSH/SFTP Scan Startup**: Fixes Troy Disk Auditor failing to start SSH and SFTP scans from SSH Explorer by adding a hybrid native SSH2 and OpenSSH transport with saved and Password Vault credentials, key/passphrase, system SSH agent, `known_hosts`, and proxy support, safe remote path and home-directory resolution, and working **Rescan** recovery after scan errors.
+- **Troy Disk Auditor FTP/FTPS Scan Startup & Proxy Routing**: Fixes authenticated FTP/FTPS scan startup from the File Manager, preserves Implicit FTPS (port 990), adds HTTP/SOCKS proxy routing, normalizes root and remote paths safely, and reports connection errors cleanly.
+- **Troy Disk Auditor S3 & SMB Reliability**: Prevents cross-account S3 credential reuse, adds region-redirect handling for post-scan S3 actions, fixes bucket-prefix stripping, enables credentials for unmounted saved SMB backup targets, and fixes destination browser error caching.
+- **Consistent Remote POSIX Path Formatting**: Ensures SSH, SFTP, FTP/FTPS, and S3 paths consistently use forward slashes (`/`) across scan paths, breadcrumbs, the sidebar, the Collector, Quick Preview, and backup dialogs.
+
+### Interface
+- **Crisp Localized Labels & Adaptive Layout**: Shortens Troy Disk Auditor button and badge labels across all 6 interface languages (English, Russian, German, Spanish, French, and Simplified Chinese) and makes toolbars, scanning actions, the Collector dock, sidebar controls, the owner filter, and backup dialogs dynamically size and wrap cleanly at `75%–175%` scaling without text clipping or layout distortion.
+- Synchronized with Windows `6.42.1.3` from the same source tree.
+
+## 6.42.1.2
+
+Fixes Troy Disk Auditor remote scan startup and credential handling across SSH/SFTP, FTP/FTPS, S3, and SMB connections, and refines localized labels and responsive layout sizing across all six interface languages at 75%–175% scaling.
+
+### Bug Fixes
+- **Troy Disk Auditor SSH/SFTP Scan Startup**: Fixes Troy Disk Auditor failing to start SSH and SFTP scans from SSH Explorer by adding a hybrid native SSH2 and OpenSSH transport with saved and Password Vault credentials, key/passphrase, system SSH agent, `known_hosts`, and proxy support, safe remote path and home-directory resolution, and working **Rescan** recovery after scan errors.
+- **Troy Disk Auditor FTP/FTPS Scan Startup & Proxy Routing**: Fixes authenticated FTP/FTPS scan startup from the File Manager, preserves Implicit FTPS (port 990), adds HTTP/SOCKS proxy routing, normalizes root and remote paths safely, and reports connection errors cleanly.
+- **Troy Disk Auditor S3 & SMB Reliability**: Prevents cross-account S3 credential reuse, adds region-redirect handling for post-scan S3 actions, fixes bucket-prefix stripping, enables credentials for unmounted saved SMB backup targets, and fixes destination browser error caching.
+
+### Interface
+- **Crisp Localized Labels & Adaptive Layout**: Shortens Troy Disk Auditor button and badge labels across all 6 interface languages (English, Russian, German, Spanish, French, and Simplified Chinese) and makes toolbars, scanning actions, the Collector dock, sidebar controls, the owner filter, and backup dialogs dynamically size and wrap cleanly at `75%–175%` scaling without text clipping or layout distortion.
+
+## 6.42.1.1
+
+Integrates the Troy Disk Auditor native subwindow across Local, SMB/UNC, SSH, SFTP, FTP/FTPS, and S3 workspaces with cross-protocol streaming transfers and saved-connection destination selection, upgrades the UI framework to `egui`/`eframe 0.38.1`, and fixes secondary-viewport accessibility initialization.
+
+### New Features
+- **Integrated Troy Disk Auditor Subwindow**: Launches a shared native disk-auditor window directly from four toolbars — Local Terminal, SSH Terminal & SSH Explorer, File Manager (active panel), and S3 Browser — analyzing the active directory or bucket prefix with interactive sunburst visualization, Collector staging, 16 KiB Quick Preview, live "Stop & Show Collected", and one-click reveal back into QUASAR panels.
+- **Six-Protocol Native & Adaptive Scanning**: Supports Local drives and SMB/UNC shares (network-aware concurrency, `FileId == 0` deduplication guard, deferred owner indexing, active share-lease reuse), three-tier adaptive SSH streaming (`exec` NUL stream with stall watchdog, inline Python/POSIX fallbacks, and automatic SFTP fallback), pipelined binary SFTP v3 BFS (`statvfs` capacity probe), adaptive FTP/FTPS (`FEAT`, `MLSD` with `CWD` and `LIST` fallbacks, shared TLS session resumption, `421`/`530` concurrency backoff), and parallel S3 `ListObjectsV2` scanning with throttle backoff, region redirects, and archival storage-class tagging.
+- **Cross-Protocol Copy, Zero-Temp-Disk ZIP64, Verified Move & Orbital Fuse Delete**: Transfers collected items directly between any pair of supported endpoints using native server-side fast paths when source and target share an endpoint (`CopyFileExW`, `cp -a`/`mv`, `posix-rename`, `RNFR`/`RNTO`, `CopyObject`/`UploadPartCopy`), bounded streaming ring buffers and non-seeking `StreamingZipWriter` ZIP64 archives without local temporary files, post-commit target verification before removing Move sources, and a 10-second Orbital Fuse confirmation for destructive cleanup while keeping active tasks running across source switches.
+- **Non-Blocking Saved-Connection Destination Picker**: Selects local folders or saved QUASAR SSH, SFTP, FTP/FTPS, S3, and SMB profiles as backup or move destinations directly inside the auditor, reusing active sessions and unlocked Password Vault credentials or prompting for ephemeral in-memory credentials without blocking the UI thread during remote directory browsing.
+
+### Interface
+- **Full 6-Language Localization & Theme Harmony**: Localizes all embedded disk-auditor controls, tooltips, dialogs, and sunburst hover readouts across English, Russian, German, Spanish, French, and Simplified Chinese (`75%–175%` DPI), aligns window chrome with QUASAR's dark theme while preserving sunburst category colors, and adds a close confirmation guard whenever background transfers are in progress.
+
+### Performance
+- **UI Framework Upgrade (`egui`/`eframe 0.38.1`)**: Upgrades the entire workspace rendering and windowing stack to `egui`/`eframe`/`egui-winit 0.38.1` and `wgpu 30.0.2` (supporting both `wgpu` and `glow` backends) for smoother rendering and up-to-date graphics pipeline compatibility.
+
+### Security
+- **Policy, Streamer Mode & Protected-Root Enforcement**: Enforces Enterprise Policy protocol restrictions and `hide_disabled_ui` across all four launch toolbars and the Destination Picker, masks hostnames, bucket names, and paths in Streamer Mode, keeps ephemeral credentials strictly in zeroized memory, and blocks deletion of OS system directories, 14 POSIX system roots, FTP root `/`, SMB share roots, and S3 bucket roots.
+
+### Bug Fixes
+- **Secondary-Viewport Accessibility Initialization**: Creates secondary native windows hidden until the accessibility adapter (`accesskit_winit`) finishes initialization before showing them, preventing startup panics when opening owned tool or settings windows.
 
 ## 6.42.0.1
 
@@ -47,6 +275,30 @@ Introduces opt-in four-level AI agent UI control over local MCP, CLI, AccessKit,
 - **SSH Ctrl+C Stability & Arrow-Key Reliability**: Hardens terminal selection and `vt100` / BiDi cell bounds against resize-induced crashes on `Ctrl+C`, installs a Windows console control guard (`SetConsoleCtrlHandler`) so console control events never terminate the GUI window, upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available, clears stale application-cursor (`DECCKM`) mode on prompt return, and resets stuck keyboard modifiers on window focus loss so arrow keys do not print literal escape sequences.
 - **Accessibility Focus Hardening**: Sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
 - Synchronized with Fedora `6.42.0-1.fc45` from the same source tree.
+
+## 6.42.0-1.fc45
+
+Brings opt-in four-level AI agent UI control over local MCP, CLI, AT-SPI2, and redacted Set-of-Mark screenshots to Fedora 45 (GNOME/Wayland), adds a unified Settings AI submenu with a self-contained guide, refines active-tab and SSH frame visuals, and fixes Settings submenu freezes, multibyte Ctrl shortcut crashes, SSH Ctrl+C and arrow-key reliability, and Wayland layout-probe stability.
+
+### New Features
+- **Four-Level AI Agent Control (MCP, CLI & IPC)**: Adds opt-in, fail-closed external agent control via `quasar-terminal mcp` (stdio JSON-RPC 2.0 server with 23 tools and 4 resources) and `quasar-terminal ctl` (14 subcommands) over an owner-only Unix domain socket (`SO_PEERCRED`) with dual-clock replay protection, live active-client tracking, token revocation, and per-session rate limiting.
+- **Native Accessibility & Redacted Set-of-Mark Screenshots**: Publishes locale-independent `automation_id` controls via AccessKit to Linux AT-SPI2 across all 6 interface languages, supports `OSC 133` command block inspection and prompt-wait synchronization, and provides on-demand `ui_screenshot` with Set-of-Mark (`[1]..[N]`) annotations for RDP/VNC canvases while opaquely redacting secret fields.
+- **Built-in AI UI Actions & Direct Remote File Open**: Allows the optional SSH AI Assistant to propose policy-validated UI actions — including opening a remote file directly into the built-in editor (read/open only, manual save), opening SSH Explorer at a path, managing split layouts, focusing tabs, and launching safe diagnostic tools — each gated by explicit user confirmation.
+- **Unified Settings AI Submenu & Self-Contained Guide**: Consolidates **AI · provider and model**, **External Agent Control**, and **AI Agent Guide** under **Settings -> AI**, installs `AI-AGENT-GUIDE.md` and `llms.txt` under `%{_docdir}/quasar-terminal/`, and exposes `quasar-terminal mcp --guide` and `quasar://guide/quickstart`.
+
+### Interface
+- **Light-Green Active Tab & SSH Frame Identity**: Applies a subtle light-green fill across the entire active workspace tab while preserving split, activity, and environment borders, and displays the SSH connection's group, name, and IP address on the top-right terminal frame border (with streamer-mode masking and clean truncation on narrow split panes).
+- **Denser Quasar Polar Jet Streams**: Increases polar jet particle density, balances both poles evenly, tightens the jet cone, and adds layered additive amber/white-gold jet beams on the welcome screen quasar.
+
+### Security
+- **Strict Vault, Auth & Confirmation Isolation**: Excludes Password Vault and authentication challenge windows (including inline SFTP authentication prompts) from UI tree inspection, automation, and screenshots, blocks automated clicks on protected confirmation modals, enforces read-only mode by default, and routes `[PROD]` or high-risk commands through explicit user confirmation.
+
+### Bug Fixes
+- **Settings Submenu Click Freeze**: Fixes an indefinite UI freeze when clicking second-block Settings submenu headers (**Security and access**, **Network and protocols**, **Terminal tools**, **Data and diagnostics**, and **AI**) caused by re-entering `egui::Context` locks inside a `data_mut` closure, and removes nested viewport-ID read locks inside `Context::data` closures.
+- **Terminal Ctrl Shortcut Crash on Multibyte UTF-8 Rows**: Fixes a UTF-8 character-boundary crash in plain-text URL detection (`plain_urls_in_text`) triggered when holding `Ctrl` (for example during `Ctrl+X` or `Ctrl+Q` in local or remote editors) while hovering over terminal lines containing multibyte characters.
+- **SSH Ctrl+C Stability & Arrow-Key Reliability**: Hardens terminal selection and `vt100` / BiDi cell bounds against resize-induced crashes on `Ctrl+C`, upgrades plain `/bin/sh` / `dash` SSH login bootstrap to interactive `bash` when available, clears stale application-cursor (`DECCKM`) mode on prompt return, and resets stuck keyboard modifiers on window focus loss so arrow keys do not print literal escape sequences.
+- **Wayland Layout Probe & Accessibility Focus Hardening**: Skips background X11 keyboard-layout probing in Wayland sessions unless X11 is explicitly requested, initializes `libX11` thread safety once on X11 sessions, and sanitizes accessibility tree updates whose focus target is absent from the current frame's node list.
+- Synchronized with Windows `6.42.0.1` from the same source tree.
 
 ## 6.41.1.6
 
