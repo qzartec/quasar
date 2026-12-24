@@ -38,6 +38,10 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
     <td align="center" width="50%"><img src="../../docs/images/07-network-topology-3d.png" alt="Einheitliche native 3D-Netzwerktopologie mit Host-Inspektor" /><br /><sub><b>Native 3D-Netzwerktopologie</b> — Multi-Subnetz-3D-Graph, Port-Farbcodierung, Host-Inspektor und XLSX-Export.</sub></td>
     <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Multi-Host-Ping-Monitor mit RTT-Diagrammen" /><br /><sub><b>Multi-Host-Ping-Monitor &amp; RTT-Diagramme</b> — parallele Latenzüberwachung, Paketverlust und CSV-Export.</sub></td>
   </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/09-troy-disk-auditor.png" alt="Integrierter Troy Disk Auditor mit Sunburst-Diagramm und Sammler" /><br /><sub><b>Integrierter Troy Disk Auditor</b> — interaktive Sunburst-Karte für Lokal, SMB, SSH, SFTP, FTP/FTPS und S3 mit Besitzerfilter und ZIP64-Backup.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/10-troy-ssh-scanning.png" alt="Integrierter Troy Disk Auditor — Live-SSH-Scan" /><br /><sub><b>Troy Disk Auditor — Live-Remote-Scan</b> — schnelle Streaming-Analyse über SSH/SFTP/FTP/S3 mit Live-Durchsatz und Stop &amp; Show.</sub></td>
+  </tr>
 </table>
 
 <p align="center">

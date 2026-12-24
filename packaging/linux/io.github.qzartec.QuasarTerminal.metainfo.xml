@@ -61,6 +61,14 @@
       <caption>Opt-in External AI Agent Control with MCP, CLI, AccessKit, and audit logging</caption>
       <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/08-ai-agent-control.png</image>
     </screenshot>
+    <screenshot>
+      <caption>Built-in Troy Disk Auditor sunburst storage analyzer across Local, SMB, SSH, SFTP, FTP/FTPS, and S3</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/09-troy-disk-auditor.png</image>
+    </screenshot>
+    <screenshot>
+      <caption>Built-in Troy Disk Auditor live remote SSH-exec scanning</caption>
+      <image>https://raw.githubusercontent.com/qzartec/quasar/main/docs/images/10-troy-ssh-scanning.png</image>
+    </screenshot>
   </screenshots>
   <content_rating type="oars-1.1" />
   <releases>

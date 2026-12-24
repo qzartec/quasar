@@ -38,6 +38,10 @@ Gratuit et open source pour un usage personnel et professionnel — sans moteur 
     <td align="center" width="50%"><img src="../../docs/images/07-network-topology-3d.png" alt="Topologie réseau 3D native unifiée avec inspecteur d'hôte" /><br /><sub><b>Topologie réseau 3D native</b> — graphe 3D multi-sous-réseaux, sévérité des ports ouverts, inspecteur d'hôte et export XLSX.</sub></td>
     <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Moniteur Ping multi-hôtes avec graphiques RTT" /><br /><sub><b>Moniteur Ping multi-hôtes et graphiques RTT</b> — suivi simultané de la latence, des pertes et export CSV.</sub></td>
   </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/09-troy-disk-auditor.png" alt="Troy Disk Auditor intégré avec carte sunburst et collecteur" /><br /><sub><b>Troy Disk Auditor intégré</b> — carte sunburst interactive pour Local, SMB, SSH, SFTP, FTP/FTPS et S3 avec filtre propriétaires et sauvegarde ZIP64.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/10-troy-ssh-scanning.png" alt="Troy Disk Auditor — analyse SSH distante en direct" /><br /><sub><b>Troy Disk Auditor — analyse distante en direct</b> — analyse rapide en flux sur SSH/SFTP/FTP/S3 avec débit en direct et Stop &amp; Show.</sub></td>
+  </tr>
 </table>
 
 <p align="center">

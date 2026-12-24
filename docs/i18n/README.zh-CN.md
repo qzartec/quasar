@@ -38,6 +38,10 @@
     <td align="center" width="50%"><img src="../../docs/images/07-network-topology-3d.png" alt="统一原生 3D 网络拓扑与主机详情面板" /><br /><sub><b>原生 3D 网络拓扑</b> — 多子网 3D 拓扑图、开放端口风险着色、主机检查器与 XLSX 导出。</sub></td>
     <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="多主机 Ping 监控与实时 RTT 图表" /><br /><sub><b>多主机 Ping 监控与 RTT 图表</b> — 并发延迟监测、丢包统计与 CSV 导出。</sub></td>
   </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/09-troy-disk-auditor.png" alt="内置 Troy 磁盘审计器旭日图与收集器" /><br /><sub><b>内置 Troy 磁盘审计器</b> — 支持本地、SMB、SSH、SFTP、FTP/FTPS 与 S3 的交互式旭日图、所有者筛选与跨协议 ZIP64 备份。</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/10-troy-ssh-scanning.png" alt="内置 Troy 磁盘审计器实时远程 SSH 扫描" /><br /><sub><b>Troy 磁盘审计器 — 实时远程扫描</b> — 高速流式 SSH/SFTP/FTP/S3 扫描，实时显示速率并支持随时停止并查看。</sub></td>
+  </tr>
 </table>
 
 <p align="center">

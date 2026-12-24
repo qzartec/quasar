@@ -78,6 +78,16 @@ It brings together a low-latency SSH terminal emulator, interactive schematic sp
       <sub><b>Multi-Host Ping Monitor &amp; Live RTT Charts</b> — concurrent latency monitoring, packet loss tracking, and CSV export.</sub>
     </td>
   </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/09-troy-disk-auditor.png" alt="Built-in Troy Disk Auditor Sunburst Map, Owner Filter, and Collector Dock" /><br />
+      <sub><b>Built-in Troy Disk Auditor</b> — interactive sunburst map across Local, SMB, SSH, SFTP, FTP/FTPS, and S3 with owner filters and cross-protocol ZIP64 Backup.</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/10-troy-ssh-scanning.png" alt="Built-in Troy Disk Auditor Live Remote SSH-exec Scanning" /><br />
+      <sub><b>Troy Disk Auditor — Live Remote Scanning</b> — high-speed streaming SSH/SFTP/FTP/S3 analysis with live throughput and instant Stop &amp; Show.</sub>
+    </td>
+  </tr>
 </table>
 
 <p align="center">

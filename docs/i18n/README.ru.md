@@ -38,6 +38,10 @@
     <td align="center" width="50%"><img src="../../docs/images/07-network-topology-3d.png" alt="Единая нативная 3D-топология сети с карточкой хоста" /><br /><sub><b>Нативная 3D-топология сети</b> — подсети, цветовая индикация открытых портов, инспектор узла и экспорт XLSX.</sub></td>
     <td align="center" width="50%"><img src="../../docs/images/05-network-ping.png" alt="Многохостовый Ping-монитор с графиком RTT" /><br /><sub><b>Ping-монитор и графики RTT</b> — параллельный мониторинг задержек, потерь пакетов и экспорт CSV.</sub></td>
   </tr>
+  <tr>
+    <td align="center" width="50%"><img src="../../docs/images/09-troy-disk-auditor.png" alt="Встроенный аудитор диска Troy с солнечной диаграммой и Сборщиком" /><br /><sub><b>Встроенный аудитор диска Troy</b> — интерактивная солнечная диаграмма для Local, SMB, SSH, SFTP, FTP/FTPS и S3, фильтр владельцев и потоковый ZIP64-бэкап.</sub></td>
+    <td align="center" width="50%"><img src="../../docs/images/10-troy-ssh-scanning.png" alt="Встроенный аудитор диска Troy — живое сканирование удалённого SSH" /><br /><sub><b>Troy Disk Auditor — живое сканирование</b> — быстрый потоковый анализ по SSH/SFTP/FTP/S3 с отображением скорости и кнопкой «Остановить и показать».</sub></td>
+  </tr>
 </table>
 
 <p align="center">
