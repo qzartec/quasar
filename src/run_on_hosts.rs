@@ -1318,43 +1318,77 @@ where
         tried_agent = true;
         authenticate_with_agent(&session, user, transport.agent_socket.as_deref());
     }
+    let mut tried_auth_methods: Vec<String> = Vec::new();
+    if tried_agent && !session.authenticated() {
+        tried_auth_methods.push("agent".to_owned());
+    }
     if !session.authenticated() {
         if !hop_profile.key.trim().is_empty() {
             let key_path = crate::ssh_session_info::expand_user_path(&hop_profile.key);
             if crate::sftp::is_ppk_key_path(&hop_profile.key) {
-                if let Ok(raw_ppk) = std::fs::read_to_string(&key_path).map(Zeroizing::new) {
-                    if let Ok(pem) =
-                        crate::sftp::decode_ppk_key_in_memory(raw_ppk.as_str(), clean_passphrase)
-                    {
-                        let _ = session.userauth_pubkey_memory(user, None, pem.as_str(), None);
-                    }
+                match std::fs::read_to_string(&key_path).map(Zeroizing::new) {
+                    Ok(raw_ppk) => match crate::sftp::decode_ppk_key_in_memory(
+                        raw_ppk.as_str(),
+                        clean_passphrase,
+                    ) {
+                        Ok(pem) => {
+                            if let Err(err) =
+                                session.userauth_pubkey_memory(user, None, pem.as_str(), None)
+                            {
+                                tried_auth_methods.push(format!("ppk({err})"));
+                            }
+                        }
+                        Err(err) => tried_auth_methods.push(format!("ppk-decode({err:#})")),
+                    },
+                    Err(err) => tried_auth_methods.push(format!("ppk-read({err})")),
                 }
             } else {
                 if let Some(cert_p) = effective_cert_path {
-                    let _ =
-                        session.userauth_pubkey_file(user, Some(cert_p), &key_path, clean_passphrase);
+                    if let Err(err) = session.userauth_pubkey_file(
+                        user,
+                        Some(cert_p),
+                        &key_path,
+                        clean_passphrase,
+                    ) {
+                        tried_auth_methods.push(format!("pubkey-cert({err})"));
+                    }
                 }
                 if !session.authenticated() {
-                    let _ = session.userauth_pubkey_file(user, None, &key_path, clean_passphrase);
+                    if let Err(err) =
+                        session.userauth_pubkey_file(user, None, &key_path, clean_passphrase)
+                    {
+                        tried_auth_methods.push(format!("pubkey({err})"));
+                    }
                 }
             }
         } else if let Some(cert_p) = effective_cert_path {
             try_default_unencrypted_keys(&session, user, clean_host, Some(cert_p));
+            if !session.authenticated() {
+                tried_auth_methods.push("default-keys+cert".to_owned());
+            }
         }
     }
     drop(staged_vault_cert);
 
     if !session.authenticated() && !tried_agent {
         authenticate_with_agent(&session, user, transport.agent_socket.as_deref());
+        if !session.authenticated() {
+            tried_auth_methods.push("agent".to_owned());
+        }
     }
     if !session.authenticated() && hop_profile.key.trim().is_empty() {
         try_default_unencrypted_keys(&session, user, clean_host, None);
+        if !session.authenticated() {
+            tried_auth_methods.push("default-keys".to_owned());
+        }
     }
 
     if !session.authenticated() && can_try_password() {
         if let Some(pwd) = password.filter(|value| !value.is_empty()) {
             *tried_password_out = true;
-            let _ = session.userauth_password(user, pwd);
+            if let Err(err) = session.userauth_password(user, pwd) {
+                tried_auth_methods.push(format!("password({err})"));
+            }
             if !session.authenticated() {
                 struct SingleKbdIntPassword<'a> {
                     password: &'a str,
@@ -1383,18 +1417,38 @@ where
                     password: pwd,
                     used: false,
                 };
-                let _ = session.userauth_keyboard_interactive(user, &mut prompter);
+                if let Err(err) = session.userauth_keyboard_interactive(user, &mut prompter) {
+                    tried_auth_methods.push(format!("keyboard-interactive({err})"));
+                }
             }
         }
     }
     if !session.authenticated() {
-        return Err((
-            HostStatus::AuthFailed,
-            Some(crate::i18n::text("msg.9f23b66a8f496e4d").into()),
-        ));
+        let base_msg = crate::i18n::text("msg.9f23b66a8f496e4d");
+        let detail = if tried_auth_methods.is_empty() {
+            base_msg.to_owned()
+        } else {
+            format!("{base_msg} [auth: {}]", tried_auth_methods.join(", "))
+        };
+        return Err((HostStatus::AuthFailed, Some(detail)));
     }
-    session.set_keepalive(false, u32::from(keepalive_secs.max(15)));
+    session.set_keepalive(true, u32::from(keepalive_secs.max(15)));
     Ok(session)
+}
+
+fn format_hop_error(
+    hop_label: &str,
+    profile: &Session,
+    err: (HostStatus, Option<String>),
+) -> (HostStatus, Option<String>) {
+    let port = if profile.port == 0 { 22 } else { profile.port };
+    let endpoint = format!("{}@{}:{}", profile.user.trim(), profile.host.trim(), port);
+    let prefix = format!("[{hop_label} {endpoint}]");
+    let msg = match err.1 {
+        Some(detail) if !detail.is_empty() => format!("{prefix} {detail}"),
+        _ => prefix,
+    };
+    (err.0, Some(msg))
 }
 
 fn is_kbdint_2fa_prompt(instructions: &str, prompt_text: &str) -> bool {
@@ -1541,21 +1595,40 @@ where
                 cancel,
                 || true,
                 &mut gw_tried_pw,
-            )?;
+            )
+            .map_err(|err| format_hop_error("proxy-gateway", &gateway, err))?;
             let channel = if proxy.kind == crate::ssh_proxy::Kind::SshForward {
                 gw_session
                     .channel_direct_tcpip(first_host, first_port, None)
-                    .map_err(|err| (HostStatus::ConnectFailed, Some(err.to_string())))?
+                    .map_err(|err| {
+                        format_hop_error(
+                            "proxy-gateway",
+                            &gateway,
+                            (HostStatus::ConnectFailed, Some(err.to_string())),
+                        )
+                    })?
             } else {
                 let remote_cmd = proxy
                     .remote_command(first_host, first_port)
                     .map_err(|err| (HostStatus::ConnectFailed, Some(format!("{err:#}"))))?;
                 let mut ch = gw_session
                     .channel_session()
-                    .map_err(|err| (HostStatus::ConnectFailed, Some(err.to_string())))?;
+                    .map_err(|err| {
+                        format_hop_error(
+                            "proxy-gateway",
+                            &gateway,
+                            (HostStatus::ConnectFailed, Some(err.to_string())),
+                        )
+                    })?;
                 let _ = ch.handle_extended_data(ssh2::ExtendedData::Normal);
                 ch.exec(&remote_cmd)
-                    .map_err(|err| (HostStatus::ConnectFailed, Some(err.to_string())))?;
+                    .map_err(|err| {
+                        format_hop_error(
+                            "proxy-gateway",
+                            &gateway,
+                            (HostStatus::ConnectFailed, Some(err.to_string())),
+                        )
+                    })?;
                 ch
             };
             let (forwarded, bridge) =
@@ -1602,6 +1675,7 @@ where
     };
 
     for (index, hop) in hops.iter().enumerate() {
+        let hop_label = format!("hop #{}", index + 1);
         let next = hops.get(index + 1).unwrap_or(profile);
         let hop_key = crate::vault::profile_key(hop);
         let hop_pw = transport.hop_passwords.get(&hop_key).map(|v| v.as_str());
@@ -1617,7 +1691,8 @@ where
             cancel,
             || true,
             &mut hop_tried_pw,
-        )?;
+        )
+        .map_err(|err| format_hop_error(&hop_label, hop, err))?;
         let next_host = next
             .host
             .trim()
@@ -1627,7 +1702,13 @@ where
         let next_port = if next.port == 0 { 22 } else { next.port };
         let channel = hop_session
             .channel_direct_tcpip(next_host, next_port, None)
-            .map_err(|err| (HostStatus::ConnectFailed, Some(err.to_string())))?;
+            .map_err(|err| {
+                format_hop_error(
+                    &hop_label,
+                    hop,
+                    (HostStatus::ConnectFailed, Some(err.to_string())),
+                )
+            })?;
         let (forwarded, bridge) =
             spawn_jump_bridge(hop_session, channel, hop.effective_keepalive_seconds())?;
         bridges.0.push(bridge);
@@ -1644,7 +1725,14 @@ where
         cancel,
         can_try_target_password,
         tried_target_password_out,
-    )?;
+    )
+    .map_err(|err| {
+        if hops.is_empty() {
+            err
+        } else {
+            format_hop_error("target", profile, err)
+        }
+    })?;
 
     Ok(ConnectedSshSession {
         session: target_session,
@@ -1835,8 +1923,24 @@ pub fn execute_ssh_exec_with_context(
                 out_dropped += push_capped_ring(&mut out_head, &mut out_tail, &buf[..n], MAX_OUTPUT_BYTES);
                 progressed = true;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                let _ = channel.close();
+                let (stdout, out_trunc) = finish_capped_ring(out_head, out_tail, out_dropped);
+                let (stderr, err_trunc) = finish_capped_ring(err_head, err_tail, err_dropped);
+                return make_result(
+                    HostStatus::ConnectFailed,
+                    None,
+                    stdout,
+                    stderr,
+                    out_trunc || err_trunc,
+                    Some(format!("SSH stdout read error: {error}")),
+                );
+            }
         }
         match channel.stderr().read(&mut buf) {
             Ok(0) => {}
@@ -1844,8 +1948,24 @@ pub fn execute_ssh_exec_with_context(
                 err_dropped += push_capped_ring(&mut err_head, &mut err_tail, &buf[..n], MAX_OUTPUT_BYTES);
                 progressed = true;
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(_) => {}
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
+                ) => {}
+            Err(error) => {
+                let _ = channel.close();
+                let (stdout, out_trunc) = finish_capped_ring(out_head, out_tail, out_dropped);
+                let (stderr, err_trunc) = finish_capped_ring(err_head, err_tail, err_dropped);
+                return make_result(
+                    HostStatus::ConnectFailed,
+                    None,
+                    stdout,
+                    stderr,
+                    out_trunc || err_trunc,
+                    Some(format!("SSH stderr read error: {error}")),
+                );
+            }
         }
         if channel.eof() {
             break;
@@ -1855,8 +1975,11 @@ pub fn execute_ssh_exec_with_context(
         }
     }
 
-    session.set_blocking(true);
-    let _ = channel.wait_close();
+    let close_budget = deadline
+        .saturating_duration_since(Instant::now())
+        .min(Duration::from_secs(3));
+    let close_deadline = Instant::now() + close_budget;
+    wait_close_bounded(&mut channel, close_deadline, cancel);
     let exit_code = channel.exit_status().ok();
     let (stdout, out_trunc) = finish_capped_ring(out_head, out_tail, out_dropped);
     let (stderr, err_trunc) = finish_capped_ring(err_head, err_tail, err_dropped);
@@ -1866,6 +1989,27 @@ pub fn execute_ssh_exec_with_context(
         HostStatus::NonZeroExit
     };
     make_result(status, exit_code, stdout, stderr, out_trunc || err_trunc, None)
+}
+
+fn wait_close_bounded(channel: &mut ssh2::Channel, deadline: Instant, cancel: &AtomicBool) {
+    wait_close_bounded_with(deadline, cancel, || match channel.wait_close() {
+        Ok(()) => Ok(true),
+        Err(err) if err.code() == ssh2::ErrorCode::Session(-37) => Ok(false),
+        Err(_) => Ok(true),
+    });
+}
+
+fn wait_close_bounded_with(
+    deadline: Instant,
+    cancel: &AtomicBool,
+    mut step: impl FnMut() -> std::result::Result<bool, ()>,
+) {
+    while Instant::now() < deadline && !cancel.load(Ordering::Acquire) {
+        match step() {
+            Ok(true) | Err(()) => break,
+            Ok(false) => thread::sleep(Duration::from_millis(10)),
+        }
+    }
 }
 
 pub struct BatchHandle {

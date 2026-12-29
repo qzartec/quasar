@@ -1,11 +1,9 @@
-//! Central headless UI state machine for Troy Disk Auditor.
-
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use troy_model::{
-    format_size, CollectorRejectReason, DiskInfo, MotionPreset, NodeFlags, NodeId, Rgba8,
-    ScanStreamEvent, ScanTree, SizeUnit, ThemeMode,
+    format_size, CollectorRejectReason, DiskInfo, MotionPreset, NewNodeSpec, NodeFlags, NodeId,
+    Rgba8, RichError, ScanStreamEvent, ScanTree, SizeUnit, ThemeMode,
 };
 use troy_platform::{
     DeleteBatchReport, DeleteMode, DeletionService, MotionPreferencesProvider, PreviewContent,
@@ -14,18 +12,27 @@ use troy_platform::{
 use troy_sunburst::Point2;
 
 use crate::clock::{AnimationClock, RepaintSchedule};
-use crate::collector::CollectorState;
-use crate::screen::{ActiveScanSession, BreadcrumbSegment, ToastMessage, UiStateKind};
+use crate::collector::{
+    canonical_lock_path, paths_equal_with_style, resolve_node_in_tree, CollectorState,
+};
+use crate::screen::{
+    ActiveScanSession, BreadcrumbSegment, OperationFailureItem, OperationFailureReport,
+    ToastMessage, UiStateKind,
+};
 use crate::shortcuts::ShortcutAction;
 
-/// Default threshold below which direct children are grouped into `…smaller objects…`
-/// when computing the compact Sidebar list.
 pub const SIDEBAR_SMALLER_RATIO: f64 = 0.005;
 
-/// Minimum number of tiny trailing items required before forming a `…smaller objects…` group.
 pub const SIDEBAR_SMALLER_MIN_COUNT: usize = 3;
 
-/// Visual marker classification for a row in the Sidebar.
+const POST_DELETE_DT_CLAMP_SECS: f32 = 0.1;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TickOutcome {
+    pub schedule: RepaintSchedule,
+    pub delete_countdown_fired: bool,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SidebarMarker {
     Folder,
@@ -39,7 +46,6 @@ pub enum SidebarMarker {
 }
 
 impl SidebarMarker {
-    /// Derives the canonical marker from a node's [`NodeFlags`].
     #[must_use]
     pub const fn from_flags(flags: NodeFlags) -> Self {
         if flags.is_hidden_space() {
@@ -60,7 +66,6 @@ impl SidebarMarker {
     }
 }
 
-/// View-model row produced by [`AppState::sidebar_items`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct SidebarItem {
     pub node_id: Option<NodeId>,
@@ -77,7 +82,6 @@ pub struct SidebarItem {
     pub is_selected: bool,
 }
 
-/// Host side effect requested by [`AppState::apply_shortcut`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShortcutEffect {
     None,
@@ -89,7 +93,6 @@ pub enum ShortcutEffect {
     NeedsRescanAll,
 }
 
-/// Complete headless UI state machine for Troy Disk Auditor.
 pub struct AppState {
     pub volumes: Vec<DiskInfo>,
     pub starred_folders: Vec<PathBuf>,
@@ -109,7 +112,11 @@ pub struct AppState {
     pub alt_purgeable_held: bool,
     pub clock: AnimationClock,
     pub toast: Option<ToastMessage>,
+    pub error_toast: Option<ToastMessage>,
     pub last_error: Option<String>,
+    pub last_rich_error: Option<RichError>,
+    pub failure_history: Vec<OperationFailureReport>,
+    pub pending_subtree_rescans: Vec<PathBuf>,
     pub selected_owners: BTreeSet<u16>,
     pub filtered_bytes: Option<Vec<u64>>,
     pub owner_totals: Vec<(u16, String, u64)>,
@@ -119,6 +126,7 @@ pub struct AppState {
     deleting_in_progress: bool,
     post_delete_refresh_remaining_sec: f32,
     next_scan_id: u64,
+    next_failure_report_id: u64,
 }
 
 impl Default for AppState {
@@ -128,7 +136,6 @@ impl Default for AppState {
 }
 
 impl AppState {
-    /// Creates a fresh idle `AppState` on the Overview screen.
     #[must_use]
     pub fn new(preset: MotionPreset) -> Self {
         Self {
@@ -150,7 +157,11 @@ impl AppState {
             alt_purgeable_held: false,
             clock: AnimationClock::new(preset),
             toast: None,
+            error_toast: None,
             last_error: None,
+            last_rich_error: None,
+            failure_history: Vec::new(),
+            pending_subtree_rescans: Vec::new(),
             selected_owners: BTreeSet::new(),
             filtered_bytes: None,
             owner_totals: Vec::new(),
@@ -159,15 +170,14 @@ impl AppState {
             deleting_in_progress: false,
             post_delete_refresh_remaining_sec: 0.0,
             next_scan_id: 1,
+            next_failure_report_id: 1,
         }
     }
 
-    /// Detects and applies the OS-preferred [`MotionPreset`].
     pub fn sync_motion_preferences(&mut self, provider: &dyn MotionPreferencesProvider) {
         self.clock.set_preset(provider.detect_preset());
     }
 
-    /// Computes the single canonical [`UiStateKind`] representing the current UI state.
     #[must_use]
     pub fn active_ui_state(&self) -> UiStateKind {
         if self.last_error.is_some() {
@@ -197,6 +207,9 @@ impl AppState {
         if !self.collector.is_empty() {
             return UiStateKind::CollectorStaged;
         }
+        if !self.active_scans.is_empty() {
+            return UiStateKind::Scanning;
+        }
         if let Some(tree) = &self.tree {
             if self.blossom_active_flag {
                 return UiStateKind::BlossomTransition;
@@ -223,32 +236,25 @@ impl AppState {
             }
             return UiStateKind::DiskMapNormal;
         }
-        if !self.active_scans.is_empty() {
-            return UiStateKind::Scanning;
-        }
         UiStateKind::OverviewIdle
     }
 
-    /// Refreshes the list of mounted volumes from `monitor`.
     pub fn refresh_volumes(&mut self, monitor: &dyn VolumeMonitor) {
         self.volumes = monitor.list_volumes();
     }
 
-    /// Pins a folder to the Overview screen (no-op if already pinned).
     pub fn star_folder(&mut self, path: PathBuf) {
         if !self.starred_folders.contains(&path) {
             self.starred_folders.push(path);
         }
     }
 
-    /// Removes a pinned folder from the Overview screen.
     pub fn unstar_folder(&mut self, path: &PathBuf) -> bool {
         let before = self.starred_folders.len();
         self.starred_folders.retain(|p| p != path);
         self.starred_folders.len() != before
     }
 
-    /// Begins a new scan session (supports parallel scans) and returns its session ID.
     pub fn start_scan(
         &mut self,
         target_path: impl Into<PathBuf>,
@@ -257,23 +263,31 @@ impl AppState {
         started_at_sec: f64,
         is_hdd_queued: bool,
     ) -> u64 {
+        let path = target_path.into();
+        let posix = is_posix_like_path(&path);
+        if let Some(existing) = self
+            .active_scans
+            .iter()
+            .find(|s| paths_equal_with_style(&s.target_path, &path, posix))
+        {
+            return existing.id;
+        }
+
         let id = self.next_scan_id;
         self.next_scan_id += 1;
         let session = ActiveScanSession::new(
             id,
-            target_path,
+            path,
             label,
             is_admin,
             started_at_sec,
             is_hdd_queued,
         );
         self.active_scans.push(session);
-        self.last_error = None;
         self.clock.motion.start_scan();
         id
     }
 
-    /// Handles a streaming event from the scanner or privileged helper.
     pub fn on_scan_event(&mut self, event: ScanStreamEvent) {
         match event {
             ScanStreamEvent::Started {
@@ -339,13 +353,10 @@ impl AppState {
                 }
                 self.set_toast(ToastMessage::info("Scan cancelled"));
             }
-            ScanStreamEvent::BatchNodes { .. } => {
-                // Node batches are ingested into the ScanTree builder before completion.
-            }
+            ScanStreamEvent::BatchNodes { .. } => {}
         }
     }
 
-    /// Installs a finished [`ScanTree`], resets navigation to its root, and triggers Blossom Unfurl.
     pub fn complete_scan_with_tree(&mut self, session_id: u64, tree: ScanTree) {
         self.active_scans.retain(|s| s.id != session_id);
         if self.active_scans.is_empty() {
@@ -367,13 +378,144 @@ impl AppState {
         self.smaller_objects_parent = None;
         self.preview = None;
         self.last_error = None;
-        if self.toast.as_ref().is_some_and(|t| t.is_error) {
-            self.toast = None;
-        }
+        self.last_rich_error = None;
+        self.dismiss_error_toast();
         self.trigger_blossom_transition();
     }
 
-    /// Cancels an active scan session by ID. Returns `true` if the session existed.
+    pub fn apply_subtree_rescan(
+        &mut self,
+        expected_generation_id: u64,
+        target_node_id: NodeId,
+        new_children: Vec<NewNodeSpec>,
+    ) -> bool {
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        if tree.generation_id() != expected_generation_id {
+            return false;
+        }
+        let Some(target) = tree.node(target_node_id) else {
+            return false;
+        };
+        if target.flags.is_removed() || (!target.flags.is_dir() && target_node_id != NodeId::ROOT) {
+            return false;
+        }
+        if tree.replace_children(target_node_id, new_children).is_err() {
+            return false;
+        }
+        self.finalize_subtree_rescan(target_node_id);
+        true
+    }
+
+    pub fn apply_subtree_rescan_from_tree(
+        &mut self,
+        expected_generation_id: u64,
+        target_node_id: NodeId,
+        new_subtree: &ScanTree,
+    ) -> bool {
+        let Some(tree) = &mut self.tree else {
+            return false;
+        };
+        if tree.generation_id() != expected_generation_id {
+            return false;
+        }
+        let Some(target) = tree.node(target_node_id) else {
+            return false;
+        };
+        if target.flags.is_removed() || (!target.flags.is_dir() && target_node_id != NodeId::ROOT) {
+            return false;
+        }
+
+        let top_children: Vec<NodeId> = new_subtree.children(NodeId::ROOT).collect();
+        let top_specs: Vec<NewNodeSpec> = top_children
+            .iter()
+            .filter_map(|&cid| {
+                let n = new_subtree.node(cid)?;
+                Some(NewNodeSpec {
+                    name: new_subtree.name(cid).to_string(),
+                    flags: n.flags,
+                    allocated_bytes: n.allocated_bytes,
+                    logical_bytes: n.logical_bytes,
+                })
+            })
+            .collect();
+
+        let Ok(inserted_top) = tree.replace_children(target_node_id, top_specs) else {
+            return false;
+        };
+
+        let mut stack: Vec<(NodeId, NodeId)> = top_children
+            .into_iter()
+            .zip(inserted_top)
+            .collect();
+        while let Some((src_id, dst_id)) = stack.pop() {
+            for src_child in new_subtree.children(src_id) {
+                let Some(cn) = new_subtree.node(src_child) else {
+                    continue;
+                };
+                if let Ok(dst_child) = tree.add_child(
+                    dst_id,
+                    new_subtree.name(src_child),
+                    cn.flags,
+                    cn.allocated_bytes,
+                    cn.logical_bytes,
+                ) {
+                    stack.push((src_child, dst_child));
+                }
+            }
+        }
+
+        self.finalize_subtree_rescan(target_node_id);
+        true
+    }
+
+    fn finalize_subtree_rescan(&mut self, target_node_id: NodeId) {
+        if let Some(tree) = &mut self.tree {
+            tree.recompute_aggregates();
+        }
+        if let Some(tree) = &self.tree {
+            self.collector.rebind_subtree(tree, target_node_id);
+            self.owner_totals = tree.owner_byte_totals();
+            let valid_owners: BTreeSet<u16> =
+                self.owner_totals.iter().map(|(idx, _, _)| *idx).collect();
+            self.selected_owners.retain(|idx| valid_owners.contains(idx));
+        }
+        self.recompute_owner_filter();
+        if let Some(tree) = &self.tree {
+            let present = |id: &NodeId| tree.node(*id).is_some_and(|n| !n.flags.is_removed());
+            self.history_back.retain(present);
+            self.history_forward.retain(present);
+            self.selected_node = self.selected_node.filter(present);
+            while !present(&self.current_root) {
+                self.current_root = tree
+                    .node(self.current_root)
+                    .and_then(|n| n.parent)
+                    .unwrap_or(NodeId::ROOT);
+            }
+        }
+        self.hover_node(None);
+    }
+
+    pub fn queue_subtree_rescan(&mut self, path: PathBuf) {
+        let posix = self
+            .tree
+            .as_ref()
+            .map_or_else(|| is_posix_like_path(&path), ScanTree::uses_posix_separators);
+        let normalized = canonical_lock_path(&path, posix);
+        if !self
+            .pending_subtree_rescans
+            .iter()
+            .any(|p| paths_equal_with_style(p, &normalized, posix))
+        {
+            self.pending_subtree_rescans.push(normalized);
+        }
+    }
+
+    pub fn take_pending_subtree_rescans(&mut self) -> Vec<PathBuf> {
+        std::mem::take(&mut self.pending_subtree_rescans)
+    }
+
     pub fn cancel_scan(&mut self, session_id: u64) -> bool {
         let before = self.active_scans.len();
         self.active_scans.retain(|s| s.id != session_id);
@@ -383,8 +525,15 @@ impl AppState {
         self.active_scans.len() != before
     }
 
-    /// Drills down into `node_id` (if it is a valid non-removed directory) and triggers
-    /// Fluid Polar Morph Zoom.
+    pub fn cancel_all_scans(&mut self) -> bool {
+        if self.active_scans.is_empty() {
+            return false;
+        }
+        self.active_scans.clear();
+        self.clock.motion.stop_scan();
+        true
+    }
+
     pub fn drill_down(&mut self, node_id: NodeId, from_arc: Option<(f32, f32, f32, f32)>) -> bool {
         let Some(tree) = &self.tree else {
             return false;
@@ -411,7 +560,6 @@ impl AppState {
         true
     }
 
-    /// Steps up to the parent directory of `current_root`.
     pub fn step_up(&mut self) -> bool {
         let Some(parent) = self
             .tree
@@ -436,40 +584,63 @@ impl AppState {
         true
     }
 
-    /// Navigates backward in folder history.
+    fn is_valid_history_target(&self, id: NodeId) -> bool {
+        if id == self.current_root {
+            return false;
+        }
+        let Some(tree) = &self.tree else {
+            return false;
+        };
+        let Some(node) = tree.node(id) else {
+            return false;
+        };
+        if node.flags.is_removed() {
+            return false;
+        }
+        if self.filtered_bytes.is_some() && self.effective_node_bytes(id) == 0 {
+            return false;
+        }
+        true
+    }
+
     pub fn go_back(&mut self) -> bool {
-        let Some(prev) = self.history_back.pop() else {
-            return false;
-        };
-        self.history_forward.push(self.current_root);
-        self.current_root = prev;
-        self.hover_node(None);
-        self.selected_node = None;
-        self.smaller_objects_parent = None;
-        self.clock.motion.trigger_blossom();
-        true
+        while let Some(prev) = self.history_back.pop() {
+            if self.is_valid_history_target(prev) {
+                self.history_forward.push(self.current_root);
+                self.current_root = prev;
+                self.hover_node(None);
+                self.selected_node = None;
+                self.smaller_objects_parent = None;
+                self.clock.motion.trigger_blossom();
+                return true;
+            }
+        }
+        false
     }
 
-    /// Navigates forward in folder history.
     pub fn go_forward(&mut self) -> bool {
-        let Some(next) = self.history_forward.pop() else {
-            return false;
-        };
-        self.history_back.push(self.current_root);
-        self.current_root = next;
-        self.hover_node(None);
-        self.selected_node = None;
-        self.smaller_objects_parent = None;
-        self.clock.motion.trigger_blossom();
-        true
+        while let Some(next) = self.history_forward.pop() {
+            if self.is_valid_history_target(next) {
+                self.history_back.push(self.current_root);
+                self.current_root = next;
+                self.hover_node(None);
+                self.selected_node = None;
+                self.smaller_objects_parent = None;
+                self.clock.motion.trigger_blossom();
+                return true;
+            }
+        }
+        false
     }
 
-    /// Jumps directly to a breadcrumb ancestor node.
     pub fn jump_to_breadcrumb(&mut self, node_id: NodeId) -> bool {
         let Some(tree) = &self.tree else {
             return false;
         };
-        if tree.node(node_id).is_none() || node_id == self.current_root {
+        let Some(node) = tree.node(node_id) else {
+            return false;
+        };
+        if node.flags.is_removed() || node_id == self.current_root {
             return false;
         }
         self.history_back.push(self.current_root);
@@ -482,9 +653,10 @@ impl AppState {
         true
     }
 
-    /// Returns to the Disks Overview screen, clearing the current map view.
     pub fn return_to_overview(&mut self) {
         self.collector.cancel_delete();
+        self.collector.detach_tree_ids();
+        self.cancel_all_scans();
         self.tree = None;
         self.current_root = NodeId::ROOT;
         self.history_back.clear();
@@ -495,13 +667,13 @@ impl AppState {
         self.preview = None;
         self.blossom_active_flag = false;
         self.last_error = None;
+        self.last_rich_error = None;
         self.selected_owners.clear();
         self.filtered_bytes = None;
         self.owner_totals.clear();
         self.owner_indexing = false;
     }
 
-    /// Bulk-installs owner metadata on the active scan tree with no filter active (all shown).
     pub fn install_tree_owners(&mut self, owners: Vec<String>, node_owners: Vec<u16>) {
         if let Some(tree) = &mut self.tree {
             tree.set_owner_table(owners, node_owners);
@@ -514,17 +686,11 @@ impl AppState {
         }
     }
 
-    /// Returns `true` when one or more owners are explicitly selected to filter the view.
     #[must_use]
     pub fn is_owner_filter_active(&self) -> bool {
         self.filtered_bytes.is_some()
     }
 
-    /// Toggles `owner_idx` in the active owner filter ("whatever is selected is shown").
-    ///
-    /// When no filter is active (all files shown), clicking an owner selects ONLY that owner.
-    /// Clicking additional owners adds them to the displayed set. Unchecking the last selected
-    /// owner restores the full unfiltered view rather than showing an empty `0 B` screen.
     pub fn toggle_owner(&mut self, owner_idx: u16) {
         if !self.selected_owners.remove(&owner_idx) {
             self.selected_owners.insert(owner_idx);
@@ -532,20 +698,16 @@ impl AppState {
         self.recompute_owner_filter();
     }
 
-    /// Clears the owner filter and shows all discovered owners (restoring the full view).
     pub fn select_all_owners(&mut self) {
         self.selected_owners.clear();
         self.recompute_owner_filter();
     }
 
-    /// Clears the active owner selection, restoring the full unfiltered view.
     pub fn clear_all_owners(&mut self) {
         self.selected_owners.clear();
         self.recompute_owner_filter();
     }
 
-    /// Recomputes `filtered_bytes` after owner selection or tree mutation, keeping `current_root`,
-    /// `selected_node`, and `hovered_node` aligned with visible filtered files.
     pub fn recompute_owner_filter(&mut self) {
         let Some(tree) = &self.tree else {
             self.filtered_bytes = None;
@@ -557,8 +719,6 @@ impl AppState {
             let fb = tree.compute_filtered_bytes(&self.selected_owners);
             let root_has_bytes = fb.get(NodeId::ROOT.index()).copied().unwrap_or(0) > 0;
             if root_has_bytes {
-                // If currently drilled into a folder that contains 0 bytes for the chosen owner(s),
-                // automatically step up to the nearest ancestor containing their files.
                 let mut target_root = self.current_root;
                 while fb.get(target_root.index()).copied().unwrap_or(0) == 0
                     && target_root != NodeId::ROOT
@@ -590,7 +750,6 @@ impl AppState {
         self.tree_revision = self.tree_revision.wrapping_add(1);
     }
 
-    /// Returns `true` when `node_id` has at least one visible child under the active filter.
     #[must_use]
     pub fn has_visible_children(&self, node_id: NodeId) -> bool {
         let Some(tree) = &self.tree else {
@@ -603,7 +762,6 @@ impl AppState {
         })
     }
 
-    /// Returns the effective displayed byte size for `id`, honoring the active owner filter.
     #[must_use]
     pub fn effective_node_bytes(&self, id: NodeId) -> u64 {
         if let Some(fb) = &self.filtered_bytes {
@@ -616,7 +774,6 @@ impl AppState {
         }
     }
 
-    /// Updates hovered node state and drives Magnetic Hover / Lineage Spotlight.
     pub fn hover_node(&mut self, node_id: Option<NodeId>) {
         self.hovered_node = node_id;
         self.clock
@@ -624,7 +781,6 @@ impl AppState {
             .set_hovered_sector(node_id.map(|id| id.index()));
     }
 
-    /// Hover temporarily takes priority over the selection pinned by a click.
     pub fn inspected_node(&self) -> NodeId {
         self.hovered_node
             .or(self.selected_node)
@@ -637,25 +793,20 @@ impl AppState {
             .unwrap_or(self.current_root)
     }
 
-    /// Updates the currently selected node in the Sidebar.
     pub fn select_node(&mut self, node_id: Option<NodeId>) {
         self.selected_node = node_id;
     }
 
-    /// Expands the `…smaller objects…` list for `current_root`.
     pub fn expand_smaller_objects(&mut self) {
         if self.tree.is_some() {
             self.smaller_objects_parent = Some(self.current_root);
         }
     }
 
-    /// Collapses the expanded `…smaller objects…` list.
     pub fn close_smaller_objects(&mut self) {
         self.smaller_objects_parent = None;
     }
 
-    /// Attempts to stage `node_id` into the Collector, launching Gravitational Arc on
-    /// acceptance or setting an error toast on rejection.
     pub fn stage_node_to_collector(
         &mut self,
         node_id: NodeId,
@@ -688,11 +839,6 @@ impl AppState {
         }
     }
 
-    /// Executes deletion of all currently staged Collector items via `deletion_service`.
-    ///
-    /// Re-verifies path policy inside `DeletionService`, subtracts removed subtrees from
-    /// the in-memory `ScanTree`, triggers Post-Delete Collapse animations, bumps
-    /// `tree_revision`, and reports partial failures cleanly.
     pub fn execute_staged_deletion(
         &mut self,
         mode: DeleteMode,
@@ -707,9 +853,20 @@ impl AppState {
         report
     }
 
-    /// Applies a completed [`DeleteBatchReport`] (from synchronous or asynchronous deletion)
-    /// to the in-memory `ScanTree`, Collector, owner totals, collapse animations, and toast.
     pub fn apply_delete_report(&mut self, report: &DeleteBatchReport) {
+        self.apply_delete_report_for_task(None, None, report, &[]);
+    }
+
+    pub fn apply_delete_report_for_task(
+        &mut self,
+        task_id: Option<u64>,
+        expected_generation_id: Option<u64>,
+        report: &DeleteBatchReport,
+        partially_modified_dirs: &[PathBuf],
+    ) {
+        let effective_expected_gen = expected_generation_id
+            .or_else(|| task_id.and_then(|tid| self.collector.in_flight_task_generation(tid)));
+
         let mut entry_ids: Vec<(PathBuf, Option<NodeId>)> = self
             .collector
             .entries()
@@ -719,25 +876,59 @@ impl AppState {
         entry_ids.extend(self.collector.in_flight_entries());
 
         let mut tree_mutated = false;
+        let mut dirs_to_rescan: Vec<PathBuf> = partially_modified_dirs.to_vec();
+
         if let Some(tree) = &mut self.tree {
-            for (idx, succeeded_path) in report.succeeded.iter().enumerate() {
-                if let Some((_, Some(node_id))) =
-                    entry_ids.iter().find(|(p, _)| p == succeeded_path)
-                {
-                    if *node_id != NodeId::ROOT {
-                        let _ = tree.subtract_removed_subtree(*node_id);
-                        self.clock
-                            .motion
-                            .spawn_collapse(*node_id, idx as f32 * 0.25, 0.45, 0);
-                        tree_mutated = true;
+            let gen_matches = effective_expected_gen.is_none_or(|exp| exp == tree.generation_id());
+            if gen_matches {
+                let posix = tree.uses_posix_separators();
+                for succeeded_path in &report.succeeded {
+                    let candidate_id = entry_ids
+                        .iter()
+                        .find(|(p, _)| paths_equal_with_style(p, succeeded_path, posix))
+                        .and_then(|(_, id)| *id)
+                        .or_else(|| resolve_node_in_tree(tree, succeeded_path));
+
+                    if let Some(node_id) = candidate_id {
+                        if node_id != NodeId::ROOT
+                            && paths_equal_with_style(
+                                &tree.full_path(node_id),
+                                succeeded_path,
+                                posix,
+                            )
+                        {
+                            if let Some((start_angle, span, ring)) =
+                                compute_collapse_arc(tree, self.current_root, node_id)
+                            {
+                                self.clock
+                                    .motion
+                                    .spawn_collapse(node_id, start_angle, span, ring);
+                            }
+                            if tree.subtract_removed_subtree(node_id).is_ok() {
+                                tree_mutated = true;
+                            }
+                        }
                     }
                 }
+
+                for (failed_path, _) in &report.failed {
+                    if let Some(node_id) = resolve_node_in_tree(tree, failed_path) {
+                        if tree.node(node_id).is_some_and(|n| n.flags.is_dir()) {
+                            dirs_to_rescan.push(failed_path.clone());
+                        }
+                    }
+                }
+
+                if tree_mutated && tree.volume_total_bytes > 0 && report.total_freed_bytes > 0 {
+                    tree.volume_used_bytes = tree
+                        .volume_used_bytes
+                        .saturating_sub(report.total_freed_bytes);
+                }
             }
-            if tree_mutated && tree.volume_total_bytes > 0 && report.total_freed_bytes > 0 {
-                tree.volume_used_bytes = tree
-                    .volume_used_bytes
-                    .saturating_sub(report.total_freed_bytes);
-            }
+        }
+
+        for dir_path in dirs_to_rescan {
+            self.queue_subtree_rescan(dir_path);
         }
 
         if tree_mutated {
@@ -763,9 +954,26 @@ impl AppState {
             self.hover_node(None);
         }
 
-        // Remove succeeded paths from Collector; retain failed paths for inspection/retry.
-        for ok_path in &report.succeeded {
-            self.collector.unstage_path(ok_path);
+        if let Some(tid) = task_id {
+            let failed_tuples: Vec<(PathBuf, String, Option<RichError>)> = report
+                .failed
+                .iter()
+                .map(|(p, msg)| (p.clone(), msg.clone(), None))
+                .collect();
+            let _ = self.collector.release_in_flight_task(
+                tid,
+                &report.succeeded,
+                &failed_tuples,
+                self.tree.as_ref(),
+            );
+        } else {
+            for ok_path in &report.succeeded {
+                self.collector.unstage_path(ok_path);
+            }
+            for (failed_path, msg) in &report.failed {
+                self.collector
+                    .record_entry_failure(failed_path.clone(), msg.clone(), None);
+            }
         }
 
         self.deleting_in_progress = false;
@@ -779,13 +987,69 @@ impl AppState {
             let freed = format_size(report.total_freed_bytes, self.size_unit);
             self.set_toast(ToastMessage::info(format!("Freed {freed}")));
         } else if !report.failed.is_empty() {
+            let failed_items: Vec<OperationFailureItem> = report
+                .failed
+                .iter()
+                .map(|(p, msg)| OperationFailureItem::new(p.clone(), msg.clone(), None))
+                .collect();
+            self.record_failure_report(
+                "delete",
+                report.succeeded.len(),
+                report.total_freed_bytes,
+                failed_items,
+                None,
+            );
             let freed = format_size(report.total_freed_bytes, self.size_unit);
             let msg = format!("Freed {freed} ({} item(s) failed)", report.failed.len());
             self.set_toast(ToastMessage::error(msg));
         }
     }
 
-    /// Opens quick preview for `node_id` using `provider`.
+    pub fn record_failure_report(
+        &mut self,
+        operation: impl Into<String>,
+        succeeded_count: usize,
+        freed_bytes: u64,
+        failed_items: Vec<OperationFailureItem>,
+        summary_error: Option<RichError>,
+    ) -> u64 {
+        let id = self.next_failure_report_id;
+        self.next_failure_report_id += 1;
+        if let Some(rich) = &summary_error {
+            self.last_rich_error = Some(rich.clone());
+        } else if let Some(first_rich) = failed_items.iter().find_map(|i| i.rich_error.clone()) {
+            self.last_rich_error = Some(first_rich);
+        }
+        self.failure_history.push(OperationFailureReport {
+            id,
+            operation: operation.into(),
+            succeeded_count,
+            freed_bytes,
+            failed_items,
+            summary_error,
+        });
+        id
+    }
+
+    #[must_use]
+    pub fn latest_failure_report(&self) -> Option<&OperationFailureReport> {
+        self.failure_history.last()
+    }
+
+    pub fn clear_failure_history(&mut self) {
+        self.failure_history.clear();
+        self.last_rich_error = None;
+    }
+
+    pub fn retry_failed_items(&mut self) -> Vec<(PathBuf, u64)> {
+        if self.collector.failed_entry_count() > 0 {
+            self.collector.retain_only_failed_entries();
+            self.collector.clear_failure_reasons();
+        }
+        self.dismiss_error_toast();
+        self.collector.staged_paths_with_sizes()
+    }
+
     pub fn open_quick_preview(
         &mut self,
         node_id: NodeId,
@@ -808,24 +1072,76 @@ impl AppState {
         }
     }
 
-    /// Closes the quick preview popover.
     pub fn close_quick_preview(&mut self) {
         self.preview = None;
     }
 
-    /// Clears the active error banner.
     pub fn clear_error(&mut self) {
         self.last_error = None;
+        self.last_rich_error = None;
     }
 
-    /// Displays a transient toast notification and notifies the animation clock.
     pub fn set_toast(&mut self, toast: ToastMessage) {
-        self.clock.sync_toast(Some(toast.remaining_sec));
-        self.toast = Some(toast);
+        if toast.is_error {
+            self.error_toast = Some(toast.clone());
+            self.toast = Some(toast);
+        } else {
+            self.toast = Some(toast);
+        }
+        self.sync_clock_toasts();
     }
 
-    /// Applies a semantic [`ShortcutAction`] to the state machine.
+    pub fn dismiss_error_toast(&mut self) {
+        self.error_toast = None;
+        if self.toast.as_ref().is_some_and(|t| t.is_error) {
+            self.toast = None;
+        }
+        self.sync_clock_toasts();
+    }
+
+    #[must_use]
+    pub fn active_error_toast(&self) -> Option<&ToastMessage> {
+        self.error_toast.as_ref()
+    }
+
+    #[must_use]
+    pub fn active_info_toast(&self) -> Option<&ToastMessage> {
+        self.toast.as_ref().filter(|t| !t.is_error)
+    }
+
+    fn sync_clock_toasts(&mut self) {
+        let info_rem = self.toast.as_ref().map(|t| t.remaining_sec);
+        let err_rem = self.error_toast.as_ref().map(|t| t.remaining_sec);
+        let min_rem = match (info_rem, err_rem) {
+            (Some(a), Some(b)) => Some(a.min(b)),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => None,
+        };
+        self.clock.sync_toast(min_rem);
+    }
+
     pub fn apply_shortcut(&mut self, action: ShortcutAction) -> ShortcutEffect {
+        let scanning = !self.active_scans.is_empty();
+        if scanning {
+            return match action {
+                ShortcutAction::CancelAction => {
+                    self.cancel_all_scans();
+                    self.set_toast(ToastMessage::info("Scan cancelled"));
+                    ShortcutEffect::Handled
+                }
+                ShortcutAction::ReturnToOverview => {
+                    self.return_to_overview();
+                    ShortcutEffect::Handled
+                }
+                ShortcutAction::ToggleAltPurgeable => {
+                    self.alt_purgeable_held = !self.alt_purgeable_held;
+                    ShortcutEffect::Handled
+                }
+                _ => ShortcutEffect::None,
+            };
+        }
+
         match action {
             ShortcutAction::DrillDown => {
                 if let Some(id) = self.selected_node {
@@ -921,45 +1237,55 @@ impl AppState {
         }
     }
 
-    /// Advances the animation clock, countdown timer, toast timer, and post-delete state.
-    ///
-    /// Returns `(repaint_schedule, should_execute_delete)`. When `should_execute_delete`
-    /// is `true`, the host must invoke [`AppState::execute_staged_deletion`].
-    pub fn tick(&mut self, dt_sec: f32) -> RepaintSchedule {
-        let _countdown_fired = self.collector.tick_countdown(dt_sec);
+    pub fn tick_with_outcome(&mut self, dt_sec: f32) -> TickOutcome {
+        let delete_countdown_fired = self.collector.tick_countdown(dt_sec);
+        let _ = self.collector.tick_delete_cancelled_flash(dt_sec);
 
         if self.post_delete_refresh_remaining_sec > 0.0 && dt_sec.is_finite() && dt_sec > 0.0 {
+            let clamped = dt_sec.min(POST_DELETE_DT_CLAMP_SECS);
             self.post_delete_refresh_remaining_sec =
-                (self.post_delete_refresh_remaining_sec - dt_sec).max(0.0);
+                (self.post_delete_refresh_remaining_sec - clamped).max(0.0);
         }
 
         if let Some(toast) = &mut self.toast {
             if toast.tick(dt_sec) {
                 self.toast = None;
-                self.clock.sync_toast(None);
-            } else {
-                self.clock.sync_toast(Some(toast.remaining_sec));
             }
-        } else {
-            self.clock.sync_toast(None);
         }
+        if let Some(err_toast) = &mut self.error_toast {
+            if err_toast.tick(dt_sec) {
+                self.error_toast = None;
+            }
+        }
+        self.sync_clock_toasts();
 
         let has_scan = !self.active_scans.is_empty();
         let has_countdown = self.collector.is_countdown_active();
-        let schedule = self.clock.tick(dt_sec, has_scan, has_countdown);
+        let mut schedule = self.clock.tick(dt_sec, has_scan, has_countdown);
 
         if self.blossom_active_flag && !self.clock.motion.is_animating() {
             self.blossom_active_flag = false;
         }
 
         if self.post_delete_refresh_remaining_sec > 0.0 {
-            schedule.merge(RepaintSchedule::AfterMs(33))
-        } else {
-            schedule
+            schedule = schedule.merge(RepaintSchedule::AfterMs(33));
+        }
+        let flash_rem = self.collector.delete_cancelled_remaining_sec();
+        if flash_rem > 0.0 {
+            let ms = (flash_rem * 1000.0).ceil().clamp(16.0, 2_000.0) as u64;
+            schedule = schedule.merge(RepaintSchedule::AfterMs(ms));
+        }
+
+        TickOutcome {
+            schedule,
+            delete_countdown_fired,
         }
     }
 
-    /// Returns clickable pill-breadcrumb segments from tree root to `current_root`.
+    pub fn tick(&mut self, dt_sec: f32) -> RepaintSchedule {
+        self.tick_with_outcome(dt_sec).schedule
+    }
+
     #[must_use]
     pub fn breadcrumbs(&self) -> Vec<BreadcrumbSegment> {
         let Some(tree) = &self.tree else {
@@ -982,8 +1308,6 @@ impl AppState {
         chain
     }
 
-    /// Returns the sorted Sidebar rows for `current_root`, consolidating tiny trailing
-    /// entries into `…smaller objects…` unless expanded.
     #[must_use]
     pub fn sidebar_items(&self) -> Vec<SidebarItem> {
         let Some(tree) = &self.tree else {
@@ -1079,16 +1403,21 @@ impl AppState {
         items
     }
 
+    #[must_use]
+    pub fn navigable_sidebar_node_ids(&self) -> Vec<NodeId> {
+        self.sidebar_items()
+            .into_iter()
+            .filter_map(|item| item.node_id)
+            .collect()
+    }
+
     fn trigger_blossom_transition(&mut self) {
         self.clock.motion.trigger_blossom();
         self.blossom_active_flag = self.clock.preset() != MotionPreset::Reduced;
     }
 
     fn move_selection(&mut self, delta: isize) -> ShortcutEffect {
-        let Some(tree) = &self.tree else {
-            return ShortcutEffect::None;
-        };
-        let children = tree.sorted_children(self.current_root);
+        let children = self.navigable_sidebar_node_ids();
         if children.is_empty() {
             return ShortcutEffect::None;
         }
@@ -1107,10 +1436,7 @@ impl AppState {
     }
 
     fn select_edge(&mut self, first: bool) -> ShortcutEffect {
-        let Some(tree) = &self.tree else {
-            return ShortcutEffect::None;
-        };
-        let children = tree.sorted_children(self.current_root);
+        let children = self.navigable_sidebar_node_ids();
         let picked = if first {
             children.first().copied()
         } else {
@@ -1125,6 +1451,73 @@ impl AppState {
     }
 }
 
+fn is_posix_like_path(path: &Path) -> bool {
+    let raw = path.to_string_lossy();
+    let bytes = raw.as_bytes();
+    bytes.first() == Some(&b'/') && bytes.get(1) != Some(&b'/')
+}
+
+fn compute_collapse_arc(
+    tree: &ScanTree,
+    current_root: NodeId,
+    target: NodeId,
+) -> Option<(f32, f32, u8)> {
+    if target == current_root {
+        return None;
+    }
+    let mut chain = Vec::new();
+    let mut cursor = target;
+    let mut steps = 0usize;
+    while cursor != current_root {
+        if steps >= tree.len() {
+            return None;
+        }
+        steps += 1;
+        chain.push(cursor);
+        cursor = tree.node(cursor)?.parent?;
+    }
+    chain.reverse();
+    let ring = u8::try_from(chain.len().saturating_sub(1)).unwrap_or(u8::MAX);
+
+    let mut parent = current_root;
+    let mut arc_start = -std::f64::consts::FRAC_PI_2;
+    let mut arc_span = std::f64::consts::TAU;
+
+    for child_id in chain {
+        let siblings = tree.sorted_children(parent);
+        let total: u64 = siblings
+            .iter()
+            .filter_map(|&cid| tree.node(cid))
+            .map(|n| n.allocated_bytes)
+            .sum();
+        if total == 0 {
+            return None;
+        }
+        let mut offset = 0u64;
+        let mut found_bytes = None;
+        for sid in siblings {
+            let bytes = tree.node(sid).map_or(0, |n| n.allocated_bytes);
+            if sid == child_id {
+                found_bytes = Some(bytes);
+                break;
+            }
+            offset = offset.saturating_add(bytes);
+        }
+        let bytes = found_bytes?;
+        if bytes == 0 {
+            return None;
+        }
+        arc_start += arc_span * (offset as f64 / total as f64);
+        arc_span *= bytes as f64 / total as f64;
+        parent = child_id;
+    }
+
+    if arc_span <= 0.0 || !arc_start.is_finite() || !arc_span.is_finite() {
+        return None;
+    }
+    Some((arc_start as f32, arc_span as f32, ring))
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
@@ -1132,7 +1525,8 @@ mod tests {
     use std::sync::Mutex;
 
     use troy_model::{
-        DriveMediaType, HiddenSpaceBreakdown, ScanErrorKind, ScanProgress, SourceKind,
+        DriveMediaType, ErrorSubsystem, FailureSide, HiddenSpaceBreakdown, OperationStage,
+        RichErrorCode, ScanErrorKind, ScanProgress, SourceKind,
     };
     use troy_platform::PreviewKind;
 
@@ -1230,23 +1624,19 @@ mod tests {
         };
         let preview = MockPreview { fail: false };
 
-        // 1. OverviewIdle
         let mut state = AppState::default();
         assert_eq!(state.active_ui_state(), UiStateKind::OverviewIdle);
         seen.insert(state.active_ui_state());
 
-        // 2. Scanning
         let sid = state.start_scan("C:\\", "System", false, 0.0, false);
         assert_eq!(state.active_ui_state(), UiStateKind::Scanning);
         seen.insert(state.active_ui_state());
 
-        // 3. BlossomTransition
         let (tree, big_dir, file_a, empty_dir, restricted, hidden) = build_rich_tree(false);
         state.complete_scan_with_tree(sid, tree);
         assert_eq!(state.active_ui_state(), UiStateKind::BlossomTransition);
         seen.insert(state.active_ui_state());
 
-        // Settle blossom -> 4. DiskMapNormal
         for _ in 0..200 {
             if state.tick(1.0 / 60.0) == RepaintSchedule::None {
                 break;
@@ -1255,12 +1645,10 @@ mod tests {
         assert_eq!(state.active_ui_state(), UiStateKind::DiskMapNormal);
         seen.insert(state.active_ui_state());
 
-        // 5. EmptyFolder
         assert!(state.drill_down(empty_dir, None));
         assert_eq!(state.active_ui_state(), UiStateKind::EmptyFolder);
         seen.insert(state.active_ui_state());
 
-        // 6. PermissionDeniedRestricted
         assert!(state.step_up());
         assert!(state.drill_down(restricted, None));
         assert_eq!(
@@ -1269,26 +1657,22 @@ mod tests {
         );
         seen.insert(state.active_ui_state());
 
-        // 7. HiddenSpaceView
         assert!(state.go_back());
         assert!(state.drill_down(hidden, None));
         assert_eq!(state.active_ui_state(), UiStateKind::HiddenSpaceView);
         seen.insert(state.active_ui_state());
 
-        // 8. SmallerObjectsExpanded
         assert!(state.step_up());
         state.expand_smaller_objects();
         assert_eq!(state.active_ui_state(), UiStateKind::SmallerObjectsExpanded);
         seen.insert(state.active_ui_state());
         state.close_smaller_objects();
 
-        // 9. QuickPreviewOpen
         state.open_quick_preview(file_a, &preview).unwrap();
         assert_eq!(state.active_ui_state(), UiStateKind::QuickPreviewOpen);
         seen.insert(state.active_ui_state());
         state.close_quick_preview();
 
-        // 10. CollectorRejectedDrop
         assert!(state
             .stage_node_to_collector(hidden, &policy, None)
             .is_err());
@@ -1299,24 +1683,20 @@ mod tests {
             ShortcutEffect::Handled
         );
 
-        // 11. CollectorStaged
         state
             .stage_node_to_collector(file_a, &policy, None)
             .unwrap();
         assert_eq!(state.active_ui_state(), UiStateKind::CollectorStaged);
         seen.insert(state.active_ui_state());
 
-        // 12. CollectorExpanded
         state.collector.toggle_expanded();
         assert_eq!(state.active_ui_state(), UiStateKind::CollectorExpanded);
         seen.insert(state.active_ui_state());
 
-        // 13. DeletingCountdown
         assert!(state.collector.start_delete_countdown());
         assert_eq!(state.active_ui_state(), UiStateKind::DeletingCountdown);
         seen.insert(state.active_ui_state());
 
-        // 14. DeleteCancelled
         assert_eq!(
             state.apply_shortcut(ShortcutAction::CancelAction),
             ShortcutEffect::Handled
@@ -1325,27 +1705,25 @@ mod tests {
         seen.insert(state.active_ui_state());
         state.collector.clear_delete_cancelled_flash();
 
-        // 15. DeletingInProgress (direct flag check)
         state.deleting_in_progress = true;
         assert_eq!(state.active_ui_state(), UiStateKind::DeletingInProgress);
         seen.insert(state.active_ui_state());
         state.deleting_in_progress = false;
 
-        // 16. PostDeleteRefresh
         state.collector.clear();
         state.post_delete_refresh_remaining_sec = 0.25;
         assert_eq!(state.active_ui_state(), UiStateKind::PostDeleteRefresh);
         seen.insert(state.active_ui_state());
-        state.tick(0.5);
+        for _ in 0..10 {
+            state.tick(0.05);
+        }
 
-        // 17. DiskMapAdmin
         let (admin_tree, _, _, _, _, _) = build_rich_tree(true);
         state.clock.set_preset(MotionPreset::Reduced);
         state.complete_scan_with_tree(99, admin_tree);
         assert_eq!(state.active_ui_state(), UiStateKind::DiskMapAdmin);
         seen.insert(state.active_ui_state());
 
-        // 18. ErrorBanner
         state.last_error = Some("Disk removed".to_string());
         assert_eq!(state.active_ui_state(), UiStateKind::ErrorBanner);
         seen.insert(state.active_ui_state());
@@ -1421,6 +1799,9 @@ mod tests {
         assert!(state.active_scans.is_empty());
 
         let s2 = state.start_scan("D:\\", "Data", false, 1.0, true);
+        let s2_dup = state.start_scan("d:/", "Data", false, 2.0, true);
+        assert_eq!(s2, s2_dup);
+        assert_eq!(state.active_scans.len(), 1);
         assert!(state.cancel_scan(s2));
         assert!(!state.cancel_scan(s2));
 
@@ -1430,8 +1811,10 @@ mod tests {
             message: "Read error".to_string(),
         });
         assert_eq!(state.last_error.as_deref(), Some("Read error"));
+        assert!(state.active_error_toast().is_some());
         state.on_scan_event(ScanStreamEvent::Cancelled { request_id: 6 });
-        assert!(state.toast.is_some());
+        assert!(state.active_info_toast().is_some());
+        assert!(state.active_error_toast().is_some());
     }
 
     #[test]
@@ -1451,7 +1834,6 @@ mod tests {
         let _big = tree
             .add_child(dir, "video.mp4", NodeFlags::FILE, 100_000, 100_000)
             .unwrap();
-        // 3 tiny files under Root should consolidate into `…smaller objects…`.
         for i in 0..3 {
             tree.add_child(
                 NodeId::ROOT,
@@ -1469,23 +1851,24 @@ mod tests {
         assert!(sidebar
             .iter()
             .any(|i| i.is_smaller_group && i.smaller_count == 3));
+        assert_eq!(state.navigable_sidebar_node_ids(), vec![dir]);
+
         state.expand_smaller_objects();
         let expanded = state.sidebar_items();
         assert!(!expanded.iter().any(|i| i.is_smaller_group));
+        assert_eq!(state.navigable_sidebar_node_ids().len(), 4);
         state.close_smaller_objects();
 
         assert_eq!(
             state.apply_shortcut(ShortcutAction::SidebarHome),
             ShortcutEffect::Handled
         );
+        assert_eq!(state.selected_node, Some(dir));
         assert_eq!(
             state.apply_shortcut(ShortcutAction::SidebarEnd),
             ShortcutEffect::Handled
         );
-        assert_eq!(
-            state.apply_shortcut(ShortcutAction::SidebarHome),
-            ShortcutEffect::Handled
-        );
+        assert_eq!(state.selected_node, Some(dir));
         assert_eq!(
             state.apply_shortcut(ShortcutAction::SidebarNext),
             ShortcutEffect::Handled
@@ -1538,6 +1921,7 @@ mod tests {
         assert_eq!(state.hovered_node, Some(dir));
         state.select_node(Some(dir));
         assert_eq!(state.selected_node, Some(dir));
+        assert_eq!(state.inspected_node(), dir);
 
         let fail_preview = MockPreview { fail: true };
         assert!(state.open_quick_preview(dir, &fail_preview).is_err());
@@ -1547,6 +1931,258 @@ mod tests {
             ShortcutEffect::Handled
         );
         assert!(state.tree.is_none());
+    }
+
+    #[test]
+    fn scanning_priority_blocks_map_shortcuts_and_cancels_on_escape() {
+        let mut state = AppState::default();
+        let (tree, big_dir, _, _, _, _) = build_rich_tree(false);
+        state.clock.set_preset(MotionPreset::Reduced);
+        state.complete_scan_with_tree(1, tree);
+        state.select_node(Some(big_dir));
+
+        let sid = state.start_scan("C:\\Root", "Root", false, 0.0, false);
+        assert_eq!(state.active_ui_state(), UiStateKind::Scanning);
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::StageSelected),
+            ShortcutEffect::None
+        );
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::ToggleQuickPreview),
+            ShortcutEffect::None
+        );
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::ToggleAltPurgeable),
+            ShortcutEffect::Handled
+        );
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::CancelAction),
+            ShortcutEffect::Handled
+        );
+        assert!(state.active_scans.is_empty());
+        assert_eq!(state.active_ui_state(), UiStateKind::DiskMapNormal);
+
+        let _ = sid;
+        state.start_scan("C:\\Root", "Root", false, 1.0, false);
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::ReturnToOverview),
+            ShortcutEffect::Handled
+        );
+        assert!(state.active_scans.is_empty());
+        assert!(state.tree.is_none());
+    }
+
+    #[test]
+    fn owner_filter_restricts_keyboard_navigation_and_history() {
+        let mut state = AppState::default();
+        let mut tree = ScanTree::new("C:\\Root", SourceKind::Folder);
+        let dir_a = tree
+            .add_child(NodeId::ROOT, "AliceDir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file_a = tree
+            .add_child(dir_a, "a.bin", NodeFlags::FILE, 5_000, 5_000)
+            .unwrap();
+        let dir_b = tree
+            .add_child(NodeId::ROOT, "BobDir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file_b = tree
+            .add_child(dir_b, "b.bin", NodeFlags::FILE, 9_000, 9_000)
+            .unwrap();
+        tree.recompute_aggregates();
+        let node_count = tree.len();
+        state.complete_scan_with_tree(1, tree);
+
+        let mut node_owners = vec![0u16; node_count];
+        node_owners[file_a.index()] = 1;
+        node_owners[file_b.index()] = 2;
+        state.install_tree_owners(
+            vec!["Unknown".to_string(), "Alice".to_string(), "Bob".to_string()],
+            node_owners,
+        );
+        assert!(!state.is_owner_filter_active());
+        assert!(state.has_visible_children(NodeId::ROOT));
+
+        assert!(state.drill_down(dir_b, None));
+        assert!(state.step_up());
+        state.toggle_owner(1);
+        assert!(state.is_owner_filter_active());
+        assert_eq!(state.navigable_sidebar_node_ids(), vec![dir_a]);
+
+        assert_eq!(
+            state.apply_shortcut(ShortcutAction::SidebarHome),
+            ShortcutEffect::Handled
+        );
+        assert_eq!(state.selected_node, Some(dir_a));
+        assert!(!state.go_back());
+        assert!(!state.go_forward());
+
+        state.select_all_owners();
+        assert!(!state.is_owner_filter_active());
+        state.toggle_owner(2);
+        state.clear_all_owners();
+        assert!(!state.is_owner_filter_active());
+    }
+
+    #[test]
+    fn subtree_rescan_preserves_generation_history_and_sibling_collector_entries() {
+        let mut state = AppState::default();
+        let mut tree = ScanTree::new("C:\\Root", SourceKind::Folder);
+        let dir_a = tree
+            .add_child(NodeId::ROOT, "Keep", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let keep_file = tree
+            .add_child(dir_a, "stay.bin", NodeFlags::FILE, 4_000, 4_000)
+            .unwrap();
+        let dir_b = tree
+            .add_child(NodeId::ROOT, "RescanMe", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let old_file = tree
+            .add_child(dir_b, "old.bin", NodeFlags::FILE, 8_000, 8_000)
+            .unwrap();
+        tree.recompute_aggregates();
+        let gen_id = tree.generation_id();
+        state.complete_scan_with_tree(1, tree);
+
+        let policy = MockPolicy {
+            protected: HashSet::new(),
+        };
+        state.stage_node_to_collector(keep_file, &policy, None).unwrap();
+        state.stage_node_to_collector(old_file, &policy, None).unwrap();
+        assert!(state.drill_down(dir_b, None));
+
+        assert!(!state.apply_subtree_rescan(gen_id + 999, dir_b, Vec::new()));
+
+        let mut new_sub = ScanTree::new("C:\\Root\\RescanMe", SourceKind::Folder);
+        let sub_child = new_sub
+            .add_child(NodeId::ROOT, "Nested", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        new_sub
+            .add_child(sub_child, "fresh.bin", NodeFlags::FILE, 2_000, 2_000)
+            .unwrap();
+        new_sub.recompute_aggregates();
+
+        assert!(state.apply_subtree_rescan_from_tree(gen_id, dir_b, &new_sub));
+        assert_eq!(state.tree.as_ref().unwrap().generation_id(), gen_id);
+        assert_eq!(state.current_root, dir_b);
+        assert_eq!(state.history_back, vec![NodeId::ROOT]);
+        assert_eq!(state.collector.entries().len(), 1);
+        assert!(state.collector.contains_node(keep_file));
+        assert_eq!(state.effective_node_bytes(dir_b), 2_000);
+
+        assert!(state.apply_subtree_rescan(
+            gen_id,
+            dir_b,
+            vec![NewNodeSpec {
+                name: "replaced.bin".to_string(),
+                flags: NodeFlags::FILE,
+                allocated_bytes: 1_500,
+                logical_bytes: 1_500,
+            }],
+        ));
+        assert_eq!(state.effective_node_bytes(dir_b), 1_500);
+    }
+
+    #[test]
+    fn delete_report_checks_generation_returns_failed_items_and_queues_rescans() {
+        let mut state = AppState::default();
+        let mut tree = ScanTree::new("C:\\Root", SourceKind::Folder);
+        let dir = tree
+            .add_child(NodeId::ROOT, "BusyDir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let f1 = tree
+            .add_child(dir, "locked.bin", NodeFlags::FILE, 5_000, 5_000)
+            .unwrap();
+        let f2 = tree
+            .add_child(NodeId::ROOT, "ok.bin", NodeFlags::FILE, 3_000, 3_000)
+            .unwrap();
+        tree.volume_total_bytes = 100_000;
+        tree.volume_used_bytes = 50_000;
+        tree.recompute_aggregates();
+        let gen_id = tree.generation_id();
+        let dir_path = tree.full_path(dir);
+        let f2_path = tree.full_path(f2);
+        let _ = f1;
+        state.complete_scan_with_tree(1, tree);
+
+        let policy = MockPolicy {
+            protected: HashSet::new(),
+        };
+        state.stage_node_to_collector(dir, &policy, None).unwrap();
+        state.stage_node_to_collector(f2, &policy, None).unwrap();
+        state
+            .collector
+            .lock_entries_for_task_in_tree(10, state.tree.as_ref().unwrap());
+
+        let stale_report = DeleteBatchReport {
+            succeeded: vec![f2_path.clone()],
+            failed: Vec::new(),
+            total_freed_bytes: 3_000,
+        };
+        state.apply_delete_report_for_task(None, Some(gen_id + 1), &stale_report, &[]);
+        assert!(!state.tree.as_ref().unwrap().node(f2).unwrap().flags.is_removed());
+
+        let real_report = DeleteBatchReport {
+            succeeded: vec![f2_path.clone()],
+            failed: vec![(dir_path.clone(), "File in use".to_string())],
+            total_freed_bytes: 3_000,
+        };
+        state.apply_delete_report_for_task(
+            Some(10),
+            Some(gen_id),
+            &real_report,
+            std::slice::from_ref(&dir_path),
+        );
+        assert!(state.tree.as_ref().unwrap().node(f2).unwrap().flags.is_removed());
+        assert_eq!(state.tree.as_ref().unwrap().volume_used_bytes, 47_000);
+        assert_eq!(state.collector.entries().len(), 1);
+        assert_eq!(state.collector.entries()[0].path, dir_path);
+        assert_eq!(state.failure_history.len(), 1);
+        assert!(state.latest_failure_report().is_some());
+
+        let rescans = state.take_pending_subtree_rescans();
+        assert_eq!(rescans, vec![dir_path.clone()]);
+        assert!(state.take_pending_subtree_rescans().is_empty());
+
+        let retry = state.retry_failed_items();
+        assert_eq!(retry.len(), 1);
+        assert_eq!(retry[0].0, dir_path);
+        assert!(state.active_error_toast().is_none());
+
+        let rich = RichError::new(
+            RichErrorCode::DiskFullEnospc,
+            ErrorSubsystem::BackupCopy,
+            OperationStage::WriteStagingStream,
+            FailureSide::Destination,
+            "err.full",
+            "rem.free",
+        );
+        state.record_failure_report("backup", 0, 0, Vec::new(), Some(rich.clone()));
+        assert_eq!(state.last_rich_error, Some(rich));
+        state.clear_failure_history();
+        assert!(state.failure_history.is_empty());
+        assert!(state.last_rich_error.is_none());
+    }
+
+    #[test]
+    fn tick_with_outcome_reports_countdown_fired() {
+        let mut state = AppState::default();
+        let (tree, _, file_a, _, _, _) = build_rich_tree(false);
+        state.complete_scan_with_tree(1, tree);
+        let policy = MockPolicy {
+            protected: HashSet::new(),
+        };
+        state.stage_node_to_collector(file_a, &policy, None).unwrap();
+        assert!(state.collector.start_delete_countdown());
+
+        let mut fired = false;
+        for _ in 0..105 {
+            let outcome = state.tick_with_outcome(0.1);
+            if outcome.delete_countdown_fired {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired);
     }
 
     #[test]
@@ -1692,7 +2328,6 @@ mod tests {
             .open_quick_preview(NodeId::ROOT, &MockPreview { fail: false })
             .is_err());
 
-        // Started event updates an existing session.
         let sid = state.start_scan("C:\\Old", "Old", false, 0.0, false);
         state.on_scan_event(ScanStreamEvent::Started {
             request_id: sid,
@@ -1702,7 +2337,6 @@ mod tests {
         assert_eq!(state.active_scans[0].target_path, PathBuf::from("C:\\New"));
         assert!(state.active_scans[0].is_admin);
 
-        // Tree with 2 tiny items (< SIDEBAR_SMALLER_MIN_COUNT) does NOT consolidate.
         let mut tree = ScanTree::new("C:\\Root", SourceKind::Folder);
         let dir = tree
             .add_child(NodeId::ROOT, "Docs", NodeFlags::DIR, 0, 0)
@@ -1723,7 +2357,6 @@ mod tests {
         assert!(!items.iter().any(|i| i.is_smaller_group));
         assert_eq!(items.len(), 4);
 
-        // Drill into missing / same / file fails; valid dir succeeds.
         assert!(!state.drill_down(NodeId(999), None));
         assert!(!state.drill_down(NodeId::ROOT, None));
         assert!(!state.drill_down(file, None));
@@ -1747,7 +2380,6 @@ mod tests {
             ShortcutEffect::Handled
         );
 
-        // CancelAction closes QuickPreview and SmallerObjects.
         state
             .open_quick_preview(file, &MockPreview { fail: false })
             .unwrap();
@@ -1770,7 +2402,6 @@ mod tests {
         );
         assert!(state.smaller_objects_parent.is_none());
 
-        // TriggerDelete succeeds once item is staged.
         state
             .stage_node_to_collector(
                 file,
@@ -1786,7 +2417,6 @@ mod tests {
         );
         assert!(state.collector.is_countdown_active());
 
-        // Partial/total deletion failure retains failed items and shows error toast.
         struct FailTrash;
         impl TrashProvider for FailTrash {
             fn move_to_trash(&self, _path: &Path) -> Result<(), String> {
@@ -1803,5 +2433,125 @@ mod tests {
         );
         assert_eq!(report.failed.len(), 1);
         assert!(state.toast.as_ref().unwrap().is_error);
+        assert!(state.active_error_toast().is_some());
+    }
+
+    #[test]
+    fn owner_filter_root_fallback_collapse_arc_and_toast_expiration() {
+        let mut state = AppState::default();
+        assert!(!state.apply_subtree_rescan(1, NodeId::ROOT, Vec::new()));
+        assert!(!state.apply_subtree_rescan_from_tree(
+            1,
+            NodeId::ROOT,
+            &ScanTree::new("C:\\Empty", SourceKind::Folder)
+        ));
+        assert!(!state.has_visible_children(NodeId::ROOT));
+        assert!(!state.cancel_all_scans());
+
+        let mut tree = ScanTree::new("C:\\Root", SourceKind::Folder);
+        let dir_a = tree
+            .add_child(NodeId::ROOT, "Alpha", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file_a = tree
+            .add_child(dir_a, "a.bin", NodeFlags::FILE, 4_000, 4_000)
+            .unwrap();
+        let dir_b = tree
+            .add_child(NodeId::ROOT, "Beta", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file_b = tree
+            .add_child(dir_b, "b.bin", NodeFlags::FILE, 6_000, 6_000)
+            .unwrap();
+        tree.recompute_aggregates();
+        let gen_id = tree.generation_id();
+        let node_count = tree.len();
+        let dir_b_path = tree.full_path(dir_b);
+        state.complete_scan_with_tree(1, tree);
+
+        assert!(!state.apply_subtree_rescan(gen_id, NodeId(999), Vec::new()));
+        assert!(!state.apply_subtree_rescan(gen_id, file_a, Vec::new()));
+        assert!(!state.apply_subtree_rescan_from_tree(
+            gen_id + 1,
+            dir_a,
+            &ScanTree::new("C:\\Root\\Alpha", SourceKind::Folder)
+        ));
+        assert!(!state.apply_subtree_rescan_from_tree(
+            gen_id,
+            file_a,
+            &ScanTree::new("C:\\Root\\Alpha", SourceKind::Folder)
+        ));
+
+        let mut node_owners = vec![0u16; node_count];
+        node_owners[file_a.index()] = 1;
+        node_owners[file_b.index()] = 2;
+        state.install_tree_owners(
+            vec!["Unknown".to_string(), "Alice".to_string(), "Bob".to_string()],
+            node_owners,
+        );
+
+        assert!(state.drill_down(dir_b, None));
+        state.select_node(Some(file_b));
+        state.hover_node(Some(file_b));
+        state.toggle_owner(1);
+        assert_eq!(state.current_root, NodeId::ROOT);
+        assert_eq!(state.selected_node, None);
+        assert_eq!(state.hovered_node, None);
+        state.clear_all_owners();
+
+        let policy = MockPolicy {
+            protected: HashSet::new(),
+        };
+        state
+            .stage_node_to_collector(
+                file_a,
+                &policy,
+                Some((
+                    Point2 { x: 0.0, y: 0.0 },
+                    Point2 { x: 10.0, y: 10.0 },
+                    Point2 { x: 20.0, y: 0.0 },
+                )),
+            )
+            .unwrap();
+        assert!(state.collector.start_delete_countdown());
+        assert!(state.collector.cancel_delete());
+        let outcome = state.tick_with_outcome(0.05);
+        assert!(!outcome.delete_countdown_fired);
+
+        assert!(state.drill_down(dir_b, None));
+        let del_report = DeleteBatchReport {
+            succeeded: vec![dir_b_path],
+            failed: Vec::new(),
+            total_freed_bytes: 6_000,
+        };
+        state.apply_delete_report(&del_report);
+        assert_eq!(state.current_root, NodeId::ROOT);
+
+        let rich = RichError::new(
+            RichErrorCode::AccessDenied,
+            ErrorSubsystem::DeletionEngine,
+            OperationStage::UnlinkPermanent,
+            FailureSide::Source,
+            "err.denied",
+            "rem.admin",
+        );
+        state.record_failure_report(
+            "delete",
+            0,
+            0,
+            vec![OperationFailureItem::new(
+                "C:\\Root\\x",
+                "Denied",
+                Some(rich.clone()),
+            )],
+            None,
+        );
+        assert_eq!(state.last_rich_error, Some(rich));
+
+        state.set_toast(ToastMessage::error("Err"));
+        state.set_toast(ToastMessage::info("Info"));
+        for _ in 0..60 {
+            state.tick_with_outcome(0.1);
+        }
+        assert!(state.toast.is_none());
+        assert!(state.error_toast.is_none());
     }
 }

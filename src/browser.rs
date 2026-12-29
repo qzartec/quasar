@@ -63,11 +63,53 @@ fn toolbar_html() -> String {
     }
     html
 }
+fn zero_and_remove_file(path: &std::path::Path) {
+    if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+        if let Ok(meta) = file.metadata() {
+            let len = (meta.len() as usize).min(64 * 1024);
+            if len > 0 {
+                let zeroes = vec![0u8; len];
+                let _ = file.seek(SeekFrom::Start(0));
+                let _ = file.write_all(&zeroes);
+                let _ = file.flush();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
+}
+
+struct ProxyTokenFile {
+    path: Option<std::path::PathBuf>,
+}
+
+impl ProxyTokenFile {
+    fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    fn zero_and_remove(&mut self) {
+        if let Some(path) = self.path.take() {
+            zero_and_remove_file(&path);
+        }
+    }
+}
+
+impl Drop for ProxyTokenFile {
+    fn drop(&mut self) {
+        self.zero_and_remove();
+    }
+}
+
 pub struct Process {
     child: Option<Child>,
     log: Option<tempfile::NamedTempFile>,
     runtime: Option<std::sync::Arc<runtime::BrowserRuntime>>,
     cleanup_permit: Option<runtime::CleanupPermit>,
+    proxy_token: Option<ProxyTokenFile>,
     language_file: tempfile::NamedTempFile,
     language: crate::i18n::Language,
 }
@@ -95,7 +137,7 @@ impl Process {
         command.env("QZARTEC_BROWSER_LANGUAGE_FILE", language_file.path());
         command.env_remove("QZARTEC_BROWSER_PROXY_PORT");
         command.env_remove("QZARTEC_BROWSER_PROXY_TOKEN_FILE");
-        let mut _proxy_token_path: Option<std::path::PathBuf> = None;
+        let mut proxy_token: Option<ProxyTokenFile> = None;
         if let Some(port) = runtime.port() {
             command.env("QZARTEC_BROWSER_PROXY_PORT", port.to_string());
             if let Some(token) = runtime.token() {
@@ -112,8 +154,11 @@ impl Process {
                 token_file.write_all(token.as_bytes())?;
                 token_file.flush()?;
                 let (_file, path) = token_file.keep().map_err(|e| e.error)?;
-                command.env("QZARTEC_BROWSER_PROXY_TOKEN_FILE", &path);
-                _proxy_token_path = Some(path);
+                let guard = ProxyTokenFile::new(path);
+                if let Some(token_path) = guard.path() {
+                    command.env("QZARTEC_BROWSER_PROXY_TOKEN_FILE", token_path);
+                }
+                proxy_token = Some(guard);
             }
         }
         command.env("WEBVIEW2_USER_DATA_FOLDER", &runtime.path);
@@ -151,21 +196,14 @@ impl Process {
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(log.reopen()?)
-            .spawn();
-        let child = match child {
-            Ok(child) => child,
-            Err(error) => {
-                if let Some(path) = _proxy_token_path.take() {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(error).context(crate::i18n::text("msg.c4834020c4a7919c"));
-            }
-        };
+            .spawn()
+            .context(crate::i18n::text("msg.c4834020c4a7919c"))?;
         let mut process = Self {
             child: Some(child),
             log: Some(log),
             runtime: Some(runtime),
             cleanup_permit: Some(cleanup_permit),
+            proxy_token,
             language_file,
             language,
         };
@@ -186,10 +224,14 @@ impl Process {
             .stdin
             .take()
             .context(crate::i18n::text("msg.9e69619eaa89a61a"))?;
-        input
-            .write_all(url.as_str().as_bytes())
+        let url_bytes = url.as_str().as_bytes().to_vec();
+        std::thread::Builder::new()
+            .name("browser-stdin-url".into())
+            .spawn(move || {
+                let _ = input.write_all(&url_bytes);
+                drop(input);
+            })
             .context(crate::i18n::text("msg.9e69619eaa89a61a"))?;
-        drop(input);
         Ok(process)
     }
 
@@ -213,6 +255,9 @@ impl Process {
         let Some(status) = child.try_wait()? else {
             return Ok(false);
         };
+        if let Some(token) = self.proxy_token.as_mut() {
+            token.zero_and_remove();
+        }
         if status.success() {
             return Ok(true);
         }
@@ -233,6 +278,9 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
+        if let Some(token) = self.proxy_token.as_mut() {
+            token.zero_and_remove();
+        }
         if let (Some(child), Some(log), Some(runtime), Some(permit)) = (
             self.child.take(),
             self.log.take(),
@@ -546,8 +594,9 @@ pub fn run(url: &str) -> Result<()> {
                 .context(crate::i18n::text("msg.172866808348760e"))?;
             ensure!(bridge_port != 0, crate::i18n::text("msg.172866808348760e"));
             let token = std::env::var_os("QZARTEC_BROWSER_PROXY_TOKEN_FILE").and_then(|path| {
+                let path = std::path::PathBuf::from(path);
                 let data = std::fs::read_to_string(&path).ok();
-                let _ = std::fs::remove_file(&path);
+                zero_and_remove_file(&path);
                 data
             });
             let effective_port = if let Some(token) = token.filter(|t| !t.is_empty()) {
@@ -765,6 +814,37 @@ pub fn wait_for_cleanup(timeout: std::time::Duration) -> Result<()> {
     runtime::wait_for_cleanup(timeout)
 }
 
+const MAX_LOCAL_AUTH_PROXY_CONNS: usize = 32;
+const LOCAL_AUTH_PROXY_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+struct ConnPermit {
+    active: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl ConnPermit {
+    fn try_acquire(
+        active: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        limit: usize,
+    ) -> Option<Self> {
+        use std::sync::atomic::Ordering;
+        active
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current < limit).then_some(current + 1)
+            })
+            .ok()?;
+        Some(Self {
+            active: std::sync::Arc::clone(active),
+        })
+    }
+}
+
+impl Drop for ConnPermit {
+    fn drop(&mut self) {
+        self.active
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
 struct LocalAuthProxy {
     port: u16,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -780,7 +860,7 @@ impl LocalAuthProxy {
     fn start(bridge_port: u16, token: &str) -> Result<Self> {
         use base64::Engine;
         use std::sync::{
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicUsize, Ordering},
             Arc,
         };
         let auth_header = format!(
@@ -792,19 +872,38 @@ impl LocalAuthProxy {
         listener.set_nonblocking(true)?;
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = stop.clone();
+        let active_conns = Arc::new(AtomicUsize::new(0));
         std::thread::Builder::new()
             .name("browser-local-auth-proxy".into())
             .spawn(move || {
                 while !stop_flag.load(Ordering::Acquire) {
                     match listener.accept() {
-                        Ok((client, peer)) => {
+                        Ok((mut client, peer)) => {
                             if !peer.ip().is_loopback() {
                                 continue;
                             }
+                            let Some(permit) =
+                                ConnPermit::try_acquire(&active_conns, MAX_LOCAL_AUTH_PROXY_CONNS)
+                            else {
+                                let _ = client.set_write_timeout(Some(
+                                    std::time::Duration::from_millis(200),
+                                ));
+                                let _ = client.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nConnection: close\r\n\r\n",
+                                );
+                                continue;
+                            };
                             let auth = auth_header.clone();
-                            std::thread::spawn(move || {
-                                let _ = forward_with_proxy_auth(client, bridge_port, &auth);
-                            });
+                            if std::thread::Builder::new()
+                                .name("browser-proxy-conn".into())
+                                .spawn(move || {
+                                    let _permit = permit;
+                                    let _ = forward_with_proxy_auth(client, bridge_port, &auth);
+                                })
+                                .is_err()
+                            {
+                                continue;
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(std::time::Duration::from_millis(10));
@@ -855,11 +954,16 @@ fn forward_with_proxy_auth(
         }
         ensure!(buf.len() <= 65536, "proxy header too large");
     };
-    let _ = client.set_read_timeout(None);
+    let _ = client.set_read_timeout(Some(LOCAL_AUTH_PROXY_IDLE_TIMEOUT));
+    let _ = client.set_write_timeout(Some(LOCAL_AUTH_PROXY_IDLE_TIMEOUT));
     let rewritten = inject_proxy_auth_header(&buf[..head_end], auth_header)
         .context("malformed proxy request")?;
-    let mut upstream = std::net::TcpStream::connect(("127.0.0.1", bridge_port))?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], bridge_port));
+    let mut upstream =
+        std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_secs(10))?;
     let _ = upstream.set_nodelay(true);
+    let _ = upstream.set_read_timeout(Some(LOCAL_AUTH_PROXY_IDLE_TIMEOUT));
+    let _ = upstream.set_write_timeout(Some(LOCAL_AUTH_PROXY_IDLE_TIMEOUT));
     upstream.write_all(&rewritten)?;
     if head_end < buf.len() {
         upstream.write_all(&buf[head_end..])?;

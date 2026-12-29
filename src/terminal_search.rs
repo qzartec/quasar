@@ -493,7 +493,7 @@ impl Search {
             }
         }
         use crate::ui_widgets::{self, Icon, CONTROL};
-        let avail = (ui.available_width() - 1.0).max(24.0);
+        let avail = (ui.max_rect().right() - ui.cursor().left() - 1.0).max(24.0);
         let bar_width = ui
             .ctx()
             .data(|data| data.get_temp::<f32>(egui::Id::unique("terminal-search-target-width")))
@@ -594,6 +594,17 @@ impl Search {
                 ui_widgets::reveal_focused(ui, &exact);
                 
 
+                if let Some(err) = &self.regex_error {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                } else if self.snapshot.is_some() {
+                    if let Some(index) = self.active {
+                        let extra = if self.capped { "+" } else { "" };
+                        ui.small(format!("{} / {}{extra}", index + 1, self.found.len()));
+                    } else {
+                        ui.small(crate::i18n::text("msg.74ebc564da570583"));
+                    }
+                }
+
                 let field_width = ui.available_width().max(24.);
                 let input = ui_widgets::pasteable_singleline_with_id(
                     ui,
@@ -652,16 +663,6 @@ impl Search {
                             },
                         );
                     });
-                }
-                if let Some(err) = &self.regex_error {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                } else if self.snapshot.is_some() {
-                    if let Some(index) = self.active {
-                        let extra = if self.capped { "+" } else { "" };
-                        ui.small(format!("{} / {}{extra}", index + 1, self.found.len()));
-                    } else {
-                        ui.small(crate::i18n::text("msg.74ebc564da570583"));
-                    }
                 }
             },
         );

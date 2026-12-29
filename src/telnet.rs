@@ -302,7 +302,8 @@ impl Decoder {
                             continue;
                         }
                         if byte != IAC {
-                            bail!(crate::i18n::text("msg.2600ecf6406d48f0"));
+                            self.state = State::Data;
+                            continue;
                         }
                         if option.is_none() {
                             option = Some(IAC);
@@ -318,7 +319,8 @@ impl Decoder {
                         bytes.push(byte);
                     }
                     if bytes.len() > 4096 {
-                        bail!(crate::i18n::text("msg.245899ce560b405b"));
+                        self.state = State::Data;
+                        continue;
                     }
                     self.state = State::Sub {
                         option,
@@ -381,3 +383,5 @@ impl Decoder {
         [IAC, 243]
     }
 }
+
+

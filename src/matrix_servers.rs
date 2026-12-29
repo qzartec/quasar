@@ -144,7 +144,7 @@ impl Reachability {
     fn from_probe(probe: Option<crate::ssh_reachability::Probe>) -> Self {
         use crate::ssh_reachability::Probe;
         match probe {
-            Some(Probe::Replied) => Self::Replied,
+            Some(Probe::Replied | Probe::ViaJump) => Self::Replied,
             Some(Probe::NoReply | Probe::NoIpv4 | Probe::SkippedProxy) => Self::Unanswered,
             None => Self::Waiting,
         }

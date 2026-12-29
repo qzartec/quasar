@@ -1,17 +1,18 @@
-//! Collector staging state, ancestor/descendant deduplication, path safety checks,
-//! and the 5-second Orbital Fuse deletion countdown timer.
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use std::collections::HashSet;
-use std::path::{Component, Path, PathBuf};
-use std::time::UNIX_EPOCH;
-
-use troy_model::{CollectorEntry, CollectorRejectReason, CollectorSummary, NodeId, ScanTree};
+use troy_model::path_norm::strip_windows_verbatim_prefix;
+use troy_model::{
+    CollectorEntry, CollectorRejectReason, CollectorSummary, NodeId, RichError, ScanTree,
+};
 use troy_platform::SystemPathsPolicy;
 
-/// Duration of the cancellable Orbital Fuse countdown before deletion executes.
 pub const DELETE_COUNTDOWN_SECS: f32 = 10.0;
+pub const DELETE_CANCELLED_FLASH_SECS: f32 = 2.0;
+const COUNTDOWN_DT_CLAMP_SECS: f32 = 0.1;
+const COUNTDOWN_SLEEP_SPIKE_SECS: f32 = 1.0;
 
-/// Sortable column in the expanded Collector table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum CollectorSortColumn {
     FullPath,
@@ -21,34 +22,54 @@ pub enum CollectorSortColumn {
     Size,
 }
 
-type InFlightTaskItems = (u64, Vec<(Option<NodeId>, PathBuf)>);
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FailedEntryReason {
+    pub message: String,
+    pub rich_error: Option<RichError>,
+}
 
-/// State of the Collector staging dock and its deletion countdown.
+impl FailedEntryReason {
+    #[must_use]
+    pub fn new(message: impl Into<String>, rich_error: Option<RichError>) -> Self {
+        Self {
+            message: message.into(),
+            rich_error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InFlightBatch {
+    pub task_id: u64,
+    pub tree_generation_id: Option<u64>,
+    pub entries: Vec<CollectorEntry>,
+    pub canonical_paths: Vec<PathBuf>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct CollectorState {
     entries: Vec<CollectorEntry>,
     staged_ids: HashSet<NodeId>,
-    in_flight: Vec<InFlightTaskItems>,
+    in_flight: Vec<InFlightBatch>,
     in_flight_ids: HashSet<NodeId>,
+    in_flight_ancestor_ids: HashSet<NodeId>,
+    failed_reasons: HashMap<PathBuf, FailedEntryReason>,
     revision: u64,
     expanded: bool,
     countdown_remaining_sec: Option<f32>,
     last_rejected_reason: Option<CollectorRejectReason>,
-    delete_cancelled_flash: bool,
+    delete_cancelled_remaining_sec: f32,
     pub search_query: String,
     pub sort_column: CollectorSortColumn,
     pub sort_ascending: bool,
 }
 
 impl CollectorState {
-    /// Creates an empty, collapsed Collector.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Toggles sort on `column` (reversing direction if already active, otherwise
-    /// defaulting to descending for size/dates and ascending for full path).
     pub fn toggle_sort(&mut self, column: CollectorSortColumn) {
         if self.sort_column == column {
             self.sort_ascending = !self.sort_ascending;
@@ -58,7 +79,6 @@ impl CollectorState {
         }
     }
 
-    /// Returns entries filtered by `search_query` and sorted by `(sort_column, sort_ascending)`.
     #[must_use]
     pub fn filtered_sorted_entries(&self) -> Vec<&CollectorEntry> {
         let query = self.search_query.trim().to_lowercase();
@@ -96,47 +116,39 @@ impl CollectorState {
         list
     }
 
-    /// Returns the currently staged entries.
     #[must_use]
     pub fn entries(&self) -> &[CollectorEntry] {
         &self.entries
     }
 
-    /// Returns `true` if no entries are staged.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
 
-    /// Returns `true` if the Collector drawer is expanded.
     #[must_use]
     pub const fn is_expanded(&self) -> bool {
         self.expanded
     }
 
-    /// Toggles the expanded/collapsed state of the Collector drawer.
     pub fn toggle_expanded(&mut self) {
         self.expanded = !self.expanded;
     }
 
-    /// Explicitly sets the expanded state of the Collector drawer.
     pub fn set_expanded(&mut self, expanded: bool) {
         self.expanded = expanded;
     }
 
-    /// Returns the remaining countdown seconds when Orbital Fuse is active.
     #[must_use]
     pub const fn countdown_remaining_sec(&self) -> Option<f32> {
         self.countdown_remaining_sec
     }
 
-    /// Returns `true` while the 5-second deletion countdown is running.
     #[must_use]
     pub const fn is_countdown_active(&self) -> bool {
         self.countdown_remaining_sec.is_some()
     }
 
-    /// Returns the countdown progress in `[0.0, 1.0]` (`0.0` at start, `1.0` when expired).
     #[must_use]
     pub fn countdown_progress(&self) -> f32 {
         match self.countdown_remaining_sec {
@@ -145,47 +157,54 @@ impl CollectorState {
         }
     }
 
-    /// Returns the most recent rejection reason, if any.
     #[must_use]
     pub const fn last_rejected_reason(&self) -> Option<CollectorRejectReason> {
         self.last_rejected_reason
     }
 
-    /// Clears the last rejection indicator.
     pub fn clear_rejected_reason(&mut self) {
         self.last_rejected_reason = None;
     }
 
-    /// Returns `true` immediately after a countdown was cancelled by the user.
     #[must_use]
-    pub const fn delete_cancelled_flash(&self) -> bool {
-        self.delete_cancelled_flash
+    pub fn delete_cancelled_flash(&self) -> bool {
+        self.delete_cancelled_remaining_sec > 0.0
     }
 
-    /// Clears the `DeleteCancelled` UI flash flag.
+    #[must_use]
+    pub const fn delete_cancelled_remaining_sec(&self) -> f32 {
+        self.delete_cancelled_remaining_sec
+    }
+
     pub fn clear_delete_cancelled_flash(&mut self) {
-        self.delete_cancelled_flash = false;
+        self.delete_cancelled_remaining_sec = 0.0;
     }
 
-    /// Computes aggregate item count, directory/file counts, and byte totals.
+    pub fn tick_delete_cancelled_flash(&mut self, dt_sec: f32) -> bool {
+        if self.delete_cancelled_remaining_sec <= 0.0 || !dt_sec.is_finite() || dt_sec <= 0.0 {
+            return false;
+        }
+        let clamped = dt_sec.min(COUNTDOWN_DT_CLAMP_SECS);
+        self.delete_cancelled_remaining_sec =
+            (self.delete_cancelled_remaining_sec - clamped).max(0.0);
+        self.delete_cancelled_remaining_sec <= 0.0
+    }
+
     #[must_use]
     pub fn summary(&self) -> CollectorSummary {
         CollectorSummary::from_entries(&self.entries)
     }
 
-    /// Monotonic revision bumped whenever staged or in-flight items change (O(1) change detection).
     #[must_use]
     pub const fn revision(&self) -> u64 {
         self.revision
     }
 
-    /// Checks whether a node ID is currently staged (O(1)).
     #[must_use]
     pub fn contains_node(&self, node_id: NodeId) -> bool {
         self.staged_ids.contains(&node_id)
     }
 
-    /// Return the staged item responsible for this node, including a queued parent.
     #[must_use]
     pub fn covering_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
         if self.staged_ids.is_empty() {
@@ -199,6 +218,67 @@ impl CollectorState {
         }
     }
 
+    #[must_use]
+    pub fn entry_failure_reason(&self, path: &Path) -> Option<&FailedEntryReason> {
+        self.failed_reasons.get(path)
+    }
+
+    #[must_use]
+    pub fn failed_entry_count(&self) -> usize {
+        self.entries
+            .iter()
+            .filter(|e| self.failed_reasons.contains_key(&e.path))
+            .count()
+    }
+
+    pub fn record_entry_failure(
+        &mut self,
+        path: PathBuf,
+        message: impl Into<String>,
+        rich_error: Option<RichError>,
+    ) {
+        self.failed_reasons
+            .insert(path, FailedEntryReason::new(message, rich_error));
+        self.revision = self.revision.wrapping_add(1);
+    }
+
+    pub fn clear_failure_reasons(&mut self) {
+        if !self.failed_reasons.is_empty() {
+            self.failed_reasons.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
+    pub fn retain_only_failed_entries(&mut self) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|e| self.failed_reasons.contains_key(&e.path));
+        if self.entries.len() != before {
+            self.rebuild_staged_ids();
+        }
+        if self.entries.is_empty() {
+            self.expanded = false;
+            self.countdown_remaining_sec = None;
+        }
+        self.entries.len()
+    }
+
+    pub fn update_entry_timestamps(
+        &mut self,
+        path: &Path,
+        created_unix_secs: Option<i64>,
+        modified_unix_secs: Option<i64>,
+    ) -> bool {
+        if let Some(entry) = self.entries.iter_mut().find(|e| e.path == path) {
+            entry.created_unix_secs = created_unix_secs;
+            entry.modified_unix_secs = modified_unix_secs;
+            self.revision = self.revision.wrapping_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
     fn rebuild_staged_ids(&mut self) {
         self.staged_ids.clear();
         for e in &self.entries {
@@ -209,60 +289,215 @@ impl CollectorState {
         self.revision = self.revision.wrapping_add(1);
     }
 
-    fn rebuild_in_flight_ids(&mut self) {
+    fn rebuild_in_flight_ids(&mut self, tree: Option<&ScanTree>) {
         self.in_flight_ids.clear();
-        for (_, items) in &self.in_flight {
-            for (id, _) in items {
-                if let Some(id) = id {
-                    self.in_flight_ids.insert(*id);
+        self.in_flight_ancestor_ids.clear();
+        for batch in &self.in_flight {
+            for entry in &batch.entries {
+                if let Some(id) = entry.node_id {
+                    self.in_flight_ids.insert(id);
+                    if let Some(tree) = tree {
+                        let mut cur = tree.node(id).and_then(|n| n.parent);
+                        let mut steps = 0usize;
+                        while let Some(anc) = cur {
+                            if steps >= tree.len() {
+                                break;
+                            }
+                            steps += 1;
+                            self.in_flight_ancestor_ids.insert(anc);
+                            cur = tree.node(anc).and_then(|n| n.parent);
+                        }
+                    }
                 }
             }
         }
         self.revision = self.revision.wrapping_add(1);
     }
 
-    /// Moves all currently staged entries out of the active Collector and locks them
-    /// as in-flight under `task_id` (rendered in pale orange and non-clickable until finished).
+    pub fn sync_in_flight_ancestors(&mut self, tree: &ScanTree) {
+        self.rebuild_in_flight_ids(Some(tree));
+    }
+
     pub fn lock_entries_for_task(&mut self, task_id: u64) {
+        self.lock_entries_internal(task_id, None);
+    }
+
+    pub fn lock_entries_for_task_in_tree(&mut self, task_id: u64, tree: &ScanTree) {
+        self.lock_entries_internal(task_id, Some(tree));
+    }
+
+    fn lock_entries_internal(&mut self, task_id: u64, tree: Option<&ScanTree>) {
         if self.entries.is_empty() {
             return;
         }
-        let locked: Vec<(Option<NodeId>, PathBuf)> = self
-            .entries
-            .drain(..)
-            .map(|e| (e.node_id, e.path))
+        let entries: Vec<CollectorEntry> = std::mem::take(&mut self.entries);
+        let canonical_paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|e| canonical_lock_path(&e.path, tree.is_some_and(ScanTree::uses_posix_separators)))
             .collect();
         self.staged_ids.clear();
-        for (id, _) in &locked {
-            if let Some(id) = id {
-                self.in_flight_ids.insert(*id);
-            }
-        }
-        self.in_flight.push((task_id, locked));
-        self.revision = self.revision.wrapping_add(1);
+        self.in_flight.push(InFlightBatch {
+            task_id,
+            tree_generation_id: tree.map(ScanTree::generation_id),
+            entries,
+            canonical_paths,
+        });
+        self.rebuild_in_flight_ids(tree);
         self.expanded = false;
         self.countdown_remaining_sec = None;
         self.last_rejected_reason = None;
-        self.delete_cancelled_flash = false;
+        self.delete_cancelled_remaining_sec = 0.0;
     }
 
-    /// Retains in-flight locks only for tasks whose IDs are still active (non-terminal).
+    pub fn lock_specific_paths_for_task(
+        &mut self,
+        task_id: u64,
+        tree: Option<&ScanTree>,
+        mut entries: Vec<CollectorEntry>,
+    ) {
+        if entries.is_empty() {
+            return;
+        }
+        let posix = tree.is_some_and(ScanTree::uses_posix_separators);
+        if let Some(tree) = tree {
+            for entry in &mut entries {
+                if entry.node_id.is_none() {
+                    entry.node_id = resolve_node_in_tree(tree, &entry.path);
+                }
+            }
+        }
+        let canonical_paths: Vec<PathBuf> = entries
+            .iter()
+            .map(|e| canonical_lock_path(&e.path, posix))
+            .collect();
+        let before = self.entries.len();
+        self.entries.retain(|staged| {
+            !entries
+                .iter()
+                .any(|locked| paths_equal_with_style(&staged.path, &locked.path, posix))
+        });
+        if self.entries.len() != before {
+            self.rebuild_staged_ids();
+        }
+        self.in_flight.push(InFlightBatch {
+            task_id,
+            tree_generation_id: tree.map(ScanTree::generation_id),
+            entries,
+            canonical_paths,
+        });
+        self.rebuild_in_flight_ids(tree);
+    }
+
+    pub fn release_in_flight_task(
+        &mut self,
+        task_id: u64,
+        succeeded_paths: &[PathBuf],
+        failed_items: &[(PathBuf, String, Option<RichError>)],
+        tree: Option<&ScanTree>,
+    ) -> usize {
+        let Some(pos) = self.in_flight.iter().position(|b| b.task_id == task_id) else {
+            return 0;
+        };
+        let batch = self.in_flight.remove(pos);
+        let posix = tree.is_some_and(ScanTree::uses_posix_separators);
+        let mut returned = 0usize;
+
+        for mut entry in batch.entries {
+            let is_succeeded = succeeded_paths
+                .iter()
+                .any(|p| paths_equal_with_style(&entry.path, p, posix));
+            if is_succeeded {
+                self.failed_reasons.remove(&entry.path);
+                continue;
+            }
+            if let Some((_, msg, rich)) = failed_items
+                .iter()
+                .find(|(p, _, _)| paths_equal_with_style(&entry.path, p, posix))
+            {
+                self.failed_reasons.insert(
+                    entry.path.clone(),
+                    FailedEntryReason::new(msg.clone(), rich.clone()),
+                );
+            }
+            if let Some(tree) = tree {
+                entry.node_id = resolve_node_in_tree(tree, &entry.path);
+                if let Some(id) = entry.node_id {
+                    if let Some(node) = tree.node(id) {
+                        entry.flags = node.flags;
+                        entry.allocated_bytes = node.allocated_bytes;
+                        entry.logical_bytes = node.logical_bytes;
+                    }
+                }
+            }
+            let already_staged = self
+                .entries
+                .iter()
+                .any(|e| paths_equal_with_style(&e.path, &entry.path, posix));
+            if !already_staged {
+                self.entries.push(entry);
+                returned += 1;
+            }
+        }
+
+        self.rebuild_staged_ids();
+        self.rebuild_in_flight_ids(tree);
+        returned
+    }
+
+    pub fn cancel_in_flight_task(&mut self, task_id: u64, tree: Option<&ScanTree>) -> usize {
+        self.release_in_flight_task(task_id, &[], &[], tree)
+    }
+
     pub fn retain_in_flight_tasks(&mut self, active_task_ids: &[u64]) {
         let before = self.in_flight.len();
         self.in_flight
-            .retain(|(id, _)| active_task_ids.contains(id));
+            .retain(|batch| active_task_ids.contains(&batch.task_id));
         if self.in_flight.len() != before {
-            self.rebuild_in_flight_ids();
+            self.rebuild_in_flight_ids(None);
         }
     }
 
-    /// Checks whether `node_id` is directly locked in an active background task (O(1)).
+    pub fn retain_in_flight_tasks_returning_cancelled(
+        &mut self,
+        active_task_ids: &[u64],
+        tree: Option<&ScanTree>,
+    ) -> usize {
+        let finished_ids: Vec<u64> = self
+            .in_flight
+            .iter()
+            .filter(|b| !active_task_ids.contains(&b.task_id))
+            .map(|b| b.task_id)
+            .collect();
+        let mut returned = 0usize;
+        for id in finished_ids {
+            returned += self.cancel_in_flight_task(id, tree);
+        }
+        returned
+    }
+
+    #[must_use]
+    pub fn in_flight_batches(&self) -> &[InFlightBatch] {
+        &self.in_flight
+    }
+
+    #[must_use]
+    pub fn in_flight_task_generation(&self, task_id: u64) -> Option<u64> {
+        self.in_flight
+            .iter()
+            .find(|b| b.task_id == task_id)
+            .and_then(|b| b.tree_generation_id)
+    }
+
     #[must_use]
     pub fn is_node_in_flight(&self, node_id: NodeId) -> bool {
         self.in_flight_ids.contains(&node_id)
     }
 
-    /// Returns the in-flight item covering `id` (itself or an ancestor), if any.
+    #[must_use]
+    pub fn has_in_flight_descendant(&self, node_id: NodeId) -> bool {
+        self.in_flight_ancestor_ids.contains(&node_id)
+    }
+
     #[must_use]
     pub fn covering_in_flight_node(&self, tree: &ScanTree, mut id: NodeId) -> Option<NodeId> {
         if self.in_flight_ids.is_empty() {
@@ -276,84 +511,162 @@ impl CollectorState {
         }
     }
 
-    /// Returns all `NodeId`s currently locked in active background tasks.
+    #[must_use]
+    pub fn is_blocked_by_in_flight(&self, tree: &ScanTree, node_id: NodeId) -> bool {
+        if self.in_flight.is_empty() {
+            return false;
+        }
+        if self.has_in_flight_descendant(node_id)
+            || self.covering_in_flight_node(tree, node_id).is_some()
+        {
+            return true;
+        }
+        let candidate = tree.full_path(node_id);
+        let posix = tree.uses_posix_separators();
+        for batch in &self.in_flight {
+            for locked_path in &batch.canonical_paths {
+                if paths_overlap_with_style(&candidate, locked_path, posix) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     #[must_use]
     pub fn in_flight_node_ids(&self) -> Vec<NodeId> {
         self.in_flight
             .iter()
-            .flat_map(|(_, items)| items.iter().filter_map(|(id, _)| *id))
+            .flat_map(|batch| batch.entries.iter().filter_map(|e| e.node_id))
             .collect()
     }
 
-    /// Returns `(path, node_id)` pairs for all items currently locked in active background tasks.
     #[must_use]
     pub fn in_flight_entries(&self) -> Vec<(PathBuf, Option<NodeId>)> {
         self.in_flight
             .iter()
-            .flat_map(|(_, items)| items.iter().map(|(id, p)| (p.clone(), *id)))
+            .flat_map(|batch| batch.entries.iter().map(|e| (e.path.clone(), e.node_id)))
             .collect()
     }
 
-    /// IDs are local to a scan. Retain only matching paths and refresh their sizes.
+    pub(crate) fn detach_tree_ids(&mut self) {
+        let mut changed = false;
+        for batch in &mut self.in_flight {
+            if batch.tree_generation_id.take().is_some() {
+                changed = true;
+            }
+            for entry in &mut batch.entries {
+                if entry.node_id.take().is_some() {
+                    changed = true;
+                }
+            }
+        }
+        if changed || !self.in_flight_ids.is_empty() || !self.in_flight_ancestor_ids.is_empty() {
+            self.in_flight_ids.clear();
+            self.in_flight_ancestor_ids.clear();
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     pub(crate) fn rebind(&mut self, tree: &ScanTree) {
         self.cancel_delete();
         self.last_rejected_reason = None;
-        self.entries.retain_mut(|entry| {
-            let Ok(relative) = entry.path.strip_prefix(&tree.root_path) else {
-                return false;
-            };
-            let mut id = NodeId::ROOT;
-            for part in relative {
-                let Some(child) = tree.children(id).find(|&child| part == tree.name(child)) else {
-                    return false;
-                };
-                id = child;
-            }
-            let Some(node) = tree.node(id) else {
-                return false;
-            };
-            if id == NodeId::ROOT
-                || node.flags.is_dir() != entry.is_dir
-                || node.flags.is_hidden_space()
-                || node.flags.is_hardlink_secondary()
-                || node.flags.is_protected()
-                || node.flags.is_removed()
-            {
-                return false;
-            }
-            entry.node_id = Some(id);
-            entry.flags = node.flags;
-            entry.allocated_bytes = node.allocated_bytes;
-            entry.logical_bytes = node.logical_bytes;
-            true
-        });
+        self.entries.retain_mut(|entry| rebind_single_entry(entry, tree));
         if self.is_empty() {
             self.expanded = false;
         }
+
+        let gen_id = tree.generation_id();
+        for batch in &mut self.in_flight {
+            let mut any_bound = false;
+            for entry in &mut batch.entries {
+                if let Some(id) = resolve_node_in_tree(tree, &entry.path) {
+                    if let Some(node) = tree.node(id) {
+                        if !node.flags.is_removed() && node.flags.is_dir() == entry.is_dir {
+                            entry.node_id = Some(id);
+                            entry.flags = node.flags;
+                            entry.allocated_bytes = node.allocated_bytes;
+                            entry.logical_bytes = node.logical_bytes;
+                            any_bound = true;
+                            continue;
+                        }
+                    }
+                }
+                entry.node_id = None;
+            }
+            batch.tree_generation_id = if any_bound { Some(gen_id) } else { None };
+        }
+
         self.rebuild_staged_ids();
+        self.rebuild_in_flight_ids(Some(tree));
     }
 
-    /// Checks whether a filesystem path is currently staged.
+    pub fn rebind_subtree(&mut self, tree: &ScanTree, subtree_root: NodeId) {
+        let subtree_path = tree.full_path(subtree_root);
+        let posix = tree.uses_posix_separators();
+
+        self.entries.retain_mut(|entry| {
+            if !is_same_or_descendant_with_style(&entry.path, &subtree_path, posix) {
+                return true;
+            }
+            rebind_single_entry(entry, tree)
+        });
+        if self.is_empty() {
+            self.expanded = false;
+            self.countdown_remaining_sec = None;
+        }
+
+        let gen_id = tree.generation_id();
+        for batch in &mut self.in_flight {
+            let mut any_bound = false;
+            for entry in &mut batch.entries {
+                if is_same_or_descendant_with_style(&entry.path, &subtree_path, posix) {
+                    if let Some(id) = resolve_node_in_tree(tree, &entry.path) {
+                        if let Some(node) = tree.node(id) {
+                            if !node.flags.is_removed() && node.flags.is_dir() == entry.is_dir {
+                                entry.node_id = Some(id);
+                                entry.flags = node.flags;
+                                entry.allocated_bytes = node.allocated_bytes;
+                                entry.logical_bytes = node.logical_bytes;
+                            } else {
+                                entry.node_id = None;
+                            }
+                        } else {
+                            entry.node_id = None;
+                        }
+                    } else {
+                        entry.node_id = None;
+                    }
+                }
+                if entry.node_id.is_some() {
+                    any_bound = true;
+                }
+            }
+            if any_bound {
+                batch.tree_generation_id = Some(gen_id);
+            }
+        }
+
+        self.rebuild_staged_ids();
+        self.rebuild_in_flight_ids(Some(tree));
+    }
+
     #[must_use]
     pub fn contains_path(&self, path: &Path) -> bool {
         self.entries.iter().any(|e| e.path == path)
     }
 
-    /// Stages a node from `tree` into the Collector after validating safety rules.
-    ///
-    /// - Rejects missing/removed nodes (`NotFound`).
-    /// - Rejects `HIDDEN_SPACE` virtual nodes (`HiddenSpaceVirtual`).
-    /// - Rejects `HARDLINK_SECONDARY` nodes (`SecondaryHardLink`).
-    /// - Rejects protected paths reported by `policy` or `NodeFlags::PROTECTED` (`ProtectedSystemPath`).
-    /// - Rejects duplicates and descendants of an already staged ancestor (`AlreadyCoveredByAncestor`).
-    /// - Automatically absorbs (deduplicates) already staged descendants when staging their ancestor.
     pub fn stage(
         &mut self,
         tree: &ScanTree,
         node_id: NodeId,
         policy: &dyn SystemPathsPolicy,
     ) -> Result<&CollectorEntry, CollectorRejectReason> {
-        if self.covering_in_flight_node(tree, node_id).is_some() {
+        if node_id == NodeId::ROOT {
+            self.last_rejected_reason = Some(CollectorRejectReason::ProtectedSystemPath);
+            return Err(CollectorRejectReason::ProtectedSystemPath);
+        }
+        if self.is_blocked_by_in_flight(tree, node_id) {
             self.last_rejected_reason = Some(CollectorRejectReason::AlreadyCoveredByAncestor);
             return Err(CollectorRejectReason::AlreadyCoveredByAncestor);
         }
@@ -384,22 +697,21 @@ impl CollectorState {
             return Err(reason);
         }
 
-        // Fast O(depth) rejection for duplicate or descendant of any already staged ancestor.
         if self.covering_node(tree, node_id).is_some() {
             self.last_rejected_reason = Some(CollectorRejectReason::AlreadyCoveredByAncestor);
             return Err(CollectorRejectReason::AlreadyCoveredByAncestor);
         }
 
-        // Absorb already staged descendants when adding an ancestor folder.
+        let posix = tree.uses_posix_separators();
         let mut absorbed = false;
         if node.flags.is_dir() && !self.entries.is_empty() {
             let before = self.entries.len();
             self.entries
-                .retain(|existing| !is_strict_descendant(&existing.path, &path));
+                .retain(|existing| !is_strict_descendant_with_style(&existing.path, &path, posix));
             absorbed = self.entries.len() != before;
         }
 
-        let (created_unix_secs, modified_unix_secs) = query_timestamps(&path);
+        let (created_unix_secs, modified_unix_secs) = read_entry_timestamps(&path);
         let entry = CollectorEntry {
             node_id: Some(node_id),
             path,
@@ -413,7 +725,7 @@ impl CollectorState {
         };
 
         self.last_rejected_reason = None;
-        self.delete_cancelled_flash = false;
+        self.delete_cancelled_remaining_sec = 0.0;
         self.entries.push(entry);
         if absorbed {
             self.rebuild_staged_ids();
@@ -421,22 +733,26 @@ impl CollectorState {
             self.staged_ids.insert(node_id);
             self.revision = self.revision.wrapping_add(1);
         }
-        Ok(self.entries.last().expect("just pushed"))
+        self.entries.last().ok_or(CollectorRejectReason::NotFound)
     }
 
-    /// Explicitly records rejection when the user attempts to drag the whole
-    /// `…smaller objects…` virtual group into the Collector.
     pub fn reject_smaller_objects_group(&mut self) -> CollectorRejectReason {
         self.last_rejected_reason = Some(CollectorRejectReason::SmallerObjectsGroup);
         CollectorRejectReason::SmallerObjectsGroup
     }
 
-    /// Removes the entry matching `node_id`. Returns `true` if an item was removed.
     pub fn unstage(&mut self, node_id: NodeId) -> bool {
         if !self.staged_ids.remove(&node_id) {
             return false;
         }
-        self.entries.retain(|e| e.node_id != Some(node_id));
+        self.entries.retain(|e| {
+            if e.node_id == Some(node_id) {
+                self.failed_reasons.remove(&e.path);
+                false
+            } else {
+                true
+            }
+        });
         self.revision = self.revision.wrapping_add(1);
         self.last_rejected_reason = None;
         if self.entries.is_empty() {
@@ -446,10 +762,10 @@ impl CollectorState {
         true
     }
 
-    /// Removes the entry matching `path`. Returns `true` if an item was removed.
     pub fn unstage_path(&mut self, path: &Path) -> bool {
         let before = self.entries.len();
         self.entries.retain(|e| e.path != path);
+        self.failed_reasons.remove(path);
         let changed = self.entries.len() != before;
         if changed {
             self.rebuild_staged_ids();
@@ -461,65 +777,60 @@ impl CollectorState {
         changed
     }
 
-    /// Clears all staged items and cancels any active countdown.
     pub fn clear(&mut self) {
-        if !self.entries.is_empty() {
+        if !self.entries.is_empty() || !self.failed_reasons.is_empty() {
             self.entries.clear();
             self.staged_ids.clear();
+            self.failed_reasons.clear();
             self.revision = self.revision.wrapping_add(1);
         }
         self.expanded = false;
         self.countdown_remaining_sec = None;
         self.last_rejected_reason = None;
-        self.delete_cancelled_flash = false;
+        self.delete_cancelled_remaining_sec = 0.0;
     }
 
-    /// Starts the 5-second Orbital Fuse countdown.
-    ///
-    /// Guards against double-triggering: returns `false` if the Collector is empty
-    /// or if a countdown is already running.
     pub fn start_delete_countdown(&mut self) -> bool {
         if self.entries.is_empty() || self.countdown_remaining_sec.is_some() {
             return false;
         }
-        self.delete_cancelled_flash = false;
+        self.delete_cancelled_remaining_sec = 0.0;
         self.last_rejected_reason = None;
         self.countdown_remaining_sec = Some(DELETE_COUNTDOWN_SECS);
         true
     }
 
-    /// Cancels an active Orbital Fuse countdown without touching staged entries.
-    ///
-    /// Returns `true` if a countdown was active and cancelled.
     pub fn cancel_delete(&mut self) -> bool {
         if self.countdown_remaining_sec.take().is_some() {
-            self.delete_cancelled_flash = true;
+            self.delete_cancelled_remaining_sec = DELETE_CANCELLED_FLASH_SECS;
             true
         } else {
             false
         }
     }
 
-    /// Advances the countdown timer by `dt_sec`.
-    ///
-    /// Returns `true` exactly once when the timer reaches `0.0` and real deletion
-    /// should begin.
     pub fn tick_countdown(&mut self, dt_sec: f32) -> bool {
-        let Some(rem) = self.countdown_remaining_sec.as_mut() else {
+        if self.countdown_remaining_sec.is_none() {
             return false;
-        };
+        }
         if !dt_sec.is_finite() || dt_sec <= 0.0 {
             return false;
         }
-        *rem = (*rem - dt_sec).max(0.0);
-        if *rem <= 0.0 {
-            self.countdown_remaining_sec = None;
-            return true;
+        if dt_sec > COUNTDOWN_SLEEP_SPIKE_SECS {
+            self.cancel_delete();
+            return false;
+        }
+        let clamped = dt_sec.min(COUNTDOWN_DT_CLAMP_SECS);
+        if let Some(rem) = self.countdown_remaining_sec.as_mut() {
+            *rem = (*rem - clamped).max(0.0);
+            if *rem <= 0.0 {
+                self.countdown_remaining_sec = None;
+                return true;
+            }
         }
         false
     }
 
-    /// Extracts all `(path, allocated_bytes)` pairs staged for deletion.
     #[must_use]
     pub fn staged_paths_with_sizes(&self) -> Vec<(PathBuf, u64)> {
         self.entries
@@ -529,50 +840,157 @@ impl CollectorState {
     }
 }
 
-fn query_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
+fn rebind_single_entry(entry: &mut CollectorEntry, tree: &ScanTree) -> bool {
+    let Some(id) = resolve_node_in_tree(tree, &entry.path) else {
+        return false;
+    };
+    let Some(node) = tree.node(id) else {
+        return false;
+    };
+    if id == NodeId::ROOT
+        || node.flags.is_dir() != entry.is_dir
+        || node.flags.is_hidden_space()
+        || node.flags.is_hardlink_secondary()
+        || node.flags.is_protected()
+        || node.flags.is_removed()
+    {
+        return false;
+    }
+    entry.node_id = Some(id);
+    entry.flags = node.flags;
+    entry.allocated_bytes = node.allocated_bytes;
+    entry.logical_bytes = node.logical_bytes;
+    true
+}
+
+pub(crate) fn canonical_lock_path(path: &Path, posix: bool) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if posix {
+        let trimmed = raw.trim_end_matches('/');
+        if trimmed.is_empty() && raw.starts_with('/') {
+            PathBuf::from("/")
+        } else {
+            PathBuf::from(trimmed)
+        }
+    } else {
+        match strip_windows_verbatim_prefix(&raw) {
+            Ok(stripped) => PathBuf::from(stripped),
+            Err(_) => path.to_path_buf(),
+        }
+    }
+}
+
+fn split_path_segments(path: &Path, posix: bool) -> (bool, Vec<String>) {
+    let raw = path.to_string_lossy();
+    if posix {
+        let is_abs = raw.starts_with('/');
+        let segs = raw
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(ToString::to_string)
+            .collect();
+        (is_abs, segs)
+    } else {
+        let stripped = match strip_windows_verbatim_prefix(&raw) {
+            Ok(s) => s,
+            Err(_) => raw.into_owned(),
+        };
+        let bytes = stripped.as_bytes();
+        let is_unc = stripped.starts_with("\\\\")
+            || (bytes.first() == Some(&b'/') && bytes.get(1) == Some(&b'/'));
+        let trimmed = stripped.trim_start_matches(['\\', '/']);
+        let segs = trimmed
+            .split(['\\', '/'])
+            .filter(|s| !s.is_empty() && *s != ".")
+            .map(|s| s.to_ascii_lowercase())
+            .collect();
+        (is_unc, segs)
+    }
+}
+
+pub(crate) fn paths_equal_with_style(a: &Path, b: &Path, posix: bool) -> bool {
+    split_path_segments(a, posix) == split_path_segments(b, posix)
+}
+
+pub(crate) fn is_strict_descendant_with_style(
+    candidate: &Path,
+    ancestor: &Path,
+    posix: bool,
+) -> bool {
+    let (anc_prefix, anc_segs) = split_path_segments(ancestor, posix);
+    let (cand_prefix, cand_segs) = split_path_segments(candidate, posix);
+    if anc_prefix != cand_prefix || cand_segs.len() <= anc_segs.len() {
+        return false;
+    }
+    cand_segs[..anc_segs.len()] == anc_segs[..]
+}
+
+pub(crate) fn is_same_or_descendant_with_style(
+    candidate: &Path,
+    ancestor: &Path,
+    posix: bool,
+) -> bool {
+    let (anc_prefix, anc_segs) = split_path_segments(ancestor, posix);
+    let (cand_prefix, cand_segs) = split_path_segments(candidate, posix);
+    if anc_prefix != cand_prefix || cand_segs.len() < anc_segs.len() {
+        return false;
+    }
+    cand_segs[..anc_segs.len()] == anc_segs[..]
+}
+
+pub(crate) fn paths_overlap_with_style(a: &Path, b: &Path, posix: bool) -> bool {
+    is_same_or_descendant_with_style(a, b, posix) || is_same_or_descendant_with_style(b, a, posix)
+}
+
+pub(crate) fn resolve_node_in_tree(tree: &ScanTree, path: &Path) -> Option<NodeId> {
+    let posix = tree.uses_posix_separators();
+    let (root_prefix, root_segs) = split_path_segments(&tree.root_path, posix);
+    let (cand_prefix, cand_segs) = split_path_segments(path, posix);
+    if root_prefix != cand_prefix || cand_segs.len() < root_segs.len() {
+        return None;
+    }
+    if cand_segs[..root_segs.len()] != root_segs[..] {
+        return None;
+    }
+    let mut id = NodeId::ROOT;
+    for seg in &cand_segs[root_segs.len()..] {
+        let child = tree.children(id).find(|&cid| {
+            let name = tree.name(cid);
+            if posix {
+                name == seg
+            } else {
+                name.eq_ignore_ascii_case(seg)
+            }
+        })?;
+        id = child;
+    }
+    Some(id)
+}
+
+fn system_time_to_unix_secs(time: SystemTime) -> Option<i64> {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(d) => i64::try_from(d.as_secs()).ok(),
+        Err(err) => i64::try_from(err.duration().as_secs()).ok().map(|s| -s),
+    }
+}
+
+fn read_entry_timestamps(path: &Path) -> (Option<i64>, Option<i64>) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return (None, None);
     };
-    let to_secs = |res: std::io::Result<std::time::SystemTime>| -> Option<i64> {
-        let t = res.ok()?;
-        match t.duration_since(UNIX_EPOCH) {
-            Ok(d) => i64::try_from(d.as_secs()).ok(),
-            Err(e) => i64::try_from(e.duration().as_secs()).ok().map(|s| -s),
-        }
-    };
-    (to_secs(meta.created()), to_secs(meta.modified()))
-}
-
-/// Returns `true` if `candidate` is strictly beneath `ancestor`.
-fn is_strict_descendant(candidate: &Path, ancestor: &Path) -> bool {
-    let mut anc_comps = ancestor.components();
-    let mut cand_comps = candidate.components();
-    loop {
-        match (anc_comps.next(), cand_comps.next()) {
-            (None, Some(_)) => return true,
-            (None, None) => return false,
-            (Some(a), Some(c)) if components_eq(a, c) => continue,
-            _ => return false,
-        }
-    }
-}
-
-fn components_eq(a: Component<'_>, b: Component<'_>) -> bool {
-    #[cfg(windows)]
-    {
-        a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
-    }
-    #[cfg(not(windows))]
-    {
-        a == b
-    }
+    (
+        meta.created().ok().and_then(system_time_to_unix_secs),
+        meta.modified().ok().and_then(system_time_to_unix_secs),
+    )
 }
 
 #[cfg(test)]
 mod tests {
     use std::collections::HashSet;
 
-    use troy_model::{NodeFlags, SourceKind};
+    use troy_model::{
+        ErrorSubsystem, FailureSide, NodeFlags, OperationStage, RichErrorCode, SourceKind,
+    };
 
     use super::*;
 
@@ -654,7 +1072,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_rejects_invalid_and_protected_items() {
+    fn stage_rejects_root_invalid_and_protected_items() {
         let (tree, _dir, _child, other, hidden, secondary, protected) = sample_tree();
         let mut protected_set = HashSet::new();
         protected_set.insert(tree.full_path(other));
@@ -663,6 +1081,10 @@ mod tests {
         };
         let mut collector = CollectorState::new();
 
+        assert_eq!(
+            collector.stage(&tree, NodeId::ROOT, &policy),
+            Err(CollectorRejectReason::ProtectedSystemPath)
+        );
         assert_eq!(
             collector.stage(&tree, NodeId(999), &policy),
             Err(CollectorRejectReason::NotFound)
@@ -704,7 +1126,6 @@ mod tests {
         };
         let mut collector = CollectorState::new();
 
-        // Stage child first, then ancestor -> child is absorbed.
         collector.stage(&tree, child_file, &policy).unwrap();
         assert_eq!(collector.entries().len(), 1);
         assert!(collector.contains_node(child_file));
@@ -714,7 +1135,6 @@ mod tests {
         assert!(collector.contains_node(dir));
         assert!(!collector.contains_node(child_file));
 
-        // Duplicate dir and descendant under dir are both rejected.
         assert_eq!(
             collector.stage(&tree, dir, &policy),
             Err(CollectorRejectReason::AlreadyCoveredByAncestor)
@@ -733,6 +1153,8 @@ mod tests {
 
         let other_path = tree.full_path(other);
         assert!(collector.contains_path(&other_path));
+        assert!(collector.update_entry_timestamps(&other_path, Some(100), Some(200)));
+        assert!(!collector.update_entry_timestamps(Path::new("C:\\missing"), Some(1), Some(2)));
         assert!(collector.unstage_path(&other_path));
         assert!(!collector.unstage_path(&other_path));
         assert!(collector.unstage(dir));
@@ -740,14 +1162,13 @@ mod tests {
     }
 
     #[test]
-    fn countdown_double_press_guard_cancel_and_fire() {
+    fn countdown_double_press_guard_sleep_spike_cancel_and_fire() {
         let (tree, _, child_file, _, _, _, _) = sample_tree();
         let policy = TestPolicy {
             protected: HashSet::new(),
         };
         let mut collector = CollectorState::new();
 
-        // Cannot start on empty collector.
         assert!(!collector.start_delete_countdown());
         assert!(!collector.cancel_delete());
 
@@ -757,31 +1178,239 @@ mod tests {
 
         assert!(collector.start_delete_countdown());
         assert!(collector.is_countdown_active());
-        // Double press is ignored.
         assert!(!collector.start_delete_countdown());
 
         assert!(!collector.tick_countdown(0.0));
         assert!(!collector.tick_countdown(-1.0));
-        assert!(!collector.tick_countdown(2.0));
-        assert!((collector.countdown_remaining_sec().unwrap() - 8.0).abs() < 1e-4);
-        assert!((collector.countdown_progress() - 0.2).abs() < 1e-4);
+        assert!(!collector.tick_countdown(f32::NAN));
+        assert!(!collector.tick_countdown(0.5));
+        assert!((collector.countdown_remaining_sec().unwrap() - 9.9).abs() < 1e-4);
 
-        // Cancel preserves entries and sets flash.
-        assert!(collector.cancel_delete());
+        assert!(!collector.tick_countdown(2.5));
         assert!(!collector.is_countdown_active());
         assert!(collector.delete_cancelled_flash());
-        assert_eq!(collector.entries().len(), 1);
-        collector.clear_delete_cancelled_flash();
+        assert!(collector.delete_cancelled_remaining_sec() > 0.0);
+
+        for _ in 0..25 {
+            collector.tick_delete_cancelled_flash(0.1);
+        }
         assert!(!collector.delete_cancelled_flash());
 
-        // Start again and let it expire.
         assert!(collector.start_delete_countdown());
-        assert!(collector.tick_countdown(DELETE_COUNTDOWN_SECS));
+        let mut fired = false;
+        for _ in 0..105 {
+            if collector.tick_countdown(0.1) {
+                fired = true;
+                break;
+            }
+        }
+        assert!(fired);
         assert!(!collector.is_countdown_active());
-        assert!(!collector.tick_countdown(1.0));
+        assert!(!collector.tick_countdown(0.1));
 
         collector.clear();
         assert!(collector.is_empty());
         assert!(!collector.is_expanded());
+    }
+
+    #[test]
+    fn bidirectional_in_flight_locks_rebind_and_auto_return() {
+        let (tree, dir, child_file, other, _, _, _) = sample_tree();
+        let policy = TestPolicy {
+            protected: HashSet::new(),
+        };
+        let mut collector = CollectorState::new();
+
+        collector.stage(&tree, child_file, &policy).unwrap();
+        collector.lock_entries_for_task_in_tree(42, &tree);
+        assert!(collector.is_empty());
+        assert!(collector.is_node_in_flight(child_file));
+        assert!(collector.has_in_flight_descendant(dir));
+        assert!(collector.is_blocked_by_in_flight(&tree, dir));
+        assert!(collector.is_blocked_by_in_flight(&tree, child_file));
+        assert!(!collector.is_blocked_by_in_flight(&tree, other));
+        assert_eq!(collector.in_flight_task_generation(42), Some(tree.generation_id()));
+        assert_eq!(collector.in_flight_batches().len(), 1);
+        assert_eq!(collector.in_flight_node_ids(), vec![child_file]);
+
+        assert_eq!(
+            collector.stage(&tree, dir, &policy),
+            Err(CollectorRejectReason::AlreadyCoveredByAncestor)
+        );
+
+        let other_vol = ScanTree::new("D:\\Other", SourceKind::Folder);
+        collector.rebind(&other_vol);
+        assert_eq!(collector.in_flight_task_generation(42), None);
+        assert!(collector.in_flight_node_ids().is_empty());
+        assert_eq!(collector.in_flight_entries().len(), 1);
+
+        let rich = RichError::new(
+            RichErrorCode::SharingOrLockViolation,
+            ErrorSubsystem::DeletionEngine,
+            OperationStage::UnlinkPermanent,
+            FailureSide::Source,
+            "err.locked",
+            "rem.retry",
+        );
+        let child_path = tree.full_path(child_file);
+        let returned = collector.release_in_flight_task(
+            42,
+            &[],
+            &[(child_path.clone(), "Locked".to_string(), Some(rich.clone()))],
+            Some(&tree),
+        );
+        assert_eq!(returned, 1);
+        assert_eq!(collector.entries().len(), 1);
+        assert_eq!(collector.failed_entry_count(), 1);
+        assert_eq!(
+            collector.entry_failure_reason(&child_path).unwrap().message,
+            "Locked"
+        );
+        assert_eq!(
+            collector.entry_failure_reason(&child_path).unwrap().rich_error,
+            Some(rich)
+        );
+
+        collector.stage(&tree, other, &policy).unwrap();
+        assert_eq!(collector.entries().len(), 2);
+        assert_eq!(collector.retain_only_failed_entries(), 1);
+        assert_eq!(collector.entries()[0].path, child_path);
+        collector.clear_failure_reasons();
+        assert_eq!(collector.failed_entry_count(), 0);
+    }
+
+    #[test]
+    fn specific_path_lock_and_posix_case_sensitivity() {
+        let mut posix_tree = ScanTree::new("/srv/data", SourceKind::Folder);
+        let dir_upper = posix_tree
+            .add_child(NodeId::ROOT, "Logs", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let dir_lower = posix_tree
+            .add_child(NodeId::ROOT, "logs", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file_upper = posix_tree
+            .add_child(dir_upper, "a\\b.log", NodeFlags::FILE, 500, 500)
+            .unwrap();
+        posix_tree.recompute_aggregates();
+        assert!(posix_tree.uses_posix_separators());
+
+        let policy = TestPolicy {
+            protected: HashSet::new(),
+        };
+        let mut collector = CollectorState::new();
+        collector.stage(&posix_tree, file_upper, &policy).unwrap();
+        let locked_entry = collector.entries()[0].clone();
+        collector.lock_specific_paths_for_task(77, Some(&posix_tree), vec![locked_entry]);
+        assert!(collector.is_empty());
+        assert!(collector.is_blocked_by_in_flight(&posix_tree, dir_upper));
+        assert!(!collector.is_blocked_by_in_flight(&posix_tree, dir_lower));
+
+        let returned = collector.retain_in_flight_tasks_returning_cancelled(&[], Some(&posix_tree));
+        assert_eq!(returned, 1);
+        assert_eq!(collector.entries().len(), 1);
+        assert_eq!(collector.entries()[0].node_id, Some(file_upper));
+    }
+
+    #[test]
+    fn sort_and_filter_entries() {
+        let (tree, dir, _, other, _, _, _) = sample_tree();
+        let policy = TestPolicy {
+            protected: HashSet::new(),
+        };
+        let mut collector = CollectorState::new();
+        collector.stage(&tree, dir, &policy).unwrap();
+        collector.stage(&tree, other, &policy).unwrap();
+        collector.update_entry_timestamps(&tree.full_path(dir), Some(10), Some(20));
+        collector.update_entry_timestamps(&tree.full_path(other), Some(5), Some(30));
+
+        collector.toggle_sort(CollectorSortColumn::Size);
+        assert_eq!(collector.filtered_sorted_entries().len(), 2);
+        collector.toggle_sort(CollectorSortColumn::FullPath);
+        assert_eq!(collector.filtered_sorted_entries().len(), 2);
+        collector.toggle_sort(CollectorSortColumn::Created);
+        assert_eq!(collector.filtered_sorted_entries().len(), 2);
+        collector.toggle_sort(CollectorSortColumn::Modified);
+        assert_eq!(collector.filtered_sorted_entries().len(), 2);
+
+        collector.search_query = "temp".to_string();
+        assert_eq!(collector.filtered_sorted_entries().len(), 1);
+    }
+
+    #[test]
+    fn rebind_subtree_in_flight_detach_and_edge_cases() {
+        let (mut tree, dir, child_file, other, _, _, _) = sample_tree();
+        let policy = TestPolicy {
+            protected: HashSet::new(),
+        };
+        let mut collector = CollectorState::new();
+
+        assert_eq!(collector.countdown_progress(), 0.0);
+        collector.set_expanded(true);
+        assert!(collector.is_expanded());
+        collector.set_expanded(false);
+        assert!(!collector.is_expanded());
+        assert!(!collector.unstage(other));
+
+        collector.lock_entries_for_task(1);
+        assert!(collector.in_flight_batches().is_empty());
+
+        let rev0 = collector.revision();
+        collector.stage(&tree, child_file, &policy).unwrap();
+        assert!(collector.revision() > rev0);
+        collector.lock_entries_for_task(10);
+        collector.sync_in_flight_ancestors(&tree);
+        assert!(collector.has_in_flight_descendant(dir));
+
+        collector.stage(&tree, other, &policy).unwrap();
+        collector.rebind_subtree(&tree, dir);
+        assert!(collector.contains_node(other));
+        assert!(collector.is_node_in_flight(child_file));
+
+        tree.subtract_removed_subtree(child_file).unwrap();
+        collector.rebind_subtree(&tree, dir);
+        assert!(!collector.is_node_in_flight(child_file));
+        assert_eq!(
+            collector.stage(&tree, child_file, &policy),
+            Err(CollectorRejectReason::AlreadyCoveredByAncestor)
+        );
+
+        let mut next = ScanTree::new(&tree.root_path, SourceKind::Folder);
+        let next_dir = next
+            .add_child(NodeId::ROOT, "Projects", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let next_child = next
+            .add_child(next_dir, "build.log", NodeFlags::FILE, 2000, 2000)
+            .unwrap();
+        next.recompute_aggregates();
+        collector.rebind(&next);
+        assert!(collector.is_node_in_flight(next_child));
+        assert_eq!(
+            collector.in_flight_task_generation(10),
+            Some(next.generation_id())
+        );
+
+        collector.detach_tree_ids();
+        assert!(collector.in_flight_node_ids().is_empty());
+        assert!(collector.is_blocked_by_in_flight(&next, next_child));
+
+        collector.retain_in_flight_tasks(&[]);
+        assert!(collector.in_flight_batches().is_empty());
+        assert_eq!(
+            collector.stage(&tree, child_file, &policy),
+            Err(CollectorRejectReason::NotFound)
+        );
+        assert_eq!(collector.release_in_flight_task(999, &[], &[], None), 0);
+
+        collector.lock_specific_paths_for_task(55, None, Vec::new());
+        assert_eq!(canonical_lock_path(Path::new("/"), true), PathBuf::from("/"));
+        assert_eq!(
+            canonical_lock_path(Path::new("\\\\?\\C:\\Data"), false),
+            PathBuf::from("C:\\Data")
+        );
+        assert!(!is_strict_descendant_with_style(
+            Path::new("C:\\Data"),
+            Path::new("C:\\Data"),
+            false
+        ));
     }
 }

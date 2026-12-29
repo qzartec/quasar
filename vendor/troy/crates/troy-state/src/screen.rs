@@ -1,10 +1,7 @@
-//! UI screen/state identifiers, active scan sessions, breadcrumbs, and toast messages.
-
 use std::path::PathBuf;
 
-use troy_model::{NodeId, ScanProgress};
+use troy_model::{NodeId, RichError, ScanProgress};
 
-/// All 18 headless UI screen states of the disk auditor application.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UiStateKind {
     OverviewIdle,
@@ -28,7 +25,6 @@ pub enum UiStateKind {
 }
 
 impl UiStateKind {
-    /// Returns a complete list of all 18 UI states in canonical order.
     #[must_use]
     pub const fn all() -> [Self; 18] {
         [
@@ -54,7 +50,6 @@ impl UiStateKind {
     }
 }
 
-/// Active or queued scan session (supports multiple parallel scans).
 #[derive(Debug, Clone, PartialEq)]
 pub struct ActiveScanSession {
     pub id: u64,
@@ -67,7 +62,6 @@ pub struct ActiveScanSession {
 }
 
 impl ActiveScanSession {
-    /// Creates a new scan session with empty initial progress.
     #[must_use]
     pub fn new(
         id: u64,
@@ -89,7 +83,6 @@ impl ActiveScanSession {
     }
 }
 
-/// Clickable pill-breadcrumb segment representing an ancestor of `current_root`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BreadcrumbSegment {
     pub node_id: NodeId,
@@ -97,7 +90,60 @@ pub struct BreadcrumbSegment {
     pub bytes: u64,
 }
 
-/// Transient toast banner displayed at the top/bottom of the UI.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationFailureItem {
+    pub path: PathBuf,
+    pub reason: String,
+    pub rich_error: Option<RichError>,
+}
+
+impl OperationFailureItem {
+    #[must_use]
+    pub fn new(
+        path: impl Into<PathBuf>,
+        reason: impl Into<String>,
+        rich_error: Option<RichError>,
+    ) -> Self {
+        Self {
+            path: path.into(),
+            reason: reason.into(),
+            rich_error,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OperationFailureReport {
+    pub id: u64,
+    pub operation: String,
+    pub succeeded_count: usize,
+    pub freed_bytes: u64,
+    pub failed_items: Vec<OperationFailureItem>,
+    pub summary_error: Option<RichError>,
+}
+
+impl OperationFailureReport {
+    #[must_use]
+    pub fn failed_count(&self) -> usize {
+        self.failed_items.len()
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.failed_items.is_empty() && self.summary_error.is_none()
+    }
+
+    #[must_use]
+    pub fn first_error_summary(&self) -> Option<&str> {
+        if let Some(item) = self.failed_items.first() {
+            return Some(item.reason.as_str());
+        }
+        self.summary_error
+            .as_ref()
+            .map(|e| e.technical_detail.as_str())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToastMessage {
     pub text: String,
@@ -106,12 +152,9 @@ pub struct ToastMessage {
 }
 
 impl ToastMessage {
-    /// Default auto-dismiss duration for informational toasts (seconds).
     pub const DEFAULT_INFO_SECS: f32 = 3.5;
-    /// Default auto-dismiss duration for error toasts (seconds).
     pub const DEFAULT_ERROR_SECS: f32 = 5.0;
 
-    /// Creates an informational toast message.
     #[must_use]
     pub fn info(text: impl Into<String>) -> Self {
         Self {
@@ -121,7 +164,6 @@ impl ToastMessage {
         }
     }
 
-    /// Creates an error toast message.
     #[must_use]
     pub fn error(text: impl Into<String>) -> Self {
         Self {
@@ -131,7 +173,6 @@ impl ToastMessage {
         }
     }
 
-    /// Advances the toast timer by `dt_sec`. Returns `true` when the toast has expired.
     pub fn tick(&mut self, dt_sec: f32) -> bool {
         if !dt_sec.is_finite() || dt_sec <= 0.0 {
             return self.remaining_sec <= 0.0;
@@ -143,6 +184,8 @@ impl ToastMessage {
 
 #[cfg(test)]
 mod tests {
+    use troy_model::{ErrorSubsystem, FailureSide, OperationStage, RichErrorCode};
+
     use super::*;
 
     #[test]
@@ -174,5 +217,54 @@ mod tests {
         let mut err = ToastMessage::error("Access denied");
         assert!(err.is_error);
         assert!(err.tick(ToastMessage::DEFAULT_ERROR_SECS + 0.1));
+    }
+
+    #[test]
+    fn operation_failure_report_accessors() {
+        let rich = RichError::new(
+            RichErrorCode::SharingOrLockViolation,
+            ErrorSubsystem::DeletionEngine,
+            OperationStage::UnlinkPermanent,
+            FailureSide::Source,
+            "err.locked",
+            "rem.close_app",
+        )
+        .with_technical_detail("file in use");
+
+        let empty = OperationFailureReport {
+            id: 1,
+            operation: "delete".to_string(),
+            succeeded_count: 2,
+            freed_bytes: 100,
+            failed_items: Vec::new(),
+            summary_error: None,
+        };
+        assert!(empty.is_empty());
+        assert_eq!(empty.failed_count(), 0);
+        assert_eq!(empty.first_error_summary(), None);
+
+        let summary_only = OperationFailureReport {
+            id: 2,
+            operation: "delete".to_string(),
+            succeeded_count: 0,
+            freed_bytes: 0,
+            failed_items: Vec::new(),
+            summary_error: Some(rich.clone()),
+        };
+        assert!(!summary_only.is_empty());
+        assert_eq!(summary_only.first_error_summary(), Some("file in use"));
+
+        let item = OperationFailureItem::new("C:\\locked.bin", "Access denied", Some(rich));
+        let with_items = OperationFailureReport {
+            id: 3,
+            operation: "delete".to_string(),
+            succeeded_count: 1,
+            freed_bytes: 50,
+            failed_items: vec![item],
+            summary_error: None,
+        };
+        assert!(!with_items.is_empty());
+        assert_eq!(with_items.failed_count(), 1);
+        assert_eq!(with_items.first_error_summary(), Some("Access denied"));
     }
 }

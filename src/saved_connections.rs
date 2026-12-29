@@ -120,6 +120,7 @@ impl EntryExt for Entry {
 pub(crate) struct Card {
     rdp: bool,
     cert_trust: bool,
+    predefined: bool,
     pub(crate) ssh: bool,
     pub(crate) disconnectable: bool,
     pub(crate) selection_has_ssh: bool,
@@ -146,11 +147,12 @@ impl Card {
     }
 
     pub(crate) fn action(&self, shortcut: Option<bool>) -> Option<CardAction> {
-        let mut action = if self.policy_allowed
+        let mut action = if !self.predefined
+            && self.policy_allowed
             && self.edit.as_ref().is_some_and(egui::Response::clicked)
         {
             Some(CardAction::Edit)
-        } else if self.remove.as_ref().is_some_and(egui::Response::clicked) {
+        } else if !self.predefined && self.remove.as_ref().is_some_and(egui::Response::clicked) {
             Some(CardAction::Remove)
         } else {
             None
@@ -196,6 +198,8 @@ impl Card {
                 }
             });
             let disconnect_enabled = self.disconnectable.then_some(true);
+            let editable_enabled = if self.predefined { None } else { card_item_enabled };
+            let remove_enabled = (!self.predefined).then_some(true);
             for (group, label, shortcut_text, item, enabled) in [
                 (
                     0,
@@ -237,21 +241,21 @@ impl Card {
                     "msg.4bc581e8d7c99bc8",
                     "F2",
                     CardAction::Edit,
-                    card_item_enabled,
+                    editable_enabled,
                 ),
                 (
                     1,
                     "msg.405d7000d00d7ca6",
                     "Ctrl+D",
                     CardAction::Duplicate,
-                    card_item_enabled,
+                    editable_enabled,
                 ),
                 (
                     1,
                     "msg.2cda808f9413e185",
                     "",
                     CardAction::Shortcut,
-                    shortcut_enabled,
+                    if self.predefined { None } else { shortcut_enabled },
                 ),
                 (
                     1,
@@ -260,7 +264,7 @@ impl Card {
                     CardAction::TrustedCerts,
                     cert_trust_enabled,
                 ),
-                (2, "msg.2dc5cc03535b33b3", "Del", CardAction::Remove, Some(true)),
+                (2, "msg.2dc5cc03535b33b3", "Del", CardAction::Remove, remove_enabled),
             ] {
                 if let Some(enabled) = enabled {
                     if prev_group.is_some_and(|prev| prev != group) {
@@ -307,26 +311,29 @@ impl Card {
                 if self.policy_allowed {
                     action = Some(CardAction::Connect);
                 }
-            } else if self
-                .response
-                .ctx
-                .input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::F2))
+            } else if !self.predefined
+                && self
+                    .response
+                    .ctx
+                    .input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::F2))
             {
                 if self.policy_allowed {
                     action = Some(CardAction::Edit);
                 }
-            } else if self
-                .response
-                .ctx
-                .input_mut(|i| consume_key_exact(i, egui::Modifiers::COMMAND, egui::Key::D))
+            } else if !self.predefined
+                && self
+                    .response
+                    .ctx
+                    .input_mut(|i| consume_key_exact(i, egui::Modifiers::COMMAND, egui::Key::D))
             {
                 if self.policy_allowed {
                     action = Some(CardAction::Duplicate);
                 }
-            } else if self
-                .response
-                .ctx
-                .input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::Delete))
+            } else if !self.predefined
+                && self
+                    .response
+                    .ctx
+                    .input_mut(|i| consume_key_exact(i, egui::Modifiers::NONE, egui::Key::Delete))
             {
                 action = Some(CardAction::Remove);
             }
@@ -363,6 +370,16 @@ pub(crate) fn card_with_env(
     card_with_env_and_policy(ui, name, address, details, selected, env, policy_allowed)
 }
 
+pub(crate) fn card_predefined(
+    ui: &mut egui::Ui,
+    name: &str,
+    address: &str,
+    details: &str,
+    selected: bool,
+) -> Card {
+    card_inner(ui, name, address, details, selected, None, true, true)
+}
+
 pub(crate) fn card_with_env_and_policy(
     ui: &mut egui::Ui,
     name: &str,
@@ -371,6 +388,20 @@ pub(crate) fn card_with_env_and_policy(
     selected: bool,
     env: Option<&crate::env_labels::ResolvedEnvironment>,
     policy_allowed: bool,
+) -> Card {
+    card_inner(ui, name, address, details, selected, env, policy_allowed, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card_inner(
+    ui: &mut egui::Ui,
+    name: &str,
+    address: &str,
+    details: &str,
+    selected: bool,
+    env: Option<&crate::env_labels::ResolvedEnvironment>,
+    policy_allowed: bool,
+    predefined: bool,
 ) -> Card {
     use crate::ui_widgets::{paint_icon, Icon, CONTROL, GAP};
 
@@ -429,7 +460,8 @@ pub(crate) fn card_with_env_and_policy(
         egui::vec2(CONTROL, CONTROL),
     );
     let edit_rect = remove_rect.translate(egui::vec2(-CONTROL - GAP, 0.0_f32));
-    let show_actions = rect.contains_rect(edit_rect)
+    let show_actions = !predefined
+        && rect.contains_rect(edit_rect)
         && (selected
             || ui.rect_contains_pointer(rect)
             || [id, edit_id, remove_id]
@@ -546,6 +578,7 @@ pub(crate) fn card_with_env_and_policy(
     Card {
         rdp: false,
         cert_trust: false,
+        predefined,
         ssh: false,
         disconnectable: false,
         selection_has_ssh,

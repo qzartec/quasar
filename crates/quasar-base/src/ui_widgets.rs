@@ -1,6 +1,7 @@
 use eframe::egui::{self, Response, Sense, Stroke, Ui};
 
 pub const CONTROL: f32 = 32.0;
+pub const RAIL_CONTROL: f32 = 42.0;
 pub const GAP: f32 = 6.0;
 pub const PANEL_SPLITTER_PADDING: f32 = 5.0;
 pub const PANEL_SPLITTER_GAP: f32 = GAP + 2.0 * PANEL_SPLITTER_PADDING;
@@ -1275,6 +1276,7 @@ pub struct SplitSnapSelection {
 }
 
 pub const SPLIT_TAB_BORDER_COLOR: egui::Color32 = egui::Color32::from_rgb(76, 224, 118);
+pub const SPLIT_GROUP_FRAME_COLOR: egui::Color32 = egui::Color32::from_rgb(38, 116, 58);
 pub const ACTIVE_TAB_BG_COLOR: egui::Color32 = egui::Color32::from_rgb(24, 56, 34);
 
 const ACTIVE_SPLIT_SECTOR_RECTS_KEY: &str = "quasar-active-split-sector-rects";
@@ -1775,6 +1777,34 @@ pub fn command_menu<R>(
     menu
 }
 
+pub fn command_menu_keep_open<R>(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
+    let response = sized_icon_button_inner(
+        ui,
+        icon,
+        label,
+        false,
+        true,
+        CONTROL,
+        0.,
+        crate::ui_automation::UiRole::MenuButton,
+    );
+    let inner = egui::Popup::menu(&response)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            configure_singleline_menu(ui);
+            contents(ui)
+        })
+        .map(|menu| menu.inner);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, label));
+    reveal_focused(ui, &response);
+    egui::InnerResponse::new(inner, response)
+}
+
 pub fn take_font_zoom_with_reset_for(
     events: &mut Vec<egui::Event>,
     keys: bool,
@@ -2266,7 +2296,7 @@ pub fn combo_box_enabled<R>(
                 (galley.size().x + ui.spacing().button_padding.x * 2.0 + icon_space).max(desired_w)
             };
             let (rect, response) = ui.allocate_exact_size(egui::vec2(actual_w, height), Sense::hover());
-            let visuals = ui.style().interact(&response);
+            let visuals = *ui.style().interact(&response);
             ui.painter().rect(
                 rect,
                 visuals.corner_radius,
@@ -3178,6 +3208,9 @@ pub enum Icon {
     Macros,
     Snippets,
     Connections,
+    PortForward,
+    Monitor,
+    Reconnect,
     Up,
     Down,
     ArrowLeft,
@@ -3209,10 +3242,236 @@ pub enum Icon {
     FitScreen,
     Pin,
     Close,
+    CommandPalette,
+    Calculator,
+    TextEditor,
+    ImageViewer,
+    WakeOnLan,
+    LocalServers,
+    OpenPorts,
+    PortScanner,
+    NetworkTopology,
+    Ping,
+    Traceroute,
+    TracerouteMap,
+    RunOnHosts,
+    KnownHosts,
+    SaveWorkspaceSet,
+    WorkspaceSets,
+    KeyGenerator,
+    SshAgent,
+    Tunnels,
+    WinRm,
 }
 
 pub fn icon_button(ui: &mut Ui, icon: Icon, tip: &str, selected: bool, enabled: bool) -> Response {
     sized_icon_button(ui, icon, tip, selected, enabled, CONTROL, 0.)
+}
+
+pub fn clamp_response_to_rect(ui: &Ui, rect: egui::Rect, response: &mut Response) -> bool {
+    let inside = ui.rect_contains_pointer(rect);
+    if !inside {
+        response.flags.remove(egui::response::Flags::HOVERED);
+        if ui.input(|i| i.pointer.interact_pos().is_some()) {
+            response.flags.remove(egui::response::Flags::CLICKED);
+        }
+    }
+    inside
+}
+
+fn paint_button_focus_ring(ui: &mut Ui, rect: egui::Rect, rounding: f32, has_focus: bool) {
+    if !has_focus {
+        return;
+    }
+    ui.scroll_to_rect(rect, None);
+    let color = ui.visuals().selection.stroke.color;
+    ui.painter().rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(2.0, color),
+        egui::StrokeKind::Outside,
+    );
+    #[cfg(any(test, feature = "test-support"))]
+    ui.ctx().data_mut(|data| {
+        data.insert_temp(egui::Id::unique("b1-last-focus-ring-rect"), rect);
+    });
+}
+
+pub fn icon_button_with_disabled_reason(
+    ui: &mut Ui,
+    icon: Icon,
+    tip: &str,
+    selected: bool,
+    enabled: bool,
+    disabled_reason: Option<&str>,
+) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let effective_tip = match (!effective, disabled_reason) {
+        (true, Some(reason)) if !reason.trim().is_empty() => {
+            if tip.is_empty() {
+                reason.to_owned()
+            } else {
+                format!("{tip} — {reason}")
+            }
+        }
+        _ => tip.to_owned(),
+    };
+    sized_icon_button(ui, icon, &effective_tip, selected, enabled, CONTROL, 0.)
+}
+
+pub fn rail_icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool, enabled: bool) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let sense = if effective { Sense::click() } else { Sense::hover() };
+    let (id, allocated) = ui.allocate_space(egui::Vec2::splat(RAIL_CONTROL));
+    let rect = egui::Rect::from_min_size(allocated.min, egui::Vec2::splat(RAIL_CONTROL));
+    let mut response = ui.interact(rect, id, sense);
+    let inside = clamp_response_to_rect(ui, rect, &mut response);
+    if !effective {
+        response.flags.remove(egui::response::Flags::CLICKED);
+    }
+    let hovered = effective && response.hovered() && inside;
+    if ui.is_rect_visible(rect) {
+        let bg = rect.shrink(1.5);
+        if active {
+            ui.painter().rect(
+                bg,
+                6.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+                Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 190)),
+                egui::StrokeKind::Inside,
+            );
+        } else if hovered {
+            ui.painter().rect_filled(
+                bg,
+                6.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            );
+        }
+        paint_button_focus_ring(ui, bg, 6.0, effective && response.has_focus());
+        let color = if !effective {
+            egui::Color32::from_rgb(82, 88, 96)
+        } else if active {
+            egui::Color32::WHITE
+        } else if hovered {
+            egui::Color32::from_rgb(200, 206, 214)
+        } else {
+            egui::Color32::from_rgb(135, 142, 152)
+        };
+        let stroke = Stroke::new(if active { 1.8 } else { 1.5 }, color);
+        let icon_rect = rect.shrink(9.0);
+        paint_icon(ui, icon_rect, icon, stroke);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, effective, active, tip)
+    });
+    if !tip.is_empty() && inside {
+        response = response.on_hover_text(tip);
+    }
+    response
+}
+
+pub fn rail_taskbar_icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool) -> Response {
+    let effective = ui.is_enabled();
+    let sense = if effective { Sense::click() } else { Sense::hover() };
+    let (id, allocated) = ui.allocate_space(egui::vec2(RAIL_CONTROL, CONTROL));
+    let slot = egui::Rect::from_min_size(allocated.min, egui::vec2(RAIL_CONTROL, CONTROL));
+    let rect = egui::Rect::from_center_size(slot.center(), egui::Vec2::splat(CONTROL));
+    let mut response = ui.interact(rect, id, sense);
+    let inside = clamp_response_to_rect(ui, rect, &mut response);
+    if !effective {
+        response.flags.remove(egui::response::Flags::CLICKED);
+    }
+    let hovered = effective && response.hovered() && inside;
+    if ui.is_rect_visible(rect) {
+        let bg = rect.shrink(1.0);
+        if active {
+            ui.painter().rect(
+                bg,
+                5.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                Stroke::new(1.2, egui::Color32::from_rgba_unmultiplied(255, 255, 255, 215)),
+                egui::StrokeKind::Inside,
+            );
+            let bar = egui::Rect::from_min_size(
+                egui::pos2(slot.left() - 2.0, rect.center().y - 8.0),
+                egui::vec2(3.0, 16.0),
+            );
+            ui.painter().rect_filled(bar, 1.5, egui::Color32::WHITE);
+        } else if hovered {
+            ui.painter().rect_filled(
+                bg,
+                5.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+        }
+        paint_button_focus_ring(ui, bg, 5.0, effective && response.has_focus());
+        let color = if !effective {
+            egui::Color32::from_rgb(82, 88, 96)
+        } else if active {
+            egui::Color32::WHITE
+        } else if hovered {
+            egui::Color32::from_rgb(212, 218, 226)
+        } else {
+            egui::Color32::from_rgb(142, 150, 160)
+        };
+        let stroke = Stroke::new(if active { 1.75 } else { 1.45 }, color);
+        paint_icon(ui, rect.shrink(7.0), icon, stroke);
+    }
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, effective, active, tip)
+    });
+    if !tip.is_empty() && inside {
+        response = response.on_hover_text(tip);
+    }
+    response
+}
+
+pub fn rail_scroll_arrow_button(ui: &mut Ui, up: bool, tip: &str, enabled: bool) -> Response {
+    let effective = enabled && ui.is_enabled();
+    let sense = if effective { Sense::click() } else { Sense::hover() };
+    let (id, allocated) = ui.allocate_space(egui::vec2(RAIL_CONTROL, 18.0));
+    let slot = egui::Rect::from_min_size(allocated.min, egui::vec2(RAIL_CONTROL, 18.0));
+    let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(CONTROL, 16.0));
+    let mut response = ui.interact(rect, id, sense);
+    let inside = clamp_response_to_rect(ui, rect, &mut response);
+    let hovered = effective && response.hovered() && inside;
+    if ui.is_rect_visible(rect) {
+        if hovered {
+            ui.painter().rect_filled(
+                rect,
+                4.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            );
+        }
+        let color = if !effective {
+            egui::Color32::from_rgb(72, 78, 86)
+        } else if hovered {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_rgb(156, 164, 174)
+        };
+        let c = rect.center();
+        let pts = if up {
+            vec![
+                egui::pos2(c.x - 5.0, c.y + 2.5),
+                egui::pos2(c.x, c.y - 3.0),
+                egui::pos2(c.x + 5.0, c.y + 2.5),
+            ]
+        } else {
+            vec![
+                egui::pos2(c.x - 5.0, c.y - 2.5),
+                egui::pos2(c.x, c.y + 3.0),
+                egui::pos2(c.x + 5.0, c.y - 2.5),
+            ]
+        };
+        ui.painter()
+            .add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, effective, tip));
+    if !tip.is_empty() && inside {
+        response = response.on_hover_text(tip);
+    }
+    response
 }
 
 pub fn pulsing_icon_button(
@@ -3284,6 +3543,9 @@ fn icon_automation_key(icon: Icon) -> &'static str {
         Icon::Macros => "icon.macros",
         Icon::Snippets => "icon.snippets",
         Icon::Connections => "icon.connections",
+        Icon::PortForward => "icon.port_forward",
+        Icon::Monitor => "icon.monitor",
+        Icon::Reconnect => "icon.reconnect",
         Icon::Up => "icon.up",
         Icon::Down => "icon.down",
         Icon::ArrowLeft => "icon.arrow_left",
@@ -3315,6 +3577,26 @@ fn icon_automation_key(icon: Icon) -> &'static str {
         Icon::FitScreen => "icon.fit_screen",
         Icon::Pin => "icon.pin",
         Icon::Close => "icon.close",
+        Icon::CommandPalette => "icon.command_palette",
+        Icon::Calculator => "icon.calculator",
+        Icon::TextEditor => "icon.text_editor",
+        Icon::ImageViewer => "icon.image_viewer",
+        Icon::WakeOnLan => "icon.wake_on_lan",
+        Icon::LocalServers => "icon.local_servers",
+        Icon::OpenPorts => "icon.open_ports",
+        Icon::PortScanner => "icon.port_scanner",
+        Icon::NetworkTopology => "icon.network_topology",
+        Icon::Ping => "icon.ping",
+        Icon::Traceroute => "icon.traceroute",
+        Icon::TracerouteMap => "icon.traceroute_map",
+        Icon::RunOnHosts => "icon.run_on_hosts",
+        Icon::KnownHosts => "icon.known_hosts",
+        Icon::SaveWorkspaceSet => "icon.save_workspace_set",
+        Icon::WorkspaceSets => "icon.workspace_sets",
+        Icon::KeyGenerator => "icon.key_generator",
+        Icon::SshAgent => "icon.ssh_agent",
+        Icon::Tunnels => "icon.tunnels",
+        Icon::WinRm => "icon.winrm",
     }
 }
 
@@ -3381,14 +3663,7 @@ fn sized_icon_button_inner(
                 visuals.bg_stroke,
                 egui::StrokeKind::Inside,
             );
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    background,
-                    5.0,
-                    ui.visuals().selection.stroke,
-                    egui::StrokeKind::Inside,
-                );
-            }
+            paint_button_focus_ring(ui, background, 5.0, effective && response.has_focus());
             let icon_rect = rect
                 .shrink(size * (0.25 - 0.07 * pulse))
                 .translate(egui::vec2(
@@ -3453,7 +3728,7 @@ pub fn labeled_icon_button(
         let sense = if effective { Sense::click() } else { Sense::hover() };
         let (rect, mut response) = ui.allocate_exact_size(egui::vec2(width, CONTROL), sense);
         if ui.is_rect_visible(rect) {
-            let visuals = ui.style().interact(&response);
+            let visuals = *ui.style().interact(&response);
             let background = rect.shrink(1.5);
             ui.painter().rect(
                 background,
@@ -3462,14 +3737,7 @@ pub fn labeled_icon_button(
                 visuals.bg_stroke,
                 egui::StrokeKind::Inside,
             );
-            if response.has_focus() {
-                ui.painter().rect_stroke(
-                    background,
-                    5.0,
-                    ui.visuals().selection.stroke,
-                    egui::StrokeKind::Inside,
-                );
-            }
+            paint_button_focus_ring(ui, background, 5.0, effective && response.has_focus());
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 1.5 + CONTROL / 2., rect.center().y),
                 egui::Vec2::splat(icon_size),
@@ -3749,12 +4017,15 @@ pub fn upward_submenu_with_width(
             now_open = true;
             ui.ctx().data_mut(|data| {
                 let mut st = data.get_temp::<UpwardMenuState>(popup_id).unwrap_or_default();
+                let switched = st.active_submenu != Some(sub_id);
                 st.active_submenu = Some(sub_id);
                 if hovered {
                     st.hovered_submenu = Some(sub_id);
                 }
                 if clicked || open_key {
                     st.opened_explicitly = true;
+                } else if switched {
+                    st.opened_explicitly = false;
                 }
                 data.insert_temp(popup_id, st);
             });
@@ -3765,6 +4036,7 @@ pub fn upward_submenu_with_width(
                 if st.active_submenu == Some(sub_id) {
                     st.active_submenu = None;
                     st.submenu_rect = None;
+                    st.opened_explicitly = false;
                 }
                 data.insert_temp(popup_id, st);
             });
@@ -3825,13 +4097,19 @@ pub fn upward_submenu_with_width(
 pub fn upward_icon_menu<R>(
     ui: &mut Ui, icon: Icon, tip: &str, contents: impl FnOnce(&mut Ui) -> R,
 ) -> egui::InnerResponse<Option<R>> {
+    sized_upward_icon_menu(ui, icon, tip, CONTROL, contents)
+}
+
+pub fn sized_upward_icon_menu<R>(
+    ui: &mut Ui, icon: Icon, tip: &str, size: f32, contents: impl FnOnce(&mut Ui) -> R,
+) -> egui::InnerResponse<Option<R>> {
     let response = sized_icon_button_inner(
         ui,
         icon,
         tip,
         false,
         true,
-        CONTROL,
+        size,
         0.,
         crate::ui_automation::UiRole::MenuButton,
     );
@@ -3844,10 +4122,10 @@ pub fn upward_icon_menu<R>(
         if !state.open {
             state.active_submenu = None;
             state.submenu_rect = None;
+            state.opened_explicitly = false;
         }
     }
     state.hovered_submenu = None;
-    state.opened_explicitly = false;
     state.close_requested = false;
     ui.ctx().data_mut(|data| data.insert_temp(popup, state.clone()));
 
@@ -3921,6 +4199,7 @@ pub fn upward_icon_menu<R>(
             latest.open = false;
             latest.active_submenu = None;
             latest.submenu_rect = None;
+            latest.opened_explicitly = false;
             latest.close_requested = false;
         }
         state = latest;
@@ -4916,7 +5195,26 @@ pub fn tab_strip_with_split(
                 .clamp(MIN_TAB_WIDTH, cap)
         })
         .collect();
-    let total = widths.iter().sum::<f32>() + GAP * tabs.len().saturating_sub(1) as f32;
+    let last_split_strip_idx = active_split.and_then(|s| {
+        tabs.iter()
+            .rposition(|(id, _)| s.tab_ids.contains(id))
+    });
+    let has_split_tabs = last_split_strip_idx.is_some();
+    const SPLIT_GROUP_CLOSE_SLOT_W: f32 = 20.0;
+    const SPLIT_GROUP_PAD_X: f32 = 4.0;
+    const SPLIT_GROUP_PAD_Y: f32 = 3.0;
+    let strip_h = if has_split_tabs {
+        36.0 + SPLIT_GROUP_PAD_Y * 2.0
+    } else {
+        36.0_f32
+    };
+    let split_extra = if has_split_tabs {
+        // Leading pad + GAP, close slot + GAP, trailing pad + GAP, plus 2pt DPI rounding headroom.
+        SPLIT_GROUP_PAD_X * 2.0 + SPLIT_GROUP_CLOSE_SLOT_W + GAP * 3.0 + 2.0
+    } else {
+        0.0
+    };
+    let total = widths.iter().sum::<f32>() + GAP * tabs.len().saturating_sub(1) as f32 + split_extra;
     let overflow = total > ui.available_width() - reserved;
     let width = if overflow {
         (ui.available_width() - reserved - 2.0 * (CONTROL + GAP)).max(64.0)
@@ -4958,14 +5256,15 @@ pub fn tab_strip_with_split(
                     *offset = (*offset - width * 0.7).max(0.0);
                 }
             } else {
-                ui.allocate_space(egui::vec2(CONTROL, 36.0));
+                ui.allocate_space(egui::vec2(CONTROL, strip_h));
             }
         }
         ui.allocate_ui_with_layout(
-            egui::vec2(width, 36.0),
+            egui::vec2(width, strip_h),
             egui::Layout::left_to_right(egui::Align::Center),
             |ui| {
-                let strip_rect = egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, 36.0));
+                let strip_rect =
+                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(width, strip_h));
                 if overflow && ui.rect_contains_pointer(strip_rect) {
                     let wheel = ui.input(|input| {
                         let smooth = input.smooth_scroll_delta;
@@ -5007,6 +5306,14 @@ pub fn tab_strip_with_split(
                     long_press = None;
                 }
                 let mut tab_rects = Vec::with_capacity(tabs.len());
+                let mut split_group_rect: Option<egui::Rect> = None;
+                let mut split_group_close_slot: Option<egui::Rect> = None;
+                #[cfg(any(test, feature = "test-support"))]
+                let mut qa_split_frame_rect: Option<egui::Rect> = None;
+                #[cfg(any(test, feature = "test-support"))]
+                let mut qa_split_close_rect: Option<egui::Rect> = None;
+                #[cfg(any(test, feature = "test-support"))]
+                let mut qa_split_clip_rect: Option<egui::Rect> = None;
                 let mut opened_snap_from_menu = false;
                 let has_ended = ended
                     .iter()
@@ -5018,30 +5325,59 @@ pub fn tab_strip_with_split(
                     .horizontal_scroll_offset(*offset)
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            for (index, (id, title)) in tabs.iter().enumerate() {
-                                ui.push_id(id, |ui| {
-                                    let is_ended = ended.get(index).copied().unwrap_or(false);
-                                    let is_pinned = pinned.get(index).copied().unwrap_or(false);
-                                    let env = environments.get(index).filter(|e| !e.is_none());
-                                    let is_in_split =
-                                        active_split.is_some_and(|s| s.tab_ids.contains(id));
-                                    let (response, close, pin_resp) = plaque_with_env(
-                                        ui,
-                                        title,
-                                        index == selected,
-                                        Icon::Close,
-                                        &crate::tr_format!("msg.147a87cb48aaad0b", title = title),
-                                        Some(widths[index]),
-                                        active.get(index).copied().unwrap_or(false),
-                                        is_ended,
-                                        reconnected.get(index).copied().unwrap_or(false),
-                                        is_pinned,
-                                        true,
-                                        env,
-                                        is_in_split,
-                                    );
-                                    tab_rects.push(response.rect);
+                        ui.scope(|ui| {
+                            ui.spacing_mut().item_spacing = egui::vec2(GAP, 0.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 0.0;
+                                if has_split_tabs {
+                                    ui.add_space(SPLIT_GROUP_PAD_Y);
+                                }
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = GAP;
+                                    if has_split_tabs {
+                                        ui.allocate_exact_size(
+                                            egui::vec2(SPLIT_GROUP_PAD_X, 36.0),
+                                            Sense::hover(),
+                                        );
+                                    }
+                                    for (index, (id, title)) in tabs.iter().enumerate() {
+                                    ui.push_id(id, |ui| {
+                                        let is_ended = ended.get(index).copied().unwrap_or(false);
+                                        let is_pinned = pinned.get(index).copied().unwrap_or(false);
+                                        let env = environments.get(index).filter(|e| !e.is_none());
+                                        let is_in_split =
+                                            active_split.is_some_and(|s| s.tab_ids.contains(id));
+                                        let (response, close, pin_resp) = plaque_with_env(
+                                            ui,
+                                            title,
+                                            index == selected,
+                                            Icon::Close,
+                                            &crate::tr_format!("msg.147a87cb48aaad0b", title = title),
+                                            Some(widths[index]),
+                                            active.get(index).copied().unwrap_or(false),
+                                            is_ended,
+                                            reconnected.get(index).copied().unwrap_or(false),
+                                            is_pinned,
+                                            true,
+                                            env,
+                                            is_in_split,
+                                        );
+                                        let full_tab_rect = egui::Rect::from_min_max(
+                                            egui::pos2(
+                                                pin_resp
+                                                    .as_ref()
+                                                    .map_or(response.rect.left(), |r| r.rect.left() - 4.0),
+                                                response.rect.top(),
+                                            ),
+                                            egui::pos2(close.rect.right() + 4.0, response.rect.bottom()),
+                                        );
+                                        tab_rects.push(response.rect);
+                                        if is_in_split {
+                                            split_group_rect = Some(match split_group_rect {
+                                                Some(r) => r.union(full_tab_rect),
+                                                None => full_tab_rect,
+                                            });
+                                        }
                                     let can_split = supports_terminal_actions
                                         .get(index)
                                         .copied()
@@ -5345,9 +5681,155 @@ pub fn tab_strip_with_split(
                                         }
                                     });
                                 });
-                            }
+                                        if last_split_strip_idx == Some(index) {
+                                            let (slot_rect, _) = ui.allocate_exact_size(
+                                                egui::vec2(SPLIT_GROUP_CLOSE_SLOT_W, 36.0),
+                                                Sense::hover(),
+                                            );
+                                            split_group_close_slot = Some(slot_rect);
+                                            if let Some(group) = split_group_rect {
+                                                split_group_rect = Some(group.union(slot_rect));
+                                            }
+                                        }
+                                    }
+                                    if has_split_tabs {
+                                        ui.allocate_exact_size(
+                                            egui::vec2(SPLIT_GROUP_PAD_X, 36.0),
+                                            Sense::hover(),
+                                        );
+                                    }
+                                });
+                                if let Some(group_rect) = split_group_rect {
+                                    let clip = ui.clip_rect();
+                                    let frame_rect = egui::Rect::from_min_max(
+                                        egui::pos2(
+                                            group_rect.left() - 2.0,
+                                            (group_rect.top() - 2.0).max(clip.top() + 0.5),
+                                        ),
+                                        egui::pos2(
+                                            group_rect.right() + 2.0,
+                                            (group_rect.bottom() + 2.0).min(clip.bottom() - 0.5),
+                                        ),
+                                    );
+                                    ui.painter().rect(
+                                        frame_rect,
+                                        6.5,
+                                        egui::Color32::TRANSPARENT,
+                                        Stroke::new(2.0_f32, SPLIT_GROUP_FRAME_COLOR),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    let close_size = 16.0_f32;
+                                    let close_right = split_group_close_slot
+                                        .map_or(frame_rect.right() - 2.0, |slot| slot.right());
+                                    let split_close_rect = egui::Rect::from_min_size(
+                                        egui::pos2(close_right - close_size, frame_rect.top() + 2.0),
+                                        egui::Vec2::splat(close_size),
+                                    );
+                                    let mut split_close_resp = ui.interact(
+                                        split_close_rect,
+                                        ui.scope_id().with("split-group-close"),
+                                        Sense::click(),
+                                    );
+                                    let inside_close = clamp_response_to_rect(
+                                        ui,
+                                        split_close_rect,
+                                        &mut split_close_resp,
+                                    );
+                                    let close_hovered = split_close_resp.hovered() && inside_close;
+                                    let reset_tip = crate::i18n::text("msg.df9cc9068b5cd284");
+                                    let auto_id = crate::ui_automation::register_node(
+                                        ui.ctx(),
+                                        None,
+                                        Some("split.reset"),
+                                        crate::ui_automation::UiRole::Button,
+                                        reset_tip,
+                                        &split_close_resp,
+                                        false,
+                                        None,
+                                        crate::ui_automation::UiNodeSecurityClass::Public,
+                                    );
+                                    if !auto_id.is_empty()
+                                        && crate::ui_automation::take_invoke_for(
+                                            ui.ctx(),
+                                            &auto_id,
+                                            crate::ui_automation::UiNodeSecurityClass::Public,
+                                            true,
+                                        )
+                                    {
+                                        split_close_resp
+                                            .flags
+                                            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+                                    }
+                                    split_close_resp.widget_info(|| {
+                                        egui::WidgetInfo::labeled(
+                                            egui::Role::Button,
+                                            true,
+                                            reset_tip,
+                                        )
+                                    });
+                                    let (badge_fill, badge_border, icon_color) = if close_hovered {
+                                        (
+                                            egui::Color32::from_rgb(48, 134, 72),
+                                            egui::Color32::from_rgb(160, 224, 178),
+                                            egui::Color32::WHITE,
+                                        )
+                                    } else {
+                                        (
+                                            egui::Color32::from_rgb(20, 52, 30),
+                                            SPLIT_GROUP_FRAME_COLOR,
+                                            egui::Color32::from_rgb(185, 228, 196),
+                                        )
+                                    };
+                                    ui.painter().rect(
+                                        split_close_rect,
+                                        4.0,
+                                        badge_fill,
+                                        Stroke::new(1.0_f32, badge_border),
+                                        egui::StrokeKind::Inside,
+                                    );
+                                    paint_icon(
+                                        ui,
+                                        split_close_rect.shrink(3.5),
+                                        Icon::Close,
+                                        Stroke::new(1.5_f32, icon_color),
+                                    );
+                                    if close_hovered {
+                                        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                                        split_close_resp =
+                                            split_close_resp.on_hover_text(reset_tip);
+                                    }
+                                    if split_close_resp.clicked() {
+                                        action.reset_split = true;
+                                        snap_popup = None;
+                                    }
+                                    #[cfg(any(test, feature = "test-support"))]
+                                    {
+                                        qa_split_frame_rect = Some(frame_rect);
+                                        qa_split_close_rect = Some(split_close_rect);
+                                        qa_split_clip_rect = Some(clip);
+                                    }
+                                }
+                                if has_split_tabs {
+                                    ui.add_space(SPLIT_GROUP_PAD_Y);
+                                }
+                            });
                         });
                     });
+                #[cfg(any(test, feature = "test-support"))]
+                ui.ctx().data_mut(|data| {
+                    data.insert_temp(
+                        egui::Id::unique("qa-split-group-frame-rect"),
+                        qa_split_frame_rect,
+                    );
+                    data.insert_temp(
+                        egui::Id::unique("qa-split-group-close-rect"),
+                        qa_split_close_rect,
+                    );
+                    data.insert_temp(
+                        egui::Id::unique("qa-split-group-clip-rect"),
+                        qa_split_clip_rect,
+                    );
+                });
                 *offset = output.state.clamped_offset().x;
                 if let Some(from_idx) = dragging {
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
@@ -5827,7 +6309,7 @@ pub fn tab_strip_with_split(
                     *offset = (*offset + width * 0.7).min(max_offset);
                 }
             } else {
-                ui.allocate_space(egui::vec2(CONTROL, 36.0));
+                ui.allocate_space(egui::vec2(CONTROL, strip_h));
             }
         }
         if duplicate {
@@ -6171,14 +6653,54 @@ pub struct SnapshotRecoveryAction {
     pub reload: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapshotRecoveryReason {
+    Corrupted,
+    Conflict,
+}
+
+impl SnapshotRecoveryReason {
+    pub fn summary(self) -> &'static str {
+        match self {
+            Self::Corrupted => crate::i18n::text("msg.4b6c4935bcf838e3"),
+            Self::Conflict => crate::i18n::text("msg.8a2dfbdc009a5862"),
+        }
+    }
+}
+
+pub fn scrub_snapshot_recovery_details(raw: &str) -> String {
+    const MAX_CHARS: usize = 600;
+    let redacted = crate::ai_security::redact_text(raw);
+    let trimmed = redacted.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let mut chars = trimmed.chars();
+    let prefix: String = chars.by_ref().take(MAX_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{prefix}…")
+    } else {
+        prefix
+    }
+}
+
 pub fn snapshot_recovery_actions_with_label(
     ui: &mut Ui,
     reload_label: &str,
 ) -> SnapshotRecoveryAction {
     let mut action = SnapshotRecoveryAction::default();
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(crate::i18n::text("msg.ad9a55c3de21fc4d"))
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        )
+        .wrap(),
+    );
+    ui.add_space(4.0);
     right_actions(ui, |ui| {
         let read = ui.add(egui::Button::new(reload_label).wrap());
-        let create = ui.add(egui::Button::new(crate::i18n::text("msg.ad9a55c3de21fc4d")).wrap());
+        let create = ui.add(egui::Button::new(crate::i18n::text("msg.c786a1c5bcc46eba")).wrap());
         action.reload = read.clicked();
         action.reset = create.clicked();
         #[cfg(any(test, feature = "test-support"))]
@@ -6196,8 +6718,297 @@ pub fn snapshot_recovery_actions_with_label(
 }
 
 pub fn snapshot_recovery_actions(ui: &mut Ui) -> (bool, bool) {
-    let action = snapshot_recovery_actions_with_label(ui, crate::i18n::text("msg.9098b3954e7253ed"));
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(crate::i18n::text("msg.2c616a67aa0a31f5"))
+                .small()
+                .color(ui.visuals().weak_text_color()),
+        )
+        .wrap(),
+    );
+    let action = snapshot_recovery_actions_with_label(ui, crate::i18n::text("msg.50844b9d67d5aa3c"));
     (action.reset, action.reload)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableSortDirection {
+    Ascending,
+    Descending,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct TableColumnSpec<'a> {
+    pub id: &'a str,
+    pub label: &'a str,
+    pub sortable: bool,
+    pub numeric: bool,
+    pub min_width: f32,
+    pub default_proportion: f32,
+    pub visible: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TableHeaderOutcome {
+    pub toggle_sort: Option<usize>,
+    pub resized: bool,
+    pub auto_fit_column: Option<usize>,
+    pub reset_widths: bool,
+    pub hidden_active_sort: bool,
+}
+
+pub fn reset_table_column_proportions(columns: &[TableColumnSpec<'_>], proportions: &mut [f32]) {
+    let n = columns.len().min(proportions.len());
+    if n == 0 {
+        return;
+    }
+    let visible_sum: f32 = columns[..n]
+        .iter()
+        .filter(|c| c.visible)
+        .map(|c| c.default_proportion.max(0.01))
+        .sum();
+    let denom = if visible_sum > 0.0 { visible_sum } else { 1.0 };
+    for i in 0..n {
+        if columns[i].visible {
+            proportions[i] = columns[i].default_proportion.max(0.01) / denom;
+        }
+    }
+}
+
+pub fn compute_table_column_widths(
+    columns: &[TableColumnSpec<'_>],
+    proportions: &mut [f32],
+    total_width: f32,
+) -> Vec<(usize, f32)> {
+    let n = columns.len().min(proportions.len());
+    let visible: Vec<usize> = (0..n).filter(|&i| columns[i].visible).collect();
+    if visible.is_empty() {
+        return Vec::new();
+    }
+    let usable = total_width.max(1.0);
+    let sum: f32 = visible
+        .iter()
+        .map(|&i| {
+            let p = proportions[i];
+            if p.is_finite() && p > 0.0 {
+                p
+            } else {
+                columns[i].default_proportion.max(0.01)
+            }
+        })
+        .sum();
+    let norm = if sum > 0.0 { sum } else { visible.len() as f32 };
+    let mut widths: Vec<(usize, f32)> = visible
+        .iter()
+        .map(|&i| {
+            let p = if proportions[i].is_finite() && proportions[i] > 0.0 {
+                proportions[i]
+            } else {
+                columns[i].default_proportion.max(0.01)
+            };
+            proportions[i] = p / norm;
+            (i, (proportions[i] * usable).max(columns[i].min_width.min(usable / visible.len() as f32)))
+        })
+        .collect();
+    let actual_sum: f32 = widths.iter().map(|(_, w)| *w).sum();
+    if actual_sum > 0.0 {
+        let scale = usable / actual_sum;
+        for (_, w) in &mut widths {
+            *w *= scale;
+        }
+    }
+    widths
+}
+
+pub fn table_header_row(
+    ui: &mut Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    columns: &[TableColumnSpec<'_>],
+    proportions: &mut [f32],
+    active_sort: Option<(usize, TableSortDirection)>,
+) -> TableHeaderOutcome {
+    const DIVIDER_HIT_WIDTH: f32 = 8.0;
+    let mut outcome = TableHeaderOutcome::default();
+    let total_width = ui.available_width().max(1.0);
+    let row_height = (ui.text_style_height(&egui::TextStyle::Body) + 10.0).max(26.0);
+    let col_widths = compute_table_column_widths(columns, proportions, total_width);
+    if col_widths.is_empty() {
+        return outcome;
+    }
+
+    if let Some((sort_idx, _)) = active_sort {
+        if columns.get(sort_idx).is_some_and(|c| !c.visible) {
+            outcome.hidden_active_sort = true;
+        }
+    }
+
+    let (row_rect, _) = ui.allocate_exact_size(egui::vec2(total_width, row_height), Sense::hover());
+    ui.painter().rect_filled(
+        row_rect,
+        2.0,
+        ui.visuals().faint_bg_color,
+    );
+    ui.painter().line_segment(
+        [
+            egui::pos2(row_rect.left(), row_rect.bottom()),
+            egui::pos2(row_rect.right(), row_rect.bottom()),
+        ],
+        ui.visuals().widgets.noninteractive.bg_stroke,
+    );
+
+    let base_id = ui.make_persistent_id(id_salt);
+    let mut x = row_rect.left();
+    let mut rects = Vec::with_capacity(col_widths.len());
+    for &(col_idx, w) in &col_widths {
+        let rect = egui::Rect::from_min_size(egui::pos2(x, row_rect.top()), egui::vec2(w, row_height));
+        rects.push((col_idx, rect));
+        x += w;
+    }
+
+    // Interact with resize dividers FIRST so grabbing a border never triggers sort.
+    let mut divider_active = false;
+    for pos in 0..rects.len().saturating_sub(1) {
+        let (left_idx, left_rect) = rects[pos];
+        let (right_idx, right_rect) = rects[pos + 1];
+        let divider_rect = egui::Rect::from_center_size(
+            egui::pos2(left_rect.right(), row_rect.center().y),
+            egui::vec2(DIVIDER_HIT_WIDTH, row_height),
+        );
+        let div_resp = ui
+            .interact(
+                divider_rect,
+                base_id.with(("divider", columns[left_idx].id, columns[right_idx].id)),
+                Sense::click_and_drag(),
+            )
+            .on_hover_cursor(egui::CursorIcon::ResizeHorizontal);
+        if div_resp.dragged() || div_resp.clicked() || div_resp.double_clicked() {
+            divider_active = true;
+        }
+        if div_resp.double_clicked() {
+            outcome.auto_fit_column = Some(left_idx);
+        } else if div_resp.dragged() {
+            let delta = div_resp.drag_delta().x;
+            if delta.abs() > f32::EPSILON {
+                let pair_width = (left_rect.width() + right_rect.width()).max(1.0);
+                let min_l = columns[left_idx].min_width.min(pair_width * 0.45);
+                let min_r = columns[right_idx].min_width.min(pair_width * 0.45);
+                let new_l = (left_rect.width() + delta).clamp(min_l, (pair_width - min_r).max(min_l));
+                let new_r = (pair_width - new_l).max(min_r);
+                let pair_prop = proportions[left_idx] + proportions[right_idx];
+                if pair_prop > 0.0 {
+                    proportions[left_idx] = pair_prop * (new_l / (new_l + new_r));
+                    proportions[right_idx] = pair_prop * (new_r / (new_l + new_r));
+                    outcome.resized = true;
+                }
+            }
+        }
+        let stroke = if div_resp.hovered() || div_resp.dragged() {
+            ui.visuals().selection.stroke
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        ui.painter().line_segment(
+            [
+                egui::pos2(left_rect.right(), row_rect.top() + 4.0),
+                egui::pos2(left_rect.right(), row_rect.bottom() - 4.0),
+            ],
+            stroke,
+        );
+    }
+
+    // Render header cells with unified sort arrow and focus ring.
+    for (pos, &(col_idx, cell_rect)) in rects.iter().enumerate() {
+        let col = &columns[col_idx];
+        let inset_right = if pos + 1 < rects.len() {
+            DIVIDER_HIT_WIDTH * 0.5
+        } else {
+            0.0
+        };
+        let inset_left = if pos > 0 { DIVIDER_HIT_WIDTH * 0.5 } else { 0.0 };
+        let click_rect = egui::Rect::from_min_max(
+            egui::pos2(cell_rect.left() + inset_left, cell_rect.top()),
+            egui::pos2((cell_rect.right() - inset_right).max(cell_rect.left() + inset_left + 1.0), cell_rect.bottom()),
+        );
+        let sense = if col.sortable { Sense::click() } else { Sense::hover() };
+        let resp = ui.interact(click_rect, base_id.with(("header", col.id)), sense);
+        if col.sortable && resp.clicked() && !divider_active {
+            outcome.toggle_sort = Some(col_idx);
+        }
+        if resp.hovered() && col.sortable {
+            ui.painter().rect_filled(
+                click_rect.shrink(1.0),
+                2.0,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14),
+            );
+        }
+        paint_button_focus_ring(ui, click_rect.shrink(1.0), 2.0, col.sortable && resp.has_focus());
+
+        let is_sorted = active_sort.filter(|(idx, _)| *idx == col_idx);
+        let label_text = match is_sorted {
+            Some((_, TableSortDirection::Ascending)) => format!("{} ▲", col.label),
+            Some((_, TableSortDirection::Descending)) => format!("{} ▼", col.label),
+            None => col.label.to_owned(),
+        };
+        let text_color = if is_sorted.is_some() {
+            ui.visuals().strong_text_color()
+        } else {
+            ui.visuals().text_color()
+        };
+        let mut job = egui::text::LayoutJob::simple_singleline(
+            label_text,
+            egui::TextStyle::Body.resolve(ui.style()),
+            text_color,
+        );
+        job.wrap = egui::text::TextWrapping {
+            max_width: (click_rect.width() - 12.0).max(1.0),
+            max_rows: 1,
+            break_anywhere: true,
+            overflow_character: Some('…'),
+        };
+        let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+        let text_x = if col.numeric {
+            (click_rect.right() - 6.0 - galley.size().x).max(click_rect.left() + 6.0)
+        } else {
+            click_rect.left() + 6.0
+        };
+        ui.painter().galley(
+            egui::pos2(text_x, click_rect.center().y - galley.size().y * 0.5),
+            galley,
+            text_color,
+        );
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, col.sortable, col.label));
+    }
+
+    outcome
+}
+
+pub fn show_workspace_snapshot_recovery(
+    ui: &mut Ui,
+    id_salt: &str,
+    reason: SnapshotRecoveryReason,
+    raw_details: &str,
+) -> SnapshotRecoveryAction {
+    ui.add(egui::Label::new(reason.summary()).wrap());
+    let details = scrub_snapshot_recovery_details(raw_details);
+    if !details.is_empty() {
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(crate::i18n::text("msg.85dcf639a545508d"))
+            .id_salt((id_salt, "snapshot-recovery-details"))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(&details)
+                            .monospace()
+                            .small()
+                            .color(ui.visuals().weak_text_color()),
+                    )
+                    .wrap(),
+                );
+            });
+    }
+    ui.add_space(6.0);
+    let (reset, reload) = snapshot_recovery_actions(ui);
+    SnapshotRecoveryAction { reset, reload }
 }
 
 pub fn application_exit_actions(ui: &mut Ui) -> (bool, bool) {
@@ -6784,12 +7595,14 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             }
         }
         Icon::Compare => {
-            box_at(0., 1., 6., 15.);
-            box_at(10., 1., 16., 15.);
-            line(&[(3., 5.), (13., 5.)]);
-            line(&[(10., 3.), (13., 5.), (10., 7.)]);
-            line(&[(13., 11.), (3., 11.)]);
-            line(&[(6., 9.), (3., 11.), (6., 13.)]);
+            // Two document sheets with highlighted diff markers (distinct from Transfer).
+            box_at(1.0, 1.5, 7.5, 14.5);
+            box_at(8.5, 1.5, 15.0, 14.5);
+            line(&[(2.6, 5.0), (5.9, 5.0)]);
+            line(&[(2.6, 8.2), (5.9, 8.2)]);
+            line(&[(4.25, 6.6), (4.25, 9.8)]);
+            line(&[(10.1, 5.0), (13.4, 5.0)]);
+            line(&[(10.1, 11.2), (13.4, 11.2)]);
         }
         Icon::Vault => {
             box_at(1., 6., 15., 15.);
@@ -6842,45 +7655,31 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(8., 3.), (8., 8.), (12., 10.)]);
         }
         Icon::DiskAuditor => {
-            static TROY_ICON_PNG: &[u8] = include_bytes!("../assets/troy-app-icon.png");
-            let key = egui::Id::unique("quasar_troy_app_icon_tex");
-            let cached = ui
-                .ctx()
-                .data(|d| d.get_temp::<egui::TextureHandle>(key).map(|h| h.id()));
-            let tex_id = if let Some(id) = cached {
-                Some(id)
-            } else if let Ok(img) = image::load_from_memory(TROY_ICON_PNG) {
-                let rgba = img.to_rgba8();
-                let size = [rgba.width() as usize, rgba.height() as usize];
-                let color_image = egui::ColorImage::from_rgba_unmultiplied(size, rgba.as_raw());
-                let handle = ui.ctx().load_texture(
-                    "quasar_troy_app_icon",
-                    color_image,
-                    egui::TextureOptions::LINEAR,
-                );
-                let id = handle.id();
-                ui.ctx().data_mut(|d| d.insert_temp(key, handle));
-                Some(id)
-            } else {
-                None
-            };
-            if let Some(tex_id) = tex_id {
-                let tint = if ui.is_enabled() {
-                    egui::Color32::WHITE
-                } else {
-                    egui::Color32::from_white_alpha(105)
-                };
-                let icon_rect = rect.expand(2.0);
-                ui.painter().image(
-                    tex_id,
-                    icon_rect,
-                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
-                    tint,
-                );
-            } else {
-                let ring_stroke = Stroke::new(1.5_f32, stroke.color);
-                ui.painter()
-                    .circle_stroke(p(8., 8.), rect.width() * 0.44, ring_stroke);
+            // Colorful segmented donut ("бублик") chart icon.
+            let center = p(8., 8.);
+            let radius = rect.width() * 0.36;
+            let thickness = (rect.width() * 0.17).max(2.2);
+            let alpha = if ui.is_enabled() { 255 } else { 105 };
+            let segments: [(f32, f32, egui::Color32); 5] = [
+                (0.0, 0.28, egui::Color32::from_rgba_unmultiplied(45, 212, 191, alpha)),
+                (0.28, 0.50, egui::Color32::from_rgba_unmultiplied(56, 189, 248, alpha)),
+                (0.50, 0.69, egui::Color32::from_rgba_unmultiplied(250, 204, 21, alpha)),
+                (0.69, 0.86, egui::Color32::from_rgba_unmultiplied(251, 146, 60, alpha)),
+                (0.86, 1.00, egui::Color32::from_rgba_unmultiplied(192, 132, 252, alpha)),
+            ];
+            let gap = 0.015_f32;
+            for (start_t, end_t, color) in segments {
+                let a0 = (start_t + gap) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let a1 = (end_t - gap) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let steps = 8usize;
+                let pts: Vec<egui::Pos2> = (0..=steps)
+                    .map(|i| {
+                        let t = i as f32 / steps as f32;
+                        let a = a0 + (a1 - a0) * t;
+                        egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                    })
+                    .collect();
+                ui.painter().add(egui::Shape::line(pts, Stroke::new(thickness, color)));
             }
         }
 
@@ -6893,9 +7692,12 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(13., 11.), (15., 11.)]);
         }
         Icon::ResetSplit => {
-            box_at(1., 2., 15., 14.);
-            line(&[(5.5, 5.5), (10.5, 10.5)]);
-            line(&[(10.5, 5.5), (5.5, 10.5)]);
+            // Single unified pane with inward converging brackets (no close-like X).
+            box_at(1.5, 2.0, 14.5, 14.0);
+            line(&[(4.5, 8.0), (6.8, 8.0)]);
+            line(&[(5.5, 6.2), (6.8, 8.0), (5.5, 9.8)]);
+            line(&[(11.5, 8.0), (9.2, 8.0)]);
+            line(&[(10.5, 6.2), (9.2, 8.0), (10.5, 9.8)]);
         }
         Icon::Copy => {
             line(&[(2., 11.), (2., 2.), (11., 2.)]);
@@ -6965,8 +7767,13 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(5., 2.), (11., 8.), (5., 14.)]);
         }
         Icon::Record => {
+            let red = if ui.is_enabled() {
+                egui::Color32::from_rgb(230, 68, 68)
+            } else {
+                egui::Color32::from_rgba_unmultiplied(230, 68, 68, 105)
+            };
             ui.painter()
-                .circle_filled(p(8., 8.), rect.width() * 0.32, stroke.color);
+                .circle_filled(p(8., 8.), rect.width() * 0.32, red);
         }
         Icon::Stop => {
             ui.painter().rect_filled(
@@ -6991,15 +7798,16 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(10., 10.), (15., 15.)]);
         }
         Icon::Encoding => {
-            let center = rect.center();
-            let peak = egui::pos2(center.x, rect.top());
-            ui.painter().add(egui::Shape::line(
-                vec![rect.left_bottom(), peak, rect.right_bottom()], stroke,
-            ));
-            ui.painter().line_segment([
-                egui::pos2(center.x - rect.width() * 0.27, center.y + 2.),
-                egui::pos2(center.x + rect.width() * 0.27, center.y + 2.),
-            ], stroke);
+            // Clean globe/character-set grid without tiny illegible "UTF" text.
+            ui.painter().circle_stroke(
+                p(8.0, 8.0),
+                rect.width() * 0.40,
+                Stroke::new(1.5_f32, stroke.color),
+            );
+            line(&[(2.0, 8.0), (14.0, 8.0)]);
+            line(&[(8.0, 1.8), (8.0, 14.2)]);
+            line(&[(3.2, 4.8), (12.8, 4.8)]);
+            line(&[(3.2, 11.2), (12.8, 11.2)]);
         }
         Icon::Break => {
             let center = rect.center();
@@ -7011,20 +7819,39 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             ], stroke));
         }
         Icon::Ai => {
-            ui.painter().text(
-                rect.center(),
-                egui::Align2::CENTER_CENTER,
-                "AI",
-                egui::FontId::proportional(rect.height()),
-                stroke.color,
-            );
+            // Sparkle star silhouette without fixed "AI" letters.
+            line(&[
+                (8.0, 1.5),
+                (9.6, 6.4),
+                (14.5, 8.0),
+                (9.6, 9.6),
+                (8.0, 14.5),
+                (6.4, 9.6),
+                (1.5, 8.0),
+                (6.4, 6.4),
+                (8.0, 1.5),
+            ]);
+            line(&[(12.8, 1.8), (12.8, 4.2)]);
+            line(&[(11.6, 3.0), (14.0, 3.0)]);
         }
         Icon::HistoryBubble => {
-            box_at(1., 2., 15., 12.);
-            line(&[(4., 12.), (4., 15.), (8., 12.)]);
-            for x in [5., 8., 11.] {
-                ui.painter().circle_filled(p(x, 7.), 0.9, stroke.color);
-            }
+            // Clock with counter-clockwise history arrow (distinct from chat bubble).
+            let center = p(8.5, 8.5);
+            let radius = rect.width() * 0.36;
+            let a0 = std::f32::consts::PI * 0.85;
+            let a1 = a0 - std::f32::consts::TAU * 0.78;
+            let steps = 18usize;
+            let pts: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = a0 + (a1 - a0) * t;
+                    egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                })
+                .collect();
+            ui.painter()
+                .add(egui::Shape::line(pts, Stroke::new(1.5_f32, stroke.color)));
+            line(&[(2.4, 4.2), (2.8, 7.6), (6.0, 6.6)]);
+            line(&[(8.5, 5.2), (8.5, 8.5), (11.2, 9.8)]);
         }
         Icon::Tabs => {
             box_at(1., 4., 12., 15.);
@@ -7082,7 +7909,14 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(5., 10.5), (12., 10.5)]);
             line(&[(5., 13.), (9.5, 13.)]);
         }
-        Icon::Macros => paint_icon(ui, rect, Icon::Play, stroke),
+        Icon::Macros => {
+            line(&[(7.0, 1.5), (3.0, 8.2), (7.2, 8.2), (5.5, 14.5), (12.0, 6.8), (7.8, 6.8), (9.4, 1.5)]);
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![p(10.5, 10.0), p(15.0, 12.5), p(10.5, 15.0)],
+                stroke.color,
+                Stroke::NONE,
+            ));
+        }
         Icon::Snippets => {
             line(&[(5.0, 4.0), (1.5, 8.0), (5.0, 12.0)]);
             line(&[(9.5, 2.5), (6.5, 13.5)]);
@@ -7094,6 +7928,59 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
                 line(&[(x + 1., 5.), (x + 3., 5.)]);
                 line(&[(x + 1., 12.), (x + 3., 12.)]);
             }
+        }
+        Icon::PortForward => {
+            ui.painter()
+                .circle_stroke(p(3.0, 5.2), rect.width() * 0.11, stroke);
+            ui.painter()
+                .circle_stroke(p(13.0, 10.8), rect.width() * 0.11, stroke);
+            line(&[(5.0, 5.2), (13.8, 5.2)]);
+            line(&[(11.2, 2.8), (13.8, 5.2), (11.2, 7.6)]);
+            line(&[(11.0, 10.8), (2.2, 10.8)]);
+            line(&[(4.8, 8.4), (2.2, 10.8), (4.8, 13.2)]);
+        }
+        Icon::Monitor => {
+            box_at(1.0, 2.0, 15.0, 14.0);
+            line(&[
+                (2.2, 8.8),
+                (4.6, 8.8),
+                (6.0, 4.4),
+                (7.8, 11.8),
+                (9.6, 6.2),
+                (11.0, 8.8),
+                (13.8, 8.8),
+            ]);
+        }
+        Icon::Reconnect => {
+            // Plug/socket at left-bottom.
+            line(&[(2.0, 9.0), (2.0, 13.2), (6.2, 13.2)]);
+            line(&[(1.8, 13.4), (0.8, 14.4)]);
+            line(&[(4.0, 7.6), (5.5, 9.1)]);
+            line(&[(6.0, 9.6), (7.5, 11.1)]);
+            // Circular arrow arcing around top-right.
+            let center = p(8.6, 7.8);
+            let radius = rect.width() * 0.34;
+            let a0 = -std::f32::consts::PI * 0.95;
+            let a1 = std::f32::consts::PI * 0.35;
+            let steps = 16usize;
+            let pts: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = a0 + (a1 - a0) * t;
+                    egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                })
+                .collect();
+            let tip = *pts.last().unwrap();
+            ui.painter().add(egui::Shape::line(pts, stroke));
+            let arrow_len = rect.width() * 0.2;
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(tip.x - arrow_len * 0.9, tip.y - arrow_len * 0.35),
+                    tip,
+                    egui::pos2(tip.x + arrow_len * 0.2, tip.y - arrow_len * 0.95),
+                ],
+                stroke,
+            ));
         }
         Icon::Up | Icon::Upload => {
             line(&[(8., 13.), (8., 2.)]);
@@ -7170,48 +8057,52 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             box_at(5., 9., 11., 15.);
         }
         Icon::Spreadsheet => {
-            box_at(1., 1., 11., 14.);
-            line(&[(1., 5.), (11., 5.)]);
-            line(&[(1., 9.), (11., 9.)]);
-            line(&[(5., 1.), (5., 14.)]);
-            line(&[(13., 2.), (13., 11.)]);
-            line(&[(10., 8.), (13., 11.), (16., 8.)]);
-            ui.painter().rect_filled(
-                egui::Rect::from_min_max(p(1., 9.), p(11., 16.)),
-                0.,
-                ui.visuals().extreme_bg_color,
-            );
-            ui.painter().text(
-                p(6., 12.5),
-                egui::Align2::CENTER_CENTER,
-                "XLS",
-                egui::FontId::monospace(rect.height() * 0.29),
-                stroke.color,
-            );
+            // Table grid with outward export arrow (no tiny illegible "XLS" insert).
+            box_at(1.0, 2.0, 10.5, 14.0);
+            line(&[(1.0, 6.0), (10.5, 6.0)]);
+            line(&[(1.0, 10.0), (10.5, 10.0)]);
+            line(&[(5.5, 2.0), (5.5, 14.0)]);
+            line(&[(11.5, 8.0), (15.2, 8.0)]);
+            line(&[(13.0, 5.6), (15.2, 8.0), (13.0, 10.4)]);
         }
         Icon::Refresh => {
-            line(&[
-                (14., 6.),
-                (12., 3.),
-                (8., 2.),
-                (4., 4.),
-                (2., 8.),
-                (4., 12.),
-                (8., 14.),
-                (12., 12.),
-            ]);
-            line(&[(10., 6.), (14., 6.), (14., 2.)]);
+            let center = p(8.0, 8.0);
+            let radius = rect.width() * 0.36;
+            let a0 = -std::f32::consts::FRAC_PI_6;
+            let a1 = a0 + std::f32::consts::TAU * 0.80;
+            let steps = 20usize;
+            let pts: Vec<egui::Pos2> = (0..=steps)
+                .map(|i| {
+                    let t = i as f32 / steps as f32;
+                    let a = a0 - (a1 - a0) * t;
+                    egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                })
+                .collect();
+            ui.painter().add(egui::Shape::line(pts, stroke));
+            let head = egui::pos2(center.x + a0.cos() * radius, center.y + a0.sin() * radius);
+            let al = rect.width() * 0.2;
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(head.x - al * 1.1, head.y),
+                    head,
+                    egui::pos2(head.x, head.y - al * 1.1),
+                ],
+                stroke,
+            ));
         }
         Icon::Transfer => {
-            line(&[(1., 5.), (14., 5.), (11., 2.)]);
-            line(&[(15., 11.), (2., 11.), (5., 14.)]);
+            // Document sheet with single directional arrow (distinct from swap/sync & Compare).
+            line(&[(1.5, 2.0), (7.5, 2.0), (9.5, 4.0), (9.5, 14.0), (1.5, 14.0), (1.5, 2.0)]);
+            line(&[(7.0, 8.0), (14.8, 8.0)]);
+            line(&[(11.8, 5.0), (14.8, 8.0), (11.8, 11.0)]);
         }
         Icon::Rename => {
-            line(&[(1., 12.), (3., 4.), (5., 12.)]);
-            line(&[(2., 9.), (4., 9.)]);
-            line(&[(8., 2.), (14., 2.)]);
-            line(&[(11., 2.), (11., 14.)]);
-            line(&[(8., 14.), (14., 14.)]);
+            // Input field box with vertical text caret (replaces A + I).
+            box_at(1.0, 4.0, 15.0, 12.0);
+            line(&[(10.2, 2.2), (10.2, 13.8)]);
+            line(&[(8.6, 2.2), (11.8, 2.2)]);
+            line(&[(8.6, 13.8), (11.8, 13.8)]);
+            line(&[(3.2, 8.0), (7.4, 8.0)]);
         }
         Icon::Edit => {
             line(&[
@@ -7231,15 +8122,24 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(7., 7.), (7., 11.)]);
             line(&[(10., 7.), (10., 11.)]);
         }
-        Icon::Archive | Icon::Extract => {
-            box_at(2., 6., 14., 14.);
-            box_at(1., 3., 15., 6.);
-            if matches!(icon, Icon::Extract) {
-                line(&[(8., 12.), (8., 7.)]);
-                line(&[(5., 10.), (8., 7.), (11., 10.)]);
-            } else {
-                line(&[(6., 9.), (10., 9.)]);
-            }
+        Icon::Archive => {
+            // Archive box with zipper track and inward compress arrow.
+            box_at(1.5, 2.0, 14.5, 5.0);
+            box_at(2.5, 5.0, 13.5, 14.5);
+            // Zipper teeth
+            line(&[(6.5, 7.0), (8.2, 7.0)]);
+            line(&[(7.8, 9.0), (9.5, 9.0)]);
+            // Downward arrow
+            line(&[(8.0, 10.6), (8.0, 13.3)]);
+            line(&[(6.2, 11.7), (8.0, 13.3), (9.8, 11.7)]);
+        }
+        Icon::Extract => {
+            // Open archive box with upward extract arrow.
+            line(&[(2.5, 7.0), (2.5, 14.5), (13.5, 14.5), (13.5, 7.0)]);
+            line(&[(2.5, 7.0), (1.0, 4.5)]);
+            line(&[(13.5, 7.0), (15.0, 4.5)]);
+            line(&[(8.0, 12.2), (8.0, 2.2)]);
+            line(&[(4.8, 5.4), (8.0, 2.2), (11.2, 5.4)]);
         }
         Icon::Power => {
             line(&[(8., 1.), (8., 8.)]);
@@ -7262,10 +8162,21 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             line(&[(5., 8.), (7., 10.), (11., 6.)]);
         }
         Icon::Permissions => {
-            for (y, knob) in [(3., 5.), (8., 11.), (13., 7.)] {
-                line(&[(2., y), (14., y)]);
-                ui.painter().circle_filled(p(knob, y), rect.width() / 9., stroke.color);
-            }
+            // Shield with keyhole.
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    p(8.0, 1.5),
+                    p(14.0, 3.8),
+                    p(13.5, 9.5),
+                    p(8.0, 14.8),
+                    p(2.5, 9.5),
+                    p(2.0, 3.8),
+                ],
+                stroke,
+            ));
+            ui.painter()
+                .circle_stroke(p(8.0, 7.2), rect.width() * 0.12, stroke);
+            line(&[(8.0, 9.0), (8.0, 11.6)]);
         }
         Icon::Plus => {
             line(&[(2., 8.), (14., 8.)]);
@@ -7298,6 +8209,202 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
         Icon::Restore => {
             line(&[(6., 3.), (13., 3.), (13., 10.)]);
             line(&[(3., 6.), (10., 6.), (10., 13.), (3., 13.), (3., 6.)]);
+        }
+        Icon::CommandPalette => {
+            // Magnifying glass with command list lines (distinct from terminal prompt).
+            ui.painter().circle_stroke(
+                p(5.4, 5.6),
+                rect.width() * 0.22,
+                Stroke::new(1.5_f32, stroke.color),
+            );
+            line(&[(7.8, 8.0), (10.2, 10.4)]);
+            line(&[(10.6, 3.6), (14.8, 3.6)]);
+            line(&[(10.6, 7.2), (14.8, 7.2)]);
+            line(&[(3.0, 13.2), (14.8, 13.2)]);
+        }
+        Icon::Calculator => {
+            box_at(1.5, 1.5, 14.5, 14.5);
+            line(&[(8.0, 1.5), (8.0, 14.5)]);
+            line(&[(1.5, 8.0), (14.5, 8.0)]);
+            line(&[(3.2, 4.8), (6.4, 4.8)]);
+            line(&[(4.8, 3.2), (4.8, 6.4)]);
+            line(&[(9.6, 4.8), (12.8, 4.8)]);
+            line(&[(3.5, 10.0), (6.1, 12.6)]);
+            line(&[(6.1, 10.0), (3.5, 12.6)]);
+            line(&[(9.6, 10.4), (12.8, 10.4)]);
+            line(&[(9.6, 12.4), (12.8, 12.4)]);
+        }
+        Icon::TextEditor => {
+            line(&[(2.0, 1.5), (9.5, 1.5), (12.0, 4.0), (12.0, 7.0)]);
+            line(&[(2.0, 1.5), (2.0, 14.5), (9.0, 14.5)]);
+            line(&[(4.2, 5.5), (8.8, 5.5)]);
+            line(&[(4.2, 8.5), (7.8, 8.5)]);
+            line(&[(4.2, 11.5), (6.8, 11.5)]);
+            line(&[(9.2, 13.8), (14.5, 8.5), (13.0, 7.0), (7.7, 12.3), (7.2, 14.3), (9.2, 13.8)]);
+        }
+        Icon::ImageViewer => {
+            box_at(1.0, 2.0, 15.0, 14.0);
+            ui.painter()
+                .circle_stroke(p(5.2, 5.8), rect.width() * 0.1, stroke);
+            line(&[(2.0, 12.8), (6.2, 8.4), (9.2, 11.2), (11.6, 8.8), (14.2, 12.8)]);
+        }
+        Icon::WakeOnLan => {
+            line(&[(7.0, 3.0), (7.0, 8.5)]);
+            line(&[
+                (4.0, 4.8),
+                (2.2, 7.2),
+                (2.2, 10.8),
+                (4.6, 13.8),
+                (9.4, 13.8),
+                (11.8, 10.8),
+                (11.8, 7.6),
+            ]);
+            line(&[(10.2, 3.6), (12.4, 4.4), (13.2, 6.6)]);
+            line(&[(10.8, 1.4), (14.0, 2.8), (15.0, 6.0)]);
+        }
+        Icon::LocalServers => {
+            box_at(1.5, 1.5, 14.5, 5.3);
+            box_at(1.5, 6.1, 14.5, 9.9);
+            box_at(1.5, 10.7, 14.5, 14.5);
+            for y in [3.4, 8.0, 12.6] {
+                ui.painter()
+                    .circle_filled(p(4.0, y), (rect.width() * 0.055).max(1.2), stroke.color);
+                line(&[(7.2, y), (12.5, y)]);
+            }
+        }
+        Icon::OpenPorts => {
+            box_at(1.5, 2.5, 14.5, 13.5);
+            line(&[(4.5, 2.5), (4.5, 6.5)]);
+            line(&[(8.0, 2.5), (8.0, 6.5)]);
+            line(&[(11.5, 2.5), (11.5, 6.5)]);
+            line(&[(4.0, 10.2), (12.0, 10.2)]);
+            ui.painter()
+                .circle_filled(p(12.2, 10.2), (rect.width() * 0.065).max(1.3), stroke.color);
+        }
+        Icon::PortScanner => {
+            ui.painter()
+                .circle_stroke(p(8.0, 8.0), rect.width() * 0.42, stroke);
+            ui.painter()
+                .circle_stroke(p(8.0, 8.0), rect.width() * 0.22, Stroke::new(1.1, stroke.color));
+            line(&[(8.0, 8.0), (13.2, 3.6)]);
+            ui.painter()
+                .circle_filled(p(11.4, 5.2), (rect.width() * 0.075).max(1.5), stroke.color);
+            ui.painter()
+                .circle_filled(p(5.2, 10.6), (rect.width() * 0.065).max(1.3), stroke.color);
+        }
+        Icon::NetworkTopology => {
+            let r = (rect.width() * 0.11).max(1.8);
+            line(&[(8.0, 8.0), (3.0, 3.2)]);
+            line(&[(8.0, 8.0), (13.0, 3.2)]);
+            line(&[(8.0, 8.0), (3.0, 12.8)]);
+            line(&[(8.0, 8.0), (13.0, 12.8)]);
+            ui.painter().circle_filled(p(8.0, 8.0), r * 1.15, stroke.color);
+            for (x, y) in [(3.0, 3.2), (13.0, 3.2), (3.0, 12.8), (13.0, 12.8)] {
+                ui.painter().circle_stroke(p(x, y), r, stroke);
+            }
+        }
+        Icon::Ping => {
+            line(&[
+                (1.0, 8.5),
+                (4.2, 8.5),
+                (5.8, 3.0),
+                (8.2, 13.2),
+                (10.2, 6.2),
+                (11.8, 8.5),
+                (15.0, 8.5),
+            ]);
+        }
+        Icon::Traceroute => {
+            let r = (rect.width() * 0.1).max(1.6);
+            ui.painter().circle_stroke(p(3.0, 12.5), r, stroke);
+            ui.painter().circle_stroke(p(8.0, 7.5), r, stroke);
+            ui.painter().circle_filled(p(13.0, 3.5), r, stroke.color);
+            line(&[(4.2, 11.3), (6.8, 8.7)]);
+            line(&[(9.2, 6.5), (11.8, 4.5)]);
+            line(&[(10.2, 3.2), (13.0, 3.5), (12.6, 6.3)]);
+        }
+        Icon::TracerouteMap => {
+            ui.painter()
+                .circle_stroke(p(7.5, 8.5), rect.width() * 0.36, stroke);
+            line(&[(2.2, 8.5), (12.8, 8.5)]);
+            line(&[(7.5, 3.0), (5.5, 8.5), (7.5, 14.0)]);
+            line(&[(7.5, 3.0), (9.5, 8.5), (7.5, 14.0)]);
+            ui.painter()
+                .circle_filled(p(12.6, 3.6), (rect.width() * 0.11).max(1.8), stroke.color);
+            line(&[(8.8, 7.2), (12.2, 4.0)]);
+        }
+        Icon::RunOnHosts => {
+            box_at(1.0, 1.5, 11.0, 9.5);
+            line(&[(3.2, 4.0), (5.6, 5.6), (3.2, 7.2)]);
+            line(&[(6.5, 7.0), (9.2, 7.0)]);
+            line(&[(4.0, 11.5), (13.5, 11.5), (13.5, 4.5)]);
+            line(&[(6.0, 14.0), (15.0, 14.0), (15.0, 7.5)]);
+        }
+        Icon::KnownHosts => {
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    p(8.0, 1.5),
+                    p(14.0, 3.8),
+                    p(13.4, 9.6),
+                    p(8.0, 14.8),
+                    p(2.6, 9.6),
+                    p(2.0, 3.8),
+                ],
+                stroke,
+            ));
+            line(&[(5.2, 8.2), (7.4, 10.4), (11.2, 6.0)]);
+        }
+        Icon::SaveWorkspaceSet => {
+            box_at(1.5, 2.0, 14.5, 14.0);
+            line(&[(1.5, 5.2), (14.5, 5.2)]);
+            line(&[(5.5, 2.0), (5.5, 5.2)]);
+            line(&[(9.8, 2.0), (9.8, 5.2)]);
+            line(&[(8.0, 7.0), (8.0, 12.2)]);
+            line(&[(5.5, 9.8), (8.0, 12.2), (10.5, 9.8)]);
+        }
+        Icon::WorkspaceSets => {
+            box_at(1.5, 4.5, 12.0, 14.0);
+            line(&[(1.5, 7.5), (12.0, 7.5)]);
+            line(&[(4.5, 2.0), (14.5, 2.0), (14.5, 11.5), (12.0, 11.5)]);
+            line(&[(4.5, 2.0), (4.5, 4.5)]);
+        }
+        Icon::KeyGenerator => {
+            ui.painter()
+                .circle_stroke(p(5.2, 8.0), rect.width() * 0.21, stroke);
+            line(&[(8.5, 8.0), (15.0, 8.0)]);
+            line(&[(12.2, 8.0), (12.2, 11.0)]);
+            line(&[(14.4, 8.0), (14.4, 10.5)]);
+        }
+        Icon::SshAgent => {
+            ui.painter().add(egui::Shape::closed_line(
+                vec![
+                    p(8.0, 1.5),
+                    p(14.0, 3.8),
+                    p(13.4, 9.6),
+                    p(8.0, 14.8),
+                    p(2.6, 9.6),
+                    p(2.0, 3.8),
+                ],
+                stroke,
+            ));
+            ui.painter()
+                .circle_stroke(p(6.4, 7.8), rect.width() * 0.11, stroke);
+            line(&[(8.0, 7.8), (11.6, 7.8)]);
+            line(&[(10.4, 7.8), (10.4, 9.8)]);
+        }
+        Icon::Tunnels => {
+            box_at(1.5, 3.5, 14.5, 12.5);
+            line(&[(4.0, 6.6), (12.0, 6.6)]);
+            line(&[(9.8, 4.8), (12.0, 6.6), (9.8, 8.4)]);
+            line(&[(12.0, 9.8), (4.0, 9.8)]);
+            line(&[(6.2, 8.0), (4.0, 9.8), (6.2, 11.6)]);
+        }
+        Icon::WinRm => {
+            box_at(1.0, 4.0, 12.5, 14.0);
+            line(&[(3.2, 7.2), (5.8, 9.2), (3.2, 11.2)]);
+            line(&[(6.8, 11.0), (10.2, 11.0)]);
+            line(&[(10.8, 2.2), (13.6, 2.2), (14.8, 5.0)]);
+            line(&[(11.5, 4.2), (13.0, 4.8)]);
         }
         Icon::Close => {
             line(&[(3., 3.), (13., 13.)]);
@@ -7411,6 +8518,7 @@ impl ValueFilter {
         let mut values: Vec<_> = values.into_iter().collect();
         values.sort_by_key(|v| display(v).to_lowercase());
         egui::ComboBox::from_id_salt(id)
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
             .selected_text(format!(
                 "{}: {}",
                 label,

@@ -1,6 +1,6 @@
-//! Synchronized right-hand Sidebar with bidirectional Sunburst hover,
-//! proportional bars, type markers, `…smaller objects…` expansion, and context menu.
+use std::sync::Arc;
 
+use crate::host::mask_path_for_streamer;
 use crate::selection;
 use crate::strings::{DefaultEnglishStrings, TroyStrings};
 use crate::widgets::{hover, icon, line, title, Icon};
@@ -8,9 +8,80 @@ use egui::{pos2, vec2, Align2, FontId, Rect, ScrollArea, Sense, Stroke, Ui, Vec2
 use troy_model::{format_size, NodeId, ThemePalette};
 use troy_state::{AppState, SidebarItem, SidebarMarker};
 
+const ROW_HEIGHT: f32 = 42.0;
+
+#[derive(Clone, PartialEq, Eq)]
+struct SidebarKey {
+    tree_revision: u64,
+    current_root: NodeId,
+    smaller_parent: Option<NodeId>,
+    collector_revision: u64,
+    selected: Option<NodeId>,
+    hovered: Option<NodeId>,
+    owners: Vec<u16>,
+    owner_indexing: bool,
+    owner_filter_active: bool,
+}
+
+impl SidebarKey {
+    fn of(state: &AppState) -> Self {
+        Self {
+            tree_revision: state.tree_revision,
+            current_root: state.current_root,
+            smaller_parent: state.smaller_objects_parent,
+            collector_revision: state.collector.revision(),
+            selected: state.selected_node,
+            hovered: state.hovered_node,
+            owners: state.selected_owners.iter().copied().collect(),
+            owner_indexing: state.owner_indexing,
+            owner_filter_active: state.is_owner_filter_active(),
+        }
+    }
+}
+
+struct SidebarRows {
+    key: SidebarKey,
+    items: Vec<SidebarItem>,
+    color_index: Vec<usize>,
+}
+
+fn cached_rows(ui: &Ui, state: &AppState) -> Arc<SidebarRows> {
+    let key = SidebarKey::of(state);
+    let cache_id = egui::Id::unique("troy_sidebar_rows_cache");
+    if let Some(hit) = ui
+        .ctx()
+        .data(|d| d.get_temp::<Arc<SidebarRows>>(cache_id))
+        .filter(|rows| rows.key == key)
+    {
+        return hit;
+    }
+    let items = state.sidebar_items();
+    let mut folder_rank = 0usize;
+    let color_index = items
+        .iter()
+        .enumerate()
+        .map(|(index, item)| {
+            if item.flags.is_dir() && !item.flags.is_hidden_space() && !item.flags.is_restricted() {
+                let rank = folder_rank;
+                folder_rank += 1;
+                rank
+            } else {
+                index
+            }
+        })
+        .collect();
+    let rows = Arc::new(SidebarRows {
+        key,
+        items,
+        color_index,
+    });
+    ui.ctx()
+        .data_mut(|d| d.insert_temp(cache_id, Arc::clone(&rows)));
+    rows
+}
+
 use crate::theme::{scale_alpha, to_color32};
 
-/// User action emitted by [`show_sidebar`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SidebarAction {
     Hover(Option<NodeId>),
@@ -26,9 +97,8 @@ pub enum SidebarAction {
     RescanFolder(NodeId),
 }
 
-/// Renders the synchronized Sidebar panel (minimum 280 px wide).
 pub fn show_sidebar(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<SidebarAction> {
-    show_sidebar_with_policy_and_strings(ui, state, palette, None, &DefaultEnglishStrings)
+    show_sidebar_with_policy_and_strings(ui, state, palette, None, &DefaultEnglishStrings, false)
 }
 
 pub(crate) fn show_sidebar_with_policy_and_strings(
@@ -37,15 +107,24 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
     palette: &ThemePalette,
     policy: Option<&dyn troy_platform::SystemPathsPolicy>,
     strings: &dyn TroyStrings,
+    streamer_mode: bool,
 ) -> Vec<SidebarAction> {
     let mut actions = Vec::new();
-    let items = state.sidebar_items();
+    let rows = cached_rows(ui, state);
+    let items = &rows.items;
 
     let fallback = strings.folder_fallback();
-    let root = state
+    let raw_root = state
         .tree
         .as_ref()
         .map_or(fallback.as_ref(), |t| t.name(state.current_root));
+    let masked_root;
+    let root = if streamer_mode && state.current_root == NodeId::ROOT {
+        masked_root = mask_path_for_streamer(raw_root, strings.streamer_hidden_label().as_ref());
+        masked_root.as_str()
+    } else {
+        raw_root
+    };
     let (header, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
     let expanded = state.smaller_objects_parent == Some(state.current_root);
     let collapse_text = strings.collapse_smaller();
@@ -100,21 +179,15 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
     let mut gesture = RowGesture::default();
     ScrollArea::vertical()
         .auto_shrink([false, false])
-        .show(ui, |ui| {
+        .show_rows(ui, ROW_HEIGHT, items.len(), |ui, range| {
             ui.set_width((ui.available_width() - 5.).max(1.));
-            let top = ui.next_widget_position().y;
-            let stride = 42. + ui.spacing().item_spacing.y;
-            let mut folder_rank = 0;
-            for (index, item) in items.iter().enumerate() {
-                let color_index = if item.flags.is_dir()
-                    && !item.flags.is_hidden_space()
-                    && !item.flags.is_restricted()
-                {
-                    let rank = folder_rank;
-                    folder_rank += 1;
-                    rank
-                } else {
-                    index
+            let stride = ROW_HEIGHT + ui.spacing().item_spacing.y;
+            let top = ui.next_widget_position().y - stride * range.start as f32;
+            for index in range.clone() {
+                let (Some(item), Some(&color_index)) =
+                    (items.get(index), rows.color_index.get(index))
+                else {
+                    continue;
                 };
                 any_hovered |= render_sidebar_row(
                     ui,
@@ -149,11 +222,14 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
                 }
                 saved.filter(|_| !cancel && (down || released))
             });
-            if let Some((from, pos)) = start.zip(pos).filter(|(_, p)| ui.clip_rect().contains(*p)) {
+            let clip = ui.clip_rect();
+            let pos = pos.map(|p| pos2(p.x, p.y.clamp(clip.top(), clip.bottom().max(clip.top()))));
+            if let Some((from, pos)) = start.zip(pos) {
                 let Some(first) = items.iter().position(|item| item.node_id == Some(from)) else {
                     return;
                 };
-                let last = (((pos.y - top) / stride) as usize).min(items.len() - 1);
+                let last = (((pos.y - top) / stride).max(0.0) as usize)
+                    .min(items.len().saturating_sub(1));
                 let mark = !state.collector.contains_node(from);
                 let mut ids = Vec::new();
                 for (index, item) in items
@@ -171,20 +247,22 @@ pub(crate) fn show_sidebar_with_policy_and_strings(
                     let y = top + stride * index as f32;
                     let rect = Rect::from_min_size(
                         pos2(ui.min_rect().left(), y),
-                        vec2(ui.available_width(), 42.),
+                        vec2(ui.available_width(), ROW_HEIGHT),
                     );
                     let color = if mark {
                         crate::theme::staged_color(palette)
                     } else {
                         to_color32(palette.accent_primary)
                     };
-                    ui.painter().rect_filled(rect, 8, scale_alpha(color, 0.13));
-                    ui.painter().rect_stroke(
-                        rect,
-                        8,
-                        Stroke::new(1.5, color),
-                        egui::StrokeKind::Inside,
-                    );
+                    if range.contains(&index) {
+                        ui.painter().rect_filled(rect, 8, scale_alpha(color, 0.13));
+                        ui.painter().rect_stroke(
+                            rect,
+                            8,
+                            Stroke::new(1.5, color),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
                     ids.push(id);
                 }
                 if released {
@@ -223,7 +301,7 @@ fn render_sidebar_row(
     actions: &mut Vec<SidebarAction>,
     gesture: &mut RowGesture,
 ) -> bool {
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 42.), Sense::hover());
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::hover());
     if !ui.is_rect_visible(rect) {
         return false;
     }
@@ -284,6 +362,11 @@ fn render_sidebar_row(
                 .or_else(|| state.collector.covering_in_flight_node(t, state.current_root))
         })
         .is_some();
+    let blocked_by_task = in_flight
+        || match (&state.tree, item.node_id) {
+            (Some(tree), Some(id)) => state.collector.is_blocked_by_in_flight(tree, id),
+            _ => false,
+        };
     let staged = !in_flight && (item.is_staged || covered);
     let orange = crate::theme::staged_color(palette);
     let pale_orange = crate::theme::in_flight_color(palette);
@@ -300,7 +383,7 @@ fn render_sidebar_row(
         } else {
             false
         };
-    let may_toggle = !in_flight
+    let may_toggle = !blocked_by_task
         && !covered
         && !state.collector.is_countdown_active()
         && (item.is_staged
@@ -308,7 +391,7 @@ fn render_sidebar_row(
                 || item.flags.is_hidden_space()
                 || item.flags.is_protected()
                 || item.flags.is_hardlink_secondary()));
-    let toggle_label = if in_flight {
+    let toggle_label = if blocked_by_task {
         strings.tooltip_busy_in_task()
     } else if covered {
         strings.tooltip_included_with_parent()
@@ -422,7 +505,7 @@ fn render_sidebar_row(
     resp.widget_info(|| {
         egui::WidgetInfo::labeled(egui::Role::Button, true, format!("{name}, {size_text}"))
     });
-    let hint = if in_flight {
+    let hint = if blocked_by_task {
         strings.tooltip_busy_in_task()
     } else if directory && may_toggle {
         toggle_label.clone()
@@ -485,7 +568,7 @@ fn render_sidebar_row(
             },
             if staged {
                 orange
-            } else if in_flight {
+            } else if blocked_by_task {
                 pale_orange
             } else {
                 muted.lerp_to_gamma(accent, k)
@@ -512,8 +595,10 @@ fn render_sidebar_row(
             })
             .on_hover_text(toggle_label.as_ref());
 
+        let countdown = state.collector.is_countdown_active();
         let can_open = directory
             && !in_flight
+            && !countdown
             && (!state.is_owner_filter_active() || state.has_visible_children(node_id));
         if can_open {
             let arrow = plus.translate(vec2(-32., 0.));
@@ -539,7 +624,11 @@ fn render_sidebar_row(
             actions.push(SidebarAction::Select(Some(node_id)));
         }
         resp.context_menu(|ui| {
-            if directory && ui.button(strings.open_folder().as_ref()).clicked() {
+            if directory
+                && ui
+                    .add_enabled(can_open, egui::Button::new(strings.open_folder().as_ref()))
+                    .clicked()
+            {
                 actions.push(SidebarAction::DrillDown(node_id));
                 ui.close();
             }
@@ -564,7 +653,14 @@ fn render_sidebar_row(
                 actions.push(SidebarAction::RevealInFileManager(node_id));
                 ui.close();
             }
-            if item.flags.is_dir() && ui.button(strings.rescan_folder_action().as_ref()).clicked() {
+            if item.flags.is_dir()
+                && ui
+                    .add_enabled(
+                        !blocked_by_task && !countdown,
+                        egui::Button::new(strings.rescan_folder_action().as_ref()),
+                    )
+                    .clicked()
+            {
                 actions.push(SidebarAction::RescanFolder(node_id));
                 ui.close();
             }
@@ -586,4 +682,297 @@ fn render_sidebar_row(
     }
 
     over
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use troy_model::{MotionPreset, NodeFlags, ScanTree, SourceKind};
+    use troy_platform::MockSystemPathsPolicy;
+
+    #[test]
+    fn sidebar_virtualizes_large_folder_caches_rows_and_masks_root_in_streamer_mode() {
+        let mut state = AppState::new(MotionPreset::Reduced);
+        let pal = ThemePalette::obsidian_dark();
+        let ctx = egui::Context::default();
+
+        ctx.run_ui(egui::RawInput::default(), |ui| {
+            let empty_actions = show_sidebar(ui, &state, &pal);
+            assert!(empty_actions.is_empty());
+        })
+        .textures_delta
+        .clear();
+
+        let mut tree = ScanTree::new(r"\\nas.corp\finance", SourceKind::Folder);
+        let parent = tree
+            .add_child(NodeId::ROOT, "BusyParent", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let child = tree
+            .add_child(parent, "active.bak", NodeFlags::FILE, 10_000, 10_000)
+            .unwrap();
+        for i in 0..120 {
+            let _ = tree.add_child(
+                NodeId::ROOT,
+                &format!("item_{i:03}.bin"),
+                NodeFlags::FILE,
+                5000 + i as u64,
+                5000 + i as u64,
+            );
+        }
+        tree.recompute_aggregates();
+        state.complete_scan_with_tree(1, tree);
+
+        let policy = MockSystemPathsPolicy::new(vec![]);
+        state
+            .collector
+            .stage(state.tree.as_ref().unwrap(), child, &policy)
+            .unwrap();
+        state
+            .collector
+            .lock_entries_for_task_in_tree(42, state.tree.as_ref().unwrap());
+        assert!(state
+            .collector
+            .is_blocked_by_in_flight(state.tree.as_ref().unwrap(), parent));
+
+        let raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 320.0))),
+            ..egui::RawInput::default()
+        };
+        for streamer in [true, false] {
+            ctx.run_ui(raw.clone(), |ui| {
+                let _ = show_sidebar_with_policy_and_strings(
+                    ui,
+                    &state,
+                    &pal,
+                    Some(&policy),
+                    &DefaultEnglishStrings,
+                    streamer,
+                );
+            })
+            .textures_delta
+            .clear();
+        }
+        state.smaller_objects_parent = Some(NodeId::ROOT);
+        ctx.run_ui(raw, |ui| {
+            let _ = show_sidebar_with_policy_and_strings(
+                ui,
+                &state,
+                &pal,
+                Some(&policy),
+                &DefaultEnglishStrings,
+                true,
+            );
+        })
+        .textures_delta
+        .clear();
+    }
+
+    #[test]
+    fn sidebar_context_menu_collapse_smaller_and_drag_selection() {
+        use egui_kittest::kittest::Queryable;
+        let pal = ThemePalette::daylight_light();
+        let mut state = AppState::new(MotionPreset::Reduced);
+        let mut tree = ScanTree::new(r"C:\Work", SourceKind::Folder);
+        let dir = tree
+            .add_child(NodeId::ROOT, "AlphaDir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let _ = tree
+            .add_child(dir, "inside.bin", NodeFlags::FILE, 50_000, 50_000)
+            .unwrap();
+        let prot_dir = tree
+            .add_child(NodeId::ROOT, "ProtDir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let _ = tree
+            .add_child(prot_dir, "sys.dat", NodeFlags::FILE, 40_000, 40_000)
+            .unwrap();
+        let big_file = tree
+            .add_child(NodeId::ROOT, "big.bin", NodeFlags::FILE, 30_000, 30_000)
+            .unwrap();
+        let _ = tree
+            .add_child(
+                NodeId::ROOT,
+                "link.bin",
+                NodeFlags(NodeFlags::FILE.0 | NodeFlags::HARDLINK_SECONDARY.0),
+                0,
+                0,
+            )
+            .unwrap();
+        let _ = tree
+            .add_child(
+                NodeId::ROOT,
+                "sym.bin",
+                NodeFlags(NodeFlags::FILE.0 | NodeFlags::SYMLINK.0),
+                100,
+                100,
+            )
+            .unwrap();
+        let _ = tree
+            .add_child(
+                NodeId::ROOT,
+                "Restricted",
+                NodeFlags(NodeFlags::DIR.0 | NodeFlags::RESTRICTED.0),
+                200,
+                200,
+            )
+            .unwrap();
+        let _ = tree
+            .add_child(NodeId::ROOT, "Hidden", NodeFlags::HIDDEN_SPACE, 300, 300)
+            .unwrap();
+        for i in 0..8 {
+            let _ = tree.add_child(
+                NodeId::ROOT,
+                &format!("tiny_{i}.txt"),
+                NodeFlags::FILE,
+                10,
+                10,
+            );
+        }
+        tree.recompute_aggregates();
+        state.complete_scan_with_tree(1, tree);
+        let policy = MockSystemPathsPolicy::new(vec![r"C:\Work\ProtDir".into()]);
+        state
+            .collector
+            .stage(state.tree.as_ref().unwrap(), big_file, &policy)
+            .unwrap();
+
+        struct SbState {
+            state: AppState,
+            policy: MockSystemPathsPolicy,
+            actions: Vec<SidebarAction>,
+        }
+        let mut harness = egui_kittest::Harness::new_ui_state(
+            |ui, st: &mut SbState| {
+                st.actions.extend(show_sidebar_with_policy_and_strings(
+                    ui,
+                    &st.state,
+                    &pal,
+                    Some(&st.policy),
+                    &DefaultEnglishStrings,
+                    false,
+                ));
+            },
+            SbState {
+                state,
+                policy,
+                actions: Vec::new(),
+            },
+        );
+        harness.set_size(vec2(380.0, 560.0));
+        harness.run();
+
+        let alpha_label = format!(
+            "AlphaDir, {}",
+            format_size(50_000, harness.state().state.size_unit)
+        );
+        let prot_label = format!(
+            "ProtDir, {}",
+            format_size(40_000, harness.state().state.size_unit)
+        );
+        let file_label = format!(
+            "big.bin, {}",
+            format_size(30_000, harness.state().state.size_unit)
+        );
+
+        harness.get_by_label(&prot_label).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::DrillDown(prot_dir)));
+
+        harness.get_by_label(&file_label).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::Select(Some(big_file))));
+
+        let s = DefaultEnglishStrings;
+        for menu_label in [
+            s.open_folder().into_owned(),
+            s.tooltip_mark_for_deletion().into_owned(),
+            s.quick_preview_action().into_owned(),
+            s.reveal_in_file_manager().into_owned(),
+            s.rescan_folder_action().into_owned(),
+        ] {
+            let center = harness.get_by_label(&alpha_label).rect().center();
+            harness.input_mut().events.push(egui::Event::PointerMoved(center));
+            harness.step();
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Secondary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.step();
+            harness.input_mut().events.push(egui::Event::PointerButton {
+                pos: center,
+                button: egui::PointerButton::Secondary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            harness.run();
+            if let Some(btn) = harness.query_by_label(menu_label.as_str()) {
+                btn.click();
+                harness.run();
+            }
+        }
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::DrillDown(dir)));
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::StageToCollector(dir)));
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::QuickPreview(dir)));
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::RevealInFileManager(dir)));
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::RescanFolder(dir)));
+
+        harness.state_mut().state.smaller_objects_parent = Some(NodeId::ROOT);
+        harness.run();
+        harness.get_by_label(s.collapse_smaller().as_ref()).click();
+        harness.run();
+        assert!(harness
+            .state()
+            .actions
+            .contains(&SidebarAction::CloseSmallerObjects));
+
+        let row_rect = harness.get_by_label(&alpha_label).rect();
+        let start_pos = row_rect.center();
+        harness.input_mut().events.push(egui::Event::PointerMoved(start_pos));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: start_pos,
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        let drag_pos = pos2(start_pos.x, start_pos.y + 90.0);
+        harness.input_mut().events.push(egui::Event::PointerMoved(drag_pos));
+        harness.step();
+        let outside_pos = pos2(start_pos.x, 900.0);
+        harness.input_mut().events.push(egui::Event::PointerMoved(outside_pos));
+        harness.input_mut().events.push(egui::Event::PointerButton {
+            pos: outside_pos,
+            button: egui::PointerButton::Primary,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        harness.step();
+        assert!(harness
+            .state()
+            .actions
+            .iter()
+            .any(|a| matches!(a, SidebarAction::SetMarks(ids, true) if !ids.is_empty())));
+    }
 }

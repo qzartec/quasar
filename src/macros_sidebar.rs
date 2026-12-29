@@ -620,14 +620,28 @@ impl Manager {
     pub fn terminal_toolbar(&mut self, ui: &mut egui::Ui, target: Option<(u64, &str)>) {
         let idle = self.available_for_startup();
         let mut execute = None;
+        let mut open_editor = false;
         crate::terminal_toolbar::command_menu(ui, crate::ui_widgets::Icon::Macros, crate::i18n::text("msg.29ae685bab4346fe"), |ui| {
-            if let Some((terminal, title)) = target.filter(|_| idle) {
-                let eligible: Vec<(u64, String, Option<u8>)> = self
-                    .library
-                    .iter()
-                    .filter(|item| self.is_terminal_startup_eligible(item))
-                    .map(|item| (item.id, item.name.clone(), item.hotkey))
-                    .collect();
+            let eligible: Vec<(u64, String, Option<u8>)> = self
+                .library
+                .iter()
+                .filter(|item| self.is_terminal_startup_eligible(item))
+                .map(|item| (item.id, item.name.clone(), item.hotkey))
+                .collect();
+            let has_running = matches!(self.target(), Some(Target::Terminal(id)) if target.is_some_and(|(terminal, _)| terminal == id));
+            if eligible.is_empty() && !has_running {
+                ui.label(
+                    egui::RichText::new(crate::i18n::text("msg.fd1ef7e024446c28"))
+                        .color(ui.visuals().weak_text_color()),
+                );
+                if ui
+                    .button(crate::i18n::text("msg.031ec2b747b56023"))
+                    .clicked()
+                {
+                    open_editor = true;
+                    ui.close();
+                }
+            } else if let Some((terminal, title)) = target.filter(|_| idle) {
                 let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                 let desired_height =
                     (eligible.len().max(1) as f32 * row_height).clamp(row_height, 270.);
@@ -653,8 +667,39 @@ impl Manager {
                             }
                         }
                     });
+            } else if !eligible.is_empty() {
+                let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+                let desired_height =
+                    (eligible.len().max(1) as f32 * row_height).clamp(row_height, 270.);
+                egui::ScrollArea::vertical()
+                    .id_salt("terminal-toolbar-macros")
+                    .auto_shrink([false, true])
+                    .min_scrolled_height(desired_height)
+                    .max_height(270.)
+                    .show(ui, |ui| {
+                        for (_, name, hotkey) in &eligible {
+                            let mut button = egui::Button::new(name);
+                            if let Some(slot) = hotkey.filter(|k| (1..=12).contains(k)) {
+                                button = button.shortcut_text(
+                                    egui::RichText::new(super::hotkey_label(Some(slot)))
+                                        .small()
+                                        .monospace()
+                                        .color(ui.visuals().weak_text_color()),
+                                );
+                            }
+                            let _ = ui.add_enabled(false, button);
+                        }
+                    });
+                ui.separator();
+                if ui
+                    .button(crate::i18n::text("msg.031ec2b747b56023"))
+                    .clicked()
+                {
+                    open_editor = true;
+                    ui.close();
+                }
             }
-            if matches!(self.target(), Some(Target::Terminal(id)) if target.is_some_and(|(terminal, _)| terminal == id))
+            if has_running
                 && ui
                     .button(crate::i18n::text("msg.77d8f33b1e06148f"))
                     .clicked()
@@ -663,6 +708,9 @@ impl Manager {
                 ui.close();
             }
         });
+        if open_editor {
+            self.open_editor(ui.ctx());
+        }
         if let Some((id, target, title)) = execute {
             if let Err(error) = self.request_run(id, Some((target, title))) {
                 self.sidebar.record_error(&mut self.error, error);

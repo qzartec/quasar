@@ -1,3 +1,616 @@
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum ProtocolKind {
+    #[default]
+    Ssh,
+    Sftp,
+    Scp,
+    Rdp,
+    Vnc,
+    Ftp,
+    Ftps,
+    Smb,
+    Nfs,
+    S3,
+    Telnet,
+    RawTcp,
+    Serial,
+    NamedPipe,
+    WinRm,
+    LocalPty,
+    PortForward,
+    SshTunnel,
+    RunOnHosts,
+    LocalServer,
+    AiProvider,
+    AgentIpc,
+    Updater,
+    StorageVault,
+    X11,
+}
+
+impl ProtocolKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ssh => "SSH",
+            Self::Sftp => "SFTP",
+            Self::Scp => "SCP",
+            Self::Rdp => "RDP",
+            Self::Vnc => "VNC",
+            Self::Ftp => "FTP",
+            Self::Ftps => "FTP/FTPS",
+            Self::Smb => "SMB",
+            Self::Nfs => "NFS",
+            Self::S3 => "S3",
+            Self::Telnet => "Telnet",
+            Self::RawTcp => "TCP",
+            Self::Serial => "Serial",
+            Self::NamedPipe => "Named Pipe",
+            Self::WinRm => "WinRM",
+            Self::LocalPty => "PTY",
+            Self::PortForward => "Port Forward",
+            Self::SshTunnel => "Tunnel",
+            Self::RunOnHosts => "Run on Hosts",
+            Self::LocalServer => "Local Server",
+            Self::AiProvider => "AI",
+            Self::AgentIpc => "Agent IPC",
+            Self::Updater => "UPDATE",
+            Self::StorageVault => "Storage",
+            Self::X11 => "X11",
+        }
+    }
+
+    pub fn from_label(label: &str) -> Self {
+        match label.trim().to_ascii_lowercase().as_str() {
+            "ssh" | "ssh / sftp" => Self::Ssh,
+            "sftp" => Self::Sftp,
+            "scp" => Self::Scp,
+            "rdp" => Self::Rdp,
+            "vnc" => Self::Vnc,
+            "ftp" => Self::Ftp,
+            "ftp/ftps" | "ftps" => Self::Ftps,
+            "smb" | "smb / nfs" => Self::Smb,
+            "nfs" => Self::Nfs,
+            "s3" => Self::S3,
+            "telnet" => Self::Telnet,
+            "tcp" | "raw tcp" => Self::RawTcp,
+            "serial" | "serial / telnet / tcp" => Self::Serial,
+            "named pipe" | "namedpipe" => Self::NamedPipe,
+            "winrm" => Self::WinRm,
+            "pty" | "local pty" => Self::LocalPty,
+            "port forward" | "port_forward" => Self::PortForward,
+            "tunnel" | "ssh tunnel" => Self::SshTunnel,
+            "run on hosts" | "run_on_hosts" => Self::RunOnHosts,
+            "local server" | "local_server" => Self::LocalServer,
+            "ai" | "ai provider" => Self::AiProvider,
+            "agent ipc" | "agent_ipc" => Self::AgentIpc,
+            "update" | "updater" => Self::Updater,
+            "storage" | "vault" => Self::StorageVault,
+            "x11" => Self::X11,
+            _ => Self::Ssh,
+        }
+    }
+}
+
+#[derive(
+    Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum EndpointSide {
+    Source,
+    Destination,
+    #[default]
+    Remote,
+    Local,
+}
+
+impl EndpointSide {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Destination => "destination",
+            Self::Remote => "remote",
+            Self::Local => "local",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureStage {
+    DnsResolve,
+    LocalBind,
+    ProxyTcpConnect {
+        #[serde(default)]
+        proxy_host: String,
+    },
+    ProxyHandshake {
+        #[serde(default)]
+        scheme: String,
+    },
+    ProxyTargetDial {
+        #[serde(default)]
+        target: String,
+    },
+    JumpHopConnect {
+        #[serde(default)]
+        hop_index: u8,
+        #[serde(default)]
+        hop_endpoint: String,
+    },
+    JumpHopAuth {
+        #[serde(default)]
+        hop_index: u8,
+        #[serde(default)]
+        hop_endpoint: String,
+    },
+    TcpConnect,
+    TlsHandshake,
+    TlsCertificateVerify,
+    ProtocolBanner,
+    KeyExchange,
+    HostKeyVerify,
+    ProtocolNegotiation,
+    Authentication {
+        #[serde(default)]
+        method: String,
+    },
+    SessionChannelOpen,
+    DataChannelConnect,
+    DataChannelTlsReuse,
+    #[default]
+    ActiveSessionIo,
+    KeepaliveDeadPeer,
+    FileStat {
+        #[serde(default)]
+        side: EndpointSide,
+        #[serde(default)]
+        path: String,
+    },
+    FileOpenStaging {
+        #[serde(default)]
+        side: EndpointSide,
+        #[serde(default)]
+        path: String,
+    },
+    FileTransferIo {
+        #[serde(default)]
+        side: EndpointSide,
+        #[serde(default)]
+        path: String,
+        #[serde(default)]
+        offset: u64,
+    },
+    FileAtomicCommit {
+        #[serde(default)]
+        side: EndpointSide,
+        #[serde(default)]
+        path: String,
+    },
+    DeviceIo {
+        #[serde(default)]
+        device: String,
+    },
+    LocalDiskIo {
+        #[serde(default)]
+        path: String,
+    },
+}
+
+impl FailureStage {
+    pub fn label(&self) -> String {
+        match self {
+            Self::DnsResolve => "dns_resolve".into(),
+            Self::LocalBind => "local_bind".into(),
+            Self::ProxyTcpConnect { proxy_host } => format!("proxy_tcp_connect({proxy_host})"),
+            Self::ProxyHandshake { scheme } => format!("proxy_handshake({scheme})"),
+            Self::ProxyTargetDial { target } => format!("proxy_target_dial({target})"),
+            Self::JumpHopConnect {
+                hop_index,
+                hop_endpoint,
+            } => format!("jump_hop_connect(#{hop_index} {hop_endpoint})"),
+            Self::JumpHopAuth {
+                hop_index,
+                hop_endpoint,
+            } => format!("jump_hop_auth(#{hop_index} {hop_endpoint})"),
+            Self::TcpConnect => "tcp_connect".into(),
+            Self::TlsHandshake => "tls_handshake".into(),
+            Self::TlsCertificateVerify => "tls_certificate_verify".into(),
+            Self::ProtocolBanner => "protocol_banner".into(),
+            Self::KeyExchange => "key_exchange".into(),
+            Self::HostKeyVerify => "host_key_verify".into(),
+            Self::ProtocolNegotiation => "protocol_negotiation".into(),
+            Self::Authentication { method } => {
+                if method.is_empty() {
+                    "authentication".into()
+                } else {
+                    format!("authentication({method})")
+                }
+            }
+            Self::SessionChannelOpen => "session_channel_open".into(),
+            Self::DataChannelConnect => "data_channel_connect".into(),
+            Self::DataChannelTlsReuse => "data_channel_tls_reuse".into(),
+            Self::ActiveSessionIo => "active_session_io".into(),
+            Self::KeepaliveDeadPeer => "keepalive_dead_peer".into(),
+            Self::FileStat { side, path } => format!("file_stat({}: {path})", side.label()),
+            Self::FileOpenStaging { side, path } => {
+                format!("file_open_staging({}: {path})", side.label())
+            }
+            Self::FileTransferIo { side, path, offset } => {
+                format!("file_transfer_io({}: {path} @{offset})", side.label())
+            }
+            Self::FileAtomicCommit { side, path } => {
+                format!("file_atomic_commit({}: {path})", side.label())
+            }
+            Self::DeviceIo { device } => format!("device_io({device})"),
+            Self::LocalDiskIo { path } => format!("local_disk_io({path})"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureCategory {
+    TransientNetwork,
+    DeadPeerTimeout,
+    ProxyServerFailure,
+    ProxyAuthRequired,
+    TargetRefusedOrUnreachable,
+    DnsFailure,
+    RateLimited {
+        #[serde(default)]
+        retry_after_ms: Option<u64>,
+    },
+    ProtocolModeMismatch,
+    TlsCertificateUntrusted,
+    HostKeyMismatch,
+    AuthInvalidCredentials,
+    AuthAccountLockedOrDisabled,
+    AuthPasswordExpired,
+    AuthTokenExpiredRefreshable,
+    PermissionOrPolicyDenied,
+    DeviceDisconnected,
+    ResourceSharingBusy,
+    QuotaOrDiskFull,
+    DataConflictOrModified,
+    UserCancelled,
+    #[default]
+    InternalOrProtocolViolation,
+}
+
+impl FailureCategory {
+    pub fn is_non_retryable_stop_guard(&self) -> bool {
+        matches!(
+            self,
+            Self::AuthInvalidCredentials
+                | Self::AuthAccountLockedOrDisabled
+                | Self::AuthPasswordExpired
+                | Self::HostKeyMismatch
+                | Self::TlsCertificateUntrusted
+                | Self::UserCancelled
+        )
+    }
+
+    pub fn is_retryable(&self) -> bool {
+        matches!(
+            self,
+            Self::TransientNetwork
+                | Self::DeadPeerTimeout
+                | Self::ProxyServerFailure
+                | Self::TargetRefusedOrUnreachable
+                | Self::DnsFailure
+                | Self::RateLimited { .. }
+                | Self::ProtocolModeMismatch
+                | Self::DeviceDisconnected
+                | Self::ResourceSharingBusy
+        )
+    }
+
+    pub fn retry_after_ms(&self) -> Option<u64> {
+        match self {
+            Self::RateLimited { retry_after_ms } => *retry_after_ms,
+            _ => None,
+        }
+    }
+
+    pub fn code_label(&self) -> &'static str {
+        match self {
+            Self::TransientNetwork => "transient_network",
+            Self::DeadPeerTimeout => "dead_peer_timeout",
+            Self::ProxyServerFailure => "proxy_server_failure",
+            Self::ProxyAuthRequired => "proxy_auth_required",
+            Self::TargetRefusedOrUnreachable => "target_refused_or_unreachable",
+            Self::DnsFailure => "dns_failure",
+            Self::RateLimited { .. } => "rate_limited",
+            Self::ProtocolModeMismatch => "protocol_mode_mismatch",
+            Self::TlsCertificateUntrusted => "tls_certificate_untrusted",
+            Self::HostKeyMismatch => "host_key_mismatch",
+            Self::AuthInvalidCredentials => "auth_invalid_credentials",
+            Self::AuthAccountLockedOrDisabled => "auth_account_locked_or_disabled",
+            Self::AuthPasswordExpired => "auth_password_expired",
+            Self::AuthTokenExpiredRefreshable => "auth_token_expired_refreshable",
+            Self::PermissionOrPolicyDenied => "permission_or_policy_denied",
+            Self::DeviceDisconnected => "device_disconnected",
+            Self::ResourceSharingBusy => "resource_sharing_busy",
+            Self::QuotaOrDiskFull => "quota_or_disk_full",
+            Self::DataConflictOrModified => "data_conflict_or_modified",
+            Self::UserCancelled => "user_cancelled",
+            Self::InternalOrProtocolViolation => "internal_or_protocol_violation",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct RecoveryAttemptRecord {
+    pub attempt: u16,
+    pub delay_ms: u64,
+    pub action_summary: String,
+    pub outcome_code: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct DiagnosticEnvelope {
+    pub protocol: ProtocolKind,
+    pub profile_name: String,
+    pub endpoint: String,
+    pub stage: FailureStage,
+    pub category: FailureCategory,
+    pub raw_code: Option<String>,
+    pub sanitized_raw_error: String,
+    pub attempts: Vec<RecoveryAttemptRecord>,
+    pub auto_recovered: bool,
+}
+
+impl DiagnosticEnvelope {
+    pub fn new(
+        protocol: ProtocolKind,
+        profile_name: impl Into<String>,
+        endpoint: impl Into<String>,
+        stage: FailureStage,
+        category: FailureCategory,
+        raw_error: &str,
+    ) -> Self {
+        Self {
+            protocol,
+            profile_name: profile_name.into(),
+            endpoint: endpoint.into(),
+            stage,
+            category,
+            raw_code: None,
+            sanitized_raw_error: crate::ai_security::redact_text(raw_error),
+            attempts: Vec::new(),
+            auto_recovered: false,
+        }
+    }
+
+    pub fn with_raw_code(mut self, code: impl Into<String>) -> Self {
+        self.raw_code = Some(code.into());
+        self
+    }
+
+    pub fn with_attempts(mut self, attempts: Vec<RecoveryAttemptRecord>) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    pub fn mark_auto_recovered(mut self) -> Self {
+        self.auto_recovered = true;
+        self
+    }
+
+    pub fn format_structured(&self) -> String {
+        let mut out = String::new();
+        let target = if self.profile_name.trim().is_empty() {
+            self.endpoint.as_str()
+        } else if self.endpoint.trim().is_empty() {
+            self.profile_name.as_str()
+        } else {
+            ""
+        };
+        if target.is_empty() {
+            out.push_str(&format!(
+                "[1] {} · {} ({}) · {}\n",
+                self.protocol.label(),
+                self.profile_name.trim(),
+                self.endpoint.trim(),
+                self.stage.label()
+            ));
+        } else {
+            out.push_str(&format!(
+                "[1] {} · {} · {}\n",
+                self.protocol.label(),
+                target.trim(),
+                self.stage.label()
+            ));
+        }
+
+        if let Some(code) = self.raw_code.as_deref().filter(|c| !c.trim().is_empty()) {
+            out.push_str(&format!(
+                "[2] {} ({}) · {}\n",
+                self.category.code_label(),
+                code.trim(),
+                self.sanitized_raw_error.trim()
+            ));
+        } else {
+            out.push_str(&format!(
+                "[2] {} · {}\n",
+                self.category.code_label(),
+                self.sanitized_raw_error.trim()
+            ));
+        }
+
+        if self.attempts.is_empty() {
+            out.push_str("[3] 0\n");
+        } else {
+            let steps: Vec<String> = self
+                .attempts
+                .iter()
+                .map(|item| {
+                    format!(
+                        "#{} (+{}ms): {} -> {}",
+                        item.attempt, item.delay_ms, item.action_summary, item.outcome_code
+                    )
+                })
+                .collect();
+            out.push_str(&format!("[3] {}\n", steps.join("; ")));
+        }
+
+        let recommendation = describe(self.protocol.label(), &self.sanitized_raw_error);
+        out.push_str(&format!("[4] {recommendation}"));
+        out
+    }
+
+    pub fn format_recovery_summary(&self) -> String {
+        let total_delay_ms: u64 = self.attempts.iter().map(|a| a.delay_ms).sum();
+        format!(
+            "{} · {} ({}) · recovered after {} attempt(s), {}ms · {}",
+            self.protocol.label(),
+            self.profile_name.trim(),
+            self.endpoint.trim(),
+            self.attempts.len(),
+            total_delay_ms,
+            self.stage.label()
+        )
+    }
+}
+
+pub fn has_standalone_token(haystack_lower: &str, needle_lower: &str) -> bool {
+    if needle_lower.is_empty() {
+        return false;
+    }
+    let mut start = 0usize;
+    while let Some(offset) = haystack_lower[start..].find(needle_lower) {
+        let idx = start + offset;
+        let end = idx + needle_lower.len();
+        let before_ok = haystack_lower[..idx]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'));
+        let after_ok = haystack_lower[end..]
+            .chars()
+            .next()
+            .is_none_or(|c| !c.is_alphanumeric() && !matches!(c, '_' | '-' | '.'));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = idx + needle_lower.len();
+    }
+    false
+}
+
+pub fn classify_failure_category(protocol: ProtocolKind, raw: &str) -> FailureCategory {
+    let text = raw.to_ascii_lowercase();
+    if text.contains("cancelled") || text.contains("canceled") || text.contains("user aborted") {
+        return FailureCategory::UserCancelled;
+    }
+    if text.contains("0xc0000234")
+        || text.contains("0xc0000072")
+        || text.contains("0xc0000193")
+        || text.contains("account locked")
+        || text.contains("account disabled")
+        || text.contains("too many authentication failures")
+    {
+        return FailureCategory::AuthAccountLockedOrDisabled;
+    }
+    if text.contains("0xc0000071")
+        || text.contains("0xc0000224")
+        || text.contains("password expired")
+        || text.contains("password must change")
+    {
+        return FailureCategory::AuthPasswordExpired;
+    }
+    if text.contains("expiredtoken") || text.contains("tokenrefreshrequired") {
+        return FailureCategory::AuthTokenExpiredRefreshable;
+    }
+    if text.contains("host key") || text.contains("known_hosts") {
+        return FailureCategory::HostKeyMismatch;
+    }
+    if text.contains("stalltimeout")
+        || text.contains("transfer stalled")
+        || text.contains("keepalive")
+        || text.contains("dead peer")
+    {
+        return FailureCategory::DeadPeerTimeout;
+    }
+    if text.contains("unexpected eof")
+        || text.contains("close_notify")
+        || text.contains("connection reset")
+        || text.contains("broken pipe")
+        || text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("os error 10054")
+        || text.contains("os error 10060")
+        || text.contains("os error 104")
+        || text.contains("os error 110")
+        || text.contains("network is unreachable")
+        || text.contains("no route to host")
+    {
+        return FailureCategory::TransientNetwork;
+    }
+    if text.contains("unknownissuer")
+        || text.contains("self-signed")
+        || text.contains("self signed")
+        || text.contains("invalid peer certificate")
+        || text.contains("certificate verify failed")
+        || text.contains("certexpired")
+        || text.contains("notvalidforname")
+        || text.contains("untrusted certificate")
+        || text.contains("bad certificate")
+    {
+        return FailureCategory::TlsCertificateUntrusted;
+    }
+    if text.contains("407") || text.contains("proxy authentication required") {
+        return FailureCategory::ProxyAuthRequired;
+    }
+    if text.contains("502 bad gateway") || text.contains("proxy connection failed") {
+        return FailureCategory::ProxyServerFailure;
+    }
+    if text.contains("failed to lookup")
+        || text.contains("name or service not known")
+        || text.contains("os error 11001")
+        || text.contains("nxdomain")
+    {
+        return FailureCategory::DnsFailure;
+    }
+    if text.contains("connection refused")
+        || text.contains("os error 10061")
+        || text.contains("os error 111")
+    {
+        return FailureCategory::TargetRefusedOrUnreachable;
+    }
+    if text.contains("status_logon_failure")
+        || text.contains("logon_failure")
+        || text.contains("0xc000006d")
+        || text.contains("0xc000006a")
+        || text.contains("wrong password")
+        || text.contains("invalid credentials")
+        || text.contains("authentication failed")
+    {
+        return FailureCategory::AuthInvalidCredentials;
+    }
+    if text.contains("os error 32") && matches!(protocol, ProtocolKind::StorageVault | ProtocolKind::Serial)
+        || text.contains("sharing violation")
+        || text.contains("pipe busy")
+    {
+        return FailureCategory::ResourceSharingBusy;
+    }
+    if text.contains("enospc") || text.contains("no space left") || text.contains("sftp(14)") {
+        return FailureCategory::QuotaOrDiskFull;
+    }
+    if text.contains("0xc000015b")
+        || text.contains("administratively prohibited")
+        || text.contains("sftp(3)")
+        || text.contains("accessdenied")
+    {
+        return FailureCategory::PermissionOrPolicyDenied;
+    }
+    FailureCategory::InternalOrProtocolViolation
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RdpFailureKind {
     NlaCredSspRejected,
@@ -10,16 +623,49 @@ pub enum RdpFailureKind {
 }
 
 pub fn classify_rdp_error_text(raw: &str) -> RdpFailureKind {
+    classify_rdp_error_text_with_context(raw, false)
+}
+
+pub fn classify_rdp_error_text_with_context(raw: &str, gateway_enabled: bool) -> RdpFailureKind {
     let text = raw.to_ascii_lowercase();
     if text.contains("unknownissuer")
         || text.contains("self-signed")
         || text.contains("self signed")
         || text.contains("invalid peer certificate")
         || text.contains("certificate verify failed")
-        || text.contains("certificat")
-        || text.contains("rustls")
+        || text.contains("certexpired")
+        || text.contains("notvalidforname")
+        || text.contains("certificate expired")
+        || text.contains("certificate untrusted")
+        || text.contains("certificate mismatch")
+        || text.contains("bad certificate")
+        || text.contains("certificate_unknown")
+        || text.contains("untrusted certificate")
+        || text.contains("untrusted root")
     {
         return RdpFailureKind::TlsCertificateUntrusted;
+    }
+    if text.contains("timed out")
+        || text.contains("timeout")
+        || text.contains("connection refused")
+        || text.contains("connection reset")
+        || text.contains("broken pipe")
+        || text.contains("unexpected eof")
+        || text.contains("close_notify")
+        || text.contains("host unreachable")
+        || text.contains("network unreachable")
+        || text.contains("network is unreachable")
+        || text.contains("no route to host")
+        || text.contains("failed to lookup")
+        || text.contains("name or service not known")
+        || text.contains("os error 10060")
+        || text.contains("os error 10061")
+        || text.contains("os error 10054")
+        || text.contains("os error 110")
+        || text.contains("os error 111")
+        || text.contains("os error 104")
+    {
+        return RdpFailureKind::PortUnreachableOrTimeout;
     }
     if text.contains("status_logon_failure")
         || text.contains("logon_failure")
@@ -38,34 +684,34 @@ pub fn classify_rdp_error_text(raw: &str) -> RdpFailureKind {
         || text.contains("hybrid_required_by_server")
         || text.contains("hybrid_ex")
         || text.contains("ssl_not_allowed_by_server")
-        || text.contains("nla")
+        || has_standalone_token(&text, "nla")
     {
         return RdpFailureKind::NlaCredSspRejected;
     }
     if text.contains("rd gateway")
-        || text.contains("gateway")
-        || text.contains("tsg")
+        || has_standalone_token(&text, "tsg")
         || text.contains("0x800759d8")
+        || text.contains("0x800759d9")
+        || text.contains("0x800759da")
         || text.contains("0x800759db")
+        || text.contains("0x800759dc")
+        || text.contains("0x800759dd")
+        || text.contains("0x800759de")
+        || text.contains("0x800759df")
+        || (gateway_enabled
+            && has_standalone_token(&text, "gateway")
+            && !text.contains("bad gateway"))
     {
         return RdpFailureKind::GatewayRejected;
     }
     if text.contains("xrdp")
         || text.contains("negotiation")
         || text.contains("security protocol")
-        || text.contains("nego")
+        || has_standalone_token(&text, "nego")
     {
         return RdpFailureKind::ProtocolNegotiationXrdp;
     }
-    if text.contains("timed out")
-        || text.contains("timeout")
-        || text.contains("connection refused")
-        || text.contains("host unreachable")
-        || text.contains("network unreachable")
-        || text.contains("dns")
-        || text.contains("os error 10060")
-        || text.contains("os error 10061")
-    {
+    if has_standalone_token(&text, "dns") {
         return RdpFailureKind::PortUnreachableOrTimeout;
     }
     RdpFailureKind::Other
@@ -81,6 +727,14 @@ pub const JUMP_CHANNEL_REJECTED_HINT_KEY: &str = "msg.8377b4a3318189cc";
 pub const STALL_TIMEOUT_HINT_KEY: &str = "msg.1def8274a1869212";
 
 pub fn classify_ssh_error(protocol: &str, original: &str) -> Option<SshConnectionErrorClass> {
+    classify_ssh_error_with_context(protocol, original, false)
+}
+
+pub fn classify_ssh_error_with_context(
+    protocol: &str,
+    original: &str,
+    has_jump_or_forward: bool,
+) -> Option<SshConnectionErrorClass> {
     if !matches!(protocol, "SSH / SFTP" | "SSH" | "SFTP") {
         return None;
     }
@@ -88,24 +742,23 @@ pub fn classify_ssh_error(protocol: &str, original: &str) -> Option<SshConnectio
     if text.contains("stalltimeout") || text.contains("transfer stalled") {
         return Some(SshConnectionErrorClass::StallTimeout);
     }
-    let mentions_jump_or_forward = text.contains("direct-tcpip")
-        || text.contains("channel_direct_tcpip")
-        || text.contains("jumpserver")
-        || text.contains("bastion")
-        || text.contains("port-forward")
+    if text.contains("direct-tcpip") || text.contains("channel_direct_tcpip") {
+        return Some(SshConnectionErrorClass::JumpChannelRejected);
+    }
+    let explicit_forward_marker = text.contains("port-forward")
         || text.contains("port forward")
-        || text.contains("proxyjump")
-        || text.contains("jump");
+        || text.contains("proxyjump");
+    let contextual_jump_marker = has_jump_or_forward
+        && (text.contains("jumpserver")
+            || has_standalone_token(&text, "bastion")
+            || has_standalone_token(&text, "jump"));
     let mentions_rejection = text.contains("administratively prohibited")
         || text.contains("open failed")
         || text.contains("rejected")
         || text.contains("refused")
         || text.contains("denied")
         || text.contains("session(-22)");
-    if text.contains("direct-tcpip")
-        || text.contains("channel_direct_tcpip")
-        || (mentions_jump_or_forward && mentions_rejection)
-    {
+    if (explicit_forward_marker || contextual_jump_marker) && mentions_rejection {
         return Some(SshConnectionErrorClass::JumpChannelRejected);
     }
     None
@@ -137,7 +790,9 @@ pub fn describe(protocol: &str, original: &str) -> String {
     let mut numbers = Vec::new();
     let trimmed = text.trim();
     let leading_digits = trimmed.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if leading_digits > 0 && trimmed.as_bytes().get(leading_digits) != Some(&b'.') {
+    if leading_digits > 0
+        && !matches!(trimmed.as_bytes().get(leading_digits), Some(&b'.' | &b':'))
+    {
         if let Ok(number) = trimmed[..leading_digits].parse::<u32>() {
             numbers.push(number);
         }
@@ -156,7 +811,6 @@ pub fn describe(protocol: &str, original: &str) -> String {
         "代码:",
         "os error ",
         "reply ",
-        "status ",
         "windows error ",
         "win32 error ",
         "вернул ошибку ",
@@ -171,7 +825,6 @@ pub fn describe(protocol: &str, original: &str) -> String {
         "http/1.0 ",
         "http ",
         "вернул ",
-        "response ",
     ] {
         for suffix in text.split(marker).skip(1) {
             if let Some(number) = suffix
@@ -187,6 +840,21 @@ pub fn describe(protocol: &str, original: &str) -> String {
     for (idx, _) in text.match_indices('(') {
         let prefix = text[..idx].trim_end();
         if prefix.ends_with("sftp") || prefix.ends_with("session") {
+            continue;
+        }
+        let has_error_prefix = [
+            "error",
+            "network",
+            "win32",
+            "windows",
+            "code",
+            "код",
+            "código",
+            "代码",
+        ]
+        .iter()
+        .any(|kw| prefix.ends_with(kw));
+        if !has_error_prefix {
             continue;
         }
         let rest = &text[idx + 1..];
@@ -545,7 +1213,15 @@ pub fn describe(protocol: &str, original: &str) -> String {
                 Some(crate::i18n::text("msg.0412a45f5ffd9793"))
             }
             RdpFailureKind::PortUnreachableOrTimeout => {
-                if code(10061) || code(111) {
+                if code(10061)
+                    || code(111)
+                    || code(10054)
+                    || code(104)
+                    || text.contains("connection reset")
+                    || text.contains("broken pipe")
+                    || text.contains("unexpected eof")
+                    || text.contains("close_notify")
+                {
                     None
                 } else {
                     Some(crate::i18n::text("msg.131b3a7150ac7b0f"))
@@ -666,7 +1342,18 @@ pub fn describe(protocol: &str, original: &str) -> String {
         }
     }
     if protocol == "VNC" {
-        let vnc_hint = if text.contains("too many") {
+        let is_network_or_tls = text.contains("timed out")
+            || text.contains("timeout")
+            || text.contains("connection reset")
+            || text.contains("broken pipe")
+            || text.contains("connection refused")
+            || text.contains("unexpected eof")
+            || text.contains("close_notify")
+            || text.contains("certificate")
+            || text.contains("сертификат");
+        let vnc_hint = if is_network_or_tls {
+            None
+        } else if text.contains("too many") {
             Some(crate::i18n::text("msg.cc6e5f5d23580ac9"))
         } else if text.contains("unsupported") || text.contains("version") {
             Some(crate::i18n::text("msg.22c43179a0361cd9"))

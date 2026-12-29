@@ -135,12 +135,29 @@ impl Drop for Server {
 }
 
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(900);
+const WRITE_STALL_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn write_body_limited(
     socket: &mut impl Write,
     reader: &mut impl Read,
     stop: &AtomicBool,
     transfer_deadline: Instant,
+) -> io::Result<()> {
+    write_body_limited_with_stall(
+        socket,
+        reader,
+        stop,
+        transfer_deadline,
+        WRITE_STALL_TIMEOUT,
+    )
+}
+
+fn write_body_limited_with_stall(
+    socket: &mut impl Write,
+    reader: &mut impl Read,
+    stop: &AtomicBool,
+    transfer_deadline: Instant,
+    stall_timeout: Duration,
 ) -> io::Result<()> {
     let mut block = [0u8; 64 * 1024];
     while !stop.load(Ordering::Relaxed) {
@@ -155,6 +172,7 @@ fn write_body_limited(
             break;
         }
         let mut written = 0;
+        let mut last_progress = Instant::now();
         while written < count {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
@@ -172,7 +190,10 @@ fn write_body_limited(
                         "failed to write HTTP response body",
                     ));
                 }
-                Ok(n) => written += n,
+                Ok(n) => {
+                    written += n;
+                    last_progress = Instant::now();
+                }
                 Err(error)
                     if matches!(
                         error.kind(),
@@ -181,6 +202,12 @@ fn write_body_limited(
                             | io::ErrorKind::Interrupted
                     ) =>
                 {
+                    if last_progress.elapsed() >= stall_timeout {
+                        return Err(io::Error::new(
+                            io::ErrorKind::TimedOut,
+                            "HTTP body write stalled without progress",
+                        ));
+                    }
                     continue;
                 }
                 Err(error) => return Err(error),

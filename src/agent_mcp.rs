@@ -48,7 +48,13 @@ pub trait AgentTransport {
 
 impl AgentTransport for crate::agent_ipc::AgentIpcClient {
     fn send(&mut self, req: AgentRequest) -> Result<AgentResponse> {
-        crate::agent_ipc::AgentIpcClient::send(self, req)
+        crate::agent_ipc::AgentIpcClient::send_resilient(self, req)
+    }
+}
+
+impl AgentTransport for crate::agent_ipc::LazyAgentIpcClient {
+    fn send(&mut self, req: AgentRequest) -> Result<AgentResponse> {
+        crate::agent_ipc::LazyAgentIpcClient::send(self, req)
     }
 }
 
@@ -192,19 +198,10 @@ pub fn run_stdio_mcp_server(ctl_dir: Option<PathBuf>) -> i32 {
             }
         },
     };
-    let mut client = match crate::agent_ipc::AgentIpcClient::connect_in(&dir) {
-        Ok(client) => client,
-        Err(_) => {
-            let _ = writeln!(
-                io::stderr(),
-                "quasar-mcp: unable to connect to a running QUASAR instance with agent control enabled."
-            );
-            return 1;
-        }
-    };
+    let mut transport = crate::agent_ipc::LazyAgentIpcClient::new(dir);
     let stdin = io::stdin();
     let stdout = io::stdout();
-    let result = run_mcp_loop(stdin.lock(), stdout.lock(), &mut client);
+    let result = run_mcp_loop(stdin.lock(), stdout.lock(), &mut transport);
     if result.is_err() {
         let _ = writeln!(io::stderr(), "quasar-mcp: stdio loop terminated with an error.");
         return 1;
@@ -1665,5 +1662,7 @@ fn tool_definitions() -> Vec<Value> {
         ),
     ]
 }
+
+
 
 

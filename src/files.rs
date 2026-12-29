@@ -1153,6 +1153,7 @@ pub struct Manager {
     pub pending_reauthentication: Option<(u64, Session, Session, Zeroizing<String>, bool)>,
     pub auth_prefill: Option<(String, Zeroizing<String>)>,
     pub visible: bool,
+    pub embedded_in_workspace: bool,
     env_registry: crate::env_labels::Registry,
     commander: Option<panel::Commander>,
     explorer_moves: Option<panel::Commander>,
@@ -1470,6 +1471,7 @@ impl Manager {
             pending_resolved_connect_method: None,
             journal_warning_detail,
             visible: false,
+            embedded_in_workspace: false,
             env_registry: crate::env_labels::Registry::load(),
             commander: None,
             explorer_moves: None,
@@ -3238,18 +3240,42 @@ impl Manager {
                     } else {
                         self.editor.original_raw.clone()
                     };
-                    let has_password = !self.editor.password.is_empty();
+                    let lease_password = if self.editor.password.is_empty() {
+                        let mut expired = false;
+                        let extracted = self.sftp_sudo_lease.as_ref().and_then(|lease| {
+                            match lease.password_stdin_line() {
+                                Ok(line) => {
+                                    let trimmed = line.trim_end_matches(['\r', '\n']);
+                                    (!trimmed.is_empty()).then(|| Zeroizing::new(trimmed.to_owned()))
+                                }
+                                Err(crate::sftp_shell_adapter::SudoLeaseError::Expired) => {
+                                    expired = true;
+                                    None
+                                }
+                                Err(_) => None,
+                            }
+                        });
+                        if expired {
+                            self.sftp_sudo_lease = None;
+                        }
+                        extracted
+                    } else {
+                        None
+                    };
+                    let has_password = !self.editor.password.is_empty() || lease_password.is_some();
                     let operation = Operation::WriteText {
                         path: self.editor.path.clone(),
                         text: saved_encoded.clone(),
                         original: original_encoded,
-                        password: has_password.then(|| {
+                        password: if !self.editor.password.is_empty() {
                             let account = self.editor.admin_account.trim();
-                            (
+                            Some((
                                 if account.is_empty() { "root" } else { account }.to_owned(),
                                 self.editor.password.clone(),
-                            )
-                        }),
+                            ))
+                        } else {
+                            lease_password.map(|pw| ("root".to_owned(), pw))
+                        },
                     };
                     self.editor.admin_attempt_sent = has_password;
                     self.editor.admin_error.clear();
@@ -3922,6 +3948,33 @@ impl Manager {
 
     pub(in crate::files) fn remote_path_exists_in_tree(&self, path: &str) -> bool {
         self.remote_entry_in_tree(path).is_some()
+    }
+
+    pub(in crate::files) fn local_entry_in_tree(&self, path: &str) -> Option<sftp::Entry> {
+        let target = Path::new(path);
+        if let Some(parent) = target.parent().and_then(|p| p.to_str()) {
+            if let Some(entries) = self.panels.local_tree.get(parent) {
+                if let Some(found) = entries.iter().find(|entry| Path::new(&entry.path) == target) {
+                    return Some(found.clone());
+                }
+            }
+        }
+        self.local_entries
+            .iter()
+            .find(|entry| entry.path == target)
+            .map(|entry| sftp::Entry {
+                path: entry.path.to_string_lossy().into_owned(),
+                name: entry.name.clone(),
+                directory: entry.directory,
+                regular: entry.regular,
+                size: Some(entry.size),
+                mode: None,
+                modified: entry.modified,
+            })
+    }
+
+    pub(in crate::files) fn local_path_exists_in_tree(&self, path: &str) -> bool {
+        self.local_entry_in_tree(path).is_some()
     }
 
     fn maybe_clear_conflict_batch(&mut self, batch_id: u64) {
@@ -6199,6 +6252,33 @@ impl Manager {
         }
         result
     }
+    pub fn show_embedded_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        sessions: &[Session],
+        vault: &mut vault::Manager,
+        agent_socket: Option<&std::path::Path>,
+    ) {
+        let mut commander = self.commander.take().unwrap_or_else(|| {
+            let mut commander = panel::Commander::new();
+            commander.inherit_local(self);
+            commander
+        });
+        commander.show(ui, self, sessions, vault, agent_socket);
+        self.commander = Some(commander);
+        self.show_conflict_card(ui);
+        self.show_unsynced_external_edits_bar(ui);
+        let journal_warning = match &self.journal_warning_detail {
+            Some((true, error)) => crate::tr_format!("msg.1eb87433fb4e9b53", error = error),
+            Some((false, error)) => {
+                crate::tr_format!("msg.fc5de9a20e63f00c", error = error)
+            }
+            None => self.journal_warning.clone(),
+        };
+        crate::ui_widgets::error_notification(ui, &journal_warning);
+        crate::ui_widgets::error_notification(ui, &self.display_described_file_error());
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -6328,7 +6408,7 @@ impl Manager {
             }
         }
         self.smartcard_touch_windows(ctx);
-        if !self.visible {
+        if !self.visible || self.embedded_in_workspace {
             if let Some(commander) = &mut self.commander {
                 commander.show_dialogs(ctx);
             }
@@ -6345,24 +6425,7 @@ impl Manager {
             .resizable(true)
             .body_scroll(false)
             .show(ctx, |ui| {
-                let mut commander = self.commander.take().unwrap_or_else(|| {
-                    let mut commander = panel::Commander::new();
-                    commander.inherit_local(self);
-                    commander
-                });
-                commander.show(ui, self, sessions, vault, agent_socket);
-                self.commander = Some(commander);
-                self.show_conflict_card(ui);
-                self.show_unsynced_external_edits_bar(ui);
-                let journal_warning = match &self.journal_warning_detail {
-                    Some((true, error)) => crate::tr_format!("msg.1eb87433fb4e9b53", error = error),
-                    Some((false, error)) => {
-                        crate::tr_format!("msg.fc5de9a20e63f00c", error = error)
-                    }
-                    None => self.journal_warning.clone(),
-                };
-                crate::ui_widgets::error_notification(ui, &journal_warning);
-                crate::ui_widgets::error_notification(ui, &self.display_described_file_error());
+                self.show_embedded_ui(ui, sessions, vault, agent_socket);
             });
         if !open {
             if let Some(commander) = &mut self.commander {
@@ -9449,14 +9512,20 @@ fn openssh_download_file<R: std::io::Read, W: std::io::Write>(
         }
     }
 
-    let checkpoint = crate::transfer_stage::Checkpoint::new(stamp)?;
-    let part = checkpoint.local_path(&target_local);
-    let mut out_file = crate::transfer_stage::open_local(&part, true)?;
+    let slot = crate::transfer_stage::Slot::open(
+        "openssh-download",
+        ctx.remote_host,
+        remote,
+        &target_local,
+    )?;
+    let (part, mut out_file, start_offset) =
+        crate::transfer_stage::prepare_download(&slot, &target_local, stamp, options.resume)?;
     let combined_cancel = AtomicBool::new(
         ctx.stop.load(Ordering::Relaxed) || ctx.cancel.load(Ordering::Relaxed),
     );
-    let downloaded = match transport.read_file_to_writer_with_progress(
+    let downloaded = match transport.read_file_from_offset_to_writer_with_progress(
         remote,
+        start_offset,
         &mut out_file,
         &combined_cancel,
         |done| {
@@ -9473,13 +9542,19 @@ fn openssh_download_file<R: std::io::Read, W: std::io::Write>(
         Ok(bytes) => bytes,
         Err(error) => {
             drop(out_file);
-            let _ = crate::transfer_stage::remove_local(&part);
+            if !options.resume {
+                let _ = crate::transfer_stage::remove_local(&part);
+                let _ = slot.clear();
+            }
             return Err(error);
         }
     };
     if ctx.stop.load(Ordering::Relaxed) || ctx.cancel.load(Ordering::Relaxed) {
         drop(out_file);
-        let _ = crate::transfer_stage::remove_local(&part);
+        if !options.resume {
+            let _ = crate::transfer_stage::remove_local(&part);
+            let _ = slot.clear();
+        }
         bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
     }
     if options.preserve_time {
@@ -9489,29 +9564,57 @@ fn openssh_download_file<R: std::io::Read, W: std::io::Write>(
             .map(|t| filetime::FileTime::from_unix_time(t.min(i64::MAX as u64) as i64, 0));
         if let Err(error) = filetime::set_file_handle_times(&out_file, atime, mtime) {
             drop(out_file);
-            let _ = crate::transfer_stage::remove_local(&part);
+            if !options.resume {
+                let _ = crate::transfer_stage::remove_local(&part);
+                let _ = slot.clear();
+            }
             return Err(error.into());
         }
     }
     if let Err(error) = out_file.sync_all() {
         drop(out_file);
-        let _ = crate::transfer_stage::remove_local(&part);
+        if !options.resume {
+            let _ = crate::transfer_stage::remove_local(&part);
+            let _ = slot.clear();
+        }
         return Err(error.into());
     }
     drop(out_file);
     if ctx.verify_checksum {
         if let Err(error) = transport.verify_download_sha256(remote, &part) {
             let _ = crate::transfer_stage::remove_local(&part);
+            let _ = slot.clear();
             return Err(error);
         }
     }
     if let Err(error) =
         crate::transfer_stage::publish_local(&part, &target_local, effective_overwrite)
     {
-        let _ = crate::transfer_stage::remove_local(&part);
+        if !options.resume {
+            let _ = crate::transfer_stage::remove_local(&part);
+            let _ = slot.clear();
+        }
         return Err(error);
     }
+    let _ = slot.clear();
     Ok(downloaded)
+}
+
+fn openssh_local_child(parent: &Path, name: &str) -> Result<PathBuf> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        bail!(crate::file_ops::LocalizedFileError("msg.dc2b104550f0ff2a"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(parent.join(name)),
+        _ => bail!(crate::file_ops::LocalizedFileError("msg.dc2b104550f0ff2a")),
+    }
 }
 
 fn openssh_download_recursive<R: std::io::Read, W: std::io::Write>(
@@ -9521,8 +9624,22 @@ fn openssh_download_recursive<R: std::io::Read, W: std::io::Write>(
     options: Options,
     ctx: &OpenSshTransferCtx<'_>,
 ) -> Result<u64> {
+    openssh_download_recursive_inner(transport, remote, local, options, ctx, 0)
+}
+
+fn openssh_download_recursive_inner<R: std::io::Read, W: std::io::Write>(
+    transport: &mut crate::openssh_sftp::SftpTransport<R, W>,
+    remote: &str,
+    local: &Path,
+    options: Options,
+    ctx: &OpenSshTransferCtx<'_>,
+    depth: usize,
+) -> Result<u64> {
     if ctx.stop.load(Ordering::Relaxed) || ctx.cancel.load(Ordering::Relaxed) {
         bail!(crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04"));
+    }
+    if depth >= 128 {
+        bail!(crate::i18n::text("msg.49988e9f7b545d2b"));
     }
     std::fs::create_dir_all(local)?;
     let mut total = 0u64;
@@ -9531,9 +9648,16 @@ fn openssh_download_recursive<R: std::io::Read, W: std::io::Write>(
             continue;
         }
         let child_remote = openssh_join_remote(remote, &entry.filename);
-        let child_local = local.join(&entry.filename);
+        let child_local = openssh_local_child(local, &entry.filename)?;
         if entry.attrs.is_dir() {
-            total += openssh_download_recursive(transport, &child_remote, &child_local, options, ctx)?;
+            total += openssh_download_recursive_inner(
+                transport,
+                &child_remote,
+                &child_local,
+                options,
+                ctx,
+                depth + 1,
+            )?;
         } else {
             total += openssh_download_file(transport, &child_remote, &child_local, options, ctx)?;
         }
@@ -9779,45 +9903,10 @@ fn openssh_sftp_write_text_transport<R: std::io::Read, W: std::io::Write>(
         Ok(part) => part,
         Err(e) => return OpenSshEditorOutcome::Err(e),
     };
-    let inplace_fallback = |transport: &mut crate::openssh_sftp::SftpTransport<R, W>| {
-        let verify_bytes =
-            match transport.read_file_capped(&target_path, 4 * 1024 * 1024, &combined_cancel) {
-                Ok(b) => b,
-                Err(e) if is_openssh_perm_or_failure(&e) => {
-                    return OpenSshEditorOutcome::PermissionDenied;
-                }
-                Err(e) => return OpenSshEditorOutcome::Err(e),
-            };
-        match sftp::validate_editor_bytes(verify_bytes) {
-            Ok(cur) if cur != original => {
-                return OpenSshEditorOutcome::Err(anyhow::anyhow!(
-                    crate::file_ops::LocalizedFileError("msg.402a437ce6a1ef86")
-                ));
-            }
-            Ok(_) => {}
-            Err(e) => return OpenSshEditorOutcome::Err(e),
-        }
-        match transport.write_file(&target_path, text.as_bytes()) {
-            Ok(()) => {
-                if let Some(mode) = existing_mode {
-                    let _ = transport.setstat(
-                        &target_path,
-                        &crate::openssh_sftp::FileAttrs {
-                            permissions: Some(mode),
-                            ..Default::default()
-                        },
-                    );
-                }
-                OpenSshEditorOutcome::Ok(())
-            }
-            Err(e) if is_openssh_perm_or_failure(&e) => OpenSshEditorOutcome::PermissionDenied,
-            Err(e) => OpenSshEditorOutcome::Err(e),
-        }
-    };
 
     if let Err(err) = transport.write_file_exclusive(&part, text.as_bytes()) {
         if is_openssh_perm_or_failure(&err) {
-            return inplace_fallback(transport);
+            return OpenSshEditorOutcome::PermissionDenied;
         }
         return OpenSshEditorOutcome::Err(err);
     }
@@ -9885,7 +9974,7 @@ fn openssh_sftp_write_text_transport<R: std::io::Read, W: std::io::Write>(
         Err(e) => {
             let _ = transport.remove(&part);
             if is_openssh_perm_or_failure(&e) {
-                return inplace_fallback(transport);
+                return OpenSshEditorOutcome::PermissionDenied;
             }
             OpenSshEditorOutcome::Err(e)
         }
@@ -10964,7 +11053,66 @@ fn start_openssh_sftp_connection(
             let _ = send.send(Event::Started(id));
             let active_pw = (!current_pw.is_empty()).then_some(current_pw.as_str());
             let active_pp = (!current_pp.is_empty()).then_some(current_pp.as_str());
-            let res: Result<()> = match &request.operation {
+            let exclusive_create = matches!(request.operation, Operation::Upload { .. })
+                && exclusive_upload_jobs
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
+            let mut res: Result<()> = Ok(());
+            const MAX_RESPAWN_ATTEMPTS: u8 = 3;
+            for attempt in 0..=MAX_RESPAWN_ATTEMPTS {
+                if client.is_poisoned() {
+                    if attempt > 1 {
+                        let seconds = 1u8 << (attempt - 2).min(2);
+                        let _ = send.send(Event::Retrying {
+                            id,
+                            attempt,
+                            seconds,
+                        });
+                        let deadline = std::time::Instant::now()
+                            + Duration::from_secs(u64::from(seconds));
+                        while std::time::Instant::now() < deadline {
+                            if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    } else if attempt == 1 {
+                        let _ = send.send(Event::Retrying {
+                            id,
+                            attempt,
+                            seconds: 0,
+                        });
+                    }
+                    if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Relaxed) {
+                        res = Err(anyhow::anyhow!(crate::file_ops::LocalizedFileError(
+                            "msg.efdfb28539c04e04"
+                        )));
+                        break;
+                    }
+                    match crate::openssh_sftp::OpenSshSftpClient::connect_with_stop(
+                        &profile,
+                        active_pw,
+                        active_pp,
+                        Some(&stop),
+                    ) {
+                        Ok(fresh) => {
+                            client = fresh;
+                        }
+                        Err(error) => {
+                            let retryable = attempt < MAX_RESPAWN_ATTEMPTS
+                                && !stop.load(Ordering::Relaxed)
+                                && !cancel.load(Ordering::Relaxed)
+                                && sftp::transient(&error);
+                            res = Err(error);
+                            if retryable {
+                                continue;
+                            }
+                            break;
+                        }
+                    }
+                }
+                res = match &request.operation {
                 Operation::List(path) => match openssh_list_entries(&mut client, path) {
                     Ok(entries) => {
                         let _ = send.send(Event::Listed {
@@ -11121,10 +11269,6 @@ fn start_openssh_sftp_connection(
                     options,
                     ..
                 } => {
-                    let exclusive_create = exclusive_upload_jobs
-                        .lock()
-                        .ok()
-                        .is_some_and(|mut set| set.remove(&id));
                     let transfer_ctx = OpenSshTransferCtx {
                         remote_host: &remote_host,
                         batch_id,
@@ -11276,7 +11420,34 @@ fn start_openssh_sftp_connection(
                 | Operation::CopyRemote { .. } => Err(anyhow::anyhow!(crate::i18n::text(
                     "msg.bca96f8e6dfc04a8"
                 ))),
-            };
+                };
+                let should_retry = match &res {
+                    Err(error)
+                        if attempt < MAX_RESPAWN_ATTEMPTS
+                            && request.operation.can_retry()
+                            && !stop.load(Ordering::Relaxed)
+                            && !cancel.load(Ordering::Relaxed)
+                            && (client.is_poisoned() || sftp::transient(error)) =>
+                    {
+                        true
+                    }
+                    _ => false,
+                };
+                if should_retry {
+                    if !client.is_poisoned() {
+                        if let Ok(fresh) = crate::openssh_sftp::OpenSshSftpClient::connect_with_stop(
+                            &profile,
+                            active_pw,
+                            active_pp,
+                            Some(&stop),
+                        ) {
+                            client = fresh;
+                        }
+                    }
+                    continue;
+                }
+                break;
+            }
             match res {
                 Ok(()) => {
                     if let Some(done) = request.completion.as_ref() {

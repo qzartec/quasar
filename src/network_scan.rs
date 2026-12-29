@@ -200,9 +200,74 @@ impl ScanError {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ScanSortColumn {
+    #[default]
+    Address,
+    Port,
+    Service,
+    State,
+}
+
+fn compare_scan_ip(a: &str, b: &str) -> std::cmp::Ordering {
+    match (a.parse::<IpAddr>().ok(), b.parse::<IpAddr>().ok()) {
+        (Some(IpAddr::V4(av)), Some(IpAddr::V4(bv))) => av.cmp(&bv),
+        (Some(IpAddr::V6(av)), Some(IpAddr::V6(bv))) => av.cmp(&bv),
+        (Some(IpAddr::V4(_)), Some(IpAddr::V6(_))) => std::cmp::Ordering::Less,
+        (Some(IpAddr::V6(_)), Some(IpAddr::V4(_))) => std::cmp::Ordering::Greater,
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => crate::file_picker::natural_cmp(a, b),
+    }
+}
+
+fn compare_scan_ports(
+    a: &crate::network_probe::Port,
+    b: &crate::network_probe::Port,
+    col: ScanSortColumn,
+    desc: bool,
+) -> std::cmp::Ordering {
+    let tie = || {
+        compare_scan_ip(&a.ip, &b.ip)
+            .then_with(|| a.port.cmp(&b.port))
+            .then_with(|| crate::file_picker::natural_cmp(&a.service, &b.service))
+    };
+    let ord = match col {
+        ScanSortColumn::Address => compare_scan_ip(&a.ip, &b.ip).then_with(|| a.port.cmp(&b.port)),
+        ScanSortColumn::Port => a.port.cmp(&b.port).then_with(|| compare_scan_ip(&a.ip, &b.ip)),
+        ScanSortColumn::Service => crate::file_picker::natural_cmp(&a.service, &b.service),
+        ScanSortColumn::State => a.latency_ms.total_cmp(&b.latency_ms),
+    }
+    .then_with(tie);
+    if desc {
+        ord.reverse()
+    } else {
+        ord
+    }
+}
+
+fn format_scan_row_line(result: &crate::network_probe::Port) -> String {
+    let state = crate::i18n::text("msg.2348f99874421257");
+    let desc = result.display_description();
+    let mut parts = vec![
+        format!("{}:{}", result.ip, result.port),
+        result.service.clone(),
+        state.to_owned(),
+    ];
+    if !desc.is_empty() {
+        parts.push(desc.to_owned());
+    }
+    if !result.banner.is_empty() {
+        parts.push(result.banner.clone());
+    }
+    parts.join(" · ")
+}
+
 pub struct Manager {
     pub visible: bool,
     details: Vec<crate::network_probe::Port>,
+    sort_col: ScanSortColumn,
+    sort_desc: bool,
     export: Option<crate::network_xlsx::ExportTask>,
     exported: bool,
     information: bool,
@@ -221,6 +286,8 @@ impl Default for Manager {
         Self {
             visible: false,
             details: Vec::new(),
+            sort_col: ScanSortColumn::Address,
+            sort_desc: false,
             export: None,
             exported: false,
             information: true,
@@ -334,6 +401,7 @@ impl Manager {
                         open: self.results.len(),
                     };
                     self.results.sort_by_key(|(endpoint, _)| *endpoint);
+                    self.sort_details();
                     self.running = None;
                     break;
                 }
@@ -499,7 +567,37 @@ impl Manager {
                     });
                 });
                 let row_height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 6.;
+                let mut clicked_sort = None;
                 egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let total_w = ui.available_width().max(320.0);
+                    let w_addr = (total_w * 0.28).max(110.0);
+                    let w_port = (total_w * 0.14).max(64.0);
+                    let w_state = (total_w * 0.18).max(76.0);
+                    let w_service = (total_w - w_addr - w_port - w_state - 24.0).max(100.0);
+                    let cols = [
+                        (ScanSortColumn::Address, crate::i18n::text("msg.da82e80563d75a61"), w_addr),
+                        (ScanSortColumn::Port, crate::i18n::text("msg.90947197f86bfdea"), w_port),
+                        (ScanSortColumn::Service, crate::i18n::text("msg.52ed18b3145a0f02"), w_service),
+                        (ScanSortColumn::State, crate::i18n::text("msg.ca285db3dd751eb1"), w_state),
+                    ];
+                    ui.horizontal(|ui| {
+                        for (col, title, width) in cols {
+                            let label = if self.sort_col == col {
+                                format!("{title} {}", if self.sort_desc { "▼" } else { "▲" })
+                            } else {
+                                title.to_owned()
+                            };
+                            let resp = ui.add_sized(
+                                [width, row_height],
+                                egui::Button::new(egui::RichText::new(label).strong()).frame(false),
+                            );
+                            if resp.clicked() {
+                                clicked_sort = Some(col);
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let open_state = crate::i18n::text("msg.2348f99874421257");
                     egui::ScrollArea::vertical()
                         .id_salt("tcp-scan-results")
                         .auto_shrink([false, false])
@@ -507,18 +605,117 @@ impl Manager {
                         .min_scrolled_height(row_height * 7. + ui.spacing().item_spacing.y * 6.)
                         .show_rows(ui, row_height, self.details.len(), |ui, range| {
                             for result in &self.details[range] {
-                                let full_line = format!(
-                                    "{}:{} · {} · {} · {}",
-                                    result.ip,
-                                    result.port,
-                                    result.service,
-                                    result.display_description(),
-                                    result.banner
-                                );
-                                crate::ui_widgets::copyable_table_cell(ui, &full_line, &full_line);
+                                let full_line = format_scan_row_line(result);
+                                let port_str = result.port.to_string();
+                                let service_display = if result.display_description().is_empty() {
+                                    result.service.clone()
+                                } else {
+                                    format!("{} · {}", result.service, result.display_description())
+                                };
+                                let state_display = if result.latency_ms > 0.0 {
+                                    format!("{open_state} ({:.1} ms)", result.latency_ms)
+                                } else {
+                                    open_state.to_owned()
+                                };
+                                ui.horizontal(|ui| {
+                                    let scan_cell = |ui: &mut egui::Ui, text: &str| {
+                                        let mut resp = ui.add(
+                                            egui::Label::new(text)
+                                                .truncate()
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        if !text.is_empty() {
+                                            resp = resp.on_hover_text(text);
+                                        }
+                                        resp
+                                    };
+                                    let r_addr = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(w_addr, row_height),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| scan_cell(ui, &result.ip),
+                                        )
+                                        .inner;
+                                    let r_port = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(w_port, row_height),
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| scan_cell(ui, &port_str),
+                                        )
+                                        .inner;
+                                    let r_svc = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(w_service, row_height),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| scan_cell(ui, &service_display),
+                                        )
+                                        .inner;
+                                    let r_state = ui
+                                        .allocate_ui_with_layout(
+                                            egui::vec2(w_state, row_height),
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| scan_cell(ui, &state_display),
+                                        )
+                                        .inner;
+                                    for (cell_resp, cell_text) in [
+                                        (r_addr, result.ip.as_str()),
+                                        (r_port, port_str.as_str()),
+                                        (r_svc, service_display.as_str()),
+                                        (r_state, state_display.as_str()),
+                                    ] {
+                                        let cell_copy = cell_text.to_owned();
+                                        cell_resp.context_menu(|ui| {
+                                            crate::ui_widgets::configure_singleline_menu(ui);
+                                            if ui
+                                                .add_enabled(
+                                                    !cell_copy.is_empty(),
+                                                    egui::Button::new(crate::i18n::text(
+                                                        "msg.ac848ea8ff2381e6",
+                                                    )),
+                                                )
+                                                .clicked()
+                                            {
+                                                crate::ui_widgets::copy_text_with_toast(
+                                                    ui.ctx(),
+                                                    cell_copy.clone(),
+                                                );
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(crate::i18n::text("msg.e7738e2cb98ec6db"))
+                                                .clicked()
+                                            {
+                                                crate::ui_widgets::copy_text_with_toast(
+                                                    ui.ctx(),
+                                                    result.ip.clone(),
+                                                );
+                                                ui.close();
+                                            }
+                                            if ui
+                                                .button(crate::i18n::text("msg.db57a57f0e3139df"))
+                                                .clicked()
+                                            {
+                                                crate::ui_widgets::copy_text_with_toast(
+                                                    ui.ctx(),
+                                                    full_line.clone(),
+                                                );
+                                                ui.close();
+                                            }
+                                        });
+                                    }
+                                });
                             }
                         });
                 });
+                if let Some(col) = clicked_sort {
+                    if self.sort_col == col {
+                        self.sort_desc = !self.sort_desc;
+                    } else {
+                        self.sort_col = col;
+                        self.sort_desc = false;
+                    }
+                    self.sort_details();
+                }
                 let (progress, text) = if let Some(run) = &self.running {
                     let done = run.done.load(Ordering::Relaxed);
                     (
@@ -588,6 +785,13 @@ impl Manager {
         if self.running.is_some() || self.export.is_some() {
             ctx.request_repaint_after(Duration::from_millis(50));
         }
+    }
+
+    fn sort_details(&mut self) {
+        let col = self.sort_col;
+        let desc = self.sort_desc;
+        self.details
+            .sort_by(|a, b| compare_scan_ports(a, b, col, desc));
     }
 }
 

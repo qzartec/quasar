@@ -316,23 +316,84 @@ fn check_cancel(cancel: Option<&std::sync::atomic::AtomicBool>) -> Result<()> {
     Ok(())
 }
 
-fn direct_cancellable(
+fn resolve_socket_addrs_cancellable(
     host: &str,
     port: u16,
-    timeout: Duration,
+    deadline: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<Vec<std::net::SocketAddr>> {
+    check_cancel(cancel)?;
+    let bare = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    if let Ok(ip) = bare.parse::<std::net::IpAddr>() {
+        return Ok(vec![std::net::SocketAddr::new(ip, port)]);
+    }
+    let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+    if remaining.is_zero() {
+        return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+    }
+    let host_owned = bare.to_owned();
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("quasar-proxy-dns".into())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|iter| iter.collect::<Vec<_>>());
+            let _ = tx.send(result);
+        })
+        .map_err(anyhow::Error::from)?;
+    loop {
+        check_cancel(cancel)?;
+        let left = deadline.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(std::io::Error::from(std::io::ErrorKind::TimedOut).into());
+        }
+        let slice = if cancel.is_some() {
+            left.min(Duration::from_millis(50))
+        } else {
+            left
+        };
+        match rx.recv_timeout(slice) {
+            Ok(Ok(addrs)) => return Ok(addrs),
+            Ok(Err(err)) => return Err(err.into()),
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(std::io::Error::other("DNS resolver worker disconnected").into());
+            }
+        }
+    }
+}
+
+fn direct_to_deadline(
+    host: &str,
+    port: u16,
+    deadline: std::time::Instant,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TcpStream> {
     check_cancel(cancel).context(ProxyText("msg.fc74ca6c8d04412b"))?;
-    let deadline = std::time::Instant::now() + timeout;
-    let addresses = (host, port).to_socket_addrs()?;
+    let addresses = resolve_socket_addrs_cancellable(host, port, deadline, cancel)
+        .context(ProxyText("msg.fc74ca6c8d04412b"))?;
     check_cancel(cancel).context(ProxyText("msg.fc74ca6c8d04412b"))?;
     let remaining = deadline.saturating_duration_since(std::time::Instant::now());
     if remaining.is_zero() {
         return Err(std::io::Error::from(std::io::ErrorKind::TimedOut))
             .context(ProxyText("msg.fc74ca6c8d04412b"));
     }
-    dial_addresses(addresses, remaining, || check_cancel(cancel))
+    dial_addresses(addresses.into_iter(), remaining, || check_cancel(cancel))
         .context(ProxyText("msg.fc74ca6c8d04412b"))
+}
+
+fn direct_cancellable(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<TcpStream> {
+    let deadline = std::time::Instant::now() + timeout;
+    direct_to_deadline(host, port, deadline, cancel)
 }
 
 pub fn dial_addresses(
@@ -535,38 +596,108 @@ pub fn connect_route(
     connect_route_cancellable(route, password, host, port, timeout, None)
 }
 
-pub fn connect_route_cancellable(
+fn sanitize_proxy_header_token(raw: &str, max_len: usize) -> String {
+    let mut cleaned: String = raw
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_owned();
+    if cleaned.len() > max_len {
+        let mut end = max_len;
+        while end > 0 && !cleaned.is_char_boundary(end) {
+            end -= 1;
+        }
+        cleaned.truncate(end);
+    }
+    cleaned
+}
+
+fn extract_proxy_auth_schemes(headers: &[httparse::Header<'_>]) -> Option<String> {
+    let mut schemes: Vec<String> = Vec::new();
+    for header in headers {
+        if !header.name.eq_ignore_ascii_case("proxy-authenticate") {
+            continue;
+        }
+        let Ok(value) = std::str::from_utf8(header.value) else {
+            continue;
+        };
+        let scheme = value
+            .trim()
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .next()
+            .unwrap_or("")
+            .trim();
+        let scheme = sanitize_proxy_header_token(scheme, 32);
+        if !scheme.is_empty() && !schemes.iter().any(|s| s.eq_ignore_ascii_case(&scheme)) {
+            schemes.push(scheme);
+        }
+    }
+    (!schemes.is_empty()).then(|| schemes.join(", "))
+}
+
+fn is_retryable_proxy_pre_tunnel_error(error: &anyhow::Error) -> bool {
+    if let Some(ProxyResponse::Http { status: 502 | 503, .. }) =
+        error.downcast_ref::<ProxyResponse>()
+    {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::UnexpectedEof | std::io::ErrorKind::ConnectionReset
+            )
+        })
+    })
+}
+
+fn sleep_cancellable(
+    duration: Duration,
+    deadline: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    let until = (std::time::Instant::now() + duration).min(deadline);
+    while std::time::Instant::now() < until {
+        check_cancel(cancel)?;
+        let step = until
+            .saturating_duration_since(std::time::Instant::now())
+            .min(Duration::from_millis(25));
+        if !step.is_zero() {
+            std::thread::sleep(step);
+        }
+    }
+    check_cancel(cancel)
+}
+
+enum TargetAddr<'a> {
+    Ip(std::net::IpAddr),
+    Domain(&'a str),
+}
+
+fn connect_proxy_handshake_once(
     route: &Route,
     password: &str,
-    host: &str,
+    proxy_host: &str,
+    target: &TargetAddr<'_>,
     port: u16,
-    timeout: Duration,
+    deadline: std::time::Instant,
     cancel: Option<&std::sync::atomic::AtomicBool>,
 ) -> Result<TcpStream> {
-    let host = host
-        .strip_prefix('[')
-        .and_then(|h| h.strip_suffix(']'))
-        .unwrap_or(host);
-    if !route.enabled || route.bypasses(host) {
-        return direct_cancellable(host, port, timeout, cancel);
-    }
-    check_cancel(cancel)?;
-    route.validate()?;
-    ensure!(
-        route.user.is_empty() || !password.is_empty(),
-        ProxyText("msg.650e5c4f0eadae75")
-    );
-    let proxy_host = route.host.trim().trim_matches(['[', ']']);
-    let socket = direct_cancellable(proxy_host, route.port, timeout, cancel)
+    let socket = direct_to_deadline(proxy_host, route.port, deadline, cancel)
         .context(ProxyText("msg.e89e69d511a405bd"))?;
     let mut socket = DeadlineSocket {
         socket,
-        deadline: std::time::Instant::now() + timeout,
+        deadline,
         cancel,
     };
     match route.kind {
         Kind::Http => {
             use base64::Engine;
+            let host: std::borrow::Cow<'_, str> = match target {
+                TargetAddr::Domain(domain) => std::borrow::Cow::Borrowed(*domain),
+                TargetAddr::Ip(ip) => std::borrow::Cow::Owned(ip.to_string()),
+            };
             let authority = if host.contains(':') {
                 format!("[{host}]:{port}")
             } else {
@@ -592,8 +723,10 @@ pub fn connect_route_cancellable(
             }
             request.push_str("\r\n");
             socket.write_all(request.as_bytes())?;
-            let status = {
+            let (status, reason, auth_scheme) = {
                 let mut final_status = 0u16;
+                let mut final_reason = String::new();
+                let mut final_auth = None;
                 for _ in 0..5 {
                     let mut response = Vec::new();
                     while !response.ends_with(b"\r\n\r\n") {
@@ -616,39 +749,32 @@ pub fn connect_route_cancellable(
                         continue;
                     }
                     final_status = code;
+                    final_reason = sanitize_proxy_header_token(parsed.reason.unwrap_or(""), 96);
+                    if code == 407 {
+                        final_auth = extract_proxy_auth_schemes(parsed.headers);
+                    }
                     break;
                 }
-                final_status
+                (final_status, final_reason, final_auth)
             };
-            ensure!((200..300).contains(&status), ProxyResponse::Http(status));
+            ensure!(
+                (200..300).contains(&status),
+                ProxyResponse::Http {
+                    status,
+                    reason,
+                    auth_scheme,
+                }
+            );
         }
         Kind::Socks4 => {
             ensure!(route.user.is_empty(), ProxyText("msg.73897f6fec12dcb1"));
-            ensure!(
-                !host.is_empty()
-                    && host.len() <= 253
-                    && !host
-                        .chars()
-                        .any(|c| c.is_control() || c.is_whitespace() || "/@?#".contains(c)),
-                ProxyText("msg.a64717deecaf0021")
-            );
             socket.check_cancel()?;
-            let (address, domain) = match host.parse::<std::net::IpAddr>() {
-                Ok(std::net::IpAddr::V4(address)) => (address, None),
-                Ok(std::net::IpAddr::V6(_)) => {
+            let (address, domain) = match target {
+                TargetAddr::Ip(std::net::IpAddr::V4(v4)) => (*v4, None),
+                TargetAddr::Ip(std::net::IpAddr::V6(_)) => {
                     anyhow::bail!(ProxyText("msg.68158c347d0069f1"))
                 }
-                Err(_) if route.remote_dns => (std::net::Ipv4Addr::new(0, 0, 0, 1), Some(host)),
-                Err(_) => {
-                    let address = (host, port)
-                        .to_socket_addrs()?
-                        .find_map(|addr| match addr.ip() {
-                            std::net::IpAddr::V4(v4) => Some(v4),
-                            std::net::IpAddr::V6(_) => None,
-                        })
-                        .context(ProxyText("msg.2835779e23a2229d"))?;
-                    (address, None)
-                }
+                TargetAddr::Domain(dom) => (std::net::Ipv4Addr::new(0, 0, 0, 1), Some(*dom)),
             };
             ensure!(
                 domain.is_some()
@@ -690,23 +816,16 @@ pub fn connect_route_cancellable(
                 ensure!(reply == [1, 0], ProxyText("msg.bbd20ef7f8775abc"));
             }
             let mut req = vec![5, 1, 0];
-            let ip = host.parse::<std::net::IpAddr>().ok().or_else(|| {
-                if route.remote_dns {
-                    None
-                } else {
-                    (host, port).to_socket_addrs().ok()?.next().map(|a| a.ip())
-                }
-            });
-            match ip {
-                Some(std::net::IpAddr::V4(ip)) => {
+            match target {
+                TargetAddr::Ip(std::net::IpAddr::V4(ip)) => {
                     req.push(1);
                     req.extend_from_slice(&ip.octets());
                 }
-                Some(std::net::IpAddr::V6(ip)) => {
+                TargetAddr::Ip(std::net::IpAddr::V6(ip)) => {
                     req.push(4);
                     req.extend_from_slice(&ip.octets());
                 }
-                None => {
+                TargetAddr::Domain(host) => {
                     ensure!(
                         route.remote_dns && host.len() <= 255,
                         ProxyText("msg.e72232acc3435599")
@@ -739,6 +858,136 @@ pub fn connect_route_cancellable(
     socket.socket.set_read_timeout(None)?;
     socket.socket.set_write_timeout(None)?;
     Ok(socket.socket)
+}
+
+fn connect_proxy_with_fast_retry(
+    route: &Route,
+    password: &str,
+    proxy_host: &str,
+    target: &TargetAddr<'_>,
+    port: u16,
+    deadline: std::time::Instant,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<TcpStream> {
+    match connect_proxy_handshake_once(route, password, proxy_host, target, port, deadline, cancel)
+    {
+        Ok(stream) => Ok(stream),
+        Err(first_err) => {
+            if is_retryable_proxy_pre_tunnel_error(&first_err)
+                && deadline.saturating_duration_since(std::time::Instant::now())
+                    > Duration::from_millis(200)
+                && check_cancel(cancel).is_ok()
+            {
+                sleep_cancellable(Duration::from_millis(150), deadline, cancel)?;
+                connect_proxy_handshake_once(
+                    route, password, proxy_host, target, port, deadline, cancel,
+                )
+            } else {
+                Err(first_err)
+            }
+        }
+    }
+}
+
+pub fn connect_route_cancellable(
+    route: &Route,
+    password: &str,
+    host: &str,
+    port: u16,
+    timeout: Duration,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<TcpStream> {
+    let host = host
+        .strip_prefix('[')
+        .and_then(|h| h.strip_suffix(']'))
+        .unwrap_or(host);
+    let deadline = std::time::Instant::now() + timeout;
+    if !route.enabled || route.bypasses(host) {
+        return direct_to_deadline(host, port, deadline, cancel);
+    }
+    check_cancel(cancel)?;
+    route.validate()?;
+    ensure!(
+        route.user.is_empty() || !password.is_empty(),
+        ProxyText("msg.650e5c4f0eadae75")
+    );
+    let proxy_host = route.host.trim().trim_matches(['[', ']']);
+
+    let targets: Vec<TargetAddr<'_>> = match route.kind {
+        Kind::Http => vec![TargetAddr::Domain(host)],
+        Kind::Socks4 => {
+            ensure!(route.user.is_empty(), ProxyText("msg.73897f6fec12dcb1"));
+            ensure!(
+                !host.is_empty()
+                    && host.len() <= 253
+                    && !host
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace() || "/@?#".contains(c)),
+                ProxyText("msg.a64717deecaf0021")
+            );
+            match host.parse::<std::net::IpAddr>() {
+                Ok(std::net::IpAddr::V4(v4)) => vec![TargetAddr::Ip(std::net::IpAddr::V4(v4))],
+                Ok(std::net::IpAddr::V6(_)) => anyhow::bail!(ProxyText("msg.68158c347d0069f1")),
+                Err(_) if route.remote_dns => vec![TargetAddr::Domain(host)],
+                Err(_) => {
+                    let resolved = resolve_socket_addrs_cancellable(host, port, deadline, cancel)?;
+                    let v4s: Vec<TargetAddr<'_>> = resolved
+                        .into_iter()
+                        .filter_map(|addr| match addr.ip() {
+                            std::net::IpAddr::V4(v4) => {
+                                Some(TargetAddr::Ip(std::net::IpAddr::V4(v4)))
+                            }
+                            std::net::IpAddr::V6(_) => None,
+                        })
+                        .take(8)
+                        .collect();
+                    ensure!(!v4s.is_empty(), ProxyText("msg.2835779e23a2229d"));
+                    v4s
+                }
+            }
+        }
+        Kind::Socks5 => match host.parse::<std::net::IpAddr>() {
+            Ok(ip) => vec![TargetAddr::Ip(ip)],
+            Err(_) if route.remote_dns => vec![TargetAddr::Domain(host)],
+            Err(_) => {
+                let resolved = resolve_socket_addrs_cancellable(host, port, deadline, cancel)?;
+                let ips: Vec<TargetAddr<'_>> = resolved
+                    .into_iter()
+                    .map(|addr| TargetAddr::Ip(addr.ip()))
+                    .take(8)
+                    .collect();
+                ensure!(!ips.is_empty(), ProxyText("msg.e72232acc3435599"));
+                ips
+            }
+        },
+    };
+
+    let mut last_error = None;
+    for (index, target) in targets.iter().enumerate() {
+        if index > 0 && std::time::Instant::now() >= deadline {
+            break;
+        }
+        match connect_proxy_with_fast_retry(
+            route, password, proxy_host, target, port, deadline, cancel,
+        ) {
+            Ok(stream) => return Ok(stream),
+            Err(error) => {
+                let can_try_next_ip = index + 1 < targets.len()
+                    && matches!(
+                        error.downcast_ref::<ProxyResponse>(),
+                        Some(
+                            ProxyResponse::Socks(0x03 | 0x04 | 0x05 | 0x06)
+                                | ProxyResponse::Socks4(0x5B)
+                        )
+                    );
+                last_error = Some(error);
+                if !can_try_next_ip {
+                    break;
+                }
+            }
+        }
+    }
+    Err(last_error.unwrap_or_else(|| anyhow::anyhow!(ProxyText("msg.1f7fa5c9e07bb2f2"))))
 }
 pub fn ai_client(builder: reqwest::ClientBuilder) -> Result<reqwest::ClientBuilder> {
     let s = read_state();
@@ -900,18 +1149,74 @@ impl std::fmt::Display for ProxyDirectError {
 impl std::error::Error for ProxyDirectError {}
 #[derive(Debug)]
 enum ProxyResponse {
-    Http(u16),
+    Http {
+        status: u16,
+        reason: String,
+        auth_scheme: Option<String>,
+    },
     Socks4(u8),
     Socks(u8),
 }
+
+fn socks5_reply_detail(code: u8) -> &'static str {
+    match code {
+        0x01 => "proxy failure: general SOCKS server failure",
+        0x02 => "proxy failure: connection not allowed by ruleset",
+        0x03 => "target failure: network unreachable",
+        0x04 => "target failure: host unreachable",
+        0x05 => "target failure: connection refused",
+        0x06 => "target failure: TTL expired",
+        0x07 => "proxy failure: command not supported",
+        0x08 => "proxy failure: address type not supported",
+        _ => "proxy failure: unknown SOCKS5 reply",
+    }
+}
+
+fn socks4_reply_detail(code: u8) -> &'static str {
+    match code {
+        0x5B => "target failure: request rejected or failed",
+        0x5C => "proxy failure: identd unreachable",
+        0x5D => "proxy failure: identd user mismatch",
+        _ => "proxy failure: unknown SOCKS4 reply",
+    }
+}
+
 impl std::fmt::Display for ProxyResponse {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let text = match self {
-            Self::Http(status) => crate::tr_format!("msg.8d36e283635cee7d", status = status),
-            Self::Socks4(code) => crate::tr_format!("msg.343906a54db35445", code),
-            Self::Socks(code) => crate::tr_format!("msg.100c7378592b6c8f", code),
-        };
-        f.write_str(&text)
+        match self {
+            Self::Http {
+                status,
+                reason,
+                auth_scheme,
+            } => {
+                let base = crate::tr_format!("msg.8d36e283635cee7d", status = *status);
+                let role = match *status {
+                    407 => "proxy auth required",
+                    403 | 405 | 400 => "proxy failure",
+                    502 | 504 => "target/upstream failure",
+                    503 => "proxy failure: service unavailable",
+                    _ => "proxy response",
+                };
+                match (reason.is_empty(), auth_scheme.as_deref()) {
+                    (false, Some(scheme)) => {
+                        write!(f, "{base} ({role}: {reason}; Proxy-Authenticate: {scheme})")
+                    }
+                    (true, Some(scheme)) => {
+                        write!(f, "{base} ({role}; Proxy-Authenticate: {scheme})")
+                    }
+                    (false, None) => write!(f, "{base} ({role}: {reason})"),
+                    (true, None) => write!(f, "{base} ({role})"),
+                }
+            }
+            Self::Socks4(code) => {
+                let base = crate::tr_format!("msg.343906a54db35445", *code);
+                write!(f, "{base} ({})", socks4_reply_detail(*code))
+            }
+            Self::Socks(code) => {
+                let base = crate::tr_format!("msg.100c7378592b6c8f", *code);
+                write!(f, "{base} ({})", socks5_reply_detail(*code))
+            }
+        }
     }
 }
 impl std::error::Error for ProxyResponse {}
@@ -1193,7 +1498,7 @@ impl HttpBridge {
                                         Some(detail.clone());
                                     let is_auth_error = matches!(
                                         error.downcast_ref::<ProxyResponse>(),
-                                        Some(ProxyResponse::Http(407))
+                                        Some(ProxyResponse::Http { status: 407, .. })
                                     ) || error.downcast_ref::<ProxyText>().is_some_and(|t| {
                                         matches!(
                                             t.0,
@@ -1307,7 +1612,11 @@ fn bridge_connection(
             .find(|h| h.name.eq_ignore_ascii_case("proxy-authorization"))
             .is_some_and(|h| bool::from(h.value.trim_ascii().ct_eq(expected_auth.as_bytes())));
         if !authorized {
-            return Err(anyhow::Error::new(ProxyResponse::Http(407)));
+            return Err(anyhow::Error::new(ProxyResponse::Http {
+                status: 407,
+                reason: "Proxy Authentication Required".into(),
+                auth_scheme: Some("Basic".into()),
+            }));
         }
     }
     let method = req

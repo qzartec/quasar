@@ -83,14 +83,62 @@ impl std::fmt::Display for PublicationUnknown {
 }
 impl std::error::Error for PublicationUnknown {}
 
+pub(super) fn is_region_redirect_status(status: Option<u16>) -> bool {
+    matches!(status, Some(301 | 307 | 400))
+}
+
+fn extract_region_from_location_header(raw: &str) -> Option<String> {
+    let parsed = url::Url::parse(raw.trim()).ok()?;
+    let host = parsed.host_str()?.to_ascii_lowercase();
+    let suffix = host.strip_suffix(".amazonaws.com")?;
+    let candidate = if let Some((_, rest)) = suffix.rsplit_once(".s3.") {
+        rest
+    } else if let Some(rest) = suffix.strip_prefix("s3.") {
+        rest
+    } else if let Some((_, rest)) = suffix.rsplit_once(".s3-") {
+        rest
+    } else if let Some(rest) = suffix.strip_prefix("s3-") {
+        rest
+    } else {
+        return None;
+    };
+    let region = candidate.split('.').next()?.trim();
+    if !region.is_empty()
+        && region.len() <= 64
+        && region != "dualstack"
+        && region != "accelerate"
+        && region
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    {
+        Some(region.to_owned())
+    } else {
+        None
+    }
+}
+
 pub(super) fn extract_bucket_region<E>(error: &SdkError<E>) -> Option<String> {
-    error
-        .raw_response()?
-        .headers()
+    let headers = error.raw_response()?.headers();
+    if let Some(region) = headers
         .get("x-amz-bucket-region")
         .map(str::trim)
         .filter(|value| !value.is_empty())
-        .map(str::to_owned)
+    {
+        return Some(region.to_owned());
+    }
+    headers
+        .get("location")
+        .and_then(extract_region_from_location_header)
+}
+
+pub(super) fn is_expired_token_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        let lower = cause.to_string().to_ascii_lowercase();
+        lower.contains("expiredtoken")
+            || lower.contains("invalidtoken")
+            || lower.contains("tokenrefreshrequired")
+            || lower.contains("token has expired")
+    })
 }
 
 pub(super) fn sdk_error_status<E>(error: &SdkError<E>) -> Option<u16> {
@@ -237,7 +285,7 @@ where
     E: ProvideErrorMetadata + std::error::Error + 'static,
 {
     let details = format_s3_sdk_error(&error);
-    if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) {
+    if allow_redirect && is_region_redirect_status(sdk_error_status(&error)) {
         if let Some(region) = extract_bucket_region(&error) {
             return anyhow::Error::new(BucketRegionRedirect { region, details })
                 .context(UploadPhrase(context_phrase));
@@ -246,7 +294,7 @@ where
     anyhow::anyhow!("{details}").context(UploadPhrase(context_phrase))
 }
 
-fn is_retryable_part_error<E>(error: &SdkError<E>) -> bool {
+pub(super) fn is_retryable_part_error<E>(error: &SdkError<E>) -> bool {
     match error {
         SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) => true,
         SdkError::ServiceError(service) => {
@@ -292,14 +340,22 @@ where
     code_match || message_match || code.is_none()
 }
 
-fn backoff_delay(attempt: usize) -> Duration {
-    let base_ms = 250u64.saturating_mul(1u64 << attempt.min(4));
-    let jitter = (std::time::SystemTime::now()
+pub(super) fn backoff_delay(attempt: usize) -> Duration {
+    const SCHEDULE_MS: [u64; 4] = [0, 300, 1_000, 3_000];
+    let base_ms = SCHEDULE_MS[attempt.min(SCHEDULE_MS.len() - 1)];
+    if base_ms == 0 {
+        return Duration::ZERO;
+    }
+    let seed = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.subsec_nanos() as u64)
-        .unwrap_or(0))
-        % 100;
-    Duration::from_millis(base_ms + jitter)
+        .unwrap_or(0);
+    let jitter_span = (base_ms / 5).max(1);
+    let jitter_offset = seed % (jitter_span * 2 + 1);
+    let adjusted = base_ms
+        .saturating_sub(jitter_span)
+        .saturating_add(jitter_offset);
+    Duration::from_millis(adjusted)
 }
 
 fn is_definite_client_rejection<E>(error: &SdkError<E>) -> bool {
@@ -362,7 +418,7 @@ where
                 Ok(Err(error)) if check_overwrite && is_precondition_failed(&error) => {
                     Err(anyhow::Error::new(AlreadyExists { key: key.to_owned() }))
                 }
-                Ok(Err(error)) if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) => {
+                Ok(Err(error)) if allow_redirect && is_region_redirect_status(sdk_error_status(&error)) => {
                     if let Some(region) = extract_bucket_region(&error) {
                         Err(anyhow::Error::new(BucketRegionRedirect {
                             region,
@@ -416,46 +472,107 @@ pub(super) async fn file(
     crate::ui_widgets::wake_ui();
     let allow_redirect = !custom_endpoint;
     if initial.size <= PART_SIZE {
-        ensure!(
-            stamp_file(&source)? == initial,
-            UploadPhrase("msg.d4954a320a4a10c5")
-        );
-        if cancelled(progress) {
-            return Ok(None);
-        }
-        let body = if initial.size == 0 {
-            ByteStream::from_static(b"")
-        } else {
-            (&source).seek(SeekFrom::Start(0))?;
-            let stream_file = tokio::fs::File::from_std(source.try_clone()?);
-            ByteStream::read_from()
-                .file(stream_file)
-                .offset(0)
-                .length(Length::Exact(initial.size))
-                .buffer_size(STREAM_BUFFER_SIZE)
-                .build()
-                .await
-                .context(UploadPhrase("msg.85ae6a6962b0cd50"))?
-        };
-        let mut request = client.put_object().bucket(bucket).key(&key).body(body);
-        if !overwrite_confirmed {
-            request = request.if_none_match("*");
-        }
-        let response = drive_with_file_progress(
-            publish(
-                request.send(),
+        let object_uri = format!("s3://{bucket}/{key}");
+        let mut attempt = 0usize;
+        let response = loop {
+            ensure!(
+                stamp_file(&source)? == initial,
+                UploadPhrase("msg.d4954a320a4a10c5")
+            );
+            if cancelled(progress) {
+                if attempt == 0 {
+                    return Ok(None);
+                }
+                return Err(PublicationUnknown(object_uri).into());
+            }
+            progress.bytes.store(0, Ordering::Release);
+            crate::ui_widgets::wake_ui();
+            let body = if initial.size == 0 {
+                ByteStream::from_static(b"")
+            } else {
+                (&source).seek(SeekFrom::Start(0))?;
+                let stream_file = tokio::fs::File::from_std(source.try_clone()?);
+                ByteStream::read_from()
+                    .file(stream_file)
+                    .offset(0)
+                    .length(Length::Exact(initial.size))
+                    .buffer_size(STREAM_BUFFER_SIZE)
+                    .build()
+                    .await
+                    .context(UploadPhrase("msg.85ae6a6962b0cd50"))?
+            };
+            let mut request = client.put_object().bucket(bucket).key(&key).body(body);
+            if !overwrite_confirmed {
+                request = request.if_none_match("*");
+            }
+            let outcome = drive_with_file_progress(
+                async {
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancel(progress) => None,
+                        result = tokio::time::timeout(Duration::from_secs(120), request.send()) => Some(result),
+                    }
+                },
+                &source,
+                0,
+                initial.size,
                 progress,
-                &format!("s3://{bucket}/{key}"),
-                &key,
-                !overwrite_confirmed,
-                allow_redirect,
-            ),
-            &source,
-            0,
-            initial.size,
-            progress,
-        )
-        .await?;
+            )
+            .await;
+            let Some(outcome) = outcome else {
+                return Err(PublicationUnknown(object_uri).into());
+            };
+            match outcome {
+                Ok(Ok(value)) => break value,
+                Ok(Err(error)) if !overwrite_confirmed && is_precondition_failed(&error) => {
+                    return Err(anyhow::Error::new(AlreadyExists { key: key.clone() }));
+                }
+                Ok(Err(error))
+                    if allow_redirect && is_region_redirect_status(sdk_error_status(&error)) =>
+                {
+                    if let Some(region) = extract_bucket_region(&error) {
+                        return Err(anyhow::Error::new(BucketRegionRedirect {
+                            region,
+                            details: format_s3_sdk_error(&error),
+                        }));
+                    }
+                    if is_definite_client_rejection(&error) {
+                        return Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)));
+                    }
+                    return Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                        .context(PublicationUnknown(object_uri));
+                }
+                Ok(Err(error)) if attempt < 4 && is_retryable_part_error(&error) => {
+                    let delay = backoff_delay(attempt);
+                    attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancel(progress) => return Err(PublicationUnknown(object_uri).into()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Err(_) if attempt < 4 => {
+                    let delay = backoff_delay(attempt);
+                    attempt += 1;
+                    tokio::select! {
+                        biased;
+                        _ = wait_cancel(progress) => return Err(PublicationUnknown(object_uri).into()),
+                        _ = tokio::time::sleep(delay) => {}
+                    }
+                }
+                Ok(Err(error)) if is_definite_client_rejection(&error) => {
+                    return Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)));
+                }
+                Ok(Err(error)) => {
+                    return Err(anyhow::anyhow!("{}", format_s3_sdk_error(&error)))
+                        .context(PublicationUnknown(object_uri));
+                }
+                Err(elapsed) => {
+                    return Err(anyhow::Error::new(elapsed))
+                        .context(PublicationUnknown(object_uri));
+                }
+            }
+        };
         progress.bytes.store(initial.size, Ordering::Release);
         crate::ui_widgets::wake_ui();
         return Ok(Some(receipt(
@@ -474,7 +591,7 @@ pub(super) async fn file(
         {
             Ok(Ok(_)) => return Err(anyhow::Error::new(AlreadyExists { key })),
             Ok(Err(error))
-                if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) =>
+                if allow_redirect && is_region_redirect_status(sdk_error_status(&error)) =>
             {
                 if let Some(region) = extract_bucket_region(&error) {
                     return Err(anyhow::Error::new(BucketRegionRedirect {
@@ -682,18 +799,18 @@ async fn multipart(
                 };
                 match outcome {
                     Ok(Ok(response)) => break response,
-                    Ok(Err(error)) if attempt < 3 && is_retryable_part_error(&error) => {
+                    Ok(Err(error)) if attempt < 4 && is_retryable_part_error(&error) => {
                         attempt += 1;
                         progress.bytes.store(offset, Ordering::Release);
                         crate::ui_widgets::wake_ui();
                     }
-                    Err(_) if attempt < 3 => {
+                    Err(_) if attempt < 4 => {
                         attempt += 1;
                         progress.bytes.store(offset, Ordering::Release);
                         crate::ui_widgets::wake_ui();
                     }
                     Ok(Err(error)) => {
-                        if allow_redirect && matches!(sdk_error_status(&error), Some(301 | 400)) {
+                        if allow_redirect && is_region_redirect_status(sdk_error_status(&error)) {
                             if let Some(region) = extract_bucket_region(&error) {
                                 return Err(anyhow::Error::new(BucketRegionRedirect {
                                     region,

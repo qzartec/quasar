@@ -390,7 +390,7 @@ fn selected_lease(
             proxy_binding: crate::network_proxy::ai_binding(),
             operation: crate::ai_transport::Operation::Inference,
             destinations: vec![url.to_string()],
-            ttl: Duration::from_secs(120),
+            ttl: crate::ai_transport::STREAM_SOFT_CAP,
         })
 }
 #[derive(Clone, Default)]
@@ -546,6 +546,93 @@ struct SessionDiagnostic {
     duration_ms: u64,
 }
 
+struct AuthRefreshJob {
+    receiver: std::sync::mpsc::Receiver<anyhow::Result<crate::ai_runtime::OAuthRefreshOutcome>>,
+    lease: crate::ai_transport::RequestLease,
+    cancel: Arc<AtomicBool>,
+    started: Instant,
+    retry_failed_on_success: bool,
+    start_request_on_success: bool,
+}
+
+impl AuthRefreshJob {
+    fn cancel(&self) {
+        self.cancel.store(true, Ordering::Release);
+        self.lease.cancel();
+    }
+}
+
+impl Drop for AuthRefreshJob {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+fn start_session_oauth_refresh(
+    session: &mut Session,
+    id: u64,
+    selection: &crate::ai_runtime::ResolvedSelection,
+    plan: crate::ai_runtime::OAuthRefreshPlan,
+    retry_failed_on_success: bool,
+    start_request_on_success: bool,
+) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        session.enabled.load(Ordering::Acquire) && session.can_chat() && !session.chain_cancelled,
+        crate::ai_runtime::RuntimePhrase("msg.ba2aca0f70ca471e")
+    );
+    session
+        .request_authority
+        .enable_operation(crate::ai_transport::Operation::Authentication);
+    let lease = session
+        .request_authority
+        .issue(crate::ai_transport::Consent {
+            target_id: id,
+            session_epoch: session.epoch,
+            ssh_fingerprint: session.endpoint.clone(),
+            connection_id: selection.profile.id.clone(),
+            account_scope: selection.account_scope()?,
+            credential_generation: selection.credential_generation,
+            access_generation: selection.access_credential_generation,
+            revision: selection.profile.revision,
+            model_route: selection.model_route_binding()?,
+            proxy_binding: crate::network_proxy::ai_binding(),
+            operation: crate::ai_transport::Operation::Authentication,
+            destinations: vec![plan.token_url.to_string()],
+            ttl: Duration::from_secs(60),
+        })?;
+    let cancel = Arc::new(AtomicBool::new(false));
+    let worker_cancel = cancel.clone();
+    let worker_lease = lease.clone();
+    let worker_selection = selection.clone();
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::Builder::new()
+        .name(format!("ai-oauth-refresh-{id}"))
+        .spawn(move || {
+            let outcome = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(anyhow::Error::from)
+                .and_then(|rt| {
+                    rt.block_on(crate::ai_runtime::refresh_oauth_credential(
+                        &worker_selection,
+                        &plan,
+                        &worker_lease,
+                        &worker_cancel,
+                    ))
+                });
+            let _ = tx.send(outcome);
+        })?;
+    session.auth_refresh = Some(AuthRefreshJob {
+        receiver: rx,
+        lease,
+        cancel,
+        started: Instant::now(),
+        retry_failed_on_success,
+        start_request_on_success,
+    });
+    Ok(())
+}
+
 struct Session {
     endpoint: String,
     epoch: u64,
@@ -574,7 +661,12 @@ struct Session {
     history_draft: Zeroizing<String>,
     send_consent: Option<(String, SendScope)>,
     job: Option<ai_provider::Job>,
+    job_lease: Option<crate::ai_transport::RequestLease>,
     job_started: Option<Instant>,
+    auth_refresh: Option<AuthRefreshJob>,
+    auth_refresh_attempted: bool,
+    rate_limit_until: Option<Instant>,
+    rate_limit_auto_retry: bool,
     auto: Option<AutoRequest>,
     usage: SessionUsage,
     request_authority: crate::ai_transport::LeaseAuthority,
@@ -679,7 +771,12 @@ impl Session {
             history_draft: Zeroizing::new(String::new()),
             send_consent: None,
             job: None,
+            job_lease: None,
             job_started: None,
+            auth_refresh: None,
+            auth_refresh_attempted: false,
+            rate_limit_until: None,
+            rate_limit_auto_retry: false,
             auto: None,
             usage: SessionUsage::default(),
             request_authority: Default::default(),
@@ -1001,6 +1098,13 @@ impl Session {
         if let Some(job) = self.job.take() {
             job.cancel();
         }
+        self.job_lease = None;
+        if let Some(refresh) = self.auth_refresh.take() {
+            refresh.cancel();
+        }
+        self.auth_refresh_attempted = false;
+        self.rate_limit_until = None;
+        self.rate_limit_auto_retry = false;
         self.waiting = None;
     }
 }
@@ -1181,6 +1285,7 @@ fn permission_scope(config: &Config, ssh: &str) -> Option<String> {
 }
 
 pub struct Manager {
+    pending_enable_after_settings: Option<(u64, String)>,
     pub settings_visible: bool,
     config: Config,
     draft: Config,
@@ -1251,6 +1356,7 @@ impl Default for Manager {
         Self {
             draft: config.clone(),
             config,
+            pending_enable_after_settings: None,
             settings_visible: false,
             key_draft: Zeroizing::new(String::new()),
             save_key: true,
@@ -1499,9 +1605,17 @@ impl Manager {
         self.pending_executions
             .retain(|pending| pending.proposal.id != id);
         if let Some(session) = self.sessions.get_mut(&id) {
-            let had_active_request = session.job.is_some() || session.auto.is_some();
+            let had_active_request =
+                session.job.is_some() || session.auto.is_some() || session.auth_refresh.is_some();
             session.request_authority.set_enabled(false);
             session.cancel_attempts();
+            session.job_lease = None;
+            if let Some(refresh) = session.auth_refresh.take() {
+                refresh.cancel();
+            }
+            session.auth_refresh_attempted = false;
+            session.rate_limit_until = None;
+            session.rate_limit_auto_retry = false;
             if let Some(mut pending) = session.pending_snapshot.take() {
                 pending.zeroize();
             }
@@ -2311,6 +2425,40 @@ impl Manager {
         self.activation = None;
         self.automatic_consent = None;
     }
+    pub fn is_configured(&self) -> bool {
+        if self.config.selected_connection.is_some() {
+            return true;
+        }
+        match self.config.provider {
+            Provider::ClaudeCli | Provider::CodexCli | Provider::GrokCli => {
+                !self.config.cli_executable.trim().is_empty()
+            }
+            Provider::Local => !self.config.model.trim().is_empty(),
+            _ => {
+                if self.config.model.trim().is_empty() {
+                    return false;
+                }
+                let Ok(binding) = self.config.binding() else {
+                    return false;
+                };
+                self.memory_key
+                    .as_ref()
+                    .is_some_and(|(b, k)| b == &binding && !k.is_empty())
+                    || self
+                        .vault_key
+                        .as_ref()
+                        .is_some_and(|(b, k)| b == &binding && !k.is_empty())
+                    || self
+                        .cached_key
+                        .as_ref()
+                        .is_some_and(|(b, k)| b == &binding && !k.is_empty())
+                    || ai_security::load_api_key(&binding)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|k| !k.is_empty())
+            }
+        }
+    }
     pub fn toolbar<T: AiTerminal>(&mut self, ui: &mut egui::Ui, tab: &T) {
         let identity = endpoint(tab);
         let tab_id = tab.tab_id();
@@ -2331,7 +2479,12 @@ impl Manager {
             if active {
                 self.disable(tab_id);
             } else if let Some(endpoint) = identity {
-                self.enable(tab, endpoint);
+                if !self.is_configured() {
+                    self.pending_enable_after_settings = Some((tab_id, endpoint));
+                    self.settings_visible = true;
+                } else {
+                    self.enable(tab, endpoint);
+                }
             }
         }
     }
@@ -3380,12 +3533,45 @@ impl Manager {
                             let screen_changed = session_can_use_terminal
                                 && session.snapshot != failed.snapshot_at_failure;
                             let show_continuation_hint = is_continuation_phrase(&session.draft);
+                            let cooldown_secs = session
+                                .rate_limit_until
+                                .and_then(|until| until.checked_duration_since(Instant::now()))
+                                .map(|d| {
+                                    d.as_secs()
+                                        .saturating_add(u64::from(d.subsec_nanos() > 0))
+                                });
+                            if cooldown_secs.is_some() {
+                                ui.ctx().request_repaint_after(Duration::from_millis(250));
+                            }
                             let can_retry = session_can_chat
                                 && !failed.retrying
                                 && session.job.is_none()
+                                && session.auth_refresh.is_none()
                                 && !session.awaiting_network
-                                && session.auto.is_none();
+                                && session.auto.is_none()
+                                && cooldown_secs.is_none();
                             ui.add_space(4.0);
+                            if let Some(secs) = cooldown_secs {
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(245, 200, 90),
+                                        egui::RichText::new(crate::tr_format!(
+                                            "msg.9ad75095a1742b68",
+                                            seconds = secs
+                                        ))
+                                        .small(),
+                                    );
+                                    let toggle_text = if session.rate_limit_auto_retry {
+                                        crate::i18n::text("msg.fdc889f04a54f159")
+                                    } else {
+                                        crate::i18n::text("msg.0bfef9d01df31961")
+                                    };
+                                    if ui.small_button(toggle_text).clicked() {
+                                        session.rate_limit_auto_retry =
+                                            !session.rate_limit_auto_retry;
+                                    }
+                                });
+                            }
                             if show_continuation_hint {
                                 let preview = bounded(failed.question.as_str(), 120);
                                 ui.colored_label(
@@ -3499,7 +3685,13 @@ impl Manager {
                 #[cfg_attr(not(test), allow(unused_variables))]
                 let status_resp = ui.horizontal(|ui| {
                     let pending_confirm = session.rows.iter().any(|r| r.state == RowState::Pending);
-                    if session.auto.as_ref().is_some_and(|auto| auto.job.is_some()) {
+                    if let Some(refresh) = &session.auth_refresh {
+                        let secs = refresh.started.elapsed().as_secs();
+                        ui.small(crate::tr_format!("msg.3accf421fd8fcd0b", seconds = secs));
+                        if ui.small_button(crate::i18n::text("msg.d631a2049e153a4c")).clicked() {
+                            cancel_chain = true;
+                        }
+                    } else if session.auto.as_ref().is_some_and(|auto| auto.job.is_some()) {
                         let secs = session.job_started.map_or(0, |t| t.elapsed().as_secs());
                         ui.small(crate::tr_format!("msg.43b7fba32f77570a", seconds = secs));
                         if ui.small_button(crate::i18n::text("msg.d631a2049e153a4c")).clicked() {
@@ -3670,6 +3862,7 @@ impl Manager {
                                 session.browse_input_history(false);
                             }
                             let can_stop_ai = session.job.is_some()
+                                || session.auth_refresh.is_some()
                                 || session.waiting.is_some()
                                 || session.awaiting_network
                                 || session.auto.as_ref().is_some_and(|auto| auto.job.is_some())
@@ -3717,7 +3910,9 @@ impl Manager {
 
                             let can_send = session.can_chat()
                                 && session.job.is_none()
+                                && session.auth_refresh.is_none()
                                 && session.waiting.is_none()
+                                && !session.awaiting_network
                                 && !session.draft.trim().is_empty();
                             let send_fill = if can_send {
                                 egui::Color32::from_rgb(30, 168, 92)
@@ -4250,11 +4445,15 @@ impl Manager {
         };
         if !session.can_chat()
             || session.job.is_some()
+            || session.auth_refresh.is_some()
             || session.awaiting_network
             || session.auto.is_some()
         {
             return;
         }
+        session.rate_limit_until = None;
+        session.rate_limit_auto_retry = false;
+        session.auth_refresh_attempted = false;
         let Some(failed) = session.failed_attempt.as_mut() else {
             return;
         };
@@ -4699,6 +4898,22 @@ impl Manager {
             session.error = SessionError::Phrase(crate::ai_task_budget::BUDGET_ERROR);
             return;
         }
+        let mut selected_job_lease: Option<crate::ai_transport::RequestLease> = None;
+        if let Some(selection) = self.config.selected_connection.clone() {
+            if !session.auth_refresh_attempted {
+                let now_secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                if let Some(plan) = crate::ai_runtime::oauth_refresh_plan(&selection, now_secs, false)
+                {
+                    session.auth_refresh_attempted = true;
+                    session.task_budget.settle(None);
+                    let _ = start_session_oauth_refresh(session, id, &selection, plan, false, true);
+                    return;
+                }
+            }
+        }
         let job = if let Some(selection) = self.config.selected_connection.clone() {
             (|| -> anyhow::Result<ai_provider::Job> {
                 let prepared = crate::ai_runtime::prepare(&selection, &messages)?;
@@ -4720,8 +4935,9 @@ impl Manager {
                         proxy_binding: crate::network_proxy::ai_binding(),
                         operation: crate::ai_transport::Operation::Inference,
                         destinations: vec![prepared.url.to_string()],
-                        ttl: Duration::from_secs(125),
+                        ttl: crate::ai_transport::STREAM_SOFT_CAP,
                     })?;
+                selected_job_lease = Some(lease.clone());
                 ai_provider::spawn_selected(
                     selection,
                     key,
@@ -4759,6 +4975,7 @@ impl Manager {
             Ok(job) => {
                 session.provider_binding = self.config.permission_binding().unwrap_or_default();
                 session.job = Some(job);
+                session.job_lease = selected_job_lease;
                 session.job_started = Some(Instant::now());
                 session.turns += 1;
                 session.diagnostic.step_number = session.turns;
@@ -4803,6 +5020,9 @@ impl Manager {
         let mut followups = Vec::new();
         let mut interrupted = Vec::new();
         let mut recovered_endpoints = Vec::new();
+        let mut auth_refreshes_done = Vec::new();
+        let mut cooldown_retries = Vec::new();
+        let mut reactive_auth_refreshes = Vec::new();
         let known_key = if self.sessions.is_empty() {
             None
         } else {
@@ -4935,7 +5155,51 @@ impl Manager {
                     }
                 }
             }
+            if let Some(refresh) = &session.auth_refresh {
+                match refresh.receiver.try_recv() {
+                    Ok(outcome) => {
+                        let retry_failed = refresh.retry_failed_on_success;
+                        let start_request = refresh.start_request_on_success;
+                        auth_refreshes_done.push((
+                            id,
+                            session.epoch,
+                            outcome,
+                            retry_failed,
+                            start_request,
+                        ));
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        auth_refreshes_done.push((
+                            id,
+                            session.epoch,
+                            Err(anyhow::anyhow!(crate::ai_runtime::RuntimePhrase(
+                                "msg.ba2aca0f70ca471e"
+                            ))),
+                            false,
+                            false,
+                        ));
+                    }
+                }
+            }
+            if session.rate_limit_auto_retry
+                && session
+                    .rate_limit_until
+                    .is_some_and(|until| Instant::now() >= until)
+                && session.enabled.load(Ordering::Acquire)
+                && session.can_chat()
+                && !session.chain_cancelled
+                && session.job.is_none()
+                && session.auth_refresh.is_none()
+                && !session.awaiting_network
+                && session.auto.is_none()
+            {
+                session.rate_limit_until = None;
+                session.rate_limit_auto_retry = false;
+                cooldown_retries.push(id);
+            }
             if session.job.is_some()
+                || session.auth_refresh.is_some()
                 || session.waiting.is_some()
                 || session.auto.as_ref().is_some_and(|auto| auto.job.is_some())
             {
@@ -5155,6 +5419,10 @@ impl Manager {
                 continue;
             }
             session.job = None;
+            let partial_stream_text = session
+                .job_lease
+                .take()
+                .and_then(|lease| lease.take_partial_text());
             let duration_ms = session
                 .job_started
                 .take()
@@ -5169,6 +5437,56 @@ impl Manager {
                     }
                     use crate::ai_failure::InferenceFailure;
                     let failure = InferenceFailure::from_error(&error);
+                    if let Some(
+                        InferenceFailure::RateLimit(Some(secs))
+                        | InferenceFailure::Overloaded(Some(secs)),
+                    ) = failure
+                    {
+                        session.rate_limit_until =
+                            Some(Instant::now() + Duration::from_secs(u64::from(secs).max(1)));
+                        session.rate_limit_auto_retry = false;
+                    }
+                    if failure == Some(InferenceFailure::PartialStream) {
+                        if let Some(partial) = partial_stream_text {
+                            if !partial.trim().is_empty() {
+                                let redacted = ai_security::redact_text(&partial);
+                                let masked_key = mask_before_clip(
+                                    &redacted,
+                                    known_key.as_deref().map(String::as_str),
+                                    self.memory_key.as_ref().map(|(_, key)| key.as_str()),
+                                    &self.key_draft,
+                                );
+                                let reply_inventory = self
+                                    .connection_memory
+                                    .values()
+                                    .flat_map(|value| {
+                                        value.redaction_values.iter().map(|key| key.as_str())
+                                    })
+                                    .collect::<Vec<_>>();
+                                let masked_all = mask_inventory(&masked_key, &reply_inventory);
+                                let clipped = bounded_bytes(&masked_all, MAX_ASSISTANT_REPLY_BYTES);
+                                if !ai_provider::is_empty_or_fully_redacted(&clipped) {
+                                    session.note(ChatRole::Assistant, &clipped);
+                                }
+                            }
+                        }
+                    }
+                    if failure == Some(InferenceFailure::Authorization)
+                        && !session.auth_refresh_attempted
+                    {
+                        if let Some(selection) = self.config.selected_connection.as_ref() {
+                            let now_secs = std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|d| d.as_secs())
+                                .unwrap_or(0);
+                            if let Some(plan) =
+                                crate::ai_runtime::oauth_refresh_plan(selection, now_secs, true)
+                            {
+                                session.auth_refresh_attempted = true;
+                                reactive_auth_refreshes.push((id, plan));
+                            }
+                        }
+                    }
                     let offer_reformat = session.reply_reformat == ReplyReformat::Idle
                         && session.turns + reformat_turns <= MAX_TURNS
                         && !session.input_history.is_empty()
@@ -5271,6 +5589,9 @@ impl Manager {
                         continue;
                     }
                     session.failed_attempt = None;
+                    session.rate_limit_until = None;
+                    session.rate_limit_auto_retry = false;
+                    session.auth_refresh_attempted = false;
                     session.current_attempt_after_command = false;
                     let message = reply.message.clone();
                     session.archive_rows();
@@ -5548,6 +5869,54 @@ impl Manager {
         }
         for id in replied_ids {
             self.persist_session_chat(id);
+        }
+        for (id, plan) in reactive_auth_refreshes {
+            if let Some(selection) = self.config.selected_connection.clone() {
+                if let Some(session) = self.sessions.get_mut(&id) {
+                    let _ = start_session_oauth_refresh(session, id, &selection, plan, true, false);
+                }
+            }
+        }
+        for (id, epoch, outcome, retry_failed, start_request) in auth_refreshes_done {
+            let should_continue = if let Some(session) = self.sessions.get_mut(&id) {
+                session.auth_refresh = None;
+                session.epoch == epoch
+                    && session.enabled.load(Ordering::Acquire)
+                    && same_target(id, &session.endpoint, tabs)
+                    && session.can_chat()
+                    && !session.chain_cancelled
+            } else {
+                false
+            };
+            match outcome {
+                Ok(refreshed) if should_continue => {
+                    if let Some(selection) = self.config.selected_connection.as_mut() {
+                        if refreshed.is_access_credential {
+                            selection.access_credential_generation = refreshed.new_generation;
+                        } else {
+                            selection.credential_generation = refreshed.new_generation;
+                        }
+                    }
+                    if retry_failed {
+                        self.retry_failed_attempt(id);
+                    } else if start_request {
+                        self.start_request(id);
+                    }
+                }
+                Err(err) => {
+                    if let Some(session) = self.sessions.get_mut(&id) {
+                        session.error = SessionError::redacted(&err);
+                        if let Some(failed) = &mut session.failed_attempt {
+                            failed.retrying = false;
+                        }
+                    }
+                }
+                Ok(_) => {}
+            }
+            ctx.request_repaint();
+        }
+        for id in cooldown_retries {
+            self.retry_failed_attempt(id);
         }
         for id in followups {
             let mut at_limit = false;
@@ -6764,11 +7133,21 @@ impl Manager {
                     self.settings_visible = false;
                     self.key_draft = Zeroizing::new(String::new());
                     self.save_key = true;
+                    if self.is_configured() {
+                        if let Some((tab_id, endpoint)) = self.pending_enable_after_settings.take() {
+                            let epoch = self.next_epoch;
+                            self.next_epoch = self.next_epoch.wrapping_add(1);
+                            let mut session = Session::new(endpoint, epoch);
+                            session.expanded = false;
+                            self.sessions.insert(tab_id, session);
+                        }
+                    }
                 }
                 Err(error) => self.settings_error = ai_security::redact_text(&error.to_string()),
             }
         } else if cancel || !open {
             self.settings_visible = false;
+            self.pending_enable_after_settings = None;
             self.draft = self.config.clone();
             self.key_draft = Zeroizing::new(String::new());
             self.save_key = true;

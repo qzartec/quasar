@@ -39,8 +39,12 @@ impl Manager {
         self.consent = consent;
         self.accepted = false;
         if self.preview.is_none() {
-            let catalog = crate::ai_registry::Catalog::bundled().unwrap();
-            let fingerprint = catalog_store::fingerprint(&catalog).unwrap();
+            let Ok(catalog) = crate::ai_registry::Catalog::bundled() else {
+                return;
+            };
+            let Ok(fingerprint) = catalog_store::fingerprint(&catalog) else {
+                return;
+            };
             let mut updated = catalog.clone();
             if let Some(model) = updated.models.first_mut() {
                 model.wire_model_id.push_str("-qa-route-update");
@@ -52,9 +56,12 @@ impl Manager {
                 model.catalog_key.push_str("-qa-added");
                 updated.models.push(model);
             }
+            let Ok(updated_fingerprint) = catalog_store::fingerprint(&updated) else {
+                return;
+            };
             self.preview = Some(CatalogPreview {
                 diff: catalog.diff(&updated),
-                fingerprint: catalog_store::fingerprint(&updated).unwrap(),
+                fingerprint: updated_fingerprint,
                 catalog: updated,
                 source: CatalogSource {
                     source: SOURCE.into(),
@@ -197,8 +204,10 @@ impl Manager {
                         )
                     }
                     Some(crate::file_picker_broker::Reply::Selected(selection)) => {
-                        if let Some(path) = selection.paths.into_iter().next() {
-                            let diff = self.preview.as_ref().expect("preview checked").diff.clone();
+                        if let (Some(path), Some(diff)) = (
+                            selection.paths.into_iter().next(),
+                            self.preview.as_ref().map(|preview| preview.diff.clone()),
+                        ) {
                             let overwrite = selection.overwrite_confirmed;
                             let (send, receive) = mpsc::sync_channel(1);
                             self.pending = Some(receive);

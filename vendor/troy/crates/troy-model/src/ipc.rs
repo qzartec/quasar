@@ -1,17 +1,11 @@
-//! Typed IPC contracts exchanged between the unprivileged GUI process and
-//! the read-only privileged `troy-disk-helper` process.
-//!
-//! All types implement `serde::Serialize` and `serde::Deserialize` so they
-//! work directly with both `postcard` (IPC frames) and `serde_json` (CLI).
-
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::diagnostics::RichErrorCode;
 use crate::disk::HiddenSpaceBreakdown;
 use crate::tree::NodeFlags;
 
-/// Throttled scan progress snapshot emitted at ≤ 30 Hz.
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct ScanProgress {
     pub scanned_files: u64,
@@ -21,15 +15,12 @@ pub struct ScanProgress {
     pub files_per_sec: f64,
     pub current_path: String,
     pub restricted_count: u64,
-    /// Optional active protocol/engine mode badge (e.g. `"SSH-exec"`, `"SFTP"`, `"S3-parallel"`).
     #[serde(default)]
     pub protocol_mode: Option<String>,
-    /// `true` once the soft node memory cap was reached and trailing small files are folded.
     #[serde(default)]
     pub node_cap_reached: bool,
 }
 
-/// Categorized error kind reported over IPC or scanner channels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScanErrorKind {
     AccessDenied,
@@ -39,9 +30,63 @@ pub enum ScanErrorKind {
     Protocol,
     PermissionRequired,
     InvalidPath,
+    DeviceDisconnected,
+    HelperDisconnected,
+    CapacityCapReached,
+    TransientNetwork,
+    Timeout,
 }
 
-/// Compact node record transmitted in `ScanStreamEvent::BatchNodes`.
+impl ScanErrorKind {
+    #[must_use]
+    pub const fn from_rich_code(code: RichErrorCode) -> Self {
+        match code {
+            RichErrorCode::AccessDenied => Self::AccessDenied,
+            RichErrorCode::ElevationRequiredOrCancelled => Self::PermissionRequired,
+            RichErrorCode::ResourceNotFound => Self::NotFound,
+            RichErrorCode::CancelledByUser => Self::Cancelled,
+            RichErrorCode::IpcProtocolFrameViolation => Self::Protocol,
+            RichErrorCode::InvalidPathSyntax
+            | RichErrorCode::DeviceNamespaceBlocked
+            | RichErrorCode::ProtectedSystemPath => Self::InvalidPath,
+            RichErrorCode::DevicePhysicallyDisconnected => Self::DeviceDisconnected,
+            RichErrorCode::HelperUnexpectedDisconnect => Self::HelperDisconnected,
+            RichErrorCode::CapacitySoftCapReached => Self::CapacityCapReached,
+            RichErrorCode::TransientNetworkFailure | RichErrorCode::CloudRateLimited => {
+                Self::TransientNetwork
+            }
+            RichErrorCode::HostUnreachableTimeout => Self::Timeout,
+            _ => Self::Io,
+        }
+    }
+
+    #[must_use]
+    pub const fn to_rich_code(self) -> RichErrorCode {
+        match self {
+            Self::AccessDenied => RichErrorCode::AccessDenied,
+            Self::NotFound => RichErrorCode::ResourceNotFound,
+            Self::Io => RichErrorCode::UnclassifiedIo,
+            Self::Cancelled => RichErrorCode::CancelledByUser,
+            Self::Protocol => RichErrorCode::IpcProtocolFrameViolation,
+            Self::PermissionRequired => RichErrorCode::ElevationRequiredOrCancelled,
+            Self::InvalidPath => RichErrorCode::InvalidPathSyntax,
+            Self::DeviceDisconnected => RichErrorCode::DevicePhysicallyDisconnected,
+            Self::HelperDisconnected => RichErrorCode::HelperUnexpectedDisconnect,
+            Self::CapacityCapReached => RichErrorCode::CapacitySoftCapReached,
+            Self::TransientNetwork => RichErrorCode::TransientNetworkFailure,
+            Self::Timeout => RichErrorCode::HostUnreachableTimeout,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct VolumeStatsPayload {
+    pub total_bytes: u64,
+    pub used_bytes: u64,
+    pub available_bytes: u64,
+    pub purgeable_bytes: u64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelperNodeBatchItem {
     pub parent_index: u32,
@@ -51,7 +96,6 @@ pub struct HelperNodeBatchItem {
     pub logical_bytes: u64,
 }
 
-/// Strict allow-listed commands accepted by `troy-disk-helper`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HelperRequest {
     ScanPath {
@@ -68,7 +112,6 @@ pub enum HelperRequest {
     },
 }
 
-/// Streaming events emitted by the scanner or `troy-disk-helper`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum ScanStreamEvent {
     Started {
@@ -112,8 +155,10 @@ mod tests {
     use super::*;
     use crate::collector::{CollectorEntry, CollectorRejectReason, CollectorSummary};
     use crate::color::{MotionPreset, OklchColor, Rgba8, ThemeMode, ThemePalette};
+    use crate::diagnostics::RichError;
     use crate::disk::{DiskInfo, DriveMediaType, SourceKind};
     use crate::format::SizeUnit;
+    use crate::ipc_codec::{HelperRequestV2, IpcEnvelope, ScanStreamEventV2};
     use crate::tree::{Node, NodeId, ScanTree};
     use serde::de::DeserializeOwned;
     use serde::Serialize;
@@ -141,13 +186,18 @@ mod tests {
         assert_serde::<CollectorSummary>();
         assert_serde::<ScanProgress>();
         assert_serde::<ScanErrorKind>();
+        assert_serde::<VolumeStatsPayload>();
         assert_serde::<HelperNodeBatchItem>();
         assert_serde::<HelperRequest>();
         assert_serde::<ScanStreamEvent>();
+        assert_serde::<RichError>();
+        assert_serde::<HelperRequestV2>();
+        assert_serde::<ScanStreamEventV2>();
+        assert_serde::<IpcEnvelope<HelperRequestV2>>();
     }
 
     #[test]
-    fn ipc_variants_construct_cleanly() {
+    fn ipc_variants_and_rich_error_mapping() {
         let req = HelperRequest::ScanPath {
             request_id: 1,
             path: PathBuf::from("C:\\"),
@@ -179,5 +229,28 @@ mod tests {
             },
         };
         assert!(matches!(ev, ScanStreamEvent::Progress { .. }));
+
+        let all_kinds = [
+            ScanErrorKind::AccessDenied,
+            ScanErrorKind::NotFound,
+            ScanErrorKind::Io,
+            ScanErrorKind::Cancelled,
+            ScanErrorKind::Protocol,
+            ScanErrorKind::PermissionRequired,
+            ScanErrorKind::InvalidPath,
+            ScanErrorKind::DeviceDisconnected,
+            ScanErrorKind::HelperDisconnected,
+            ScanErrorKind::CapacityCapReached,
+            ScanErrorKind::TransientNetwork,
+            ScanErrorKind::Timeout,
+        ];
+        for kind in all_kinds {
+            let rich = kind.to_rich_code();
+            assert_eq!(ScanErrorKind::from_rich_code(rich), kind);
+        }
+        assert_eq!(
+            ScanErrorKind::from_rich_code(RichErrorCode::DiskFullEnospc),
+            ScanErrorKind::Io
+        );
     }
 }

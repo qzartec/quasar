@@ -2,13 +2,14 @@ use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const MIN_PLAYBACK_SPEED: f64 = 0.5;
 pub const MAX_PLAYBACK_SPEED: f64 = 4.0;
 const MAX_CAST_EVENTS: usize = 500_000;
-
+pub const MAX_CAST_FILE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_EXCLUSIVE_CAST_ATTEMPTS: u32 = 9_999;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct AsciicastHeader {
@@ -135,10 +136,21 @@ impl AsciicastRecorder {
 
     
 
+    #[allow(dead_code)]
     pub fn export_to_file_and_return(&self, path: &Path, redact_secrets: bool) -> Result<String> {
         let content = self.export_cast_v2(redact_secrets)?;
         export_cast_v2_to_file_from_string(path, &content)?;
         Ok(content)
+    }
+
+    pub fn export_to_exclusive_file_and_return(
+        &self,
+        base_path: &Path,
+        redact_secrets: bool,
+    ) -> Result<(String, Result<PathBuf>)> {
+        let content = self.export_cast_v2(redact_secrets)?;
+        let saved_path = export_cast_v2_to_file_exclusive(base_path, &content);
+        Ok((content, saved_path))
     }
 
     fn advance_clock(&mut self, raw_elapsed_secs: f64) -> f64 {
@@ -262,7 +274,11 @@ impl AsciicastPlayer {
         })
     }
 
-    
+    #[allow(dead_code)]
+    pub fn load_from_file(path: &Path) -> Result<Self> {
+        let content = read_cast_v2_file(path)?;
+        Self::from_cast_v2(&content)
+    }
 
     pub fn header(&self) -> &AsciicastHeader {
         &self.header
@@ -339,6 +355,86 @@ impl AsciicastPlayer {
             .partition_point(|ev| ev.time <= self.current_time + 1e-9);
         self.events[..self.cursor_idx].iter().collect()
     }
+}
+
+pub fn read_cast_v2_file(path: &Path) -> Result<String> {
+    let meta = std::fs::metadata(path)
+        .with_context(|| format!("failed to stat asciicast file {}", path.display()))?;
+    if meta.len() > MAX_CAST_FILE_BYTES {
+        bail!(
+            "asciicast file exceeds maximum size ({} bytes)",
+            MAX_CAST_FILE_BYTES
+        );
+    }
+    std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read asciicast file {}", path.display()))
+}
+
+fn exclusive_cast_candidate(base: &Path, index: u32) -> PathBuf {
+    if index == 0 {
+        return base.to_path_buf();
+    }
+    let stem = base
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("quasar-recording");
+    let ext = base.extension().and_then(|s| s.to_str());
+    let name = match ext {
+        Some(ext) if !ext.is_empty() => format!("{stem}-{index}.{ext}"),
+        _ => format!("{stem}-{index}"),
+    };
+    base.with_file_name(name)
+}
+
+pub fn export_cast_v2_to_file_exclusive(base_path: &Path, content: &str) -> Result<PathBuf> {
+    if let Some(parent) = base_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create parent directory for asciicast file {}",
+                base_path.display()
+            )
+        })?;
+    }
+    for index in 0..=MAX_EXCLUSIVE_CAST_ATTEMPTS {
+        let candidate = exclusive_cast_candidate(base_path, index);
+        let mut opts = OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            opts.mode(0o600);
+        }
+        match opts.open(&candidate) {
+            Ok(mut file) => {
+                file.write_all(content.as_bytes()).with_context(|| {
+                    format!(
+                        "failed to write asciicast output file {}",
+                        candidate.display()
+                    )
+                })?;
+                file.flush().with_context(|| {
+                    format!(
+                        "failed to flush asciicast output file {}",
+                        candidate.display()
+                    )
+                })?;
+                return Ok(candidate);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => {
+                return Err(err).with_context(|| {
+                    format!(
+                        "failed to create asciicast output file {}",
+                        candidate.display()
+                    )
+                });
+            }
+        }
+    }
+    bail!(
+        "exhausted unique filenames for asciicast file {}",
+        base_path.display()
+    )
 }
 
 pub fn export_cast_v2_to_file_from_string(path: &Path, content: &str) -> Result<()> {

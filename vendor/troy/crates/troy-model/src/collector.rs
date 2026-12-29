@@ -1,5 +1,3 @@
-//! Collector staging types, rejection reasons, and aggregate summaries.
-
 use std::fmt;
 use std::path::PathBuf;
 
@@ -7,7 +5,9 @@ use serde::{Deserialize, Serialize};
 
 use crate::tree::{NodeFlags, NodeId};
 
-/// Item staged inside the Collector dock for deferred deletion or backup.
+const MIN_DISPLAY_YEAR: i64 = 1601;
+const MAX_DISPLAY_YEAR: i64 = 9999;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CollectorEntry {
     pub node_id: Option<NodeId>,
@@ -23,8 +23,6 @@ pub struct CollectorEntry {
     pub modified_unix_secs: Option<i64>,
 }
 
-/// Formats a Unix timestamp (seconds since 1970-01-01 UTC) as `DD.MM.YYYY HH:MM:SS`,
-/// or `"—"` when unavailable.
 #[must_use]
 pub fn format_unix_timestamp(unix_secs: Option<i64>) -> String {
     let Some(secs) = unix_secs else {
@@ -36,22 +34,31 @@ pub fn format_unix_timestamp(unix_secs: Option<i64>) -> String {
     let minute = (sec_of_day % 3_600) / 60;
     let second = sec_of_day % 60;
 
-    // Howard Hinnant's civil_from_days algorithm (valid for all proleptic Gregorian dates).
-    let z = days + 719_468;
+    let Some(z) = days.checked_add(719_468) else {
+        return "—".to_string();
+    };
     let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = doy - (153 * mp + 2) / 5 + 1; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 }; // [1, 12]
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let Some(era_years) = era.checked_mul(400) else {
+        return "—".to_string();
+    };
+    let Some(y) = yoe.checked_add(era_years) else {
+        return "—".to_string();
+    };
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
+
+    if !(MIN_DISPLAY_YEAR..=MAX_DISPLAY_YEAR).contains(&year) {
+        return "—".to_string();
+    }
 
     format!("{d:02}.{m:02}.{year:04} {hour:02}:{minute:02}:{second:02}")
 }
 
-/// Reason why a candidate item was rejected from entering the Collector.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CollectorRejectReason {
     ProtectedSystemPath,
@@ -63,7 +70,6 @@ pub enum CollectorRejectReason {
 }
 
 impl CollectorRejectReason {
-    /// Human-readable explanation suitable for status banners or tooltips.
     #[must_use]
     pub const fn description(self) -> &'static str {
         match self {
@@ -87,7 +93,6 @@ impl fmt::Display for CollectorRejectReason {
     }
 }
 
-/// Aggregate summary displayed inside the Collector pill and expanded drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct CollectorSummary {
     pub item_count: usize,
@@ -98,7 +103,6 @@ pub struct CollectorSummary {
 }
 
 impl CollectorSummary {
-    /// Computes aggregate counts and sizes from a slice of staged entries.
     #[must_use]
     pub fn from_entries(entries: &[CollectorEntry]) -> Self {
         let mut summary = Self::default();
@@ -119,7 +123,6 @@ impl CollectorSummary {
         summary
     }
 
-    /// Returns `true` when no entries are staged.
     #[must_use]
     pub const fn is_empty(&self) -> bool {
         self.item_count == 0
@@ -183,12 +186,18 @@ mod tests {
     }
 
     #[test]
-    fn format_unix_timestamp_uses_russian_date_format() {
+    fn format_unix_timestamp_uses_russian_date_format_and_guards_bounds() {
         assert_eq!(format_unix_timestamp(None), "—");
         assert_eq!(format_unix_timestamp(Some(0)), "01.01.1970 00:00:00");
         assert_eq!(
             format_unix_timestamp(Some(1_700_000_000)),
             "14.11.2023 22:13:20"
         );
+        assert_eq!(format_unix_timestamp(Some(-11_644_473_600)), "01.01.1601 00:00:00");
+        assert_eq!(format_unix_timestamp(Some(-11_644_473_601)), "—");
+        assert_eq!(format_unix_timestamp(Some(-62_167_219_200)), "—");
+        assert_eq!(format_unix_timestamp(Some(253_402_300_800)), "—");
+        assert_eq!(format_unix_timestamp(Some(i64::MAX)), "—");
+        assert_eq!(format_unix_timestamp(Some(i64::MIN)), "—");
     }
 }

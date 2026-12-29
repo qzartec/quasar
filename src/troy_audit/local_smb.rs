@@ -94,11 +94,27 @@ pub fn is_same_share_or_volume(a: &Path, b: &Path) -> bool {
                     false
                 }
             }
-            #[cfg(not(windows))]
+            #[cfg(unix)]
             {
-                // On Unix, require both paths to share an existing mount device when statable.
+                use std::os::unix::fs::MetadataExt;
+                fn nearest_existing_dev(p: &Path) -> Option<u64> {
+                    let mut cur = p;
+                    loop {
+                        if let Ok(meta) = fs::metadata(cur) {
+                            return Some(meta.dev());
+                        }
+                        cur = cur.parent()?;
+                    }
+                }
+                match (nearest_existing_dev(a), nearest_existing_dev(b)) {
+                    (Some(da), Some(db)) => da == db,
+                    _ => false,
+                }
+            }
+            #[cfg(all(not(windows), not(unix)))]
+            {
                 let _ = (a, b);
-                true
+                false
             }
         }
     }
@@ -424,6 +440,11 @@ impl ScanDriver for LocalSmbScanDriver {
                 probe.probe_media_type(root)
             },
         );
+        let same_fs_matcher = if self.stay_on_one_fs {
+            backend.same_fs_matcher(root, root_meta.dev_id)
+        } else {
+            None
+        };
         let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
         while let Some((dir_path, rel_prefix)) = stack.pop() {
             if sink.is_stopping() || cancel.is_stopping() {
@@ -459,7 +480,14 @@ impl ScanDriver for LocalSmbScanDriver {
                             && !entry.access_denied
                         {
                             let child_path = dir_path.join(name);
-                            if !backend.is_virtual_fs_path(&child_path) {
+                            let same_fs = !self.stay_on_one_fs
+                                || match (root_meta.dev_id, entry.dev_id) {
+                                    (Some(rdev), Some(edev)) if rdev != edev => same_fs_matcher
+                                        .as_deref()
+                                        .is_some_and(|m| m.is_same_fs_dir(&child_path, edev)),
+                                    _ => true,
+                                };
+                            if same_fs && !backend.is_virtual_fs_path(&child_path) {
                                 stack.push((child_path, child_rel));
                             }
                         }
@@ -485,20 +513,84 @@ impl ScanDriver for LocalSmbScanDriver {
                 Ok(last_batch) => process_batch(last_batch)?,
                 Err(ScanError::AccessDenied { path }) => sink.report_access_denied(path),
                 Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
-                Err(_) => {}
+                Err(err) => {
+                    if dir_path == root {
+                        return Err(err);
+                    }
+                    if is_net {
+                        match backend.read_dir_chunked(&dir_path, read_opts, &mut process_batch) {
+                            Ok(last_batch) => {
+                                process_batch(last_batch)?;
+                                continue;
+                            }
+                            Err(ScanError::Cancelled) => return Err(ScanError::Cancelled),
+                            Err(ScanError::AccessDenied { path }) => {
+                                sink.report_access_denied(path);
+                                continue;
+                            }
+                            Err(_) => {}
+                        }
+                    }
+                    sink.report_access_denied(dir_path);
+                }
             }
         }
         Ok(())
     }
 }
 
-/// Performs a native OS file copy that automatically triggers **SMB3 Server-Side Copy
-/// (`FSCTL_SRV_COPYCHUNK`)** on Windows via `CopyFileExW` and `copy_file_range` on Linux.
-fn native_server_side_file_copy(src: &Path, dst: &Path) -> io::Result<()> {
+#[cfg(windows)]
+struct CopyProgressCtx {
+    cancel: Option<*const AtomicBool>,
+    bytes_transferred: u64,
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn copy_file_progress_cb(
+    _total_file_size: i64,
+    total_bytes_transferred: i64,
+    _stream_size: i64,
+    _stream_bytes_transferred: i64,
+    _stream_number: u32,
+    _callback_reason: u32,
+    _source_file: windows_sys::Win32::Foundation::HANDLE,
+    _destination_file: windows_sys::Win32::Foundation::HANDLE,
+    lp_data: *const std::ffi::c_void,
+) -> u32 {
+    const PROGRESS_CONTINUE: u32 = 0;
+    const PROGRESS_CANCEL: u32 = 1;
+    if !lp_data.is_null() {
+        // SAFETY: `lp_data` points to the stack-pinned `CopyProgressCtx` alive for the entire
+        // synchronous `CopyFileExW` call on this thread; `CopyFileExW` invokes the callback
+        // serially on the calling thread.
+        let ctx = unsafe { &mut *(lp_data as *mut CopyProgressCtx) };
+        if total_bytes_transferred > 0 {
+            ctx.bytes_transferred = total_bytes_transferred as u64;
+        }
+        if let Some(flag_ptr) = ctx.cancel {
+            // SAFETY: `flag_ptr` points to a valid `AtomicBool` borrowed for the duration of
+            // `native_server_side_file_copy_with_cancel`.
+            let cancelled = unsafe { (*flag_ptr).load(Ordering::Acquire) };
+            if cancelled {
+                return PROGRESS_CANCEL;
+            }
+        }
+    }
+    PROGRESS_CONTINUE
+}
+
+fn native_server_side_file_copy_with_cancel(
+    src: &Path,
+    dst: &Path,
+    cancel: Option<&AtomicBool>,
+) -> io::Result<()> {
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent)?;
         }
+    }
+    if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+        return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
     }
     #[cfg(windows)]
     {
@@ -508,18 +600,31 @@ fn native_server_side_file_copy(src: &Path, dst: &Path) -> io::Result<()> {
 
         let src_w: Vec<u16> = OsStr::new(src).encode_wide().chain(Some(0)).collect();
         let dst_w: Vec<u16> = OsStr::new(dst).encode_wide().chain(Some(0)).collect();
+        let mut cancel_flag: i32 = 0;
+        let mut progress_ctx = CopyProgressCtx {
+            cancel: cancel.map(|c| c as *const AtomicBool),
+            bytes_transferred: 0,
+        };
+        // SAFETY: `src_w` and `dst_w` are NUL-terminated UTF-16 buffers, `progress_ctx` and
+        // `cancel_flag` remain pinned on the stack for the entire synchronous `CopyFileExW` call.
         let ok = unsafe {
             CopyFileExW(
                 src_w.as_ptr(),
                 dst_w.as_ptr(),
-                None,
-                std::ptr::null(),
-                std::ptr::null_mut(),
+                Some(copy_file_progress_cb),
+                (&mut progress_ctx as *mut CopyProgressCtx).cast(),
+                &mut cancel_flag,
                 0,
             )
         };
         if ok == 0 {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire))
+                || err.raw_os_error() == Some(1235)
+            {
+                return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+            }
+            return Err(err);
         }
         Ok(())
     }
@@ -528,6 +633,20 @@ fn native_server_side_file_copy(src: &Path, dst: &Path) -> io::Result<()> {
         fs::copy(src, dst)?;
         Ok(())
     }
+}
+
+fn native_server_side_file_copy(src: &Path, dst: &Path) -> io::Result<()> {
+    native_server_side_file_copy_with_cancel(src, dst, None)
+}
+
+fn is_smb_disconnect_io_error(err: &io::Error) -> bool {
+    if troy_platform::backup::is_transient_network_io_error(err) {
+        return true;
+    }
+    matches!(
+        err.raw_os_error(),
+        Some(53 | 54 | 56 | 59 | 64 | 67 | 71 | 121 | 1231 | 1311 | 2250)
+    )
 }
 
 /// Pluggable [`StorageOpsBackend`] for QUASAR Local and SMB/UNC endpoints.
@@ -612,6 +731,24 @@ impl LocalSmbStorageBackend {
         self.endpoint.protocol() == AuditProtocol::Smb || self.share_root.is_some()
     }
 
+    pub fn reset_smb_lease(&self) {
+        self.lease_ensured.store(false, Ordering::Release);
+    }
+
+    #[must_use]
+    pub fn is_lease_ensured(&self) -> bool {
+        self.lease_ensured.load(Ordering::Acquire)
+    }
+
+    fn handle_smb_io_result<T>(&self, res: io::Result<T>) -> io::Result<T> {
+        if let Err(ref err) = res {
+            if self.is_smb() && is_smb_disconnect_io_error(err) {
+                self.lease_ensured.store(false, Ordering::Release);
+            }
+        }
+        res
+    }
+
     fn ensure_smb_accessible(&self, path: &Path) -> io::Result<()> {
         if !self.is_smb() || self.lease_ensured.load(Ordering::Acquire) {
             return Ok(());
@@ -667,13 +804,15 @@ impl StorageOpsBackend for LocalSmbStorageBackend {
         let file = {
             use std::os::windows::fs::OpenOptionsExt;
             const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
-            fs::OpenOptions::new()
-                .read(true)
-                .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
-                .open(path)?
+            self.handle_smb_io_result(
+                fs::OpenOptions::new()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_SEQUENTIAL_SCAN)
+                    .open(path),
+            )?
         };
         #[cfg(not(windows))]
-        let file = fs::File::open(path)?;
+        let file = self.handle_smb_io_result(fs::File::open(path))?;
 
         if self.is_smb() || extract_smb_share_root(path).is_some() {
             Ok(Box::new(BufReader::with_capacity(
@@ -691,12 +830,13 @@ impl StorageOpsBackend for LocalSmbStorageBackend {
         _expected_size: Option<u64>,
     ) -> io::Result<Box<dyn StorageWriteStream>> {
         self.ensure_smb_accessible(path)?;
-        Ok(Box::new(FileWriteStream::create(path.to_path_buf())?))
+        let ws = self.handle_smb_io_result(FileWriteStream::create(path.to_path_buf()))?;
+        Ok(Box::new(ws))
     }
 
     fn mkdir_all(&self, path: &Path) -> io::Result<()> {
         self.ensure_smb_accessible(path)?;
-        fs::create_dir_all(path)
+        self.handle_smb_io_result(fs::create_dir_all(path))
     }
 
     fn verify_target(
@@ -716,7 +856,7 @@ impl StorageOpsBackend for LocalSmbStorageBackend {
                 size_bytes: 0,
                 checksum_or_etag: None,
             }),
-            Err(e) => Err(e),
+            Err(e) => self.handle_smb_io_result(Err(e)),
         }
     }
 
@@ -734,19 +874,25 @@ impl StorageOpsBackend for LocalSmbStorageBackend {
         if is_move {
             if let Some(parent) = dst.parent() {
                 if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
+                    self.handle_smb_io_result(fs::create_dir_all(parent))?;
                 }
             }
-            if fs::rename(src, dst).is_ok() {
-                return Ok(ServerSideTransferOutcome::Completed);
+            match fs::rename(src, dst) {
+                Ok(()) => return Ok(ServerSideTransferOutcome::Completed),
+                Err(e) => {
+                    let _ = self.handle_smb_io_result::<()>(Err(e));
+                    return Ok(ServerSideTransferOutcome::Unsupported);
+                }
             }
-            return Ok(ServerSideTransferOutcome::Unsupported);
         }
 
-        // Fast server-side copy (`CopyFileExW` -> SMB3 FSCTL_SRV_COPYCHUNK on Windows,
-        // `copy_file_range` on Linux) for regular files on the same share/volume.
-        if src.is_file() && native_server_side_file_copy(src, dst).is_ok() {
-            return Ok(ServerSideTransferOutcome::Completed);
+        if src.is_file() {
+            match native_server_side_file_copy(src, dst) {
+                Ok(()) => return Ok(ServerSideTransferOutcome::Completed),
+                Err(e) => {
+                    let _ = self.handle_smb_io_result::<()>(Err(e));
+                }
+            }
         }
         Ok(ServerSideTransferOutcome::Unsupported)
     }

@@ -363,17 +363,60 @@ pub(crate) fn discover_uplink_state() -> UplinkState {
     }
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn run_command_stdout_with_timeout(
+    program: &str,
+    args: &[&str],
+    env_lc_all_c: bool,
+    timeout: Duration,
+) -> Option<String> {
+    use std::io::Read;
+    let mut cmd = std::process::Command::new(program);
+    if env_lc_all_c {
+        cmd.env("LC_ALL", "C");
+    }
+    let mut child = cmd
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok().unwrap_or_default();
+    status
+        .filter(|s| s.success())
+        .map(|_| String::from_utf8_lossy(&bytes).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 pub(crate) fn discover_uplink_state() -> UplinkState {
     let run = |args: &[&str]| -> String {
-        std::process::Command::new("ip")
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        run_command_stdout_with_timeout("ip", args, true, Duration::from_secs(2))
             .unwrap_or_default()
     };
     parse_linux_uplink_state(
@@ -1202,14 +1245,7 @@ pub fn discover_all_network_interfaces() -> Vec<NetworkInterface> {
 #[cfg(target_os = "linux")]
 pub fn discover_all_network_interfaces() -> Vec<NetworkInterface> {
     let run = |args: &[&str]| -> String {
-        std::process::Command::new("ip")
-            .env("LC_ALL", "C")
-            .args(args)
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        run_command_stdout_with_timeout("ip", args, true, Duration::from_secs(2))
             .unwrap_or_default()
     };
     parse_linux_network_interfaces(
@@ -2076,6 +2112,14 @@ pub(crate) fn decode_dns_a_response_for_host(
     results
 }
 
+fn dns_fallback_servers(gateway: Ipv4Addr, airgapped: bool) -> Vec<Ipv4Addr> {
+    if airgapped {
+        vec![gateway]
+    } else {
+        vec![gateway, Ipv4Addr::new(1, 1, 1, 1), Ipv4Addr::new(8, 8, 8, 8)]
+    }
+}
+
 pub(crate) fn resolve_ipv4_for_uplink(
     host: &str,
     port: u16,
@@ -2108,11 +2152,10 @@ pub(crate) fn resolve_ipv4_for_uplink(
     if let Ok(socket) = bind_udp_via_uplink(uplink) {
         let _ = socket.set_read_timeout(Some(Duration::from_millis(800)));
         let _ = socket.set_write_timeout(Some(Duration::from_millis(500)));
-        let servers = [
+        let servers = dns_fallback_servers(
             uplink.gateway,
-            Ipv4Addr::new(1, 1, 1, 1),
-            Ipv4Addr::new(8, 8, 8, 8),
-        ];
+            crate::enterprise_policy::current().is_airgapped(),
+        );
         for dns_ip in servers {
             if stop.load(Ordering::Relaxed) {
                 break;
@@ -2413,20 +2456,13 @@ fn discover_windows_registry_proxies() -> Vec<SystemProxyCandidate> {
 #[cfg(target_os = "linux")]
 fn discover_linux_gnome_proxies() -> Vec<SystemProxyCandidate> {
     let gsettings = |schema: &str, key: &str| -> Option<String> {
-        let out = std::process::Command::new("gsettings")
-            .args(["get", schema, key])
-            .stdin(std::process::Stdio::null())
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
-        }
-        Some(
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .trim_matches('\'')
-                .to_owned(),
-        )
+        let out = run_command_stdout_with_timeout(
+            "gsettings",
+            &["get", schema, key],
+            false,
+            Duration::from_secs(2),
+        )?;
+        Some(out.trim().trim_matches('\'').to_owned())
     };
     if gsettings("org.gnome.system.proxy", "mode").as_deref() != Some("manual") {
         return Vec::new();

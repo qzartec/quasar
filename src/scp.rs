@@ -1,9 +1,9 @@
 use super::{
     check_cancel, copy_file, local_link, remote_metadata, remote_stamp, require_remote_destination,
-    stage, transient_ssh, Checkpoint, Entry, Event, Options, Request, Transport, UnconfirmedRename,
+    stage, Checkpoint, Entry, Event, Options, Request, Transport,
 };
 use anyhow::{bail, Context, Result};
-use ssh2::{Channel, ExtendedData, OpenFlags, OpenType, RenameFlags};
+use ssh2::{Channel, ExtendedData, OpenFlags, OpenType};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -105,20 +105,7 @@ impl<'a> Transfer<'a> {
             sftp.setstat(Path::new(&part), attributes)?;
             require_remote_destination(sftp, remote, self.options.overwrite)?;
             self.saving()?;
-            let target_exists = sftp.lstat(Path::new(remote)).is_ok();
-            let flags = if self.options.overwrite && target_exists {
-                RenameFlags::OVERWRITE | RenameFlags::ATOMIC | RenameFlags::NATIVE
-            } else {
-                RenameFlags::empty()
-            };
-            sftp.rename(Path::new(&part), Path::new(remote), Some(flags))
-                .map_err(|error| {
-                    if transient_ssh(&error) {
-                        anyhow::Error::new(error).context(UnconfirmedRename)
-                    } else {
-                        error.into()
-                    }
-                })
+            super::sftp_publish_part(sftp, &part, remote, self.options.overwrite)
         })();
         if outcome.is_err() {
             if let Err(error) = super::remove_remote(sftp, &part) {

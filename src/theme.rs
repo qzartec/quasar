@@ -218,7 +218,7 @@ impl Default for Preferences {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SetupStep {
     Language,
     Theme,
@@ -227,10 +227,24 @@ enum SetupStep {
 impl SetupStep {
     fn window(self) -> (&'static str, [f32; 2]) {
         match self {
-            Self::Language => ("first-launch-language", [616., 330.]),
-            Self::Theme => ("first-launch-theme", [700., 272.]),
+            Self::Language => ("first-launch-language", [616., 354.]),
+            Self::Theme => ("first-launch-theme", [720., 380.]),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ThemeStepAction {
+    None,
+    BackToLanguage,
+    Finish,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ThemeStepOutcome {
+    action: ThemeStepAction,
+    #[cfg_attr(not(test), allow(dead_code))]
+    rect: egui::Rect,
 }
 
 const WELCOME_MOTION_FILE: &str = "welcome-motion-paused.json";
@@ -786,23 +800,58 @@ impl Appearance {
             .modal_min_width(size[0])
             .body_scroll(false)
             .default_size(size)
-            .show(ctx, |ui| match step {
-                SetupStep::Language => {
-                    if let Some(language) = self.setup_language_step(ui) {
-                        crate::i18n::select(language);
-                        self.wizard_step = Some(SetupStep::Theme);
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    let accent = ui.visuals().selection.stroke.color;
+                    let muted = ui.visuals().weak_text_color();
+                    let lang_active = step == SetupStep::Language;
+                    let theme_active = step == SetupStep::Theme;
+                    let lang_label = format!(
+                        "{}1. {}",
+                        if lang_active { "● " } else { "" },
+                        crate::i18n::text("msg.5bd57038dbadd651")
+                    );
+                    let theme_label = format!(
+                        "{}2. {}",
+                        if theme_active { "● " } else { "" },
+                        crate::i18n::text("msg.1731619efa3a66aa")
+                    );
+                    let mut lang_text = RichText::new(lang_label)
+                        .color(if lang_active { accent } else { muted });
+                    if lang_active {
+                        lang_text = lang_text.strong();
                     }
-                }
-                SetupStep::Theme => {
-                    let finish = self.setup_theme_step(ui);
-                    if finish.clicked() {
-                        self.preferences.colors_configured = true;
-                        self.save_preferences();
-                        if self.error.is_empty() {
-                            self.wizard_initial_theme = None;
-                            self.wizard_step = None;
+                    ui.label(lang_text);
+                    ui.label(RichText::new("›").color(muted));
+                    let mut theme_text = RichText::new(theme_label)
+                        .color(if theme_active { accent } else { muted });
+                    if theme_active {
+                        theme_text = theme_text.strong();
+                    }
+                    ui.label(theme_text);
+                });
+                ui.separator();
+                match step {
+                    SetupStep::Language => {
+                        if let Some(language) = self.setup_language_step(ui) {
+                            crate::i18n::select(language);
+                            self.wizard_step = Some(SetupStep::Theme);
                         }
                     }
+                    SetupStep::Theme => match self.setup_theme_step(ui).action {
+                        ThemeStepAction::BackToLanguage => {
+                            self.wizard_step = Some(SetupStep::Language);
+                        }
+                        ThemeStepAction::Finish => {
+                            self.preferences.colors_configured = true;
+                            self.save_preferences();
+                            if self.error.is_empty() {
+                                self.wizard_initial_theme = None;
+                                self.wizard_step = None;
+                            }
+                        }
+                        ThemeStepAction::None => {}
+                    },
                 }
             });
         if !open {
@@ -892,16 +941,29 @@ impl Appearance {
         selection
     }
 
-    fn setup_theme_step(&mut self, ui: &mut egui::Ui) -> egui::Response {
+    fn setup_theme_step(&mut self, ui: &mut egui::Ui) -> ThemeStepOutcome {
         crate::ui_widgets::error_notification(ui, &self.error);
         let row_h = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let back_label = crate::i18n::text("msg.3fd2978ede4fed9c");
         let finish_label = crate::i18n::text("msg.38aa0ac1ffe1a361");
         let available = (ui.available_height() - row_h).max(1.0_f32);
         self.setup_theme(ui, available);
-        crate::ui_widgets::right_actions(ui, |ui| {
-            crate::ui_widgets::primary_action(ui, finish_label)
-        })
-        .inner
+        let mut action = ThemeStepAction::None;
+        let mut finish_rect = egui::Rect::NOTHING;
+        crate::ui_widgets::dialog_actions(ui, |ui| {
+            if ui.button(back_label).clicked() {
+                action = ThemeStepAction::BackToLanguage;
+            }
+            let finish_resp = crate::ui_widgets::primary_action(ui, finish_label);
+            finish_rect = finish_resp.rect;
+            if finish_resp.clicked() {
+                action = ThemeStepAction::Finish;
+            }
+        });
+        ThemeStepOutcome {
+            action,
+            rect: finish_rect,
+        }
     }
 
     fn setup_theme(&mut self, ui: &mut egui::Ui, available: f32) {
@@ -915,7 +977,58 @@ impl Appearance {
                     let preview = &mut columns[1];
                     let top = preview.cursor().top();
                     preview.spacing_mut().item_spacing.y = 3.;
-                    colors::theme_preview(preview, &self.selected_colors(), false);
+                    let selected = self.selected_colors();
+                    egui::ScrollArea::vertical()
+                        .id_salt("first-launch-theme-preview-scroll")
+                        .max_height(available)
+                        .auto_shrink([false, true])
+                        .show(preview, |preview| {
+                            colors::theme_preview(preview, &selected, false);
+                            preview.add_space(4.0);
+                            let border = preview.visuals().widgets.noninteractive.bg_stroke;
+                            let row_fill = preview.visuals().extreme_bg_color;
+                            let sel_fill = preview.visuals().selection.bg_fill;
+                            let text_col = preview.visuals().text_color();
+                            let weak_col = preview.visuals().weak_text_color();
+                            egui::Frame::NONE
+                                .fill(row_fill)
+                                .stroke(border)
+                                .corner_radius(4.0)
+                                .inner_margin(egui::Margin::symmetric(6, 4))
+                                .show(preview, |ui| {
+                                    egui::Grid::new("first-launch-sample-table")
+                                        .num_columns(2)
+                                        .spacing([12.0, 2.0])
+                                        .show(ui, |ui| {
+                                            ui.label(RichText::new("Host").small().strong().color(weak_col));
+                                            ui.label(RichText::new("Status").small().strong().color(weak_col));
+                                            ui.end_row();
+                                            let (r, _) = ui.allocate_exact_size(
+                                                egui::vec2(ui.available_width().min(120.0).max(60.0), 16.0),
+                                                egui::Sense::hover(),
+                                            );
+                                            ui.painter().rect_filled(r, 2.0, sel_fill);
+                                            ui.painter().text(
+                                                r.left_center() + egui::vec2(4.0, 0.0),
+                                                egui::Align2::LEFT_CENTER,
+                                                "app-01.local",
+                                                egui::TextStyle::Small.resolve(ui.style()),
+                                                text_col,
+                                            );
+                                            ui.label(RichText::new("SSH · 22").small().color(text_col));
+                                            ui.end_row();
+                                        });
+                                    ui.add_space(4.0);
+                                    ui.horizontal(|ui| {
+                                        ui.add_enabled(false, egui::Button::new(crate::i18n::text("msg.8fbe9b75cbdfbfa6")));
+                                        let _ = crate::ui_widgets::primary_enabled(
+                                            ui,
+                                            crate::i18n::text("msg.38aa0ac1ffe1a361"),
+                                            false,
+                                        );
+                                    });
+                                });
+                        });
                     (preview.min_rect().bottom() - top).min(available)
                 } else {
                     available
@@ -1303,6 +1416,7 @@ fn setup_language(
     let mut hovered = None;
     let mut hovered_card: Option<(Rect, f32)> = None;
     let mut selection = None;
+    let mut focused_index: Option<usize> = None;
     let mut cards_to_draw = Vec::with_capacity(count);
     for (index, language, depth, position) in chips {
         let chip_id = id.with(index);
@@ -1317,7 +1431,13 @@ fn setup_language(
         if response.hovered() {
             hovered = Some(index);
         }
-        if response.clicked() {
+        if response.has_focus() {
+            focused_index = Some(index);
+        }
+        if response.clicked()
+            || (response.has_focus()
+                && ui.input(|i| i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Space)))
+        {
             selection = Some(language);
         }
         let progress = if reduced_motion {
@@ -1361,6 +1481,26 @@ fn setup_language(
             edge,
             label,
         });
+    }
+    if let Some(current_idx) = focused_index {
+        let next = ui.input(|i| i.key_pressed(egui::Key::ArrowRight) || i.key_pressed(egui::Key::ArrowDown));
+        let prev = ui.input(|i| i.key_pressed(egui::Key::ArrowLeft) || i.key_pressed(egui::Key::ArrowUp));
+        if next {
+            ui.memory_mut(|m| m.request_focus(id.with((current_idx + 1) % count)));
+        } else if prev {
+            ui.memory_mut(|m| m.request_focus(id.with((current_idx + count - 1) % count)));
+        }
+    } else if ui.input(|i| {
+        i.key_pressed(egui::Key::ArrowRight)
+            || i.key_pressed(egui::Key::ArrowDown)
+            || i.key_pressed(egui::Key::ArrowLeft)
+            || i.key_pressed(egui::Key::ArrowUp)
+    }) {
+        let cur = Language::ALL
+            .iter()
+            .position(|&l| l == crate::i18n::language())
+            .unwrap_or(0);
+        ui.memory_mut(|m| m.request_focus(id.with(cur)));
     }
 
     // Phase 2: step and paint the interactive background glyph swarm behind the cards.

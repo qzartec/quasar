@@ -579,12 +579,7 @@ pub fn migration_manifest(root: &Path, cancel: &AtomicBool) -> Result<Vec<Migrat
     );
     let _vault_lock = if root.join("credentials.vault.json").is_file() {
         let lock_path = root.join("credentials.vault.lock");
-        let file = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&lock_path)?;
+        let file = open_lock_file(&lock_path)?;
         lock_exclusive_with_timeout(&file, std::time::Duration::from_secs(2))
             .context(crate::i18n::text("msg.80efbbe4313d6175"))?;
         Some(file)
@@ -883,7 +878,7 @@ pub fn migrate_profile_with_roots(
         !destination.try_exists()?,
         crate::i18n::text("msg.3c215ea59a64cf1a")
     );
-    std::fs::rename(staging.path(), &destination)
+    retry_fs_sharing(|| std::fs::rename(staging.path(), &destination))
         .context(crate::i18n::text("msg.20bd08eda8f2c042"))?;
     Ok(MigrationReady {
         source,
@@ -1002,29 +997,180 @@ pub fn read_json<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
 }
 
 const MAX_PROFILE_JSON_BYTES: u64 = 16 * 1024 * 1024;
+pub const FS_SHARING_RETRY_DELAYS_MS: [u64; 7] = [10, 20, 40, 80, 120, 160, 200];
+
+pub fn is_transient_fs_sharing_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(5) | Some(32))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+pub fn retry_fs_sharing_with_delays<T, F>(delays_ms: &[u64], mut op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(value) => return Ok(value),
+            Err(err) if is_transient_fs_sharing_error(&err) && attempt < delays_ms.len() => {
+                std::thread::sleep(std::time::Duration::from_millis(delays_ms[attempt]));
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+pub fn retry_fs_sharing<T, F>(op: F) -> std::io::Result<T>
+where
+    F: FnMut() -> std::io::Result<T>,
+{
+    retry_fs_sharing_with_delays(&FS_SHARING_RETRY_DELAYS_MS, op)
+}
+
+pub fn open_lock_file(path: &Path) -> std::io::Result<std::fs::File> {
+    retry_fs_sharing(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(path)
+    })
+}
+
+pub fn backup_path_for(destination: &Path) -> PathBuf {
+    let mut os = destination.as_os_str().to_os_string();
+    os.push(".bak");
+    PathBuf::from(os)
+}
+
+pub fn is_profile_backup_target(path: &Path) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let lower = name.to_ascii_lowercase();
+    lower == "sessions.json"
+        || lower == "workspace-tabs.json"
+        || lower == "pinned-tabs.json"
+        || lower == "macros.json"
+        || lower.ends_with("-profiles.json")
+}
+
+pub fn save_valid_json_backup(destination: &Path) -> Result<Option<PathBuf>> {
+    let Some(existing) = read_profile_bytes(destination)? else {
+        return Ok(None);
+    };
+    if serde_json::from_slice::<serde_json::Value>(&existing).is_err() {
+        return Ok(None);
+    }
+    let backup = backup_path_for(destination);
+    write_atomic(&backup, &existing, false, || Ok(()))?;
+    Ok(Some(backup))
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreFromBackupResult {
+    pub restored_path: PathBuf,
+    pub backup_path: PathBuf,
+    pub corrupt_quarantine_path: Option<PathBuf>,
+}
+
+fn quarantine_bytes_with_tag(destination: &Path, tag: &str) -> Result<Option<PathBuf>> {
+    let Some(bytes) = read_profile_bytes(destination)? else {
+        return Ok(None);
+    };
+    let directory = destination
+        .parent()
+        .context(crate::i18n::text("msg.d15507d58d8a0ddf"))?;
+    let file_name = destination
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy();
+    let ts = chrono::Utc::now().timestamp_millis();
+    let prefix = format!("{file_name}.{tag}-{ts}-");
+    let mut file = tempfile::Builder::new()
+        .prefix(&prefix)
+        .suffix(".json")
+        .tempfile_in(directory)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    let (_, path) = file.keep().map_err(|error| error.error)?;
+    anyhow::ensure!(
+        read_profile_bytes(&path)?.as_deref() == Some(bytes.as_slice()),
+        crate::i18n::text("msg.ed615cb0cc579582")
+    );
+    Ok(Some(path))
+}
+
+pub fn quarantine_corrupt_json(destination: &Path) -> Result<Option<PathBuf>> {
+    quarantine_bytes_with_tag(destination, "recovery")
+}
+
+pub fn quarantine_corrupt_json_and_reset<T: Serialize>(
+    destination: &Path,
+    replacement: &T,
+) -> Result<Option<PathBuf>> {
+    let quarantine = quarantine_bytes_with_tag(destination, "recovery")?;
+    let bytes = serde_json::to_vec_pretty(replacement)?;
+    anyhow::ensure!(
+        bytes.len() as u64 <= MAX_PROFILE_JSON_BYTES,
+        crate::tr_format!("msg.1d23a66be294d193", path = destination.display())
+    );
+    write_atomic(destination, &bytes, false, || Ok(()))?;
+    Ok(quarantine)
+}
+
+pub fn restore_json_from_backup<T: DeserializeOwned>(
+    destination: &Path,
+) -> Result<RestoreFromBackupResult> {
+    let backup = backup_path_for(destination);
+    let backup_bytes = read_profile_bytes(&backup)?.context(crate::tr_format!(
+        "msg.1d23a66be294d193",
+        path = backup.display()
+    ))?;
+    serde_json::from_slice::<T>(&backup_bytes)
+        .with_context(|| crate::tr_format!("msg.18bd8d36fdf68cf9", backup.display()))?;
+    let corrupt_quarantine_path = quarantine_bytes_with_tag(destination, "corrupt")?;
+    write_atomic(destination, &backup_bytes, false, || Ok(()))?;
+    Ok(RestoreFromBackupResult {
+        restored_path: destination.to_path_buf(),
+        backup_path: backup,
+        corrupt_quarantine_path,
+    })
+}
 
 pub fn read_profile_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
     const LIMIT: u64 = MAX_PROFILE_JSON_BYTES;
     let invalid = || crate::tr_format!("msg.1d23a66be294d193", path = path.display());
-    match std::fs::symlink_metadata(path) {
+    match retry_fs_sharing(|| std::fs::symlink_metadata(path)) {
         Ok(metadata) => {
             anyhow::ensure!(
                 metadata.is_file() && !is_link(&metadata) && metadata.len() <= LIMIT,
                 invalid()
             );
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-            }
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                options.custom_flags(0x00200000);
-            }
-            let file = options.open(path)?;
+            let file = retry_fs_sharing(|| {
+                let mut options = std::fs::OpenOptions::new();
+                options.read(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::OpenOptionsExt;
+                    options.custom_flags(0x00200000);
+                }
+                options.open(path)
+            })?;
             let metadata = file.metadata()?;
             anyhow::ensure!(
                 metadata.is_file() && !is_link(&metadata) && metadata.len() <= LIMIT,
@@ -1141,12 +1287,7 @@ impl JsonSnapshot {
                 .parent()
                 .context(crate::i18n::text("msg.d15507d58d8a0ddf"))?,
         )?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(lock_path)?;
+        let lock = open_lock_file(&lock_path)?;
         lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))?;
         if read_profile_bytes(&destination)? != self.bytes {
             self.readable = false;
@@ -1167,12 +1308,7 @@ impl JsonSnapshot {
             .parent()
             .context(crate::i18n::text("msg.d15507d58d8a0ddf"))?;
         std::fs::create_dir_all(directory)?;
-        let lock = std::fs::OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(destination.with_extension("json.lock"))?;
+        let lock = open_lock_file(&destination.with_extension("json.lock"))?;
         lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))?;
         let old = read_profile_bytes(&destination)?;
         let backup = if let Some(bytes) = old {
@@ -1214,6 +1350,9 @@ fn write_json_bytes<T: Serialize + ?Sized>(destination: &Path, value: &T) -> Res
         bytes.len() as u64 <= MAX_PROFILE_JSON_BYTES,
         crate::tr_format!("msg.1d23a66be294d193", path = destination.display())
     );
+    if is_profile_backup_target(destination) {
+        let _ = save_valid_json_backup(destination);
+    }
     write_atomic(destination, &bytes, false, || Ok(()))?;
     Ok(bytes)
 }
@@ -1300,7 +1439,6 @@ pub fn write_atomic(
         use windows_sys::Win32::Storage::FileSystem::{
             MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
         };
-        const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 160];
         let temp_path = temporary.into_temp_path();
         let src_w = to_wide_null(temp_path.as_ref());
         let dst_w = to_wide_null(destination);
@@ -1318,9 +1456,14 @@ pub fn write_atomic(
                 break;
             }
             let err = std::io::Error::last_os_error();
-            let raw = err.raw_os_error();
-            if !exclusive && matches!(raw, Some(5) | Some(32)) && attempt < RETRY_DELAYS_MS.len() {
-                std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+            let can_retry_exclusive = !exclusive || !destination.exists();
+            if can_retry_exclusive
+                && is_transient_fs_sharing_error(&err)
+                && attempt < FS_SHARING_RETRY_DELAYS_MS.len()
+            {
+                std::thread::sleep(std::time::Duration::from_millis(
+                    FS_SHARING_RETRY_DELAYS_MS[attempt],
+                ));
                 attempt += 1;
             } else {
                 return Err(err.into());

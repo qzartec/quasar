@@ -1,12 +1,10 @@
 use crate::{i18n, terminal::Terminal, text_codec::TextEncoding, ui_widgets};
 use eframe::egui;
 
-const MIN_SEARCH_WIDTH: f32 = 200.0_f32;
-const MAX_SEARCH_WIDTH: f32 = 396.0_f32;
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(dead_code)]
 pub enum ToolbarAction {
+    OpenExplorer,
     OpenSnippets,
     ToggleCopyMode,
     TogglePortForwards,
@@ -33,6 +31,7 @@ pub struct ToolbarExtras {
     pub active_port_forwards: usize,
     pub streamer_mode: bool,
     pub host_tools_available: bool,
+    pub show_collapsed_explorer: bool,
 }
 
 #[allow(dead_code)]
@@ -135,25 +134,10 @@ pub(crate) fn show_extended_actions_with_motion(
     {
         actions.push(ToolbarAction::OpenSnippets);
     }
-    let copy_mode_tip = ui_widgets::tooltip_with_shortcut(
-        i18n::text("msg.e5e39e019ac0d257"),
-        "Ctrl+Shift+X",
-    );
-    if command_button(
-        ui,
-        ui_widgets::Icon::SelectAll,
-        &copy_mode_tip,
-        tab.is_copy_mode(),
-        true,
-    )
-    .clicked()
-    {
-        actions.push(ToolbarAction::ToggleCopyMode);
-    }
     if extras.active_port_forwards > 0 || tab.shell_directory().is_some() {
         let forwards_btn = command_button(
             ui,
-            ui_widgets::Icon::Connections,
+            ui_widgets::Icon::PortForward,
             i18n::text("msg.234f173aaf851294"),
             extras.active_port_forwards > 0,
             true,
@@ -181,51 +165,57 @@ pub(crate) fn show_extended_actions_with_motion(
             actions.push(ToolbarAction::TogglePortForwards);
         }
     }
-    if command_button(
-        ui,
-        ui_widgets::Icon::Tools,
-        i18n::text("msg.773a69332e58c610"),
-        false,
-        extras.host_tools_available && !tab.ended,
-    )
-    .clicked()
-    {
-        actions.push(ToolbarAction::OpenHostTools);
+    if extras.host_tools_available && !tab.ended {
+        if command_button(
+            ui,
+            ui_widgets::Icon::Tools,
+            i18n::text("msg.773a69332e58c610"),
+            false,
+            true,
+        )
+        .clicked()
+        {
+            actions.push(ToolbarAction::OpenHostTools);
+        }
     }
-    if command_button(
-        ui,
-        ui_widgets::Icon::DiskAuditor,
-        crate::troy_audit::strings::toolbar_tooltip(),
-        false,
-        disk_auditor_enabled_for_terminal(tab),
-    )
-    .clicked()
-    {
-        actions.push(ToolbarAction::OpenDiskAuditor);
+    if disk_auditor_enabled_for_terminal(tab) {
+        if command_button(
+            ui,
+            ui_widgets::Icon::DiskAuditor,
+            crate::troy_audit::strings::toolbar_tooltip(),
+            false,
+            true,
+        )
+        .clicked()
+        {
+            actions.push(ToolbarAction::OpenDiskAuditor);
+        }
     }
     let recording = tab.is_asciicast_recording();
-    let rec_icon = if recording {
-        ui_widgets::Icon::Stop
-    } else {
-        ui_widgets::Icon::Record
-    };
-    let rec_btn = command_button(
-        ui,
-        rec_icon,
-        i18n::text("msg.75f4a500765ec819"),
-        recording,
-        !tab.ended || recording,
-    );
-    if recording {
-        let dot = egui::pos2(
-            rec_btn.rect.right() - 6.0_f32,
-            rec_btn.rect.top() + 6.0_f32,
+    if !tab.ended || recording {
+        let rec_icon = if recording {
+            ui_widgets::Icon::Stop
+        } else {
+            ui_widgets::Icon::Record
+        };
+        let rec_btn = command_button(
+            ui,
+            rec_icon,
+            i18n::text("msg.75f4a500765ec819"),
+            recording,
+            true,
         );
-        ui.painter()
-            .circle_filled(dot, 3.5_f32, egui::Color32::from_rgb(230, 68, 68));
-    }
-    if rec_btn.clicked() {
-        actions.push(ToolbarAction::ToggleAsciicast);
+        if recording {
+            let dot = egui::pos2(
+                rec_btn.rect.right() - 6.0_f32,
+                rec_btn.rect.top() + 6.0_f32,
+            );
+            ui.painter()
+                .circle_filled(dot, 3.5_f32, egui::Color32::from_rgb(230, 68, 68));
+        }
+        if rec_btn.clicked() {
+            actions.push(ToolbarAction::ToggleAsciicast);
+        }
     }
     if extras.streamer_mode {
         if command_button(
@@ -256,6 +246,7 @@ pub(crate) fn show_with_extras(
     commands: impl FnOnce(&mut egui::Ui, &mut Terminal, &mut String),
 ) -> (egui::Response, Vec<ToolbarAction>) {
     let mut actions = Vec::new();
+    let mut open_explorer = false;
     let response = show(
         ui,
         tab,
@@ -264,10 +255,25 @@ pub(crate) fn show_with_extras(
         animate_history,
         is_prod,
         |ui, tab, error| {
+            if extras.show_collapsed_explorer
+                && command_button(
+                    ui,
+                    ui_widgets::Icon::Explorer,
+                    i18n::text("msg.f5490274fdd0011d"),
+                    true,
+                    true,
+                )
+                .clicked()
+            {
+                open_explorer = true;
+            }
             commands(ui, tab, error);
             actions = show_extended_actions_with_motion(ui, tab, extras, animate_history);
         },
     );
+    if open_explorer {
+        actions.insert(0, ToolbarAction::OpenExplorer);
+    }
     (response, actions)
 }
 
@@ -283,15 +289,11 @@ pub(crate) fn show(
     let height = ui_widgets::CONTROL;
     let gap = ui_widgets::GAP;
     let history = tab.shell_directory().is_some();
-    let row_width = ui.available_width().max(1.0_f32);
-    let search_width = (row_width - height - gap)
-        .clamp(MIN_SEARCH_WIDTH, MAX_SEARCH_WIDTH)
-        .min(row_width);
     let search_open_key = egui::Id::unique(("terminal-toolbar-search-open", tab.id));
     let search_was_open = ui
         .ctx()
         .data(|data| data.get_temp::<bool>(search_open_key).unwrap_or(false));
-    ui.horizontal_wrapped(|ui| {
+    let render_body = |ui: &mut egui::Ui| {
         ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
         ui.spacing_mut().interact_size.y = height;
         let search_tip = ui_widgets::tooltip_with_shortcut(
@@ -316,8 +318,13 @@ pub(crate) fn show(
         
 
         let _ = bell;
+        let inline_search_width =
+            (ui.max_rect().right() - ui.cursor().left() - 2.0_f32).max(40.0_f32);
         ui.ctx().data_mut(|data| {
-            data.insert_temp(egui::Id::unique("terminal-search-target-width"), search_width);
+            data.insert_temp(
+                egui::Id::unique("terminal-search-target-width"),
+                inline_search_width,
+            );
             data.insert_temp(egui::Id::unique("terminal-search-rendered-open"), false);
             data.remove_temp::<bool>(egui::Id::unique("terminal-search-closed-refocus"));
         });
@@ -333,10 +340,13 @@ pub(crate) fn show(
             data.insert_temp(search_open_key, open);
             (open, refocus)
         });
-        let _ = rendered_open;
         if refocus_terminal {
             let input_id = crate::App::terminal_input_id(tab);
             ui.memory_mut(|memory| memory.request_focus(input_id));
+        }
+
+        if rendered_open {
+            return search;
         }
 
         show_encoding(ui, tab, error);
@@ -356,8 +366,12 @@ pub(crate) fn show(
             show_history(ui, tab, animate_history, is_prod);
         }
         search
-    })
-    .inner
+    };
+    if search_was_open {
+        ui.horizontal(render_body).inner
+    } else {
+        ui.horizontal_wrapped(render_body).inner
+    }
 }
 
 pub(crate) use crate::ui_widgets::{command_button, command_menu};
@@ -366,12 +380,6 @@ fn show_encoding(ui: &mut egui::Ui, tab: &mut Terminal, error: &mut String) {
     let name = i18n::text("msg.e524088a49ca4df6");
     let current = tab.encoding();
     if tab.requires_utf8() {
-        let tip = format!(
-            "{name} - {}\n{}",
-            i18n::text("msg.6469be05305f5595"),
-            i18n::text("msg.58dea28270115d1d")
-        );
-        command_button(ui, ui_widgets::Icon::Encoding, &tip, false, false);
         return;
     }
     let tip = format!("{name} - {}", current.label());
@@ -426,6 +434,9 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
     };
     let count = directory.history().len().min(50);
     let has_history = count != 0;
+    if !has_history {
+        return;
+    }
     let popup = ui.make_persistent_id(("ssh-history-bubble", tab.id));
     let history_open_id = popup.with("history-open");
     if egui::Popup::is_id_open(ui.ctx(), popup) {
@@ -438,13 +449,13 @@ fn show_history(ui: &mut egui::Ui, tab: &mut Terminal, animate: bool, is_prod: b
         .ctx()
         .data(|data| data.get_temp::<bool>(history_open_id).unwrap_or(false));
     let label = i18n::text("msg.7d049346ca7825c4");
-    let bubble = ui_widgets::pulsing_icon_button(
+    let _ = animate;
+    let bubble = ui_widgets::icon_button(
         ui,
         ui_widgets::Icon::HistoryBubble,
         label,
+        was_history_open,
         has_history,
-        has_history,
-        animate && has_history && !tab.ended && !was_history_open,
     )
     .on_disabled_hover_text(label);
     ui_widgets::reveal_focused(ui, &bubble);

@@ -25,6 +25,8 @@ mod upload;
 const S3_WINDOW_TITLE: &str = "msg.1b651a3d59685c51";
 const S3_SECRET_FIELD_ID: &str = "s3-secret-key-field";
 const S3_TOKEN_FIELD_ID: &str = "s3-session-token-field";
+const S3_REFRESH_SECRET_FIELD_ID: &str = "s3-refresh-secret-key-field";
+const S3_REFRESH_TOKEN_FIELD_ID: &str = "s3-refresh-session-token-field";
 
 #[derive(Clone, PartialEq, Eq)]
 enum Location {
@@ -112,6 +114,11 @@ enum Work {
         region: String,
         key: String,
     },
+    RefreshCredentials {
+        access_key: String,
+        secret: Zeroizing<String>,
+        token: Zeroizing<String>,
+    },
 }
 
 impl Work {
@@ -122,6 +129,7 @@ impl Work {
             | Self::Upload { region, .. }
             | Self::CreatePrefix { region, .. }
             | Self::DeleteObject { region, .. } => region,
+            Self::RefreshCredentials { .. } => "",
         }
     }
 
@@ -130,7 +138,8 @@ impl Work {
             Self::Page(Request {
                 location: Location::Buckets { .. },
                 ..
-            }) => "",
+            })
+            | Self::RefreshCredentials { .. } => "",
             Self::Page(Request {
                 location: Location::Objects { bucket, .. },
                 ..
@@ -144,6 +153,11 @@ impl Work {
 }
 
 enum Update {
+    RegionResolved {
+        bucket: String,
+        region: String,
+        inner: Box<Update>,
+    },
     Page {
         page: Page,
         resolved_region: Option<String>,
@@ -165,6 +179,7 @@ enum Update {
         key: String,
     },
     ObjectDeleted(String),
+    CredentialsRefreshed,
 }
 
 #[derive(Clone, Copy)]
@@ -271,6 +286,13 @@ enum S3Text {
         skipped: usize,
         cancelled: usize,
     },
+    UploadSummaryWithFailures {
+        succeeded: usize,
+        skipped: usize,
+        cancelled: usize,
+        failed: usize,
+        failed_items: Vec<String>,
+    },
     PrefixCreated(String),
     ObjectDeleted(String),
     Spawn(String),
@@ -301,6 +323,33 @@ impl S3Text {
                 skipped = skipped,
                 cancelled = cancelled
             ),
+            Self::UploadSummaryWithFailures {
+                succeeded,
+                skipped,
+                cancelled,
+                failed,
+                failed_items,
+            } => {
+                let base = crate::tr_format!(
+                    "msg.f76e464b1b473a9b",
+                    succeeded = succeeded,
+                    skipped = skipped,
+                    cancelled = cancelled
+                );
+                if failed_items.is_empty() {
+                    crate::tr_format!("msg.00bdde524aea68c2", base = base, failed = failed)
+                } else {
+                    let preview: Vec<&str> = failed_items.iter().take(3).map(String::as_str).collect();
+                    let suffix = if failed_items.len() > 3 { ", …" } else { "" };
+                    let items = format!("{}{suffix}", preview.join(", "));
+                    crate::tr_format!(
+                        "msg.cee6b45c485a8dda",
+                        base = base,
+                        failed = failed,
+                        items = items
+                    )
+                }
+            }
             Self::PrefixCreated(name) => crate::tr_format!("msg.6e38185517a004b5", name = name),
             Self::ObjectDeleted(key) => crate::tr_format!("msg.d910abfb9e5f02b2", key = key),
             Self::Spawn(error) => crate::tr_format!("msg.946028a057e39550", error = error),
@@ -357,6 +406,9 @@ pub struct Browser {
     transfer: Option<Arc<Transfer>>,
     upload_queue: VecDeque<PathBuf>,
     upload_batch: Option<UploadBatch>,
+    upload_batch_failed: usize,
+    upload_batch_failed_items: Vec<String>,
+    upload_batch_current_file: Option<String>,
     last_local_dir: Option<PathBuf>,
     confirm_close: bool,
     confirm_overwrite: Option<PendingOverwrite>,
@@ -365,6 +417,11 @@ pub struct Browser {
     confirm_reset_snapshot: bool,
     create_folder_open: bool,
     create_folder_name: String,
+    refresh_token_modal_open: bool,
+    refresh_access_key: String,
+    refresh_secret: Zeroizing<String>,
+    refresh_token: Zeroizing<String>,
+    refresh_retry_location: Option<Location>,
     status: S3Text,
     error: S3Text,
     error_is_local: bool,
@@ -1501,7 +1558,7 @@ impl Browser {
                         return;
                     }
                 };
-                let credentials = Credentials::new(
+                let mut credentials = Credentials::new(
                     access_key,
                     secret.as_str().to_owned(),
                     (!token.is_empty()).then(|| token.as_str().to_owned()),
@@ -1518,6 +1575,25 @@ impl Browser {
                 )> = None;
                 let allow_redirect = custom_endpoint.is_none();
                 for request in receive {
+                    if let Work::RefreshCredentials {
+                        access_key,
+                        secret,
+                        token,
+                    } = request
+                    {
+                        credentials = Credentials::new(
+                            access_key,
+                            secret.as_str().to_owned(),
+                            (!token.is_empty()).then(|| token.as_str().to_owned()),
+                            None,
+                            "QUASAR",
+                        );
+                        active = None;
+                        if send.send(Ok(Update::CredentialsRefreshed)).is_err() {
+                            break;
+                        }
+                        continue;
+                    }
                     let _runtime = runtime.enter();
                     if let Work::Upload { progress, .. } = &request {
                         if progress
@@ -1575,35 +1651,46 @@ impl Browser {
                                             return match execute_work(client, &request, false, false)
                                                 .await
                                             {
-                                                Ok(Update::Page { page, .. }) => Ok(Update::Page {
-                                                    page,
-                                                    resolved_region: Some(next_region),
-                                                }),
-                                                Ok(Update::ConfirmOverwrite {
-                                                    bucket,
-                                                    prefix,
-                                                    path,
-                                                    key,
-                                                    ..
-                                                }) => Ok(Update::ConfirmOverwrite {
-                                                    bucket,
-                                                    region: next_region,
-                                                    prefix,
-                                                    path,
-                                                    key,
-                                                }),
-                                                Ok(Update::PrefixAlreadyExists {
-                                                    bucket,
-                                                    name,
-                                                    key,
-                                                    ..
-                                                }) => Ok(Update::PrefixAlreadyExists {
-                                                    bucket,
-                                                    region: next_region,
-                                                    name,
-                                                    key,
-                                                }),
-                                                Ok(other) => Ok(other),
+                                                Ok(inner) => {
+                                                    let updated = match inner {
+                                                        Update::Page { page, .. } => Update::Page {
+                                                            page,
+                                                            resolved_region: Some(
+                                                                next_region.clone(),
+                                                            ),
+                                                        },
+                                                        Update::ConfirmOverwrite {
+                                                            bucket,
+                                                            prefix,
+                                                            path,
+                                                            key,
+                                                            ..
+                                                        } => Update::ConfirmOverwrite {
+                                                            bucket,
+                                                            region: next_region.clone(),
+                                                            prefix,
+                                                            path,
+                                                            key,
+                                                        },
+                                                        Update::PrefixAlreadyExists {
+                                                            bucket,
+                                                            name,
+                                                            key,
+                                                            ..
+                                                        } => Update::PrefixAlreadyExists {
+                                                            bucket,
+                                                            region: next_region.clone(),
+                                                            name,
+                                                            key,
+                                                        },
+                                                        other => other,
+                                                    };
+                                                    Ok(Update::RegionResolved {
+                                                        bucket: req_bucket.clone(),
+                                                        region: next_region,
+                                                        inner: Box::new(updated),
+                                                    })
+                                                }
                                                 Err(retry_err) => {
                                                     Err(attach_proxy_error(retry_err, bridge))
                                                 }
@@ -1718,6 +1805,15 @@ impl Browser {
         kind: TransferKind,
         operation: impl FnOnce(Arc<Transfer>) -> Work,
     ) {
+        self.start_transfer_with_error_policy(kind, false, operation);
+    }
+
+    fn start_transfer_with_error_policy(
+        &mut self,
+        kind: TransferKind,
+        preserve_error: bool,
+        operation: impl FnOnce(Arc<Transfer>) -> Work,
+    ) {
         if self.loading {
             return;
         }
@@ -1729,19 +1825,28 @@ impl Browser {
             Ok(()) => {
                 self.transfer = Some(progress);
                 self.loading = true;
-                self.error.clear();
-                self.error_is_local = false;
+                if !preserve_error {
+                    self.error.clear();
+                    self.error_is_local = false;
+                }
                 self.status.clear();
             }
             Err(_) => {
-                self.error = S3Text::Phrase("msg.5dc265b839104c82");
-                self.error_is_local = false;
+                if !preserve_error {
+                    self.error = S3Text::Phrase("msg.5dc265b839104c82");
+                    self.error_is_local = false;
+                }
             }
         }
     }
 
     fn start_next_queued_upload(&mut self) -> bool {
+        self.start_next_queued_upload_with_error_policy(false)
+    }
+
+    fn start_next_queued_upload_with_error_policy(&mut self, preserve_error: bool) -> bool {
         let Some(path) = self.upload_queue.pop_front() else {
+            self.upload_batch_current_file = None;
             return false;
         };
         let Some(Location::Objects {
@@ -1756,23 +1861,35 @@ impl Browser {
         else {
             self.upload_queue.clear();
             self.upload_batch = None;
+            self.upload_batch_current_file = None;
             return false;
         };
+        self.upload_batch_current_file = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .or_else(|| Some(path.display().to_string()));
         if let Some(batch) = &mut self.upload_batch {
             batch.index = batch.index.saturating_add(1);
         }
-        self.start_transfer(TransferKind::Upload, move |progress| Work::Upload {
-            bucket,
-            region,
-            prefix,
-            path,
-            overwrite_confirmed: false,
-            progress,
-        });
+        self.start_transfer_with_error_policy(
+            TransferKind::Upload,
+            preserve_error,
+            move |progress| Work::Upload {
+                bucket,
+                region,
+                prefix,
+                path,
+                overwrite_confirmed: false,
+                progress,
+            },
+        );
         true
     }
 
     fn finish_upload_batch(&mut self, single_success_key: Option<String>, preserve_error: bool) {
+        let failed = std::mem::take(&mut self.upload_batch_failed);
+        let failed_items = std::mem::take(&mut self.upload_batch_failed_items);
+        self.upload_batch_current_file = None;
         let Some(batch) = self.upload_batch.take() else {
             if let Some(key) = single_success_key {
                 self.status = S3Text::Uploaded(key);
@@ -1784,7 +1901,15 @@ impl Browser {
             }
             return;
         };
-        if batch.total <= 1
+        if failed > 0 {
+            self.status = S3Text::UploadSummaryWithFailures {
+                succeeded: batch.succeeded,
+                skipped: batch.skipped,
+                cancelled: batch.cancelled,
+                failed,
+                failed_items,
+            };
+        } else if batch.total <= 1
             && batch.succeeded == 1
             && batch.skipped == 0
             && batch.cancelled == 0
@@ -1816,12 +1941,188 @@ impl Browser {
         }
     }
 
+    fn apply_resolved_region(&mut self, target_bucket: &str, actual_region: &str) {
+        if target_bucket.is_empty() || actual_region.is_empty() {
+            return;
+        }
+        if let Some(Location::Objects { bucket, region, .. }) = &mut self.location {
+            if bucket == target_bucket {
+                *region = actual_region.to_owned();
+            }
+        }
+        if let Some(Location::Objects { bucket, region, .. }) = &mut self.last_requested {
+            if bucket == target_bucket {
+                *region = actual_region.to_owned();
+            }
+        }
+        if let Some(Request {
+            location: Location::Objects { bucket, region, .. },
+            ..
+        }) = &mut self.pending
+        {
+            if bucket == target_bucket {
+                *region = actual_region.to_owned();
+            }
+        }
+        if let Some(batch) = &mut self.upload_batch {
+            if let Location::Objects { bucket, region, .. } = &mut batch.location {
+                if bucket == target_bucket {
+                    *region = actual_region.to_owned();
+                }
+            }
+        }
+        for row in &mut self.rows {
+            if let Row::Bucket { name, region } = row {
+                if name == target_bucket {
+                    *region = Some(actual_region.to_owned());
+                }
+            }
+        }
+    }
+
+    fn open_refresh_token_modal(&mut self) {
+        self.refresh_token_modal_open = true;
+        self.refresh_access_key = self.access_key.clone();
+        self.refresh_secret.zeroize();
+        self.refresh_token.zeroize();
+        self.refresh_retry_location = self.location.clone().or_else(|| self.last_requested.clone());
+    }
+
+    fn handle_update(&mut self, update: Update) {
+        match update {
+            Update::RegionResolved {
+                bucket,
+                region,
+                inner,
+            } => {
+                self.apply_resolved_region(&bucket, &region);
+                self.handle_update(*inner);
+            }
+            Update::Page {
+                page,
+                resolved_region,
+            } => {
+                let was_connecting = self.connecting;
+                self.connecting = false;
+                if was_connecting {
+                    self.record_lifecycle("Connected to S3".into());
+                }
+                if let Some(mut request) = self.pending.take() {
+                    if let Some(actual_region) = resolved_region {
+                        if let Location::Objects { bucket, region, .. } = &mut request.location {
+                            let bucket_name = bucket.clone();
+                            *region = actual_region.clone();
+                            self.apply_resolved_region(&bucket_name, &actual_region);
+                        }
+                    }
+                    if request.token.is_none() {
+                        self.rows.clear();
+                        self.cursor = Default::default();
+                        self.selected_row_key = None;
+                        self.filter_query.clear();
+                        self.last_filter_query.clear();
+                        self.list_scroll_offset = 0.0;
+                        self.last_rendered_range = 0..0;
+                    }
+                    self.location = Some(request.location);
+                }
+                self.rows.extend(page.rows);
+                self.next = page.next;
+                self.loading = false;
+            }
+            Update::Downloaded(path) => {
+                self.transfer = None;
+                self.loading = false;
+                self.status =
+                    path.map_or(S3Text::Phrase("msg.550e2328356a8e3c"), S3Text::Downloaded);
+            }
+            Update::Uploaded(key) => {
+                self.transfer = None;
+                self.loading = false;
+                let preserve_error = self.upload_batch_failed > 0;
+                if let Some(key) = key {
+                    if let Some(batch) = &mut self.upload_batch {
+                        batch.succeeded = batch.succeeded.saturating_add(1);
+                    }
+                    if !self.start_next_queued_upload_with_error_policy(preserve_error) {
+                        self.finish_upload_batch(Some(key), preserve_error);
+                    } else {
+                        self.status = S3Text::Uploaded(key);
+                    }
+                } else {
+                    let remaining = self.upload_queue.len().saturating_add(1);
+                    self.upload_queue.clear();
+                    if let Some(batch) = &mut self.upload_batch {
+                        batch.cancelled = batch.cancelled.saturating_add(remaining);
+                    }
+                    self.finish_upload_batch(None, preserve_error);
+                }
+            }
+            Update::ConfirmOverwrite {
+                bucket,
+                region,
+                prefix,
+                path,
+                key,
+            } => {
+                self.transfer = None;
+                self.loading = false;
+                self.confirm_overwrite = Some(PendingOverwrite {
+                    bucket,
+                    region,
+                    prefix,
+                    path,
+                    key,
+                });
+            }
+            Update::PrefixCreated(name) => {
+                self.loading = false;
+                self.status = S3Text::PrefixCreated(name);
+                if let Some(location) = self.location.clone() {
+                    self.request(location, None);
+                }
+            }
+            Update::PrefixAlreadyExists {
+                bucket,
+                region,
+                name,
+                key,
+            } => {
+                self.loading = false;
+                self.confirm_prefix_exists = Some(PendingPrefixExists {
+                    bucket,
+                    region,
+                    name,
+                    key,
+                });
+            }
+            Update::ObjectDeleted(key) => {
+                self.loading = false;
+                self.status = S3Text::ObjectDeleted(key);
+                if let Some(location) = self.location.clone() {
+                    self.request(location, None);
+                }
+            }
+            Update::CredentialsRefreshed => {
+                self.loading = false;
+                self.error.clear();
+                self.error_is_local = false;
+                self.record_lifecycle("Refreshed S3 STS credentials".into());
+                if let Some(location) = self.refresh_retry_location.take() {
+                    self.request(location, None);
+                }
+            }
+        }
+    }
+
     fn poll(&mut self) {
         if let Some(test) = &self.active_test {
             match test.receiver.try_recv() {
                 Ok(reply) => {
                     let expected_gen = self.test_generation;
-                    let test = self.active_test.take().expect("active test");
+                    let Some(test) = self.active_test.take() else {
+                        return;
+                    };
                     self.testing = false;
                     if !test.cancel.load(Ordering::Acquire)
                         && test.generation == expected_gen
@@ -1849,7 +2150,9 @@ impl Browser {
                 Err(TryRecvError::Empty) => {}
                 Err(TryRecvError::Disconnected) => {
                     let expected_gen = self.test_generation;
-                    let test = self.active_test.take().expect("active test");
+                    let Some(test) = self.active_test.take() else {
+                        return;
+                    };
                     self.testing = false;
                     if !test.cancel.load(Ordering::Acquire) && test.generation == expected_gen {
                         let msg = crate::i18n::text("msg.054f295eccb5bf2c").to_owned();
@@ -1869,129 +2172,46 @@ impl Browser {
             None => return,
         };
         match received {
-            Ok(Ok(Update::Page {
-                page,
-                resolved_region,
-            })) => {
-                let was_connecting = self.connecting;
-                self.connecting = false;
-                if was_connecting {
-                    self.record_lifecycle("Connected to S3".into());
-                }
-                if let Some(mut request) = self.pending.take() {
-                    if let Some(actual_region) = resolved_region {
-                        if let Location::Objects { region, .. } = &mut request.location {
-                            *region = actual_region;
-                        }
-                    }
-                    if request.token.is_none() {
-                        self.rows.clear();
-                        self.cursor = Default::default();
-                        self.selected_row_key = None;
-                        self.filter_query.clear();
-                        self.last_filter_query.clear();
-                        self.list_scroll_offset = 0.0;
-                        self.last_rendered_range = 0..0;
-                    }
-                    self.location = Some(request.location);
-                }
-                self.rows.extend(page.rows);
-                self.next = page.next;
-                self.loading = false;
-            }
-            Ok(Ok(Update::Downloaded(path))) => {
-                self.transfer = None;
-                self.loading = false;
-                self.status =
-                    path.map_or(S3Text::Phrase("msg.550e2328356a8e3c"), S3Text::Downloaded);
-            }
-            Ok(Ok(Update::Uploaded(key))) => {
-                self.transfer = None;
-                self.loading = false;
-                if let Some(key) = key {
-                    if let Some(batch) = &mut self.upload_batch {
-                        batch.succeeded = batch.succeeded.saturating_add(1);
-                    }
-                    if !self.start_next_queued_upload() {
-                        self.finish_upload_batch(Some(key), false);
-                    } else {
-                        self.status = S3Text::Uploaded(key);
-                    }
-                } else {
-                    let remaining = self.upload_queue.len().saturating_add(1);
-                    self.upload_queue.clear();
-                    if let Some(batch) = &mut self.upload_batch {
-                        batch.cancelled = batch.cancelled.saturating_add(remaining);
-                    }
-                    self.finish_upload_batch(None, false);
-                }
-            }
-            Ok(Ok(Update::ConfirmOverwrite {
-                bucket,
-                region,
-                prefix,
-                path,
-                key,
-            })) => {
-                self.transfer = None;
-                self.loading = false;
-                self.confirm_overwrite = Some(PendingOverwrite {
-                    bucket,
-                    region,
-                    prefix,
-                    path,
-                    key,
-                });
-            }
-            Ok(Ok(Update::PrefixCreated(name))) => {
-                self.loading = false;
-                self.status = S3Text::PrefixCreated(name);
-                if let Some(location) = self.location.clone() {
-                    self.request(location, None);
-                }
-            }
-            Ok(Ok(Update::PrefixAlreadyExists {
-                bucket,
-                region,
-                name,
-                key,
-            })) => {
-                self.loading = false;
-                self.confirm_prefix_exists = Some(PendingPrefixExists {
-                    bucket,
-                    region,
-                    name,
-                    key,
-                });
-            }
-            Ok(Ok(Update::ObjectDeleted(key))) => {
-                self.loading = false;
-                self.status = S3Text::ObjectDeleted(key);
-                if let Some(location) = self.location.clone() {
-                    self.request(location, None);
-                }
+            Ok(Ok(update)) => {
+                self.handle_update(update);
             }
             Ok(Err(error)) => {
                 self.pending = None;
                 self.transfer = None;
                 self.loading = false;
-                let remaining = self.upload_queue.len().saturating_add(1);
-                self.upload_queue.clear();
-                let had_batch = self.upload_batch.is_some();
-                if let Some(batch) = &mut self.upload_batch {
-                    batch.cancelled = batch.cancelled.saturating_add(remaining);
-                }
                 let text = format!("{error:#}");
                 self.record_network_error(text);
+                let is_expired = upload::is_expired_token_error(&error);
                 if self.connecting {
                     self.connection = None;
                     self.connecting = false;
                     self.last_requested = None;
-                }
-                self.error = S3Text::Error(error);
-                self.error_is_local = false;
-                if had_batch {
-                    self.finish_upload_batch(None, true);
+                    self.upload_queue.clear();
+                    self.upload_batch = None;
+                    self.upload_batch_failed = 0;
+                    self.upload_batch_failed_items.clear();
+                    self.upload_batch_current_file = None;
+                    self.error = S3Text::Error(error);
+                    self.error_is_local = false;
+                } else if is_expired && self.is_browser_active() {
+                    self.error = S3Text::Error(error);
+                    self.error_is_local = false;
+                    self.open_refresh_token_modal();
+                } else if self.upload_batch.is_some() {
+                    self.upload_batch_failed = self.upload_batch_failed.saturating_add(1);
+                    if let Some(name) = self.upload_batch_current_file.take() {
+                        if self.upload_batch_failed_items.len() < 50 {
+                            self.upload_batch_failed_items.push(name);
+                        }
+                    }
+                    self.error = S3Text::Error(error);
+                    self.error_is_local = false;
+                    if !self.start_next_queued_upload_with_error_policy(true) {
+                        self.finish_upload_batch(None, true);
+                    }
+                } else {
+                    self.error = S3Text::Error(error);
+                    self.error_is_local = false;
                 }
             }
             Err(TryRecvError::Empty) => {}
@@ -2036,12 +2256,20 @@ impl Browser {
         self.last_rendered_range = 0..0;
         self.upload_queue.clear();
         self.upload_batch = None;
+        self.upload_batch_failed = 0;
+        self.upload_batch_failed_items.clear();
+        self.upload_batch_current_file = None;
         self.confirm_close = false;
         self.confirm_overwrite = None;
         self.confirm_delete = None;
         self.confirm_prefix_exists = None;
         self.create_folder_open = false;
         self.create_folder_name.clear();
+        self.refresh_token_modal_open = false;
+        self.refresh_access_key.zeroize();
+        self.refresh_secret.zeroize();
+        self.refresh_token.zeroize();
+        self.refresh_retry_location = None;
         self.pending_proxy_vault = None;
         self.pending_test = false;
         self.pending_troy_audit = None;
@@ -2060,6 +2288,14 @@ impl Browser {
     fn clear_secret_inputs(ctx: &egui::Context) {
         crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::unique(S3_SECRET_FIELD_ID));
         crate::ui_widgets::clear_secret_text_edit_state(ctx, egui::Id::unique(S3_TOKEN_FIELD_ID));
+        crate::ui_widgets::clear_secret_text_edit_state(
+            ctx,
+            egui::Id::unique(S3_REFRESH_SECRET_FIELD_ID),
+        );
+        crate::ui_widgets::clear_secret_text_edit_state(
+            ctx,
+            egui::Id::unique(S3_REFRESH_TOKEN_FIELD_ID),
+        );
     }
 
     fn close_and_cleanup(&mut self, ctx: &egui::Context) {
@@ -2259,7 +2495,7 @@ impl Browser {
             let mut modal_open = true;
             let mut confirm_abort = false;
             let mut keep_open = false;
-            crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
+            crate::ui_dialogs::Window::new("msg.6256a66f72eaac9a")
                 .id(egui::Id::unique("s3-confirm-close-transfer"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2303,7 +2539,7 @@ impl Browser {
             let mut confirmed = false;
             let mut skip_file = false;
             let mut cancel_remaining = false;
-            crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
+            crate::ui_dialogs::Window::new("msg.3d38a62713eed495")
                 .id(egui::Id::unique("s3-confirm-overwrite-object"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2376,7 +2612,7 @@ impl Browser {
             let mut open_folder = false;
             let mut rename_folder = false;
             let mut cancelled = false;
-            crate::ui_dialogs::Window::new("msg.fcead30f269d035a")
+            crate::ui_dialogs::Window::new("msg.74c516111237e547")
                 .id(egui::Id::unique("s3-confirm-prefix-exists"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2439,7 +2675,7 @@ impl Browser {
             let mut modal_open = true;
             let mut confirmed = false;
             let mut cancelled = false;
-            crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
+            crate::ui_dialogs::Window::new("msg.1a1b90ac5ddfc229")
                 .id(egui::Id::unique("s3-confirm-delete-object"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2485,7 +2721,7 @@ impl Browser {
             let mut confirmed = false;
             let mut cancelled = false;
             let sanitized = sanitize_folder_name(&self.create_folder_name);
-            crate::ui_dialogs::Window::new("msg.fcead30f269d035a")
+            crate::ui_dialogs::Window::new("msg.8d9966bdda5caa09")
                 .id(egui::Id::unique("s3-create-prefix-dialog"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2554,7 +2790,7 @@ impl Browser {
             let mut modal_open = true;
             let mut confirmed = false;
             let mut cancelled = false;
-            crate::ui_dialogs::Window::new(S3_WINDOW_TITLE)
+            crate::ui_dialogs::Window::new("msg.7437b585cbcc1a7c")
                 .id(egui::Id::unique("s3-confirm-reset-snapshot"))
                 .open(&mut modal_open)
                 .owner(owner_viewport)
@@ -2607,6 +2843,137 @@ impl Browser {
                 }
             } else if cancelled || !modal_open {
                 self.confirm_reset_snapshot = false;
+            }
+        }
+
+        if self.refresh_token_modal_open {
+            let mut modal_open = true;
+            let mut confirmed = false;
+            let mut cancelled = false;
+            let can_apply = !self.refresh_access_key.trim().is_empty()
+                && (!self.refresh_secret.is_empty() || !self.secret.is_empty())
+                && !self.refresh_token.trim().is_empty();
+            crate::ui_dialogs::Window::new("msg.dcf1d675c4a78c77")
+                .id(egui::Id::unique("s3-refresh-sts-token"))
+                .open(&mut modal_open)
+                .owner(owner_viewport)
+                .owner_modal(true)
+                .resizable(false)
+                .default_width(480.0)
+                .show(ctx, |ui| {
+                    ui.label(crate::i18n::text("msg.ec333a3fdc433eb5"));
+                    ui.add_space(6.0);
+                    let labels = [
+                        crate::i18n::text("msg.96e55503b3f28bf0"),
+                        crate::i18n::text("msg.d172b2fce8a28eb9"),
+                        crate::i18n::text("msg.2a373c6b850cefcf"),
+                    ];
+                    let caption_width = crate::ui_widgets::measure_caption_width(ui, &labels);
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        crate::i18n::text("msg.96e55503b3f28bf0"),
+                        caption_width,
+                        |ui| {
+                            crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(&mut self.refresh_access_key)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        crate::i18n::text("msg.d172b2fce8a28eb9"),
+                        caption_width,
+                        |ui| {
+                            crate::ui_widgets::secret_text_edit_enabled(
+                                ui,
+                                true,
+                                egui::Id::unique(S3_REFRESH_SECRET_FIELD_ID),
+                                None,
+                                &mut *self.refresh_secret,
+                            );
+                        },
+                    );
+                    crate::ui_widgets::connection_field_with_width(
+                        ui,
+                        crate::i18n::text("msg.2a373c6b850cefcf"),
+                        caption_width,
+                        |ui| {
+                            let response = crate::ui_widgets::secret_text_edit_enabled(
+                                ui,
+                                true,
+                                egui::Id::unique(S3_REFRESH_TOKEN_FIELD_ID),
+                                None,
+                                &mut *self.refresh_token,
+                            );
+                            crate::ui_dialogs::focus_first_field_if_new(ui, &response);
+                        },
+                    );
+                    if can_apply && crate::ui_widgets::modal_enter_pressed(ui) {
+                        confirmed = true;
+                    }
+                    ui.add_space(8.0);
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        if ui
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                            .clicked()
+                        {
+                            cancelled = true;
+                        }
+                        if crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.1927ce1a7315071f"),
+                            can_apply,
+                        )
+                        .clicked()
+                        {
+                            confirmed = true;
+                        }
+                    });
+                });
+            if confirmed && can_apply {
+                let next_access = self.refresh_access_key.trim().to_owned();
+                let next_secret = if self.refresh_secret.is_empty() {
+                    self.secret.clone()
+                } else {
+                    self.refresh_secret.clone()
+                };
+                let next_token = Zeroizing::new(self.refresh_token.trim().to_owned());
+                self.access_key = next_access.clone();
+                self.secret = next_secret.clone();
+                self.token = next_token.clone();
+                self.refresh_token_modal_open = false;
+                self.refresh_access_key.zeroize();
+                self.refresh_secret.zeroize();
+                self.refresh_token.zeroize();
+                crate::ui_widgets::clear_secret_text_edit_state(
+                    ctx,
+                    egui::Id::unique(S3_REFRESH_SECRET_FIELD_ID),
+                );
+                crate::ui_widgets::clear_secret_text_edit_state(
+                    ctx,
+                    egui::Id::unique(S3_REFRESH_TOKEN_FIELD_ID),
+                );
+                self.dispatch_simple_work(Work::RefreshCredentials {
+                    access_key: next_access,
+                    secret: next_secret,
+                    token: next_token,
+                });
+            } else if cancelled || !modal_open {
+                self.refresh_token_modal_open = false;
+                self.refresh_access_key.zeroize();
+                self.refresh_secret.zeroize();
+                self.refresh_token.zeroize();
+                self.refresh_retry_location = None;
+                crate::ui_widgets::clear_secret_text_edit_state(
+                    ctx,
+                    egui::Id::unique(S3_REFRESH_SECRET_FIELD_ID),
+                );
+                crate::ui_widgets::clear_secret_text_edit_state(
+                    ctx,
+                    egui::Id::unique(S3_REFRESH_TOKEN_FIELD_ID),
+                );
             }
         }
     }
@@ -2690,6 +3057,9 @@ impl Browser {
                                     if !selection.paths.is_empty() {
                                         let total = selection.paths.len();
                                         self.upload_queue = selection.paths.into_iter().collect();
+                                        self.upload_batch_failed = 0;
+                                        self.upload_batch_failed_items.clear();
+                                        self.upload_batch_current_file = None;
                                         self.upload_batch = Some(UploadBatch {
                                             location: Location::Objects {
                                                 bucket,
@@ -2727,7 +3097,8 @@ impl Browser {
             || self.confirm_delete.is_some()
             || self.confirm_prefix_exists.is_some()
             || self.confirm_reset_snapshot
-            || self.create_folder_open;
+            || self.create_folder_open
+            || self.refresh_token_modal_open;
         s3_window
             .open(&mut open)
             .owner_modal(!browser_active)
@@ -3357,6 +3728,7 @@ impl Browser {
         if !self.loading
             && self.picker.is_none()
             && !self.create_folder_open
+            && !self.refresh_token_modal_open
             && self.confirm_delete.is_none()
             && self.confirm_overwrite.is_none()
             && self.confirm_prefix_exists.is_none()
@@ -3496,10 +3868,68 @@ impl Browser {
                                                 .and_then(|s| u64::try_from(s).ok())
                                                 .map(format_human_bytes)
                                                 .unwrap_or_default();
-                                            let item = ui.selectable_label(
-                                                selected,
-                                                egui::RichText::new(&display_name).monospace(),
-                                            );
+                                            let item = ui
+                                                .with_layout(
+                                                    egui::Layout::right_to_left(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        if let Location::Objects {
+                                                            bucket, region, ..
+                                                        } = &location
+                                                        {
+                                                            if ui
+                                                                .small_button(crate::i18n::text(
+                                                                    "msg.be99b13612015a48",
+                                                                ))
+                                                                .clicked()
+                                                            {
+                                                                delete_target =
+                                                                    Some(PendingDelete {
+                                                                        bucket: bucket.clone(),
+                                                                        region: region.clone(),
+                                                                        key: key.clone(),
+                                                                    });
+                                                            }
+                                                        }
+                                                        if ui
+                                                            .small_button(crate::i18n::text(
+                                                                "msg.535119bf3cc5bb0f",
+                                                            ))
+                                                            .clicked()
+                                                        {
+                                                            download_key = Some(key.clone());
+                                                        }
+                                                        if !size_text.is_empty() {
+                                                            ui.small(&size_text);
+                                                        }
+                                                        let name_w = ui.available_width().max(40.0);
+                                                        ui.allocate_ui_with_layout(
+                                                            egui::vec2(
+                                                                name_w,
+                                                                ui.spacing().interact_size.y,
+                                                            ),
+                                                            egui::Layout::left_to_right(
+                                                                egui::Align::Center,
+                                                            ),
+                                                            |ui| {
+                                                                ui.add(
+                                                                    egui::Button::selectable(
+                                                                        selected,
+                                                                        egui::RichText::new(
+                                                                            &display_name,
+                                                                        )
+                                                                        .monospace(),
+                                                                    )
+                                                                    .truncate(),
+                                                                )
+                                                                .on_hover_text(&display_name)
+                                                            },
+                                                        )
+                                                        .inner
+                                                    },
+                                                )
+                                                .inner;
                                             if item.clicked() {
                                                 self.cursor.index = Some(vis_idx);
                                                 self.selected_row_key = Some(row_key(row));
@@ -3575,39 +4005,6 @@ impl Browser {
                                                     }
                                                 });
                                             }
-                                            ui.with_layout(
-                                                egui::Layout::right_to_left(egui::Align::Center),
-                                                |ui| {
-                                                    if let Location::Objects {
-                                                        bucket, region, ..
-                                                    } = &location
-                                                    {
-                                                        if ui
-                                                            .small_button(crate::i18n::text(
-                                                                "msg.be99b13612015a48",
-                                                            ))
-                                                            .clicked()
-                                                        {
-                                                            delete_target = Some(PendingDelete {
-                                                                bucket: bucket.clone(),
-                                                                region: region.clone(),
-                                                                key: key.clone(),
-                                                            });
-                                                        }
-                                                    }
-                                                    if ui
-                                                        .small_button(crate::i18n::text(
-                                                            "msg.535119bf3cc5bb0f",
-                                                        ))
-                                                        .clicked()
-                                                    {
-                                                        download_key = Some(key.clone());
-                                                    }
-                                                    if !size_text.is_empty() {
-                                                        ui.small(&size_text);
-                                                    }
-                                                },
-                                            );
                                             item
                                         }
                                     },
@@ -3773,7 +4170,9 @@ fn ensure_active_client<'a>(
         )?;
         *active = Some((region.to_owned(), proxy_binding, client, bridge));
     }
-    let entry = active.as_ref().expect("S3 client");
+    let entry = active
+        .as_ref()
+        .context(upload::UploadPhrase("msg.054f295eccb5bf2c"))?;
     Ok((&entry.2, entry.3.as_ref()))
 }
 
@@ -3881,6 +4280,7 @@ async fn execute_work(
             .map_err(|err| upload::sdk_error_to_anyhow(err, "msg.446735b44ef67b82", allow_redirect))?;
             Ok(Update::ObjectDeleted(key.clone()))
         }
+        Work::RefreshCredentials { .. } => Ok(Update::CredentialsRefreshed),
     }
 }
 
@@ -4248,54 +4648,106 @@ async fn download(
                 }
                 Ok(Ok(None)) => break,
                 Ok(Err(stream_err)) => {
-                    if range_retries < 3
+                    if range_retries < 4
                         && bytes > 0
                         && etag.is_some()
                         && expected.is_none_or(|size| bytes < size)
                     {
-                        range_retries += 1;
-                        tokio::time::sleep(Duration::from_millis(250 * range_retries as u64)).await;
-                        response = resume_download_response(
-                            client,
-                            bucket,
-                            key,
-                            &mut bytes,
-                            expected,
-                            etag.as_deref(),
-                            version_id.as_deref(),
-                            allow_redirect,
-                            &mut fresh_retries,
-                            &mut temporary,
-                            progress,
-                        )
-                        .await?;
-                        continue;
+                        let mut resumed = None;
+                        while range_retries < 4 {
+                            let delay = upload::backoff_delay(range_retries);
+                            range_retries += 1;
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancel(progress) => return Ok(None),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            match resume_download_response(
+                                client,
+                                bucket,
+                                key,
+                                &mut bytes,
+                                expected,
+                                etag.as_deref(),
+                                version_id.as_deref(),
+                                allow_redirect,
+                                &mut fresh_retries,
+                                &mut temporary,
+                                progress,
+                            )
+                            .await
+                            {
+                                Ok(next_response) => {
+                                    resumed = Some(next_response);
+                                    break;
+                                }
+                                Err(err)
+                                    if err
+                                        .downcast_ref::<upload::BucketRegionRedirect>()
+                                        .is_some()
+                                        || range_retries >= 4 =>
+                                {
+                                    return Err(err);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Some(next_response) = resumed {
+                            response = next_response;
+                            continue;
+                        }
                     }
                     return Err(stream_err).context(upload::UploadPhrase("msg.05559968bf9c2976"));
                 }
                 Err(timeout_err) => {
-                    if range_retries < 3
+                    if range_retries < 4
                         && bytes > 0
                         && etag.is_some()
                         && expected.is_none_or(|size| bytes < size)
                     {
-                        range_retries += 1;
-                        tokio::time::sleep(Duration::from_millis(250 * range_retries as u64)).await;
-                        response = resume_download_response(
-                            client,
-                            bucket,
-                            key,
-                            &mut bytes,
-                            expected,
-                            etag.as_deref(),
-                            version_id.as_deref(),
-                            allow_redirect,
-                            &mut fresh_retries,
-                            &mut temporary,
-                            progress,
-                        )
-                        .await?;
-                        continue;
+                        let mut resumed = None;
+                        while range_retries < 4 {
+                            let delay = upload::backoff_delay(range_retries);
+                            range_retries += 1;
+                            tokio::select! {
+                                biased;
+                                _ = wait_cancel(progress) => return Ok(None),
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            match resume_download_response(
+                                client,
+                                bucket,
+                                key,
+                                &mut bytes,
+                                expected,
+                                etag.as_deref(),
+                                version_id.as_deref(),
+                                allow_redirect,
+                                &mut fresh_retries,
+                                &mut temporary,
+                                progress,
+                            )
+                            .await
+                            {
+                                Ok(next_response) => {
+                                    resumed = Some(next_response);
+                                    break;
+                                }
+                                Err(err)
+                                    if err
+                                        .downcast_ref::<upload::BucketRegionRedirect>()
+                                        .is_some()
+                                        || range_retries >= 4 =>
+                                {
+                                    return Err(err);
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        if let Some(next_response) = resumed {
+                            response = next_response;
+                            continue;
+                        }
                     }
                     return Err(timeout_err).context(upload::UploadPhrase("msg.82d3f30722f6c86b"));
                 }

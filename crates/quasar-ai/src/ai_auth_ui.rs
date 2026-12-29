@@ -1136,11 +1136,12 @@ impl Manager {
                             )
                             .clicked()
                         {
-                            let pending = self.refresh_recovery.take().unwrap();
-                            self.spawn(Vec::new(), move |send, cancel| {
-                                let result = pending.recover(&cancel);
-                                let _ = send.send(Message::Finished(safe(result)));
-                            });
+                            if let Some(pending) = self.refresh_recovery.take() {
+                                self.spawn(Vec::new(), move |send, cancel| {
+                                    let result = pending.recover(&cancel);
+                                    let _ = send.send(Message::Finished(safe(result)));
+                                });
+                            }
                         }
                         if ui
                             .add_enabled(
@@ -1641,14 +1642,13 @@ impl Manager {
                 let _ = send.send(Message::Prepared(safe(result)));
             });
         }
-        if self.next_page.is_some() {
+        if let Some(next) = self.next_page.clone() {
             ui.small(crate::i18n::text("msg.d36607284ff338eb"));
             if right_button(
                 ui,
                 !busy && self.pending.is_none(),
                 crate::i18n::text("msg.e0e73b7cb93d5c27"),
             ) {
-                let next = self.next_page.clone().unwrap();
                 let profile = profile.clone();
                 let memories = self.memories(&profile);
                 let expected_scope = self.learned_scope.clone();
@@ -1699,7 +1699,9 @@ impl Manager {
             .open(&mut open)
             .default_width(600.0)
             .show(ctx, |ui| {
-                let prepared = self.pending.as_ref().unwrap();
+                let Some(prepared) = self.pending.as_ref() else {
+                    return;
+                };
                 ui.label(crate::tr_format!(
                     "msg.1e6d617eedad8146",
                     prepared.profile.name,
@@ -1782,7 +1784,9 @@ impl Manager {
         if deny || !open {
             self.pending = None;
         } else if allow {
-            let prepared = self.pending.take().unwrap();
+            let Some(prepared) = self.pending.take() else {
+                return;
+            };
             let leases = (|| -> Result<Vec<RequestLease>> {
                 let mut leases = Vec::new();
                 for approval in &prepared.approvals {
@@ -1825,13 +1829,16 @@ impl Manager {
     fn delete_ui(&mut self, ctx: &egui::Context, profile: &ConnectionProfile) {
         let mut open = true;
         let mut confirmed = false;
-        crate::ui_dialogs::Window::new("msg.4f6e66a3e969b80d")
+        crate::ui_dialogs::Window::new("msg.2a7aa0e7f4e0ee81")
             .id(egui::Id::unique("ai-delete-credential"))
             .modal(true)
             .owner(self.owner)
             .open(&mut open)
             .show(ctx, |ui| {
-                ui.label(crate::i18n::text("msg.74a67a42d6ce59c4"));
+                ui.label(crate::tr_format!(
+                    "msg.d3b9b88f785e65e8",
+                    name = profile.name
+                ));
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     if ui
                         .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -1841,7 +1848,7 @@ impl Manager {
                     }
                     if crate::ui_widgets::primary_action(
                         ui,
-                        crate::i18n::text("msg.38fdbd53c80ee3ef"),
+                        crate::i18n::text("msg.85d86dc7551b094d"),
                     )
                     .clicked()
                     {
@@ -1874,7 +1881,9 @@ impl Manager {
             .open(&mut open)
             .default_width(560.0)
             .show(ctx, |ui| {
-                let review = self.account_review.as_ref().unwrap();
+                let Some(review) = self.account_review.as_ref() else {
+                    return;
+                };
                 ui.label(crate::tr_format!(
                     "msg.42c14b092f6c682a",
                     review.profile.name
@@ -1939,11 +1948,12 @@ impl Manager {
             self.account_review = None;
             self.refresh_recovery = None;
         } else if accept {
-            let review = self.account_review.take().unwrap();
-            self.spawn(Vec::new(), move |send, cancel| {
-                let result = persist_reviewed_account(review, &cancel);
-                let _ = send.send(Message::Finished(safe(result)));
-            });
+            if let Some(review) = self.account_review.take() {
+                self.spawn(Vec::new(), move |send, cancel| {
+                    let result = persist_reviewed_account(review, &cancel);
+                    let _ = send.send(Message::Finished(safe(result)));
+                });
+            }
         }
     }
 }
@@ -2861,7 +2871,10 @@ fn prepare_auth(
             }
             v
         }
-        _ => unreachable!(),
+        Task::CopilotIdentity { request, .. } | Task::Discovery { request, .. } => {
+            vec![request.url.to_string()]
+        }
+        Task::Refresh { client, .. } => vec![client.token.to_string()],
     };
     Ok(Prepared {
         account_scope: scope(&profile)?,

@@ -164,6 +164,7 @@ pub struct ClientInfo {
 
 struct Shared {
     stop: Arc<AtomicBool>,
+    listener_released: Arc<AtomicBool>,
     streams: Mutex<Vec<TcpStream>>,
     clients: Mutex<Vec<ClientInfo>>,
     auth_failures: Mutex<HashMap<IpAddr, (u32, Instant)>>,
@@ -212,6 +213,7 @@ pub struct Server {
     pub address: SocketAddr,
     shared: Arc<Shared>,
     deadline: Option<Instant>,
+    worker: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
 #[derive(Debug)]
@@ -257,6 +259,7 @@ impl Server {
         let password = Arc::new(password);
         let shared = Arc::new(Shared {
             stop: Arc::new(AtomicBool::new(false)),
+            listener_released: Arc::new(AtomicBool::new(false)),
             streams: Mutex::new(Vec::new()),
             clients: Mutex::new(Vec::new()),
             auth_failures: Mutex::new(HashMap::new()),
@@ -266,7 +269,7 @@ impl Server {
             .local_addr()
             .context(crate::server_text::Text("msg.f3c7761319845e76"))?;
         let deadline = limit.map(|limit| Instant::now() + limit);
-        thread::Builder::new()
+        let worker = thread::Builder::new()
             .name("vnc-server".into())
             .spawn(move || {
                 while !thread_shared.stop.load(Ordering::Relaxed)
@@ -352,6 +355,10 @@ impl Server {
                         Err(_) => thread::sleep(Duration::from_millis(250)),
                     }
                 }
+                drop(listener);
+                thread_shared
+                    .listener_released
+                    .store(true, Ordering::Release);
                 thread_shared.stop.store(true, Ordering::Relaxed);
                 if let Ok(streams) = thread_shared.streams.lock() {
                     for stream in streams.iter() {
@@ -364,6 +371,7 @@ impl Server {
             address: local,
             shared,
             deadline,
+            worker: Mutex::new(Some(worker)),
         })
     }
 
@@ -374,10 +382,21 @@ impl Server {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
+        let handle = self
+            .worker
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            if handle.thread().id() != thread::current().id() {
+                let _ = handle.join();
+            }
+        }
     }
 
     pub fn finished(&self) -> bool {
-        self.shared.stop.load(Ordering::Relaxed)
+        self.shared.listener_released.load(Ordering::Acquire)
+            || self.shared.stop.load(Ordering::Relaxed)
             || self
                 .deadline
                 .is_some_and(|deadline| Instant::now() >= deadline)
@@ -1702,10 +1721,6 @@ mod platform {
 
     static XLIB: OnceLock<Option<Xlib>> = OnceLock::new();
 
-    unsafe extern "C" fn ignore_x11_error(_display: Display, _event: *mut c_void) -> c_int {
-        0
-    }
-
     impl Xlib {
         fn load() -> Option<Self> {
             unsafe {
@@ -1715,14 +1730,6 @@ mod platform {
                     symbol::<unsafe extern "C" fn() -> c_int>(x11, b"XInitThreads\0")
                 {
                     init_threads();
-                }
-                if let Some(set_error_handler) = symbol::<
-                    unsafe extern "C" fn(
-                        Option<unsafe extern "C" fn(Display, *mut c_void) -> c_int>,
-                    ) -> *mut c_void,
-                >(x11, b"XSetErrorHandler\0")
-                {
-                    set_error_handler(Some(ignore_x11_error));
                 }
                 Some(Self {
                     open_display: symbol(x11, b"XOpenDisplay\0")?,
@@ -1787,6 +1794,77 @@ mod platform {
         GnomeScreenshot,
     }
 
+    const WAYLAND_TOOL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+    fn run_command_status_bounded(
+        cmd: &mut std::process::Command,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<std::process::ExitStatus> {
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let deadline = std::time::Instant::now() + timeout;
+        loop {
+            match child.try_wait()? {
+                Some(status) => return Ok(status),
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Wayland helper timed out",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        }
+    }
+
+    fn run_command_stdout_bounded(
+        cmd: &mut std::process::Command,
+        timeout: std::time::Duration,
+    ) -> std::io::Result<(std::process::ExitStatus, Vec<u8>)> {
+        use std::io::Read;
+        let mut child = cmd
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()?;
+        let stdout_pipe = child.stdout.take();
+        let reader = stdout_pipe.map(|mut pipe| {
+            std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                let _ = pipe.take(32 * 1024 * 1024).read_to_end(&mut buf);
+                buf
+            })
+        });
+        let deadline = std::time::Instant::now() + timeout;
+        let status = loop {
+            match child.try_wait()? {
+                Some(status) => break status,
+                None => {
+                    if std::time::Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "Wayland capture timed out",
+                        ));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+            }
+        };
+        let bytes = reader
+            .and_then(|handle| handle.join().ok())
+            .unwrap_or_default();
+        Ok((status, bytes))
+    }
+
     impl WaylandCaptureTool {
         fn detect() -> Option<Self> {
             let exists = |bin: &str| {
@@ -1806,27 +1884,23 @@ mod platform {
         }
 
         fn capture_rgba(&self, temp_dir: &std::path::Path) -> Result<(u16, u16, Vec<u8>)> {
-            use std::process::{Command, Stdio};
+            use std::process::Command;
             let bytes = match self {
                 Self::Grim => {
-                    let out = Command::new("grim")
-                        .args(["-t", "png", "-"])
-                        .stdin(Stdio::null())
-                        .output()?;
-                    if !out.status.success() {
+                    let mut cmd = Command::new("grim");
+                    cmd.args(["-t", "png", "-"]);
+                    let (status, stdout) =
+                        run_command_stdout_bounded(&mut cmd, WAYLAND_TOOL_TIMEOUT)?;
+                    if !status.success() {
                         bail!("grim capture failed");
                     }
-                    out.stdout
+                    stdout
                 }
                 Self::Spectacle => {
                     let path = temp_dir.join("frame.png");
-                    let status = Command::new("spectacle")
-                        .args(["-b", "-n", "-f", "-o"])
-                        .arg(&path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()?;
+                    let mut cmd = Command::new("spectacle");
+                    cmd.args(["-b", "-n", "-f", "-o"]).arg(&path);
+                    let status = run_command_status_bounded(&mut cmd, WAYLAND_TOOL_TIMEOUT)?;
                     if !status.success() {
                         bail!("spectacle capture failed");
                     }
@@ -1834,13 +1908,9 @@ mod platform {
                 }
                 Self::GnomeScreenshot => {
                     let path = temp_dir.join("frame.png");
-                    let status = Command::new("gnome-screenshot")
-                        .arg("-f")
-                        .arg(&path)
-                        .stdin(Stdio::null())
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .status()?;
+                    let mut cmd = Command::new("gnome-screenshot");
+                    cmd.arg("-f").arg(&path);
+                    let status = run_command_status_bounded(&mut cmd, WAYLAND_TOOL_TIMEOUT)?;
                     if !status.success() {
                         bail!("gnome-screenshot capture failed");
                     }
@@ -2105,12 +2175,9 @@ mod platform {
                 Backend::Wayland { has_ydotool, .. } => {
                     if *has_ydotool && down && (0x20..=0x7e).contains(&keysym) {
                         if let Some(ch) = char::from_u32(keysym) {
-                            let _ = std::process::Command::new("ydotool")
-                                .args(["type", "--", &ch.to_string()])
-                                .stdin(std::process::Stdio::null())
-                                .stdout(std::process::Stdio::null())
-                                .stderr(std::process::Stdio::null())
-                                .status();
+                            let mut cmd = std::process::Command::new("ydotool");
+                            cmd.args(["type", "--", &ch.to_string()]);
+                            let _ = run_command_status_bounded(&mut cmd, WAYLAND_TOOL_TIMEOUT);
                         }
                     }
                 }
@@ -2148,12 +2215,16 @@ mod platform {
                 }
                 Backend::Wayland { has_ydotool, .. } => {
                     if *has_ydotool {
-                        let _ = std::process::Command::new("ydotool")
-                            .args(["mousemove", "-a", "-x", &x.to_string(), "-y", &y.to_string()])
-                            .stdin(std::process::Stdio::null())
-                            .stdout(std::process::Stdio::null())
-                            .stderr(std::process::Stdio::null())
-                            .status();
+                        let mut move_cmd = std::process::Command::new("ydotool");
+                        move_cmd.args([
+                            "mousemove",
+                            "-a",
+                            "-x",
+                            &x.to_string(),
+                            "-y",
+                            &y.to_string(),
+                        ]);
+                        let _ = run_command_status_bounded(&mut move_cmd, WAYLAND_TOOL_TIMEOUT);
                         for (bit, down_code, up_code) in [
                             (1u8, "0x40", "0x80"),
                             (2u8, "0x42", "0x82"),
@@ -2161,12 +2232,12 @@ mod platform {
                         ] {
                             if self.buttons & bit != buttons & bit {
                                 let code = if buttons & bit != 0 { down_code } else { up_code };
-                                let _ = std::process::Command::new("ydotool")
-                                    .args(["click", code])
-                                    .stdin(std::process::Stdio::null())
-                                    .stdout(std::process::Stdio::null())
-                                    .stderr(std::process::Stdio::null())
-                                    .status();
+                                let mut click_cmd = std::process::Command::new("ydotool");
+                                click_cmd.args(["click", code]);
+                                let _ = run_command_status_bounded(
+                                    &mut click_cmd,
+                                    WAYLAND_TOOL_TIMEOUT,
+                                );
                             }
                         }
                     }

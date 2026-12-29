@@ -1,8 +1,3 @@
-//! Fast performance and resource budget checks for `troy-model` and `troy-scanner`.
-//!
-//! All tests are self-contained, use isolated `TempDir` fixtures, and are safe
-//! to execute concurrently with `--test-threads 20`.
-
 use std::fs;
 use std::time::{Duration, Instant};
 
@@ -64,7 +59,6 @@ fn large_directory_chunks_preserve_children_hardlinks_and_cancellation() {
         )));
     }
 
-    // Force the inode-buffered path on Linux even if the test runs on an SSD.
     let read_options = DirReadOptions {
         order: MetadataOrder::Inode,
         ..DirReadOptions::default()
@@ -83,7 +77,7 @@ fn large_directory_chunks_preserve_children_hardlinks_and_cancellation() {
 #[test]
 fn tree_50k_nodes_build_and_recompute_within_budget() {
     const DIR_COUNT: usize = 50;
-    const FILES_PER_DIR: usize = 999; // 1 root + 50 dirs + 49,950 files = 50,001 nodes
+    const FILES_PER_DIR: usize = 999;
 
     let start = Instant::now();
     let mut tree = ScanTree::new("/perf-root", SourceKind::LocalVolume);
@@ -117,9 +111,6 @@ fn tree_50k_nodes_build_and_recompute_within_budget() {
     assert_eq!(root.file_count, expected_files);
     assert_eq!(root.dir_count, DIR_COUNT as u32);
 
-    // Budget: < 100 ms in optimized builds; allow extra headroom under
-    // unoptimized / llvm-cov instrumented test runs while still catching
-    // quadratic regressions.
     let budget = if cfg!(debug_assertions) {
         Duration::from_millis(500)
     } else {
@@ -140,7 +131,6 @@ fn memory_usage_projection_for_one_million_nodes_within_120_mb() {
 
     let mut tree = ScanTree::new("/mem-root", SourceKind::LocalVolume);
     for i in 0..SAMPLE_NODES {
-        // Realistic ~16-20 byte filenames.
         let name = format!("asset_{i:06}.dat");
         tree.add_child(NodeId::ROOT, &name, NodeFlags::FILE, 4096, 4096)
             .expect("insert sample node");

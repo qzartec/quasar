@@ -11,6 +11,10 @@ use std::{
 };
 use url::Url;
 
+pub const STREAM_CHUNK_IDLE_TIMEOUT: Duration = Duration::from_secs(45);
+pub const STREAM_SOFT_CAP: Duration = Duration::from_secs(900);
+const HEADER_TIMEOUT: Duration = Duration::from_secs(120);
+
 #[derive(Debug)]
 struct ServiceHttpStatus(u16);
 impl std::fmt::Display for ServiceHttpStatus {
@@ -21,22 +25,189 @@ impl std::fmt::Display for ServiceHttpStatus {
 }
 impl std::error::Error for ServiceHttpStatus {}
 pub(crate) fn direct_http_status(error: &anyhow::Error) -> Option<u16> {
-    error
-        .chain()
-        .next()?
-        .downcast_ref::<ServiceHttpStatus>()
-        .map(|value| value.0)
+    error.chain().find_map(|cause| {
+        if let Some(value) = cause.downcast_ref::<ServiceHttpStatus>() {
+            Some(value.0)
+        } else if let Some(value) = cause.downcast_ref::<HttpInferenceFailure>() {
+            Some(value.status)
+        } else {
+            None
+        }
+    })
 }
 
-fn retry_after_seconds(value: &reqwest::header::HeaderValue) -> Option<u32> {
-    let value = value.to_str().ok()?;
-    if value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return value.parse().ok();
+fn parse_ceil_seconds(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return None;
     }
-    let until = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-    let remaining = until.signed_duration_since(chrono::Utc::now());
-    let millis = remaining.num_milliseconds().max(0);
-    u32::try_from(millis.saturating_add(999) / 1000).ok()
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        return trimmed.parse::<u32>().ok();
+    }
+    let secs = trimmed.parse::<f64>().ok()?;
+    if !secs.is_finite() || secs < 0.0 || secs > u32::MAX as f64 {
+        return None;
+    }
+    let ceiled = secs.ceil();
+    if ceiled > u32::MAX as f64 {
+        return None;
+    }
+    Some(ceiled as u32)
+}
+
+fn parse_ceil_millis_to_seconds(raw: &str) -> Option<u32> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.starts_with('+') {
+        return None;
+    }
+    if trimmed.bytes().all(|byte| byte.is_ascii_digit()) {
+        let ms = trimmed.parse::<u64>().ok()?;
+        return u32::try_from(ms.saturating_add(999) / 1000).ok();
+    }
+    let ms = trimmed.parse::<f64>().ok()?;
+    if !ms.is_finite() || ms < 0.0 {
+        return None;
+    }
+    let secs = (ms / 1000.0).ceil();
+    if !secs.is_finite() || secs > u32::MAX as f64 {
+        return None;
+    }
+    Some(secs as u32)
+}
+
+fn parse_go_duration_seconds(raw: &str) -> Option<u32> {
+    let mut rest = raw.trim();
+    if rest.is_empty() {
+        return None;
+    }
+    let mut total_secs = 0.0_f64;
+    let mut matched = false;
+    while !rest.is_empty() {
+        let num_end = rest
+            .find(|c: char| !c.is_ascii_digit() && c != '.')
+            .unwrap_or(rest.len());
+        if num_end == 0 {
+            return None;
+        }
+        let num_str = &rest[..num_end];
+        let val = num_str.parse::<f64>().ok()?;
+        if !val.is_finite() || val < 0.0 {
+            return None;
+        }
+        rest = &rest[num_end..];
+        let unit_end = rest
+            .find(|c: char| c.is_ascii_digit() || c == '.')
+            .unwrap_or(rest.len());
+        let unit = &rest[..unit_end];
+        let factor = match unit {
+            "ms" => 0.001,
+            "s" => 1.0,
+            "m" => 60.0,
+            "h" => 3600.0,
+            _ => return None,
+        };
+        total_secs += val * factor;
+        matched = true;
+        rest = &rest[unit_end..];
+    }
+    if !matched || !total_secs.is_finite() || total_secs > u32::MAX as f64 {
+        return None;
+    }
+    let ceiled = total_secs.ceil();
+    if ceiled > u32::MAX as f64 {
+        return None;
+    }
+    Some(ceiled as u32)
+}
+
+fn retry_after_seconds_at(
+    value: &reqwest::header::HeaderValue,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u32> {
+    let text = value.to_str().ok()?.trim();
+    if let Some(secs) = parse_ceil_seconds(text) {
+        return Some(secs);
+    }
+    if let Ok(until) = chrono::DateTime::parse_from_rfc2822(text) {
+        let remaining = until.signed_duration_since(now);
+        let millis = remaining.num_milliseconds().max(0);
+        return u32::try_from(millis.saturating_add(999) / 1000).ok();
+    }
+    if let Ok(until) = chrono::DateTime::parse_from_rfc3339(text) {
+        let remaining = until.signed_duration_since(now);
+        let millis = remaining.num_milliseconds().max(0);
+        return u32::try_from(millis.saturating_add(999) / 1000).ok();
+    }
+    None
+}
+
+#[allow(dead_code)]
+fn retry_after_seconds(value: &reqwest::header::HeaderValue) -> Option<u32> {
+    retry_after_seconds_at(value, chrono::Utc::now())
+}
+
+fn parse_ratelimit_reset_value(
+    value: &reqwest::header::HeaderValue,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u32> {
+    let text = value.to_str().ok()?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    if let Some(secs) = parse_go_duration_seconds(text) {
+        return Some(secs);
+    }
+    if text.bytes().all(|b| b.is_ascii_digit()) {
+        let raw = text.parse::<u64>().ok()?;
+        if raw >= 1_000_000_000 {
+            let now_secs = u64::try_from(now.timestamp().max(0)).ok()?;
+            return u32::try_from(raw.saturating_sub(now_secs)).ok();
+        }
+        return u32::try_from(raw).ok();
+    }
+    parse_ceil_seconds(text)
+}
+
+pub(crate) fn parse_retry_after_headers_at(
+    headers: &HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<u32> {
+    if let Some(value) = headers.get(reqwest::header::RETRY_AFTER) {
+        if let Some(secs) = retry_after_seconds_at(value, now) {
+            return Some(secs);
+        }
+    }
+    if let Some(value) = headers.get("retry-after-ms") {
+        if let Ok(text) = value.to_str() {
+            if let Some(secs) = parse_ceil_millis_to_seconds(text) {
+                return Some(secs);
+            }
+        }
+    }
+    let mut max_reset: Option<u32> = None;
+    for name in [
+        "x-ratelimit-reset-requests",
+        "x-ratelimit-reset-tokens",
+        "x-ratelimit-reset",
+    ] {
+        if let Some(value) = headers.get(name) {
+            if let Some(secs) = parse_ratelimit_reset_value(value, now) {
+                max_reset = Some(max_reset.map_or(secs, |prev| prev.max(secs)));
+            }
+        }
+    }
+    max_reset
+}
+
+pub(crate) fn parse_retry_after_headers(headers: &HeaderMap) -> Option<u32> {
+    parse_retry_after_headers_at(headers, chrono::Utc::now())
+}
+
+fn is_stream_content_type(content_type: Option<&str>) -> bool {
+    matches!(
+        content_type,
+        Some("text/event-stream" | "application/vnd.amazon.eventstream")
+    )
 }
 
 
@@ -52,12 +223,12 @@ async fn inference_http_error(
     match status {
         401 | 403 => diagnosed(InferenceFailure::Authorization),
         402 => diagnosed(InferenceFailure::QuotaExceeded),
-        429 => diagnosed(InferenceFailure::RateLimit(
-            response.headers().get(reqwest::header::RETRY_AFTER).and_then(retry_after_seconds),
-        )),
-        503 | 529 => diagnosed(InferenceFailure::Overloaded(
-            response.headers().get(reqwest::header::RETRY_AFTER).and_then(retry_after_seconds),
-        )),
+        429 => diagnosed(InferenceFailure::RateLimit(parse_retry_after_headers(
+            response.headers(),
+        ))),
+        503 | 529 => diagnosed(InferenceFailure::Overloaded(parse_retry_after_headers(
+            response.headers(),
+        ))),
         413 => diagnosed(InferenceFailure::ContextLimit),
         400 | 422 if response.content_length().is_none_or(|n| n <= ERROR_BODY_LIMIT as u64) => {
             let mut body = zeroize::Zeroizing::new(Vec::new());
@@ -163,6 +334,7 @@ pub struct RequestLease {
     requests: Arc<AtomicUsize>,
     last_poll: Arc<Mutex<Option<Instant>>>,
     usage: Arc<Mutex<Option<crate::ai_protocols::Usage>>>,
+    partial_text: Arc<Mutex<Option<zeroize::Zeroizing<String>>>>,
 }
 impl Default for LeaseAuthority {
     fn default() -> Self {
@@ -207,7 +379,7 @@ impl LeaseAuthority {
     }
     pub fn issue(&self, mut consent: Consent) -> Result<RequestLease> {
         ensure!(
-            consent.ttl > Duration::ZERO && consent.ttl <= Duration::from_secs(600),
+            consent.ttl > Duration::ZERO && consent.ttl <= STREAM_SOFT_CAP,
             crate::ai_runtime::RuntimePhrase("msg.f2e889ab385312fc")
         );
         ensure!(
@@ -251,6 +423,7 @@ impl LeaseAuthority {
             requests: Arc::new(AtomicUsize::new(0)),
             last_poll: Arc::new(Mutex::new(None)),
             usage: Arc::new(Mutex::new(None)),
+            partial_text: Arc::new(Mutex::new(None)),
         })
     }
 }
@@ -260,6 +433,22 @@ impl RequestLease {
             .usage
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner) = usage;
+    }
+    pub fn record_partial_text(&self, text: String) {
+        if text.is_empty() {
+            return;
+        }
+        *self
+            .partial_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some(zeroize::Zeroizing::new(text));
+    }
+    pub fn take_partial_text(&self) -> Option<zeroize::Zeroizing<String>> {
+        self.partial_text
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
     }
     pub fn attempt_usage(&self) -> Option<crate::ai_protocols::Usage> {
         if self.requests.load(Ordering::SeqCst) == 0 {
@@ -581,12 +770,107 @@ pub fn canonical_destination(url: &Url) -> Result<Url> {
     }
     Ok(result)
 }
+pub struct StreamResponseMeta {
+    pub status: u16,
+    pub content_type: Option<String>,
+}
 pub async fn execute(request: HttpRequest, lease: &RequestLease) -> Result<HttpResponse> {
     ensure!(
         lease.consent.operation != Operation::ImageDownload,
         crate::ai_runtime::RuntimePhrase("msg.19c06757026a2dc6")
     );
     execute_inner(request, lease, false, None).await
+}
+pub async fn execute_streaming<F>(
+    request: HttpRequest,
+    lease: &RequestLease,
+    on_chunk: F,
+) -> Result<StreamResponseMeta>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    ensure!(
+        lease.consent.operation != Operation::ImageDownload,
+        crate::ai_runtime::RuntimePhrase("msg.19c06757026a2dc6")
+    );
+    execute_streaming_with_timeouts(
+        request,
+        lease,
+        STREAM_CHUNK_IDLE_TIMEOUT,
+        STREAM_SOFT_CAP,
+        on_chunk,
+    )
+    .await
+}
+async fn execute_streaming_with_timeouts<F>(
+    request: HttpRequest,
+    lease: &RequestLease,
+    chunk_idle_timeout: Duration,
+    soft_cap: Duration,
+    mut on_chunk: F,
+) -> Result<StreamResponseMeta>
+where
+    F: FnMut(&[u8]) -> Result<()>,
+{
+    let max_response_bytes = request.max_response_bytes;
+    let inference = matches!(
+        lease.consent.operation,
+        Operation::Inference | Operation::DecisionInference
+    );
+    let (mut response, status, content_type) = send_authorized_request(
+        request,
+        lease,
+        false,
+        None,
+        #[cfg(any(test, feature = "test-support"))]
+        None,
+    )
+    .await?;
+    let stream_ct = is_stream_content_type(content_type.as_deref()) || inference;
+    let mut total_bytes: usize = 0;
+    let soft_deadline = tokio::time::Instant::now() + soft_cap;
+    loop {
+        let remaining_soft = soft_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_soft.is_zero() {
+            return Err(if inference && total_bytes > 0 {
+                InferenceFailure::PartialStream.into()
+            } else if inference {
+                InferenceFailure::TimedOut.into()
+            } else {
+                crate::ai_runtime::RuntimePhrase("msg.f218f79416894dc0").into()
+            });
+        }
+        let step_timeout = chunk_idle_timeout.min(remaining_soft);
+        let next = tokio::select! {
+            biased;
+            _ = lease.until_cancelled() => return Err(in_flight_cancel_error(lease, inference)),
+            timed = tokio::time::timeout(step_timeout, response.chunk()) => match timed {
+                Ok(chunk) => chunk.map_err(|error| {
+                    inference_network_error(error, inference, stream_ct, "msg.f218f79416894dc0")
+                })?,
+                Err(_) => return Err(if inference && total_bytes > 0 {
+                    InferenceFailure::PartialStream.into()
+                } else if inference {
+                    InferenceFailure::TimedOut.into()
+                } else {
+                    crate::ai_runtime::RuntimePhrase("msg.f218f79416894dc0").into()
+                }),
+            },
+        };
+        lease.check()?;
+        let Some(chunk) = next else { break };
+        ensure!(
+            total_bytes.saturating_add(chunk.len()) <= max_response_bytes,
+            crate::ai_runtime::RuntimePhrase("msg.c5c6c41d805a86cd")
+        );
+        total_bytes += chunk.len();
+        on_chunk(&chunk)?;
+    }
+    lease.check()?;
+    Ok(StreamResponseMeta {
+        status,
+        content_type,
+    })
 }
 pub enum OAuthResponse {
     Success(HttpResponse),
@@ -846,13 +1130,13 @@ impl FixtureRoute {
     }
 }
 
-async fn execute_inner_config(
+async fn send_authorized_request(
     mut request: HttpRequest,
     lease: &RequestLease,
     oauth_errors: bool,
     pins: Option<(&str, &[std::net::SocketAddr])>,
     #[cfg(any(test, feature = "test-support"))] fixture_ca: Option<&[u8]>,
-) -> Result<HttpResponse> {
+) -> Result<(reqwest::Response, u16, Option<String>)> {
     ensure!(
         matches!(request.method, Method::GET | Method::POST | Method::DELETE),
         crate::ai_runtime::RuntimePhrase("msg.e2fd46f32f17e29d")
@@ -1044,7 +1328,6 @@ async fn execute_inner_config(
         .redirect(reqwest::redirect::Policy::none())
         .retry(reqwest::retry::never())
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(120))
         .user_agent("QzartecTerminal-AI/0.1")
         .build()
         .map_err(|_| anyhow::anyhow!(crate::ai_runtime::RuntimePhrase("msg.228a038fcea9df40")))?;
@@ -1059,9 +1342,16 @@ async fn execute_inner_config(
     let mut response = tokio::select! {
         biased;
         _ = lease.until_cancelled() => return Err(in_flight_cancel_error(lease, inference)),
-        result = send => result.map_err(|error| {
-            inference_network_error(error, inference, false, "msg.3c34a599ed67c714")
-        })?,
+        timed = tokio::time::timeout(HEADER_TIMEOUT, send) => match timed {
+            Ok(result) => result.map_err(|error| {
+                inference_network_error(error, inference, false, "msg.3c34a599ed67c714")
+            })?,
+            Err(_) => return Err(if inference {
+                InferenceFailure::TimedOut.into()
+            } else {
+                crate::ai_runtime::RuntimePhrase("msg.3c34a599ed67c714").into()
+            }),
+        },
     };
     lease.check()?;
     let status = response.status().as_u16();
@@ -1086,6 +1376,20 @@ async fn execute_inner_config(
             lease.check()?;
             return Err(error);
         }
+        if status == 429 {
+            return Err(HttpInferenceFailure {
+                status,
+                reason: InferenceFailure::RateLimit(parse_retry_after_headers(response.headers())),
+            }
+            .into());
+        }
+        if matches!(status, 503 | 529) {
+            return Err(HttpInferenceFailure {
+                status,
+                reason: InferenceFailure::Overloaded(parse_retry_after_headers(response.headers())),
+            }
+            .into());
+        }
         bail!(ServiceHttpStatus(status));
     }
     ensure!(
@@ -1094,22 +1398,78 @@ async fn execute_inner_config(
             .is_none_or(|n| n <= request.max_response_bytes as u64),
         crate::ai_runtime::RuntimePhrase("msg.c5c6c41d805a86cd")
     );
+    Ok((response, status, content_type))
+}
+
+async fn execute_inner_config(
+    request: HttpRequest,
+    lease: &RequestLease,
+    oauth_errors: bool,
+    pins: Option<(&str, &[std::net::SocketAddr])>,
+    #[cfg(any(test, feature = "test-support"))] fixture_ca: Option<&[u8]>,
+) -> Result<HttpResponse> {
+    let mut max_response_bytes = request.max_response_bytes;
+    let inference = matches!(
+        lease.consent.operation,
+        Operation::Inference | Operation::DecisionInference
+    );
+    let (mut response, status, content_type) = send_authorized_request(
+        request,
+        lease,
+        oauth_errors,
+        pins,
+        #[cfg(any(test, feature = "test-support"))]
+        fixture_ca,
+    )
+    .await?;
     if status == 400 {
-        request.max_response_bytes = request.max_response_bytes.min(65536);
+        max_response_bytes = max_response_bytes.min(65536);
     }
+    let stream_ct = is_stream_content_type(content_type.as_deref());
+    let chunk_idle = if inference || stream_ct {
+        STREAM_CHUNK_IDLE_TIMEOUT
+    } else {
+        HEADER_TIMEOUT
+    };
+    let soft_cap = if inference || stream_ct {
+        STREAM_SOFT_CAP
+    } else {
+        HEADER_TIMEOUT
+    };
+    let soft_deadline = tokio::time::Instant::now() + soft_cap;
     let mut body = zeroize::Zeroizing::new(Vec::new());
     loop {
+        let remaining_soft = soft_deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining_soft.is_zero() {
+            return Err(if inference && !body.is_empty() && stream_ct {
+                InferenceFailure::PartialStream.into()
+            } else if inference {
+                InferenceFailure::TimedOut.into()
+            } else {
+                crate::ai_runtime::RuntimePhrase("msg.f218f79416894dc0").into()
+            });
+        }
+        let step_timeout = chunk_idle.min(remaining_soft);
         let next = tokio::select! {
             biased;
             _ = lease.until_cancelled() => return Err(in_flight_cancel_error(lease, inference)),
-            chunk = response.chunk() => chunk.map_err(|error| {
-                inference_network_error(error, inference, content_type.as_deref() == Some("text/event-stream"), "msg.f218f79416894dc0")
-            })?,
+            timed = tokio::time::timeout(step_timeout, response.chunk()) => match timed {
+                Ok(chunk) => chunk.map_err(|error| {
+                    inference_network_error(error, inference, stream_ct, "msg.f218f79416894dc0")
+                })?,
+                Err(_) => return Err(if inference && !body.is_empty() && stream_ct {
+                    InferenceFailure::PartialStream.into()
+                } else if inference {
+                    InferenceFailure::TimedOut.into()
+                } else {
+                    crate::ai_runtime::RuntimePhrase("msg.f218f79416894dc0").into()
+                }),
+            },
         };
         lease.check()?;
         let Some(chunk) = next else { break };
         ensure!(
-            body.len().saturating_add(chunk.len()) <= request.max_response_bytes,
+            body.len().saturating_add(chunk.len()) <= max_response_bytes,
             crate::ai_runtime::RuntimePhrase("msg.c5c6c41d805a86cd")
         );
         body.extend_from_slice(&chunk);

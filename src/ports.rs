@@ -482,8 +482,15 @@ impl Profile {
         let hardware = profile.flow == Flow::Hardware;
         let encoding = profile.encoding;
         let tracked = profile.clone();
-        let io = Connection::worker_with_zmodem(
+        let pipe_notify = (profile.protocol == Protocol::NamedPipe)
+            .then(|| Arc::new(tokio::sync::Notify::new()));
+        let input_waker: Option<Arc<dyn Fn() + Send + Sync>> = pipe_notify.as_ref().map(|notify| {
+            let wake = Arc::clone(notify);
+            Arc::new(move || wake.notify_one()) as Arc<dyn Fn() + Send + Sync>
+        });
+        let io = Connection::worker_with_zmodem_and_waker(
             kind,
+            input_waker,
             move |input, controls, output, stop, socket, zmodem_reset, zmodem_raw| match profile
                 .protocol
             {
@@ -506,7 +513,7 @@ impl Profile {
                     zmodem_reset,
                     zmodem_raw,
                 ),
-                Protocol::NamedPipe => named_pipe(
+                Protocol::NamedPipe => named_pipe_with_notify(
                     profile,
                     input,
                     controls,
@@ -514,6 +521,7 @@ impl Profile {
                     stop,
                     zmodem_reset,
                     zmodem_raw,
+                    pipe_notify,
                 ),
             },
         );
@@ -594,9 +602,13 @@ struct Chunk {
 struct Pending {
     chunks: VecDeque<Chunk>,
     bytes: usize,
+    stalled_since: Option<Instant>,
 }
 const MAX_PENDING_BYTES: usize = 4 * 1024 * 1024;
 const COALESCE_CHUNK_LIMIT: usize = 64 * 1024;
+const SERIAL_REOPEN_DELAYS_MS: [u64; 6] = [0, 150, 250, 500, 1_000, 2_000];
+const SERIAL_REOPEN_WINDOW: Duration = Duration::from_secs(300);
+const PIPE_REOPEN_DELAYS_MS: [u64; 5] = [0, 100, 250, 500, 1_000];
 #[cfg_attr(windows, allow(dead_code))]
 const SERIAL_ZERO_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -605,6 +617,7 @@ impl Pending {
         Self {
             chunks: VecDeque::new(),
             bytes: 0,
+            stalled_since: None,
         }
     }
     fn add(&mut self, data: Zeroizing<Vec<u8>>) -> Result<()> {
@@ -613,6 +626,9 @@ impl Pending {
         }
         if data.len() > MAX_PENDING_BYTES.saturating_sub(self.bytes) {
             bail!(crate::i18n::text("msg.a70ba93b53b15f38"));
+        }
+        if self.chunks.is_empty() {
+            self.stalled_since = None;
         }
         self.bytes += data.len();
         if let Some(last) = self.chunks.back_mut() {
@@ -635,11 +651,22 @@ impl Pending {
         self.bytes = self
             .bytes
             .saturating_sub(chunk.data.len().saturating_sub(chunk.offset));
+        if self.chunks.is_empty() {
+            self.stalled_since = None;
+        }
         Some(chunk)
+    }
+
+    fn is_stalled(&self, now: Instant, limit: Duration) -> bool {
+        !self.chunks.is_empty()
+            && self
+                .stalled_since
+                .is_some_and(|since| now.saturating_duration_since(since) >= limit)
     }
 
     fn write(&mut self, writer: &mut impl Write) -> Result<bool> {
         let Some(chunk) = self.chunks.front_mut() else {
+            self.stalled_since = None;
             return Ok(false);
         };
         match writer.write(&chunk.data[chunk.offset..]) {
@@ -647,6 +674,7 @@ impl Pending {
             Ok(count) => {
                 chunk.offset += count;
                 self.bytes -= count;
+                self.stalled_since = None;
                 if chunk.offset == chunk.data.len() {
                     self.chunks.pop_front();
                 }
@@ -660,11 +688,24 @@ impl Pending {
                         | std::io::ErrorKind::Interrupted
                 ) =>
             {
+                self.stalled_since.get_or_insert_with(Instant::now);
                 Ok(false)
             }
             Err(error) => Err(error.into()),
         }
     }
+}
+
+fn sleep_cancellable(delay: Duration, stop: &AtomicBool) -> bool {
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed) {
+            return false;
+        }
+        let rem = deadline.saturating_duration_since(Instant::now());
+        thread::sleep(rem.min(Duration::from_millis(25)));
+    }
+    !stop.load(Ordering::Relaxed)
 }
 
 fn emit_zmodem_chunk(
@@ -707,149 +748,214 @@ fn network(
     zmodem_reset: Arc<AtomicBool>,
     zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    let mut stream =
-        crate::network_proxy::connect(&profile.host, profile.port, Duration::from_secs(10))?;
-    *socket
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream.try_clone()?);
-    if stop.load(Ordering::Relaxed) {
-        return Ok(());
-    }
-    stream.set_nodelay(true)?;
-    let keepalive_secs = if profile.keepalive > 0 {
-        u16::try_from(profile.keepalive).unwrap_or(u16::MAX)
-    } else {
-        30
+    use quasar_base::connection_errors::FailureCategory;
+    use quasar_base::resilient_session::{
+        ReconnectDecision, ResilientSessionConfig, ResilientSessionEngine,
     };
-    let _ = crate::sftp::enable_tcp_keepalive(&stream, keepalive_secs);
-    stream.set_nonblocking(true)?;
-    let mut decoder = if profile.protocol == Protocol::Telnet {
-        Some(Decoder::new(profile.terminal_type.clone())?)
-    } else {
-        None
-    };
-    let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
-    let mut pending = Pending::new();
-    let mut newlines = Newlines::new(profile.ending);
-    if let Some(decoder) = &mut decoder {
-        pending.add(Zeroizing::new(decoder.initial()))?;
-    }
-    output.send(Event::Status(format!(
-        "{} · {}:{}",
-        profile.protocol.label(),
-        profile.host,
-        profile.port
-    )))?;
-    let mut buffer = [0; 16384];
-    let mut activity = Instant::now();
-    while !stop.load(Ordering::Relaxed) {
-        let mut progressed = false;
-        for command in controls.try_iter().take(32) {
-            match command {
-                Control::Resize(rows, cols) => {
-                    if let Some(decoder) = &mut decoder {
-                        pending.add(Zeroizing::new(decoder.resize(rows, cols)))?;
-                    }
-                }
-                Control::Break => {
-                    if decoder.is_some() {
-                        pending.add(Zeroizing::new(Decoder::break_signal().to_vec()))?;
-                    }
-                }
-                Control::Lines { .. } => {
-                    output.send(Event::Error(
-                        crate::i18n::text("msg.cd8e0338c97d511d").into(),
-                    ))?;
-                }
-                Control::DropFloodUntilQuiescent => {}
-            }
+
+    let mut engine = ResilientSessionEngine::new(
+        u64::from(profile.port) ^ 0x51A7_9E37,
+        ResilientSessionConfig {
+            max_offline_attempts: 6,
+            ..Default::default()
+        },
+    );
+    let write_stall_limit = Duration::from_secs(profile.keepalive.saturating_mul(2).max(30));
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
         }
-        while pending.bytes < 256 * 1024 {
-            match input.try_recv() {
-                Ok(bytes) => {
-                    let raw = zmodem_raw.load(Ordering::Acquire);
-                    let data = if raw {
-                        newlines.previous_cr = false;
-                        bytes
-                    } else {
-                        let local_echo = profile.echo == Echo::On
-                            || (profile.echo == Echo::Auto
-                                && decoder.as_ref().is_some_and(|d| !d.remote_echo()));
-                        if local_echo {
-                            echo(&bytes, &output)?;
+        let session_result: Result<bool> = (|| {
+            let mut stream = crate::network_proxy::connect(
+                &profile.host,
+                profile.port,
+                Duration::from_secs(10),
+            )?;
+            *socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stream.try_clone()?);
+            if stop.load(Ordering::Relaxed) {
+                return Ok(true);
+            }
+            let keepalive_secs = if profile.keepalive > 0 {
+                u16::try_from(profile.keepalive).unwrap_or(u16::MAX)
+            } else {
+                0
+            };
+            quasar_base::net_keepalive::configure_persistent_socket(&stream, keepalive_secs)?;
+            stream.set_nonblocking(true)?;
+            engine.record_authenticated(Instant::now());
+            let mut decoder = if profile.protocol == Protocol::Telnet {
+                Some(Decoder::new(profile.terminal_type.clone())?)
+            } else {
+                None
+            };
+            let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
+            let mut pending = Pending::new();
+            let mut newlines = Newlines::new(profile.ending);
+            if let Some(decoder) = &mut decoder {
+                pending.add(Zeroizing::new(decoder.initial()))?;
+            }
+            output.send(Event::Status(format!(
+                "{} · {}:{}",
+                profile.protocol.label(),
+                profile.host,
+                profile.port
+            )))?;
+            let mut buffer = [0; 16384];
+            let mut activity = Instant::now();
+            while !stop.load(Ordering::Relaxed) {
+                let mut progressed = false;
+                for command in controls.try_iter().take(32) {
+                    match command {
+                        Control::Resize(rows, cols) => {
+                            if let Some(decoder) = &mut decoder {
+                                pending.add(Zeroizing::new(decoder.resize(rows, cols)))?;
+                            }
                         }
-                        newlines.convert(&bytes)
-                    };
-                    pending.add(if decoder.is_some() {
-                        Zeroizing::new(Decoder::escape(&data))
-                    } else {
-                        data
-                    })?;
+                        Control::Break => {
+                            if decoder.is_some() {
+                                pending.add(Zeroizing::new(Decoder::break_signal().to_vec()))?;
+                            }
+                        }
+                        Control::Lines { .. } => {
+                            output.send(Event::Error(
+                                crate::i18n::text("msg.cd8e0338c97d511d").into(),
+                            ))?;
+                        }
+                        Control::DropFloodUntilQuiescent => {}
+                    }
+                }
+                while pending.bytes < 256 * 1024 {
+                    match input.try_recv() {
+                        Ok(bytes) => {
+                            let raw = zmodem_raw.load(Ordering::Acquire);
+                            let data = if raw {
+                                newlines.previous_cr = false;
+                                bytes
+                            } else {
+                                let local_echo = profile.echo == Echo::On
+                                    || (profile.echo == Echo::Auto
+                                        && decoder.as_ref().is_some_and(|d| !d.remote_echo()));
+                                if local_echo {
+                                    echo(&bytes, &output)?;
+                                }
+                                newlines.convert(&bytes)
+                            };
+                            pending.add(if decoder.is_some() {
+                                Zeroizing::new(Decoder::escape(&data))
+                            } else {
+                                data
+                            })?;
+                            progressed = true;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if pending.write(&mut stream)? {
                     progressed = true;
+                } else if pending.is_stalled(Instant::now(), write_stall_limit) {
+                    bail!("TCP write stalled (dead peer)");
                 }
-                Err(_) => break,
-            }
-        }
-        if pending.write(&mut stream)? {
-            progressed = true;
-        }
-        for _ in 0..8 {
-            match stream.read(&mut buffer) {
-                Ok(0) => {
-                    if let Some(decoder) = &mut decoder {
-                        let tail = decoder.finish();
-                        if !tail.is_empty() {
-                            emit_zmodem_chunk(&mut zmodem_filter, &zmodem_reset, &tail, &output)?;
+                for _ in 0..8 {
+                    match stream.read(&mut buffer) {
+                        Ok(0) => {
+                            if let Some(decoder) = &mut decoder {
+                                let tail = decoder.finish();
+                                if !tail.is_empty() {
+                                    emit_zmodem_chunk(
+                                        &mut zmodem_filter,
+                                        &zmodem_reset,
+                                        &tail,
+                                        &output,
+                                    )?;
+                                }
+                            }
+                            flush_zmodem_pending(&mut zmodem_filter, &output);
+                            return Ok(true);
                         }
+                        Ok(count) => {
+                            activity = Instant::now();
+                            progressed = true;
+                            if let Some(decoder) = &mut decoder {
+                                let decoded = decoder.receive(&buffer[..count])?;
+                                if !decoded.display.is_empty() {
+                                    emit_zmodem_chunk(
+                                        &mut zmodem_filter,
+                                        &zmodem_reset,
+                                        &decoded.display,
+                                        &output,
+                                    )?;
+                                }
+                                pending.add(Zeroizing::new(decoded.response))?;
+                            } else {
+                                emit_zmodem_chunk(
+                                    &mut zmodem_filter,
+                                    &zmodem_reset,
+                                    &buffer[..count],
+                                    &output,
+                                )?;
+                            }
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(error) => return Err(error.into()),
                     }
-                    flush_zmodem_pending(&mut zmodem_filter, &output);
-                    return Ok(());
                 }
-                Ok(count) => {
+                if decoder.is_some()
+                    && profile.keepalive > 0
+                    && activity.elapsed() >= Duration::from_secs(profile.keepalive)
+                    && pending.chunks.is_empty()
+                {
+                    pending.add(Zeroizing::new(Decoder::keepalive().to_vec()))?;
                     activity = Instant::now();
-                    progressed = true;
-                    if let Some(decoder) = &mut decoder {
-                        let decoded = decoder.receive(&buffer[..count])?;
-                        if !decoded.display.is_empty() {
-                            emit_zmodem_chunk(
-                                &mut zmodem_filter,
-                                &zmodem_reset,
-                                &decoded.display,
-                                &output,
-                            )?;
-                        }
-                        pending.add(Zeroizing::new(decoded.response))?;
-                    } else {
-                        emit_zmodem_chunk(
-                            &mut zmodem_filter,
-                            &zmodem_reset,
-                            &buffer[..count],
-                            &output,
-                        )?;
-                    }
                 }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
-                Err(error) => return Err(error.into()),
+                if !progressed {
+                    thread::park_timeout(Duration::from_millis(15));
+                }
+            }
+            flush_zmodem_pending(&mut zmodem_filter, &output);
+            Ok(true)
+        })();
+
+        *socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
+
+        match session_result {
+            Ok(_) => return Ok(()),
+            Err(err) => {
+                if !profile.offer_reconnect || stop.load(Ordering::Relaxed) {
+                    return Err(err);
+                }
+                match engine.on_failure(
+                    Instant::now(),
+                    FailureCategory::TransientNetwork,
+                    "network_drop",
+                    "reconnect",
+                ) {
+                    ReconnectDecision::RetryAfter {
+                        attempt,
+                        max_attempts,
+                        delay,
+                        ..
+                    } => {
+                        let _ = output.send(Event::Status(format!(
+                            "{} · {}:{} ({attempt}/{max_attempts})",
+                            profile.protocol.label(),
+                            profile.host,
+                            profile.port
+                        )));
+                        if !sleep_cancellable(delay, &stop) {
+                            return Ok(());
+                        }
+                    }
+                    _ => return Err(err),
+                }
             }
         }
-        if decoder.is_some()
-            && profile.keepalive > 0
-            && activity.elapsed() >= Duration::from_secs(profile.keepalive)
-            && pending.chunks.is_empty()
-        {
-            pending.add(Zeroizing::new(Decoder::keepalive().to_vec()))?;
-            activity = Instant::now();
-        }
-        if !progressed {
-            thread::park_timeout(Duration::from_millis(15));
-        }
     }
-    flush_zmodem_pending(&mut zmodem_filter, &output);
-    Ok(())
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -959,6 +1065,7 @@ fn flush_overlapped_pending<W: OverlappedSerialSink>(
 }
 
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments, dead_code)]
 fn run_overlapped_serial_loop<W: OverlappedSerialSink>(
     profile: &Profile,
     status: &str,
@@ -969,6 +1076,37 @@ fn run_overlapped_serial_loop<W: OverlappedSerialSink>(
     stop: &AtomicBool,
     zmodem_raw: &AtomicBool,
     read_err_rx: &mpsc::Receiver<std::io::Error>,
+    is_closed: impl Fn() -> bool,
+) -> Result<()> {
+    let mut tracked_lines = (profile.dtr, profile.rts);
+    run_overlapped_serial_loop_tracking_lines(
+        profile,
+        status,
+        writer,
+        input,
+        controls,
+        output,
+        stop,
+        zmodem_raw,
+        read_err_rx,
+        &mut tracked_lines,
+        is_closed,
+    )
+}
+
+#[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
+fn run_overlapped_serial_loop_tracking_lines<W: OverlappedSerialSink>(
+    profile: &Profile,
+    status: &str,
+    writer: &mut W,
+    input: &Input,
+    controls: &Controls,
+    output: &Output,
+    stop: &AtomicBool,
+    zmodem_raw: &AtomicBool,
+    read_err_rx: &mpsc::Receiver<std::io::Error>,
+    tracked_lines: &mut (bool, bool),
     is_closed: impl Fn() -> bool,
 ) -> Result<()> {
     let mut newlines = Newlines::new(profile.ending);
@@ -990,6 +1128,8 @@ fn run_overlapped_serial_loop<W: OverlappedSerialSink>(
                         break_until = Some(Instant::now() + Duration::from_millis(250));
                     }
                     Control::Lines { dtr, rts } => {
+                        tracked_lines.0 = dtr;
+                        tracked_lines.1 = rts;
                         if let Err(error) = writer.set_dtr(dtr) {
                             output.send(Event::Error(format!("DTR: {error}")))?;
                         }
@@ -1095,6 +1235,15 @@ fn run_overlapped_serial_loop<W: OverlappedSerialSink>(
 }
 
 #[cfg(windows)]
+fn is_serial_disconnect_anyhow(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(crate::comport_win::is_fatal_os_error)
+    })
+}
+
+#[cfg(windows)]
 fn serial(
     profile: Profile,
     input: Input,
@@ -1104,7 +1253,20 @@ fn serial(
     zmodem_reset: Arc<AtomicBool>,
     zmodem_raw: Arc<AtomicBool>,
 ) -> Result<()> {
-    let config = crate::comport_win::ComConfig {
+    let mut tracked_lines = (profile.dtr, profile.rts);
+    let status = crate::tr_format!(
+        "msg.ae48462e2ddc2038",
+        profile.device,
+        profile.baud,
+        profile.data_bits,
+        match profile.parity {
+            Parity::None => "N",
+            Parity::Odd => "O",
+            Parity::Even => "E",
+        },
+        profile.stop_bits
+    );
+    let make_config = |lines: (bool, bool)| crate::comport_win::ComConfig {
         device: profile.device.clone(),
         baud: profile.baud,
         data_bits: profile.data_bits,
@@ -1119,93 +1281,127 @@ fn serial(
             Flow::Hardware => crate::comport_win::ComFlowControl::Hardware,
             Flow::Software => crate::comport_win::ComFlowControl::Software,
         },
-        dtr: profile.dtr,
-        rts: profile.rts,
+        dtr: lines.0,
+        rts: lines.1,
     };
-    let port = crate::comport_win::OverlappedComPort::open(&config)
-        .with_context(|| crate::tr_format!("msg.73c0309a52342e1d", profile.device))?;
-    let (mut reader, mut writer, closer): (
-        crate::comport_win::OverlappedReader,
-        crate::comport_win::OverlappedWriter,
-        crate::comport_win::OverlappedCloseHandle,
-    ) = port.split()?;
-    if let Err(error) = writer.set_dtr(profile.dtr) {
-        output.send(Event::Error(format!("DTR: {error}")))?;
-    }
-    if profile.flow != Flow::Hardware {
-        if let Err(error) = writer.set_rts(profile.rts) {
-            output.send(Event::Error(format!("RTS: {error}")))?;
-        }
-    }
-    let status = crate::tr_format!(
-        "msg.ae48462e2ddc2038",
-        profile.device,
-        profile.baud,
-        profile.data_bits,
-        match profile.parity {
-            Parity::None => "N",
-            Parity::Odd => "O",
-            Parity::Even => "E",
-        },
-        profile.stop_bits
-    );
-    output.send(Event::Status(status.clone()))?;
 
-    let (read_err_tx, read_err_rx) = mpsc::channel::<std::io::Error>();
-    let reader_output = output.clone();
-    let reader_stop = Arc::clone(&stop);
-    let reader_handle = thread::Builder::new()
-        .name("serial-overlapped-read".into())
-        .spawn(move || {
-            let mut buffer = [0u8; 16_384];
-            let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
-            loop {
-                match reader.read_chunk(&mut buffer, crate::comport_win::INFINITE_TIMEOUT) {
-                    Ok(crate::comport_win::ReadOutcome::Bytes(count)) => {
-                        if emit_zmodem_chunk(
-                            &mut zmodem_filter,
-                            &zmodem_reset,
-                            &buffer[..count],
-                            &reader_output,
-                        )
-                        .is_err()
-                        {
+    let mut port = crate::comport_win::OverlappedComPort::open(&make_config(tracked_lines))
+        .with_context(|| crate::tr_format!("msg.73c0309a52342e1d", profile.device))?;
+
+    loop {
+        let (mut reader, mut writer, closer) = port.split()?;
+        output.send(Event::Status(status.clone()))?;
+
+        let (read_err_tx, read_err_rx) = mpsc::channel::<std::io::Error>();
+        let reader_output = output.clone();
+        let reader_stop = Arc::clone(&stop);
+        let reader_closer = closer.clone();
+        let reader_zmodem_reset = Arc::clone(&zmodem_reset);
+        let reader_status = status.clone();
+        let reader_handle = thread::Builder::new()
+            .name("serial-overlapped-read".into())
+            .spawn(move || {
+                let mut buffer = [0u8; 16_384];
+                let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
+                loop {
+                    match reader.read_chunk(&mut buffer, crate::comport_win::INFINITE_TIMEOUT) {
+                        Ok(crate::comport_win::ReadOutcome::Bytes(count)) => {
+                            if emit_zmodem_chunk(
+                                &mut zmodem_filter,
+                                &reader_zmodem_reset,
+                                &buffer[..count],
+                                &reader_output,
+                            )
+                            .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Ok(crate::comport_win::ReadOutcome::IdleTimeout) => {
+                            if reader_stop.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        Ok(crate::comport_win::ReadOutcome::Closed) => {
+                            if !reader_stop.load(Ordering::Relaxed) && !reader_closer.is_closed() {
+                                let _ = read_err_tx.send(std::io::Error::new(
+                                    std::io::ErrorKind::UnexpectedEof,
+                                    "serial port closed unexpectedly",
+                                ));
+                            }
+                            break;
+                        }
+                        Err(error) => {
+                            if let Ok(Some(summary)) = reader.clear_comm_error() {
+                                let _ = reader_output
+                                    .send(Event::Status(format!("{reader_status} · {summary}")));
+                            }
+                            if !reader_stop.load(Ordering::Relaxed) {
+                                let _ = read_err_tx.send(error);
+                            }
                             break;
                         }
                     }
-                    Ok(crate::comport_win::ReadOutcome::IdleTimeout) => {
-                        if reader_stop.load(Ordering::Relaxed) {
+                }
+                flush_zmodem_pending(&mut zmodem_filter, &reader_output);
+            })?;
+
+        let closer_check = closer.clone();
+        let operation = run_overlapped_serial_loop_tracking_lines(
+            &profile,
+            &status,
+            &mut writer,
+            &input,
+            &controls,
+            &output,
+            &stop,
+            &zmodem_raw,
+            &read_err_rx,
+            &mut tracked_lines,
+            move || closer_check.is_closed(),
+        );
+        closer.close();
+        drop(writer);
+        let _ = reader_handle.join();
+
+        match operation {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !profile.offer_reconnect
+                    || stop.load(Ordering::Relaxed)
+                    || !is_serial_disconnect_anyhow(&err)
+                {
+                    return Err(err);
+                }
+                let reopen_started = Instant::now();
+                let mut attempt = 0usize;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if reopen_started.elapsed() >= SERIAL_REOPEN_WINDOW {
+                        return Err(err);
+                    }
+                    let delay_ms = SERIAL_REOPEN_DELAYS_MS
+                        [attempt.min(SERIAL_REOPEN_DELAYS_MS.len() - 1)];
+                    attempt = attempt.saturating_add(1);
+                    let _ = output.send(Event::Status(format!(
+                        "{status} (reopening #{attempt}...)"
+                    )));
+                    if delay_ms > 0 && !sleep_cancellable(Duration::from_millis(delay_ms), &stop) {
+                        return Ok(());
+                    }
+                    match crate::comport_win::OverlappedComPort::open(&make_config(tracked_lines)) {
+                        Ok(reopened) => {
+                            port = reopened;
                             break;
                         }
-                    }
-                    Ok(crate::comport_win::ReadOutcome::Closed) => break,
-                    Err(error) => {
-                        if !reader_stop.load(Ordering::Relaxed) {
-                            let _ = read_err_tx.send(error);
-                        }
-                        break;
+                        Err(_) => continue,
                     }
                 }
             }
-            flush_zmodem_pending(&mut zmodem_filter, &reader_output);
-        })?;
-
-    let closer_check = closer.clone();
-    let operation = run_overlapped_serial_loop(
-        &profile,
-        &status,
-        &mut writer,
-        &input,
-        &controls,
-        &output,
-        &stop,
-        &zmodem_raw,
-        &read_err_rx,
-        move || closer_check.is_closed(),
-    );
-    closer.close();
-    let _ = reader_handle.join();
-    operation
+        }
+    }
 }
 
 #[cfg(not(windows))]
@@ -1234,26 +1430,21 @@ fn serial(
         Flow::Hardware => serialport::FlowControl::Hardware,
         Flow::Software => serialport::FlowControl::Software,
     };
-    let mut port = serialport::new(&profile.device, profile.baud)
-        .data_bits(bits)
-        .parity(parity)
-        .flow_control(flow)
-        .stop_bits(if profile.stop_bits == 2 {
-            serialport::StopBits::Two
-        } else {
-            serialport::StopBits::One
-        })
-        .timeout(Duration::from_millis(20))
-        .open()
-        .with_context(|| crate::tr_format!("msg.73c0309a52342e1d", profile.device))?;
-    if let Err(error) = port.write_data_terminal_ready(profile.dtr) {
-        output.send(Event::Error(format!("DTR: {error}")))?;
-    }
-    if profile.flow != Flow::Hardware {
-        if let Err(error) = port.write_request_to_send(profile.rts) {
-            output.send(Event::Error(format!("RTS: {error}")))?;
-        }
-    }
+    let open_unix_port = || {
+        serialport::new(&profile.device, profile.baud)
+            .data_bits(bits)
+            .parity(parity)
+            .flow_control(flow)
+            .stop_bits(if profile.stop_bits == 2 {
+                serialport::StopBits::Two
+            } else {
+                serialport::StopBits::One
+            })
+            .timeout(Duration::from_millis(20))
+            .open()
+            .with_context(|| crate::tr_format!("msg.73c0309a52342e1d", profile.device))
+    };
+    let mut tracked_lines = (profile.dtr, profile.rts);
     let status = crate::tr_format!(
         "msg.ae48462e2ddc2038",
         profile.device,
@@ -1266,100 +1457,151 @@ fn serial(
         },
         profile.stop_bits
     );
-    output.send(Event::Status(status.clone()))?;
-    let mut pending: Option<Chunk> = None;
-    let mut zero_write_since: Option<Instant> = None;
+    let mut port = open_unix_port()?;
     let mut newlines = Newlines::new(profile.ending);
     let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
-    let mut buffer = [0; 16384];
-    let mut signal_read = Instant::now();
-    let mut break_until = None;
-    let operation = (|| -> Result<()> {
-        while !stop.load(Ordering::Relaxed) {
-            for command in controls.try_iter().take(32) {
-                match command {
-                    Control::Resize(_, _) => {}
-                    Control::DropFloodUntilQuiescent => {}
-                    Control::Break => {
-                        port.set_break()?;
-                        break_until = Some(Instant::now() + Duration::from_millis(250));
-                    }
-                    Control::Lines { dtr, rts } => {
-                        if let Err(error) = port.write_data_terminal_ready(dtr) {
-                            output.send(Event::Error(format!("DTR: {error}")))?;
+
+    loop {
+        if let Err(error) = port.write_data_terminal_ready(tracked_lines.0) {
+            output.send(Event::Error(format!("DTR: {error}")))?;
+        }
+        if profile.flow != Flow::Hardware {
+            if let Err(error) = port.write_request_to_send(tracked_lines.1) {
+                output.send(Event::Error(format!("RTS: {error}")))?;
+            }
+        }
+        output.send(Event::Status(status.clone()))?;
+        let mut pending: Option<Chunk> = None;
+        let mut zero_write_since: Option<Instant> = None;
+        let mut buffer = [0; 16384];
+        let mut signal_read = Instant::now();
+        let mut break_until = None;
+        let operation = (|| -> Result<()> {
+            while !stop.load(Ordering::Relaxed) {
+                for command in controls.try_iter().take(32) {
+                    match command {
+                        Control::Resize(_, _) => {}
+                        Control::DropFloodUntilQuiescent => {}
+                        Control::Break => {
+                            port.set_break()?;
+                            break_until = Some(Instant::now() + Duration::from_millis(250));
                         }
-                        if profile.flow != Flow::Hardware {
-                            if let Err(error) = port.write_request_to_send(rts) {
-                                output.send(Event::Error(format!("RTS: {error}")))?;
+                        Control::Lines { dtr, rts } => {
+                            tracked_lines = (dtr, rts);
+                            if let Err(error) = port.write_data_terminal_ready(dtr) {
+                                output.send(Event::Error(format!("DTR: {error}")))?;
+                            }
+                            if profile.flow != Flow::Hardware {
+                                if let Err(error) = port.write_request_to_send(rts) {
+                                    output.send(Event::Error(format!("RTS: {error}")))?;
+                                }
                             }
                         }
                     }
                 }
-            }
-            if break_until.is_some_and(|until| Instant::now() >= until) {
-                port.clear_break()?;
-                break_until = None;
-            }
-            if pending.is_none() {
-                if let Ok(bytes) = input.try_recv() {
-                    let data = if zmodem_raw.load(Ordering::Acquire) {
-                        newlines.previous_cr = false;
-                        bytes
-                    } else {
-                        if profile.echo == Echo::On {
-                            echo(&bytes, &output)?;
+                if break_until.is_some_and(|until| Instant::now() >= until) {
+                    port.clear_break()?;
+                    break_until = None;
+                }
+                if pending.is_none() {
+                    if let Ok(bytes) = input.try_recv() {
+                        let data = if zmodem_raw.load(Ordering::Acquire) {
+                            newlines.previous_cr = false;
+                            bytes
+                        } else {
+                            if profile.echo == Echo::On {
+                                echo(&bytes, &output)?;
+                            }
+                            newlines.convert(&bytes)
+                        };
+                        if !data.is_empty() {
+                            pending = Some(Chunk { data, offset: 0 });
                         }
-                        newlines.convert(&bytes)
-                    };
-                    if !data.is_empty() {
-                        pending = Some(Chunk { data, offset: 0 });
                     }
                 }
-            }
-            if break_until.is_none() {
-                if let Some(chunk) = &mut pending {
-                    if write_serial_chunk(
-                        &mut *port,
-                        chunk,
-                        &mut zero_write_since,
-                        &stop,
-                        SERIAL_ZERO_WRITE_TIMEOUT,
-                    )? {
-                        pending = None;
+                if break_until.is_none() {
+                    if let Some(chunk) = &mut pending {
+                        if write_serial_chunk(
+                            &mut *port,
+                            chunk,
+                            &mut zero_write_since,
+                            &stop,
+                            SERIAL_ZERO_WRITE_TIMEOUT,
+                        )? {
+                            pending = None;
+                        }
                     }
                 }
-            }
-            if let Some(count) = read_serial_once(&mut *port, &mut buffer)? {
-                emit_zmodem_chunk(
-                    &mut zmodem_filter,
-                    &zmodem_reset,
-                    &buffer[..count],
-                    &output,
-                )?;
-            }
-            if signal_read.elapsed() >= Duration::from_millis(750) {
-                let mut signals = String::new();
-                match port.read_clear_to_send() {
-                    Ok(value) => signals.push_str(if value { " · CTS: 1" } else { " · CTS: 0" }),
-                    Err(error) if is_fatal_serial_signal_error(&error) => return Err(error.into()),
-                    Err(_) => {}
+                if let Some(count) = read_serial_once(&mut *port, &mut buffer)? {
+                    emit_zmodem_chunk(
+                        &mut zmodem_filter,
+                        &zmodem_reset,
+                        &buffer[..count],
+                        &output,
+                    )?;
                 }
-                match port.read_data_set_ready() {
-                    Ok(value) => signals.push_str(if value { " · DSR: 1" } else { " · DSR: 0" }),
-                    Err(error) if is_fatal_serial_signal_error(&error) => return Err(error.into()),
-                    Err(_) => {}
+                if signal_read.elapsed() >= Duration::from_millis(750) {
+                    let mut signals = String::new();
+                    match port.read_clear_to_send() {
+                        Ok(value) => signals.push_str(if value { " · CTS: 1" } else { " · CTS: 0" }),
+                        Err(error) if is_fatal_serial_signal_error(&error) => {
+                            return Err(error.into())
+                        }
+                        Err(_) => {}
+                    }
+                    match port.read_data_set_ready() {
+                        Ok(value) => signals.push_str(if value { " · DSR: 1" } else { " · DSR: 0" }),
+                        Err(error) if is_fatal_serial_signal_error(&error) => {
+                            return Err(error.into())
+                        }
+                        Err(_) => {}
+                    }
+                    output.send(Event::Status(format!("{status}{signals}")))?;
+                    signal_read = Instant::now();
                 }
-                output.send(Event::Status(format!("{status}{signals}")))?;
-                signal_read = Instant::now();
+            }
+            Ok(())
+        })();
+        flush_zmodem_pending(&mut zmodem_filter, &output);
+        if break_until.is_some() {
+            let _ = port.clear_break();
+        }
+        drop(port);
+        match operation {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                if !profile.offer_reconnect || stop.load(Ordering::Relaxed) {
+                    return Err(err);
+                }
+                let reopen_started = Instant::now();
+                let mut attempt = 0usize;
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    if reopen_started.elapsed() >= SERIAL_REOPEN_WINDOW {
+                        return Err(err);
+                    }
+                    let delay_ms = SERIAL_REOPEN_DELAYS_MS
+                        [attempt.min(SERIAL_REOPEN_DELAYS_MS.len() - 1)];
+                    attempt = attempt.saturating_add(1);
+                    let _ = output.send(Event::Status(format!(
+                        "{status} (reopening #{attempt}...)"
+                    )));
+                    if delay_ms > 0 && !sleep_cancellable(Duration::from_millis(delay_ms), &stop) {
+                        return Ok(());
+                    }
+                    match open_unix_port() {
+                        Ok(reopened) => {
+                            port = reopened;
+                            break;
+                        }
+                        Err(_) => continue,
+                    }
+                }
             }
         }
-        Ok(())
-    })();
-    flush_zmodem_pending(&mut zmodem_filter, &output);
-    if break_until.is_some() {
-        let _ = port.clear_break();
     }
-    operation
 }
 
 #[cfg_attr(windows, allow(dead_code))]
@@ -1437,7 +1679,7 @@ fn validated_unix_socket_path(device: &str) -> Option<String> {
 }
 
 #[cfg(unix)]
-fn named_pipe(
+fn named_pipe_with_notify(
     profile: Profile,
     input: Input,
     controls: Controls,
@@ -1445,6 +1687,7 @@ fn named_pipe(
     stop: Arc<AtomicBool>,
     zmodem_reset: Arc<AtomicBool>,
     zmodem_raw: Arc<AtomicBool>,
+    notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let socket_path = validated_unix_socket_path(&profile.device)
@@ -1452,105 +1695,163 @@ fn named_pipe(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let input_notify = notify.unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
     runtime.block_on(async move {
-        let started = Instant::now();
-        let stream = loop {
+        let mut newlines = Newlines::new(profile.ending);
+        let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
+        let mut ever_connected = false;
+        let mut reopen_attempt = 0usize;
+        loop {
             if stop.load(Ordering::Relaxed) {
                 return Ok(());
             }
-            match tokio::net::UnixStream::connect(&socket_path).await {
-                Ok(stream) => break stream,
-                Err(error)
-                    if matches!(
-                        error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::Interrupted
-                    ) && started.elapsed() < Duration::from_secs(15) =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await
+            let started = Instant::now();
+            let stream = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
-                Err(error) => return Err(error.into()),
-            }
-        };
-        output.send(Event::StatusNamedPipe(profile.device.clone()))?;
-        let (mut reader, mut writer) = tokio::io::split(stream);
-        let mut interval = tokio::time::interval(Duration::from_millis(20));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut buffer = [0; 16384];
-        let mut pending: Option<Chunk> = None;
-        let mut newlines = Newlines::new(profile.ending);
-        let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
-        while !stop.load(Ordering::Relaxed) {
-            let (bytes, offset) = pending
-                .as_ref()
-                .map(|p| (p.data.as_slice(), p.offset))
-                .unwrap_or((&[], 0));
-            tokio::select! {
-                result = reader.read(&mut buffer) => match result {
-                    Ok(0) => break,
-                    Ok(count) => emit_zmodem_chunk(
-                        &mut zmodem_filter,
-                        &zmodem_reset,
-                        &buffer[..count],
-                        &output,
-                    )?,
+                match tokio::net::UnixStream::connect(&socket_path).await {
+                    Ok(stream) => break stream,
+                    Err(error)
+                        if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::WouldBlock
+                                | std::io::ErrorKind::Interrupted
+                                | std::io::ErrorKind::NotFound
+                                | std::io::ErrorKind::ConnectionRefused
+                        ) && started.elapsed() < Duration::from_secs(15) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
                     Err(error) => return Err(error.into()),
-                },
-                result = writer.write(&bytes[offset..]), if pending.is_some() => {
-                    let count = result?;
-                    if count == 0 {
-                        bail!(crate::i18n::text("msg.aa153bb8f1ee2798"));
-                    }
-                    if let Some(chunk) = &mut pending {
-                        chunk.offset += count;
-                        if chunk.offset == chunk.data.len() {
-                            pending = None;
-                        }
-                    }
                 }
-                _ = interval.tick() => {
-                    for command in controls.try_iter().take(32) {
-                        if !matches!(command, Control::Resize(_, _)) {
-                            output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?;
+            };
+            ever_connected = true;
+            let connected_at = Instant::now();
+            output.send(Event::StatusNamedPipe(profile.device.clone()))?;
+            let (mut reader, mut writer) = tokio::io::split(stream);
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut buffer = [0; 16384];
+            let mut pending = Pending::new();
+            let mut disconnected = false;
+            while !stop.load(Ordering::Relaxed) {
+                let (bytes, offset) = pending
+                    .chunks
+                    .front()
+                    .map(|p| (p.data.as_slice(), p.offset))
+                    .unwrap_or((&[], 0));
+                let has_pending = !pending.chunks.is_empty();
+                tokio::select! {
+                    result = reader.read(&mut buffer) => match result {
+                        Ok(0) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Ok(count) => emit_zmodem_chunk(
+                            &mut zmodem_filter,
+                            &zmodem_reset,
+                            &buffer[..count],
+                            &output,
+                        )?,
+                        Err(error) if matches!(
+                            error.kind(),
+                            std::io::ErrorKind::BrokenPipe
+                                | std::io::ErrorKind::ConnectionReset
+                                | std::io::ErrorKind::UnexpectedEof
+                        ) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                    result = writer.write(&bytes[offset..]), if has_pending => {
+                        let count = result?;
+                        if count == 0 {
+                            bail!(crate::i18n::text("msg.aa153bb8f1ee2798"));
+                        }
+                        if let Some(chunk) = pending.chunks.front_mut() {
+                            chunk.offset += count;
+                            pending.bytes = pending.bytes.saturating_sub(count);
+                            if chunk.offset == chunk.data.len() {
+                                pending.chunks.pop_front();
+                            }
                         }
                     }
-                    if pending.is_none() {
-                        if let Ok(bytes) = input.try_recv() {
-                            let data = if zmodem_raw.load(Ordering::Acquire) {
-                                newlines.previous_cr = false;
-                                bytes
-                            } else {
-                                if profile.echo == Echo::On {
-                                    echo(&bytes, &output)?;
+                    _ = input_notify.notified() => {
+                        while pending.bytes < 256 * 1024 {
+                            match input.try_recv() {
+                                Ok(bytes) => {
+                                    let data = if zmodem_raw.load(Ordering::Acquire) {
+                                        newlines.previous_cr = false;
+                                        bytes
+                                    } else {
+                                        if profile.echo == Echo::On {
+                                            echo(&bytes, &output)?;
+                                        }
+                                        newlines.convert(&bytes)
+                                    };
+                                    pending.add(data)?;
                                 }
-                                newlines.convert(&bytes)
-                            };
-                            if !data.is_empty() {
-                                pending = Some(Chunk { data, offset: 0 });
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        for command in controls.try_iter().take(32) {
+                            if !matches!(command, Control::Resize(_, _) | Control::DropFloodUntilQuiescent) {
+                                output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?;
+                            }
+                        }
+                        while pending.bytes < 256 * 1024 {
+                            match input.try_recv() {
+                                Ok(bytes) => {
+                                    let data = if zmodem_raw.load(Ordering::Acquire) {
+                                        newlines.previous_cr = false;
+                                        bytes
+                                    } else {
+                                        if profile.echo == Echo::On {
+                                            echo(&bytes, &output)?;
+                                        }
+                                        newlines.convert(&bytes)
+                                    };
+                                    pending.add(data)?;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
                 }
             }
+            flush_zmodem_pending(&mut zmodem_filter, &output);
+            if connected_at.elapsed() >= Duration::from_secs(5) {
+                reopen_attempt = 0;
+            }
+            if !disconnected
+                || !ever_connected
+                || !profile.offer_reconnect
+                || stop.load(Ordering::Relaxed)
+                || reopen_attempt >= PIPE_REOPEN_DELAYS_MS.len()
+            {
+                return Ok(());
+            }
+            let delay_ms = PIPE_REOPEN_DELAYS_MS[reopen_attempt];
+            reopen_attempt += 1;
+            if delay_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                while Instant::now() < deadline {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
         }
-        flush_zmodem_pending(&mut zmodem_filter, &output);
-        Ok(())
     })
 }
 
-#[cfg(not(any(windows, unix)))]
-fn named_pipe(
-    _: Profile,
-    _: Input,
-    _: Controls,
-    _: Output,
-    _: Arc<AtomicBool>,
-    _: Arc<AtomicBool>,
-    _: Arc<AtomicBool>,
-) -> Result<()> {
-    bail!(crate::i18n::text("msg.677d71d56bf49301"));
-}
-
-#[cfg(windows)]
+#[cfg(unix)]
+#[allow(dead_code)]
 fn named_pipe(
     profile: Profile,
     input: Input,
@@ -1559,6 +1860,34 @@ fn named_pipe(
     stop: Arc<AtomicBool>,
     zmodem_reset: Arc<AtomicBool>,
     zmodem_raw: Arc<AtomicBool>,
+) -> Result<()> {
+    named_pipe_with_notify(profile, input, controls, output, stop, zmodem_reset, zmodem_raw, None)
+}
+
+#[cfg(not(any(windows, unix)))]
+fn named_pipe_with_notify(
+    _: Profile,
+    _: Input,
+    _: Controls,
+    _: Output,
+    _: Arc<AtomicBool>,
+    _: Arc<AtomicBool>,
+    _: Arc<AtomicBool>,
+    _: Option<Arc<tokio::sync::Notify>>,
+) -> Result<()> {
+    bail!(crate::i18n::text("msg.677d71d56bf49301"));
+}
+
+#[cfg(windows)]
+fn named_pipe_with_notify(
+    profile: Profile,
+    input: Input,
+    controls: Controls,
+    output: Output,
+    stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
+    notify: Option<Arc<tokio::sync::Notify>>,
 ) -> Result<()> {
     use std::os::windows::io::AsRawHandle;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1568,74 +1897,182 @@ fn named_pipe(
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
+    let input_notify = notify.unwrap_or_else(|| Arc::new(tokio::sync::Notify::new()));
     runtime.block_on(async move {
-        let started = Instant::now();
-        let pipe = loop {
-            if stop.load(Ordering::Relaxed) { return Ok(()); }
-            match tokio::net::windows::named_pipe::ClientOptions::new().open(&verbatim_path) {
-                Ok(pipe) => {
-                    let file_type = unsafe {
-                        windows_sys::Win32::Storage::FileSystem::GetFileType(
-                            pipe.as_raw_handle(),
-                        )
-                    };
-                    if file_type != windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE {
-                        bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
-                    }
-                    break pipe;
-                }
-                Err(error) if error.raw_os_error() == Some(231) && started.elapsed() < Duration::from_secs(15) => tokio::time::sleep(Duration::from_millis(50)).await,
-                Err(error) => return Err(error.into()),
-            }
-        };
-        output.send(Event::StatusNamedPipe(profile.device.clone()))?;
-        let (mut reader, mut writer) = tokio::io::split(pipe);
-        let mut interval = tokio::time::interval(Duration::from_millis(20)); interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut buffer = [0; 16384];
-        let mut pending: Option<Chunk> = None;
         let mut newlines = Newlines::new(profile.ending);
         let mut zmodem_filter = crate::terminal_io::ZmodemStreamFilter::new();
-        while !stop.load(Ordering::Relaxed) {
-            let (bytes, offset) = pending.as_ref().map(|p| (p.data.as_slice(), p.offset)).unwrap_or((&[], 0));
-            tokio::select! {
-                result = reader.read(&mut buffer) => match result {
-                    Ok(0) => break,
-                    Ok(count) => emit_zmodem_chunk(
-                        &mut zmodem_filter,
-                        &zmodem_reset,
-                        &buffer[..count],
-                        &output,
-                    )?,
-                    Err(error) => return Err(error.into()),
-                },
-                result = writer.write(&bytes[offset..]), if pending.is_some() => {
-                    let count = result?; if count == 0 { bail!(crate::i18n::text("msg.aa153bb8f1ee2798")); }
-                    if let Some(chunk) = &mut pending { chunk.offset += count; if chunk.offset == chunk.data.len() { pending = None; } }
+        let mut ever_connected = false;
+        let mut reopen_attempt = 0usize;
+        loop {
+            if stop.load(Ordering::Relaxed) {
+                return Ok(());
+            }
+            let started = Instant::now();
+            let pipe = loop {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
                 }
-                _ = interval.tick() => {
-                    for command in controls.try_iter().take(32) { if !matches!(command, Control::Resize(_, _)) { output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?; } }
-                    if pending.is_none() {
-                        if let Ok(bytes) = input.try_recv() {
-                            let data = if zmodem_raw.load(Ordering::Acquire) {
-                                newlines.previous_cr = false;
-                                bytes
-                            } else {
-                                if profile.echo == Echo::On {
-                                    echo(&bytes, &output)?;
+                match tokio::net::windows::named_pipe::ClientOptions::new().open(&verbatim_path) {
+                    Ok(pipe) => {
+                        // SAFETY: `pipe` is an open Win32 handle owned for the duration of this call.
+                        let file_type = unsafe {
+                            windows_sys::Win32::Storage::FileSystem::GetFileType(
+                                pipe.as_raw_handle(),
+                            )
+                        };
+                        if file_type != windows_sys::Win32::Storage::FileSystem::FILE_TYPE_PIPE {
+                            bail!(crate::i18n::text("msg.6b3d5ad182d324cd"));
+                        }
+                        break pipe;
+                    }
+                    Err(error)
+                        if (error.raw_os_error() == Some(231)
+                            || (ever_connected && error.raw_os_error() == Some(2)))
+                            && started.elapsed() < Duration::from_secs(15) =>
+                    {
+                        tokio::time::sleep(Duration::from_millis(50)).await
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            };
+            ever_connected = true;
+            let connected_at = Instant::now();
+            output.send(Event::StatusNamedPipe(profile.device.clone()))?;
+            let (mut reader, mut writer) = tokio::io::split(pipe);
+            let mut interval = tokio::time::interval(Duration::from_millis(20));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut buffer = [0; 16384];
+            let mut pending = Pending::new();
+            let mut disconnected = false;
+            while !stop.load(Ordering::Relaxed) {
+                let (bytes, offset) = pending
+                    .chunks
+                    .front()
+                    .map(|p| (p.data.as_slice(), p.offset))
+                    .unwrap_or((&[], 0));
+                let has_pending = !pending.chunks.is_empty();
+                tokio::select! {
+                    result = reader.read(&mut buffer) => match result {
+                        Ok(0) => {
+                            disconnected = true;
+                            break;
+                        }
+                        Ok(count) => emit_zmodem_chunk(
+                            &mut zmodem_filter,
+                            &zmodem_reset,
+                            &buffer[..count],
+                            &output,
+                        )?,
+                        Err(error) if matches!(error.raw_os_error(), Some(109 | 233))
+                            || matches!(
+                                error.kind(),
+                                std::io::ErrorKind::BrokenPipe
+                                    | std::io::ErrorKind::ConnectionReset
+                                    | std::io::ErrorKind::UnexpectedEof
+                            ) =>
+                        {
+                            disconnected = true;
+                            break;
+                        }
+                        Err(error) => return Err(error.into()),
+                    },
+                    result = writer.write(&bytes[offset..]), if has_pending => {
+                        let count = result?;
+                        if count == 0 {
+                            bail!(crate::i18n::text("msg.aa153bb8f1ee2798"));
+                        }
+                        if let Some(chunk) = pending.chunks.front_mut() {
+                            chunk.offset += count;
+                            pending.bytes = pending.bytes.saturating_sub(count);
+                            if chunk.offset == chunk.data.len() {
+                                pending.chunks.pop_front();
+                            }
+                        }
+                    }
+                    _ = input_notify.notified() => {
+                        while pending.bytes < 256 * 1024 {
+                            match input.try_recv() {
+                                Ok(bytes) => {
+                                    let data = if zmodem_raw.load(Ordering::Acquire) {
+                                        newlines.previous_cr = false;
+                                        bytes
+                                    } else {
+                                        if profile.echo == Echo::On {
+                                            echo(&bytes, &output)?;
+                                        }
+                                        newlines.convert(&bytes)
+                                    };
+                                    pending.add(data)?;
                                 }
-                                newlines.convert(&bytes)
-                            };
-                            if !data.is_empty() {
-                                pending = Some(Chunk { data, offset: 0 });
+                                Err(_) => break,
+                            }
+                        }
+                    }
+                    _ = interval.tick() => {
+                        for command in controls.try_iter().take(32) {
+                            if !matches!(command, Control::Resize(_, _) | Control::DropFloodUntilQuiescent) {
+                                output.send(Event::Error(crate::i18n::text("msg.469b6e241a2181ba").into()))?;
+                            }
+                        }
+                        while pending.bytes < 256 * 1024 {
+                            match input.try_recv() {
+                                Ok(bytes) => {
+                                    let data = if zmodem_raw.load(Ordering::Acquire) {
+                                        newlines.previous_cr = false;
+                                        bytes
+                                    } else {
+                                        if profile.echo == Echo::On {
+                                            echo(&bytes, &output)?;
+                                        }
+                                        newlines.convert(&bytes)
+                                    };
+                                    pending.add(data)?;
+                                }
+                                Err(_) => break,
                             }
                         }
                     }
                 }
             }
+            flush_zmodem_pending(&mut zmodem_filter, &output);
+            if connected_at.elapsed() >= Duration::from_secs(5) {
+                reopen_attempt = 0;
+            }
+            if !disconnected
+                || !ever_connected
+                || !profile.offer_reconnect
+                || stop.load(Ordering::Relaxed)
+                || reopen_attempt >= PIPE_REOPEN_DELAYS_MS.len()
+            {
+                return Ok(());
+            }
+            let delay_ms = PIPE_REOPEN_DELAYS_MS[reopen_attempt];
+            reopen_attempt += 1;
+            if delay_ms > 0 {
+                let deadline = Instant::now() + Duration::from_millis(delay_ms);
+                while Instant::now() < deadline {
+                    if stop.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
         }
-        flush_zmodem_pending(&mut zmodem_filter, &output);
-        Ok(())
     })
+}
+
+#[cfg(windows)]
+#[allow(dead_code)]
+fn named_pipe(
+    profile: Profile,
+    input: Input,
+    controls: Controls,
+    output: Output,
+    stop: Arc<AtomicBool>,
+    zmodem_reset: Arc<AtomicBool>,
+    zmodem_raw: Arc<AtomicBool>,
+) -> Result<()> {
+    named_pipe_with_notify(profile, input, controls, output, stop, zmodem_reset, zmodem_raw, None)
 }
 
 pub struct Manager {
@@ -2002,17 +2439,25 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.5a03382f1926059f"),
                             );
-                            crate::ui_widgets::pasteable_singleline_with_id(
-                                ui,
-                                ui.next_auto_id(),
-                                egui::TextEdit::singleline(&mut self.draft.host)
-                                    .desired_width(180.0),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.draft.port)
+                                            .range(1..=65535),
+                                    );
+                                    crate::ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.90947197f86bfdea"),
+                                    );
+                                    crate::ui_widgets::pasteable_singleline_with_id(
+                                        ui,
+                                        ui.next_auto_id(),
+                                        egui::TextEdit::singleline(&mut self.draft.host)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                },
                             );
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.90947197f86bfdea"),
-                            );
-                            ui.add(egui::DragValue::new(&mut self.draft.port).range(1..=65535));
                         });
                         if self.draft.protocol == Protocol::Telnet {
                             ui.horizontal(|ui| {
@@ -2048,24 +2493,31 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.dba20ab538018a6b"),
                             );
-                            crate::ui_widgets::pasteable_singleline_with_id(
-                                ui,
-                                ui.next_auto_id(),
-                                egui::TextEdit::singleline(&mut self.draft.device)
-                                    .desired_width(180.0),
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if self.enumerating {
+                                        ui.spinner();
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            !self.enumerating,
+                                            egui::Button::new(crate::i18n::text(
+                                                "msg.4c053131e624e7cb",
+                                            )),
+                                        )
+                                        .clicked()
+                                    {
+                                        self.enumerate();
+                                    }
+                                    crate::ui_widgets::pasteable_singleline_with_id(
+                                        ui,
+                                        ui.next_auto_id(),
+                                        egui::TextEdit::singleline(&mut self.draft.device)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                },
                             );
-                            if ui
-                                .add_enabled(
-                                    !self.enumerating,
-                                    egui::Button::new(crate::i18n::text("msg.4c053131e624e7cb")),
-                                )
-                                .clicked()
-                            {
-                                self.enumerate();
-                            }
-                            if self.enumerating {
-                                ui.spinner();
-                            }
                         });
                         for (name, description) in &self.ports {
                             if ui

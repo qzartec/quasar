@@ -1839,7 +1839,8 @@ fn auth_token(
     }
 }
 struct WireResult {
-    response: ai_transport::HttpResponse,
+    response: Option<ai_transport::HttpResponse>,
+    streamed: Option<ai_protocols::StreamDecoder>,
     known: Vec<Zeroizing<String>>,
     operation: CodecOperation,
     protocol: Protocol,
@@ -2416,7 +2417,26 @@ async fn exchange_wire(
         )?;
     }
     check_lease(selection, lease, expected_binding)?;
-    let response = ai_transport::execute(request, lease).await?;
+    let (response, streamed) = if prepared.encoded.streaming {
+        let mut decoder = ai_protocols::StreamDecoder::new(prepared.protocol.clone());
+        let stream_res = ai_transport::execute_streaming(request, lease, |chunk| {
+            decoder.push(chunk)
+        })
+        .await;
+        if let Err(error) = stream_res {
+            let (partial_text, partial_usage) = decoder.partial_snapshot();
+            if partial_usage.is_some() {
+                lease.record_usage(partial_usage);
+            }
+            if !partial_text.is_empty() {
+                lease.record_partial_text(clean_known(&partial_text, &known));
+            }
+            return Err(error);
+        }
+        (None, Some(decoder))
+    } else {
+        (Some(ai_transport::execute(request, lease).await?), None)
+    };
     check_lease(selection, lease, expected_binding)?;
     if let Some(route) = auto_route {
         route.apply(
@@ -2429,6 +2449,7 @@ async fn exchange_wire(
     }
     Ok(WireResult {
         response,
+        streamed,
         known,
         operation,
         protocol: prepared.protocol,
@@ -2463,15 +2484,49 @@ pub async fn inference(
 fn decode_wire_reply(wire: WireResult, lease: &RequestLease) -> Result<crate::ai_provider::Reply> {
     use crate::ai_failure::InferenceFailure;
 
-    let decoded = if wire.streaming {
-        let mut stream = ai_protocols::StreamDecoder::new(wire.protocol.clone());
-        stream.push(&wire.response.body)?;
+    let mut partial_text_backup: Option<String> = None;
+    let decoded_res = if wire.streaming {
+        let stream = match wire.streamed {
+            Some(stream) => stream,
+            None => {
+                let mut stream = ai_protocols::StreamDecoder::new(wire.protocol.clone());
+                if let Some(response) = &wire.response {
+                    stream.push(&response.body)?;
+                }
+                stream
+            }
+        };
+        let (partial_text, _) = stream.partial_snapshot();
+        if !partial_text.is_empty() {
+            partial_text_backup = Some(partial_text);
+        }
         stream.finish_recording(|usage| lease.record_usage(usage))
     } else {
-        lease.record_usage(ai_protocols::usage_from_json(&wire.response.body));
-        ai_protocols::decode_chat(&wire.protocol, &wire.response.body)
-    }
-    .map_err(|error| InferenceFailure::from_error(&error).unwrap_or(InferenceFailure::InvalidFormat))?;
+        let body = wire
+            .response
+            .as_ref()
+            .map(|r| r.body.as_slice())
+            .unwrap_or(&[]);
+        lease.record_usage(ai_protocols::usage_from_json(body));
+        ai_protocols::decode_chat(&wire.protocol, body)
+    };
+    let decoded = match decoded_res {
+        Ok(decoded) => decoded,
+        Err(error) => {
+            if let Some(failure) = InferenceFailure::from_error(&error) {
+                if failure == InferenceFailure::PartialStream {
+                    if let Some(partial_text) = partial_text_backup {
+                        lease.record_partial_text(clean_known(&partial_text, &wire.known));
+                    }
+                }
+                return Err(failure.into());
+            }
+            if ai_protocols::direct_phrase(&error).is_some() {
+                return Err(error);
+            }
+            return Err(InferenceFailure::InvalidFormat.into());
+        }
+    };
     lease.record_usage(decoded.usage);
     ensure!(
         decoded.completed && !decoded.refusal,
@@ -2523,14 +2578,19 @@ pub async fn operate(
     )
     .await?;
     ensure!(!wire.streaming, RuntimePhrase("msg.92002339da39ef51"));
+    let body = wire
+        .response
+        .as_ref()
+        .map(|r| r.body.as_slice())
+        .unwrap_or(&[]);
     let mut decoded = match &wire.operation {
         CodecOperation::Image(request) => ai_protocols::decode_image_for_model(
             request.family,
             &wire.protocol,
             &selection.binding.wire_model_id,
-            &wire.response.body,
+            body,
         )?,
-        _ => ai_protocols::decode(&wire.protocol, wire.operation.kind(), &wire.response.body)?,
+        _ => ai_protocols::decode(&wire.protocol, wire.operation.kind(), body)?,
     };
     match (&wire.operation, &mut decoded) {
         (
@@ -2579,6 +2639,243 @@ pub async fn operate(
     }
     check_lease(selection, lease, &expected_binding)?;
     Ok(decoded)
+}
+
+#[derive(Clone, Debug)]
+pub struct OAuthRefreshPlan {
+    pub credential_id: String,
+    pub is_access_credential: bool,
+    pub token_url: reqwest::Url,
+    pub expected_generation: u64,
+    pub persisted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct OAuthRefreshOutcome {
+    pub credential_id: String,
+    pub is_access_credential: bool,
+    pub new_generation: u64,
+}
+
+fn oauth_client_from_profile(profile: &ConnectionProfile) -> Option<crate::ai_auth::OAuthClient> {
+    let get = |key: &str| {
+        profile
+            .public_settings
+            .get(key)
+            .map(String::as_str)
+            .unwrap_or("")
+            .trim()
+    };
+    let client_id = get("oauth_client_id");
+    let issuer = get("issuer");
+    let authorize = get("oauth_authorize_url");
+    let token = get("oauth_token_url");
+    let scope = get("oauth_scope");
+    if client_id.is_empty() || issuer.is_empty() || authorize.is_empty() || token.is_empty() {
+        return None;
+    }
+    let client = crate::ai_auth::OAuthClient {
+        client_id: client_id.to_owned(),
+        issuer: reqwest::Url::parse(issuer).ok()?,
+        authorize: reqwest::Url::parse(authorize).ok()?,
+        token: reqwest::Url::parse(token).ok()?,
+        scope: scope.to_owned(),
+    };
+    client.validate().ok()?;
+    Some(client)
+}
+
+pub fn oauth_refresh_plan(
+    selection: &ResolvedSelection,
+    now_secs: u64,
+    force_on_unauthorized: bool,
+) -> Option<OAuthRefreshPlan> {
+    let client = oauth_client_from_profile(&selection.profile)?;
+    let (credential_id, is_access_credential, expected_generation, persisted) =
+        if let Some(id) = selection.profile.access_credential_id.as_deref() {
+            (
+                id.to_owned(),
+                true,
+                selection.access_credential_generation,
+                selection.access_credential_persisted,
+            )
+        } else if let Some(id) = selection.profile.credential_id.as_deref() {
+            (
+                id.to_owned(),
+                false,
+                selection.credential_generation,
+                selection.credential_persisted,
+            )
+        } else {
+            return None;
+        };
+    if !persisted {
+        return None;
+    }
+    let store = crate::ai_credentials::Store::load().ok()?;
+    let binding = credential_binding(&selection.profile).ok()?;
+    let credential = store.get(&credential_id, &binding).ok()??;
+    if credential.kind != CredentialKind::OAuthTokens {
+        return None;
+    }
+    let parsed: Value = serde_json::from_str(&credential.secret).ok()?;
+    let has_refresh = parsed
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.is_empty());
+    if !has_refresh {
+        return None;
+    }
+    let expires_at = parsed.get("expires_at").and_then(Value::as_u64);
+    let needs_refresh = force_on_unauthorized
+        || expires_at.is_some_and(|exp| exp <= now_secs.saturating_add(60));
+    if !needs_refresh {
+        return None;
+    }
+    Some(OAuthRefreshPlan {
+        credential_id,
+        is_access_credential,
+        token_url: client.token,
+        expected_generation,
+        persisted,
+    })
+}
+
+fn acquire_oauth_refresh_lock(
+    credential_id: &str,
+    lease: &RequestLease,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<std::fs::File> {
+    let hash = format!("{:x}", Sha256::digest(credential_id.as_bytes()));
+    let path = crate::storage::path(&format!("ai-refresh-{hash}.lock"))?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        ensure!(
+            !cancel.load(std::sync::atomic::Ordering::Acquire),
+            RuntimePhrase("msg.ba2aca0f70ca471e")
+        );
+        lease.check()?;
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(lock),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    || error.raw_os_error() == fs2::lock_contended_error().raw_os_error() =>
+            {
+                ensure!(
+                    std::time::Instant::now() < deadline,
+                    crate::i18n::text("msg.abed96780bf1ed0b")
+                );
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
+pub async fn refresh_oauth_credential(
+    selection: &ResolvedSelection,
+    plan: &OAuthRefreshPlan,
+    lease: &RequestLease,
+    cancel: &std::sync::atomic::AtomicBool,
+) -> Result<OAuthRefreshOutcome> {
+    ensure!(
+        lease.consent().operation == ai_transport::Operation::Authentication,
+        RuntimePhrase("msg.ba2aca0f70ca471e")
+    );
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Acquire),
+        RuntimePhrase("msg.ba2aca0f70ca471e")
+    );
+    lease.check()?;
+    let client = oauth_client_from_profile(&selection.profile)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.30ebc8c25efd07ab")))?;
+    let _lock = acquire_oauth_refresh_lock(&plan.credential_id, lease, cancel)?;
+    let binding = credential_binding(&selection.profile)?;
+    let mut store = crate::ai_credentials::Store::load()?;
+    let current_generation = store.generation(&plan.credential_id);
+    let credential = store
+        .get(&plan.credential_id, &binding)?
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.30ebc8c25efd07ab")))?;
+    let mut value: Value = serde_json::from_str(&credential.secret)
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.527657ce09713d16")))?;
+    let now_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if current_generation > plan.expected_generation
+        && value
+            .get("expires_at")
+            .and_then(Value::as_u64)
+            .is_some_and(|exp| exp > now_secs.saturating_add(60))
+    {
+        return Ok(OAuthRefreshOutcome {
+            credential_id: plan.credential_id.clone(),
+            is_access_credential: plan.is_access_credential,
+            new_generation: current_generation,
+        });
+    }
+    let refresh_token = value
+        .get("refresh_token")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(|s| Zeroizing::new(s.to_owned()))
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.30ebc8c25efd07ab")))?;
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Acquire),
+        RuntimePhrase("msg.ba2aca0f70ca471e")
+    );
+    lease.check()?;
+    let refreshed = if selection.profile.provider_id == "digitalocean" {
+        crate::ai_auth::refresh_digitalocean_tokens(&client, &refresh_token, lease).await?
+    } else {
+        crate::ai_auth::refresh_tokens(&client, &refresh_token, lease).await?
+    };
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Acquire),
+        RuntimePhrase("msg.ba2aca0f70ca471e")
+    );
+    lease.check()?;
+    if let Some(obj) = value.as_object_mut() {
+        obj.insert(
+            "access_token".into(),
+            Value::String(refreshed.access.to_string()),
+        );
+        let expires_in_secs = refreshed.expires_in.as_secs();
+        if expires_in_secs > 0 {
+            let expires_at = now_secs.saturating_add(expires_in_secs);
+            obj.insert("expires_at".into(), Value::Number(expires_at.into()));
+        }
+        if let Some(rotated) = &refreshed.refresh {
+            if !rotated.is_empty() {
+                obj.insert(
+                    "refresh_token".into(),
+                    Value::String(rotated.to_string()),
+                );
+            }
+        }
+    }
+    let encoded = Zeroizing::new(serde_json::to_string(&value)?);
+    let new_generation = store.put(
+        &plan.credential_id,
+        &binding,
+        CredentialKind::OAuthTokens,
+        encoded,
+        crate::ai_credentials::Persistence::DpapiApproved,
+    )?;
+    Ok(OAuthRefreshOutcome {
+        credential_id: plan.credential_id.clone(),
+        is_access_credential: plan.is_access_credential,
+        new_generation,
+    })
 }
 
 

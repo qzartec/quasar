@@ -453,6 +453,7 @@ pub struct Connection {
     zmodem_reset: Arc<AtomicBool>,
     zmodem_raw: Arc<AtomicBool>,
     drop_flood: Arc<AtomicBool>,
+    drop_flood_since: Arc<Mutex<Option<Instant>>>,
     binary_clean: bool,
     input_waker: Option<Arc<dyn Fn() + Send + Sync>>,
     socket: Socket,
@@ -485,6 +486,7 @@ impl Connection {
                 zmodem_reset: Arc::new(AtomicBool::new(false)),
                 zmodem_raw: Arc::new(AtomicBool::new(false)),
                 drop_flood: Arc::new(AtomicBool::new(false)),
+                drop_flood_since: Arc::new(Mutex::new(None)),
                 binary_clean: true,
                 input_waker,
                 socket: Arc::new(Mutex::new(None)),
@@ -508,6 +510,10 @@ impl Connection {
 
     pub(crate) fn drop_flood_token(&self) -> Arc<AtomicBool> {
         self.drop_flood.clone()
+    }
+
+    pub(crate) fn drop_flood_since_token(&self) -> Arc<Mutex<Option<Instant>>> {
+        self.drop_flood_since.clone()
     }
 
     pub fn is_binary_clean(&self) -> bool {
@@ -542,7 +548,25 @@ impl Connection {
             + Send
             + 'static,
     ) -> Self {
-        let (connection, input, controls, output) = Self::channels(kind);
+        Self::worker_with_zmodem_and_waker(kind, None, work)
+    }
+
+    pub fn worker_with_zmodem_and_waker(
+        kind: Kind,
+        input_waker: Option<Arc<dyn Fn() + Send + Sync>>,
+        work: impl FnOnce(
+                Input,
+                Controls,
+                Output,
+                Arc<AtomicBool>,
+                Socket,
+                Arc<AtomicBool>,
+                Arc<AtomicBool>,
+            ) -> Result<()>
+            + Send
+            + 'static,
+    ) -> Self {
+        let (connection, input, controls, output) = Self::channels_with_waker(kind, input_waker);
         let stop = connection.stop.clone();
         let socket = connection.socket.clone();
         let zmodem_reset = connection.zmodem_reset.clone();
@@ -564,10 +588,12 @@ impl Connection {
                 }
             }
             stop.store(true, Ordering::Relaxed);
-            if let Ok(socket) = socket.lock() {
-                if let Some(socket) = socket.as_ref() {
-                    let _ = socket.shutdown(Shutdown::Both);
-                }
+            if let Some(socket) = socket
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .as_ref()
+            {
+                let _ = socket.shutdown(Shutdown::Both);
             }
             let _ = output.send(Event::Closed);
         });
@@ -648,10 +674,11 @@ impl Connection {
                 }
             }
             let (lock, cvar) = &*wait_done_bg;
-            if let Ok(mut done) = lock.lock() {
-                *done = true;
-                cvar.notify_all();
-            }
+            let mut done = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            *done = true;
+            cvar.notify_all();
         });
         let diagnostic = diagnostic.map(|value| Arc::new(Mutex::new(value)));
         if let Some(poll_diag) = diagnostic.as_ref().map(Arc::clone) {
@@ -671,31 +698,47 @@ impl Connection {
                 }
             });
         }
+        let closed_sent = Arc::new(AtomicBool::new(false));
+        let read_closed_sent = closed_sent.clone();
         let read_stop = connection.stop.clone();
         let read_zmodem_reset = connection.zmodem_reset_token();
         let read_drop_flood = connection.drop_flood_token();
+        let read_drop_flood_since = connection.drop_flood_since_token();
         let read_output = output.clone();
         let wait_thread = wait_handle.thread().clone();
         thread::spawn(move || {
             let mut buffer = [0; 16384];
             let mut zmodem_filter = ZmodemStreamFilter::new();
-            let mut last_read_at = Instant::now();
             while !read_stop.load(Ordering::Relaxed) {
                 match reader.read(&mut buffer) {
                     Ok(0) => break,
                     Ok(n) => {
                         let now = Instant::now();
                         let dropping_flood = if read_drop_flood.load(Ordering::Acquire) {
-                            if now.saturating_duration_since(last_read_at) >= QUIESCENT_DROP_GAP {
-                                read_drop_flood.store(false, Ordering::Release);
-                                false
-                            } else {
-                                true
+                            let mut guard = read_drop_flood_since
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            match *guard {
+                                Some(last)
+                                    if now.saturating_duration_since(last)
+                                        >= QUIESCENT_DROP_GAP =>
+                                {
+                                    *guard = None;
+                                    read_drop_flood.store(false, Ordering::Release);
+                                    false
+                                }
+                                Some(_) => {
+                                    *guard = Some(now);
+                                    true
+                                }
+                                None => {
+                                    *guard = Some(now);
+                                    true
+                                }
                             }
                         } else {
                             false
                         };
-                        last_read_at = now;
                         if let Some(info) = diagnostic.as_ref().and_then(|value| {
                             value
                                 .lock()
@@ -763,13 +806,17 @@ impl Connection {
             read_stop.store(true, Ordering::Relaxed);
             wait_thread.unpark();
             let (lock, cvar) = &*wait_done;
-            if let Ok(guard) = lock.lock() {
-                let _ = cvar.wait_timeout_while(guard, Duration::from_millis(250), |done| !*done);
+            let guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let _ = cvar.wait_timeout_while(guard, Duration::from_millis(250), |done| !*done);
+            if !read_closed_sent.swap(true, Ordering::AcqRel) {
+                let _ = read_output.send(Event::Closed);
             }
-            let _ = read_output.send(Event::Closed);
         });
         let write_stop = connection.stop.clone();
         let write_output = output.clone();
+        let write_closed_sent = closed_sent.clone();
         thread::spawn(move || {
             while !write_stop.load(Ordering::Relaxed) {
                 match input.recv_timeout(Duration::from_millis(50)) {
@@ -782,7 +829,9 @@ impl Connection {
                                 )));
                             }
                             write_stop.store(true, Ordering::Relaxed);
-                            let _ = write_output.send(Event::Closed);
+                            if !write_closed_sent.swap(true, Ordering::AcqRel) {
+                                let _ = write_output.send(Event::Closed);
+                            }
                             break;
                         }
                     }
@@ -793,6 +842,7 @@ impl Connection {
         });
         let control_stop = connection.stop.clone();
         let control_drop_flood = connection.drop_flood_token();
+        let control_drop_flood_since = connection.drop_flood_since_token();
         thread::spawn(move || {
             let master = pair.master;
             while !control_stop.load(Ordering::Relaxed) {
@@ -811,6 +861,10 @@ impl Connection {
                         }
                     }
                     Ok(Control::DropFloodUntilQuiescent) => {
+                        let mut guard = control_drop_flood_since
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(Instant::now());
                         control_drop_flood.store(true, Ordering::Release);
                     }
                     Ok(_) => {

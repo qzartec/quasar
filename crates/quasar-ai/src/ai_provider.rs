@@ -12,6 +12,7 @@ use std::{
 use zeroize::{Zeroize, Zeroizing};
 
 const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+const MAX_CLI_STDERR_BYTES: usize = 16 * 1024;
 const MAX_INPUT_BYTES: usize = 128 * 1024;
 pub(crate) const MAX_MESSAGE_BYTES: usize = 64 * 1024;
 
@@ -40,7 +41,7 @@ pub(crate) mod cli_policy;
 #[path = "ai_cli_process.rs"]
 mod cli_process;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum Provider {
     #[default]
     #[serde(rename = "local")]
@@ -204,7 +205,9 @@ impl Config {
             Provider::Local => "local",
             Provider::DeepSeek => "deepseek",
             Provider::Qwen => "qwen",
-            _ => unreachable!(),
+            Provider::ClaudeCli | Provider::CodexCli | Provider::GrokCli => {
+                bail!(ProviderPhrase("msg.d9510b84091cce4d"))
+            }
         };
         Ok(format!(
             "{provider}|{}",
@@ -898,9 +901,13 @@ pub(crate) fn mask_exact_key(text: &str, key: &str) -> String {
     }
     for _ in 0..3 {
         for form in forms.clone() {
-            let encoded = Zeroizing::new(
-                serde_json::to_string(form.as_str()).expect("serializing a string cannot fail"),
-            );
+            let Ok(encoded) = serde_json::to_string(form.as_str()) else {
+                continue;
+            };
+            let encoded = Zeroizing::new(encoded);
+            if encoded.len() < 2 {
+                continue;
+            }
             let escaped = Zeroizing::new(encoded[1..encoded.len() - 1].to_owned());
             if !forms.iter().any(|known| known.as_str() == escaped.as_str()) {
                 forms.push(escaped);
@@ -1042,7 +1049,8 @@ impl CliLaunch {
         if self.prefix.is_empty() {
             self.program.to_string_lossy().into_owned()
         } else {
-            serde_json::to_string(&(&self.program, &self.prefix)).expect("path serialization")
+            serde_json::to_string(&(&self.program, &self.prefix))
+                .unwrap_or_else(|_| format!("{}|{:?}", self.program.to_string_lossy(), self.prefix))
         }
     }
 }
@@ -1207,7 +1215,7 @@ fn cli_command(
         .current_dir(cwd)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1444,45 +1452,180 @@ fn parse_cli_output(provider: Provider, bytes: &[u8], key: &str) -> Result<Reply
     parse_completion(&wrapper, key)
 }
 
+async fn bounded_read_stderr(
+    mut reader: impl tokio::io::AsyncRead + Unpin,
+    limit: usize,
+) -> Zeroizing<Vec<u8>> {
+    use tokio::io::AsyncReadExt;
+    let mut bytes = Zeroizing::new(Vec::new());
+    let mut chunk = [0u8; 4096];
+    loop {
+        let Ok(count) = reader.read(&mut chunk).await else {
+            break;
+        };
+        if count == 0 {
+            break;
+        }
+        let remaining = limit.saturating_sub(bytes.len());
+        if remaining > 0 {
+            let take = count.min(remaining);
+            bytes.extend_from_slice(&chunk[..take]);
+        }
+    }
+    bytes
+}
+
+#[derive(Debug)]
+struct CliDiagnosticError {
+    phrase: &'static str,
+    stderr: String,
+}
+
+impl std::fmt::Display for CliDiagnosticError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", crate::i18n::text(self.phrase), self.stderr)
+    }
+}
+
+impl std::error::Error for CliDiagnosticError {}
+
+fn sanitize_cli_stderr(raw: &[u8], key: &str) -> String {
+    let capped = &raw[..raw.len().min(MAX_CLI_STDERR_BYTES)];
+    let lossy = Zeroizing::new(String::from_utf8_lossy(capped).into_owned());
+    let redacted = redact_with_key(&lossy, key);
+    let cleaned: String = redacted
+        .chars()
+        .map(|ch| {
+            if ch.is_control() && ch != '\n' && ch != '\t' {
+                ' '
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let trimmed = cleaned.trim();
+    if is_empty_or_fully_redacted(trimmed) {
+        String::new()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn cli_failure_error(phrase: &'static str, raw_stderr: &[u8], key: &str) -> anyhow::Error {
+    let stderr = sanitize_cli_stderr(raw_stderr, key);
+    if stderr.is_empty() {
+        anyhow::anyhow!(ProviderPhrase(phrase))
+    } else {
+        CliDiagnosticError { phrase, stderr }.into()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CliVersionCacheKey {
+    provider: Provider,
+    canonical_path: std::path::PathBuf,
+    mtime: Option<std::time::SystemTime>,
+    size: u64,
+}
+
+#[derive(Default)]
+struct CliVersionCache {
+    entries: std::sync::Mutex<std::collections::HashSet<CliVersionCacheKey>>,
+}
+
+impl CliVersionCache {
+    fn contains(&self, key: &CliVersionCacheKey) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .contains(key)
+    }
+
+    fn insert(&self, key: CliVersionCacheKey) {
+        let mut guard = self
+            .entries
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.len() >= 64 {
+            guard.clear();
+        }
+        guard.insert(key);
+    }
+}
+
+static CLI_VERSION_CACHE: std::sync::LazyLock<CliVersionCache> =
+    std::sync::LazyLock::new(CliVersionCache::default);
+
+fn cli_version_cache_key(provider: Provider, launch: &CliLaunch) -> Option<CliVersionCacheKey> {
+    let target = launch.prefix.first().unwrap_or(&launch.program);
+    let canonical_path = std::fs::canonicalize(target).ok()?;
+    let metadata = std::fs::metadata(&canonical_path).ok()?;
+    Some(CliVersionCacheKey {
+        provider,
+        canonical_path,
+        mtime: metadata.modified().ok(),
+        size: metadata.len(),
+    })
+}
+
+async fn await_cli_with_timeout<T>(
+    duration: Duration,
+    enabled: &AtomicBool,
+    cancelled: &AtomicBool,
+    future: impl std::future::Future<Output = Result<T>>,
+) -> Result<T> {
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(enabled, cancelled) => Err(anyhow::anyhow!(ProviderPhrase(CANCELLED))),
+        _ = tokio::time::sleep(duration) => Err(crate::ai_failure::InferenceFailure::TimedOut.into()),
+        result = future => result,
+    }
+}
+
 #[cfg(windows)]
-struct CliProcessTree(windows_sys::Win32::Foundation::HANDLE);
+struct CliProcessTree(std::os::windows::io::OwnedHandle);
 #[cfg(windows)]
 impl CliProcessTree {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn attach(child: &tokio::process::Child) -> Result<Self> {
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| anyhow::anyhow!(ProviderPhrase("msg.68db3b2094239fb6")))?;
+        Self::attach_raw_handle(process)
+    }
+
+    fn attach_raw_handle(process: *mut std::ffi::c_void) -> Result<Self> {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
         use windows_sys::Win32::System::JobObjects::*;
-        unsafe {
-            let handle = CreateJobObjectW(std::ptr::null(), std::ptr::null());
-            if handle.is_null() {
-                bail!(ProviderPhrase("msg.ca97ffbb4b45e271"));
-            }
-            let job = Self(handle);
-            let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
-            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-            if SetInformationJobObject(
-                handle,
+
+        // SAFETY: `CreateJobObjectW` with null attributes/name creates a new anonymous job object owned by this caller.
+        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if handle.is_null() {
+            bail!(ProviderPhrase("msg.ca97ffbb4b45e271"));
+        }
+        // SAFETY: `CreateJobObjectW` returned a non-null owned job handle.
+        let job = Self(unsafe { OwnedHandle::from_raw_handle(handle as _) });
+        // SAFETY: `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` is a plain C struct safe to zero-initialize.
+        let mut limits: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { std::mem::zeroed() };
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        // SAFETY: `job.0` is a valid job handle and `limits` is initialized with matching byte size.
+        let configured = unsafe {
+            SetInformationJobObject(
+                job.0.as_raw_handle() as _,
                 JobObjectExtendedLimitInformation,
                 &limits as *const _ as *const _,
                 std::mem::size_of_val(&limits) as u32,
-            ) == 0
-            {
-                bail!(ProviderPhrase("msg.a2c33cec8a86ee19"));
-            }
-            let process = child
-                .raw_handle()
-                .ok_or_else(|| anyhow::anyhow!(ProviderPhrase("msg.68db3b2094239fb6")))?;
-            if AssignProcessToJobObject(handle, process as _) == 0 {
-                bail!(ProviderPhrase("msg.d9273c821bd78494"));
-            }
-            Ok(job)
+            )
+        };
+        if configured == 0 {
+            bail!(ProviderPhrase("msg.a2c33cec8a86ee19"));
         }
-    }
-}
-#[cfg(windows)]
-impl Drop for CliProcessTree {
-    fn drop(&mut self) {
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
+        // SAFETY: `job.0` is a valid job handle and `process` is a valid live process handle provided by the caller.
+        let assigned = unsafe { AssignProcessToJobObject(job.0.as_raw_handle() as _, process as _) };
+        if assigned == 0 {
+            bail!(ProviderPhrase("msg.d9273c821bd78494"));
         }
+        Ok(job)
     }
 }
 
@@ -1494,6 +1637,12 @@ async fn require_cli_version(
 ) -> Result<()> {
     require_active(enabled, cancelled)?;
     let launch = config.cli_launch()?;
+    let cache_key = cli_version_cache_key(config.provider, &launch);
+    if let Some(key) = &cache_key {
+        if CLI_VERSION_CACHE.contains(key) {
+            return Ok(());
+        }
+    }
     let (controlled, _command_proxy) = cli_command(config, cwd)?;
     let mut command = std::process::Command::new(&launch.program);
     command
@@ -1502,7 +1651,7 @@ async fn require_cli_version(
         .current_dir(cwd)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
+        .stderr(std::process::Stdio::piped());
     for (name, value) in controlled.get_envs() {
         if let Some(value) = value {
             command.env(name, value);
@@ -1522,25 +1671,46 @@ async fn require_cli_version(
     }
     let mut command = tokio::process::Command::from(command);
     command.kill_on_drop(true);
-    let mut child = cli_process::spawn(&mut command)?;
+    let mut child = cli_process::spawn_with_options(
+        &mut command,
+        cli_process::SpawnOptions {
+            stdin_piped: false,
+            stdout_piped: true,
+            stderr_piped: true,
+            clear_env: true,
+        },
+    )?;
     let output = child
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!(ProviderPhrase("msg.ebd3d7c9b90cf4e2")))?;
+    let stderr = child.stderr.take();
     let exchange = async {
-        let bytes = bounded_read(output).await?;
-        anyhow::ensure!(
-            child
-                .wait()
-                .await
-                .map_err(|_| anyhow::anyhow!(ProviderPhrase("msg.a120bca4332550af")))?
-                .success(),
-            ProviderPhrase("msg.ffe09dbc08109bed")
-        );
+        let (bytes_res, stderr_bytes) = tokio::join!(bounded_read(output), async {
+            match stderr {
+                Some(reader) => bounded_read_stderr(reader, MAX_CLI_STDERR_BYTES).await,
+                None => Zeroizing::new(Vec::new()),
+            }
+        });
+        let bytes = bytes_res?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|_| anyhow::anyhow!(ProviderPhrase("msg.a120bca4332550af")))?;
+        if !status.success() {
+            return Err(cli_failure_error(
+                "msg.ffe09dbc08109bed",
+                &stderr_bytes,
+                "",
+            ));
+        }
         cli_policy::validate_version(config.provider, &bytes)?;
+        if let Some(key) = cache_key {
+            CLI_VERSION_CACHE.insert(key);
+        }
         Ok(())
     };
-    tokio::select! {biased;_=wait_cancelled(enabled,cancelled)=>Err(anyhow::anyhow!(ProviderPhrase(CANCELLED))),_=tokio::time::sleep(Duration::from_secs(5))=>Err(anyhow::anyhow!(ProviderPhrase("msg.c3be1e6ad022e1fe"))),r=exchange=>r}
+    await_cli_with_timeout(Duration::from_secs(5), enabled, cancelled, exchange).await
 }
 
 async fn request_cli(
@@ -1591,7 +1761,15 @@ async fn request_cli(
         config.permission_binding()?.as_str() == expected_binding,
         ProviderPhrase("msg.96c25f4dfae33831")
     );
-    let mut child = cli_process::spawn(&mut command)?;
+    let mut child = cli_process::spawn_with_options(
+        &mut command,
+        cli_process::SpawnOptions {
+            stdin_piped: true,
+            stdout_piped: true,
+            stderr_piped: true,
+            clear_env: true,
+        },
+    )?;
     let mut input = child
         .stdin
         .take()
@@ -1600,14 +1778,40 @@ async fn request_cli(
         .stdout
         .take()
         .ok_or_else(|| anyhow::anyhow!(ProviderPhrase("msg.60736573366e4207")))?;
+    let stderr = child.stderr.take();
     let exchange = async {
         if let Some(usage) = usage {
             *usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                 Some(crate::ai_protocols::Usage::default());
         }
         if config.provider == Provider::GrokCli {
-            let bytes = grok_exchange(&mut input, output, &prompt, work.path()).await?;
-            let _ = child.kill().await;
+            let (grok_res, stderr_bytes) = tokio::join!(
+                async {
+                    let res = grok_exchange(&mut input, output, &prompt, work.path()).await;
+                    let _ = child.kill().await;
+                    res
+                },
+                async {
+                    match stderr {
+                        Some(reader) => bounded_read_stderr(reader, MAX_CLI_STDERR_BYTES).await,
+                        None => Zeroizing::new(Vec::new()),
+                    }
+                }
+            );
+            let bytes = match grok_res {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    let diag = sanitize_cli_stderr(&stderr_bytes, key);
+                    if diag.is_empty() {
+                        return Err(err);
+                    }
+                    return Err(CliDiagnosticError {
+                        phrase: "msg.b5d682d09c43d968",
+                        stderr: diag,
+                    }
+                    .into());
+                }
+            };
             parse_cli_output(config.provider, &bytes, key)
         } else {
             input
@@ -1615,7 +1819,13 @@ async fn request_cli(
                 .await
                 .map_err(|_| anyhow::anyhow!(ProviderPhrase("msg.15b1e545db277429")))?;
             drop(input);
-            let bytes = bounded_read(output).await?;
+            let (bytes_res, stderr_bytes) = tokio::join!(bounded_read(output), async {
+                match stderr {
+                    Some(reader) => bounded_read_stderr(reader, MAX_CLI_STDERR_BYTES).await,
+                    None => Zeroizing::new(Vec::new()),
+                }
+            });
+            let bytes = bytes_res?;
             if let Some(usage) = usage {
                 *usage.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(cli_reported_usage(config.provider, &bytes).unwrap_or_default());
@@ -1625,16 +1835,22 @@ async fn request_cli(
                 .await
                 .map_err(|_| anyhow::anyhow!(ProviderPhrase("msg.ef3c4020829e8353")))?;
             if !status.success() {
-                bail!(ProviderPhrase("msg.b5d682d09c43d968"));
+                return Err(cli_failure_error(
+                    "msg.b5d682d09c43d968",
+                    &stderr_bytes,
+                    key,
+                ));
             }
             parse_cli_output(config.provider, &bytes, key)
         }
     };
-    tokio::select! { biased;
-        _=wait_cancelled(enabled,cancelled)=>Err(anyhow::anyhow!(ProviderPhrase(CANCELLED))),
-        _=tokio::time::sleep(Duration::from_secs(120))=>Err(anyhow::anyhow!(ProviderPhrase("msg.f7775f4cc9795bf8"))),
-        result=exchange=>{require_active(enabled,cancelled)?;anyhow::ensure!(config.permission_binding()?.as_str()==expected_binding,ProviderPhrase("msg.3ab6b29e2c125c5c"));result},
-    }
+    let result = await_cli_with_timeout(Duration::from_secs(120), enabled, cancelled, exchange).await?;
+    require_active(enabled, cancelled)?;
+    anyhow::ensure!(
+        config.permission_binding()?.as_str() == expected_binding,
+        ProviderPhrase("msg.3ab6b29e2c125c5c")
+    );
+    Ok(result)
 }
 
 async fn grok_exchange(
@@ -1939,7 +2155,9 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
     };
     anyhow::ensure!(object.starts_with('{'), invalid());
     let mut parsed = ParsedReply(Some(serde_json::from_str(object).map_err(|_| invalid())?));
-    let reply = parsed.0.as_mut().expect("parsed reply is present");
+    let Some(reply) = parsed.0.as_mut() else {
+        return Err(invalid());
+    };
     if reply.message.len() > MAX_MESSAGE_BYTES || reply.message.contains('\0') {
         bail!(ProviderPhrase("msg.af99ba4236425722"));
     }
@@ -2046,7 +2264,7 @@ pub(crate) fn parse_reply_text(content: &str, key: &str) -> Result<Reply> {
     }
     reply.message.zeroize();
     reply.message = message;
-    Ok(parsed.0.take().expect("validated reply is present"))
+    parsed.0.take().ok_or_else(invalid)
 }
 
 

@@ -394,6 +394,30 @@ impl Manager {
                     });
                 }
             });
+        if let Some(selected_id) = self.selected {
+            if self.sidebar.rename.is_none()
+                && !ui.ctx().egui_wants_keyboard_input()
+                && !egui::Popup::is_any_open(ui.ctx())
+            {
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))
+                    && playable_ids.contains(&selected_id)
+                {
+                    run = Some(selected_id);
+                } else if idle
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::D))
+                {
+                    duplicate = Some(selected_id);
+                } else if idle
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::F2))
+                {
+                    rename = Some(selected_id);
+                } else if idle
+                    && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Delete))
+                {
+                    remove = Some(selected_id);
+                }
+            }
+        }
         if cancel_rename {
             self.sidebar.rename = None;
         }

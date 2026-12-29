@@ -67,7 +67,10 @@ pub enum Action {
         remote: String,
         local: PathBuf,
     },
-    WriteText,
+    WriteText {
+        local: PathBuf,
+        remote: String,
+    },
     Upload {
         local: PathBuf,
         remote: String,
@@ -89,6 +92,7 @@ pub enum Action {
         to: String,
     },
     Size(String),
+    Stat(String),
 }
 
 pub enum Event {
@@ -102,6 +106,10 @@ pub enum Event {
     Home(String),
     Listed(String, Vec<Entry>),
     Size(Option<u64>),
+    Stat {
+        size: Option<u64>,
+        mtime: Option<String>,
+    },
     Progress(u64),
     Item(String),
     Finished,
@@ -228,6 +236,43 @@ pub(crate) fn is_rename_unsupported(error: &anyhow::Error) -> bool {
             cause.downcast_ref::<FtpDetail>(),
             Some(FtpDetail::Reply(550 | 553, _))
         )
+    })
+}
+
+pub(crate) fn is_reconnectable_error(error: &anyhow::Error) -> bool {
+    if is_auth_failure(error) || is_auth_tls_rejected(error) {
+        return false;
+    }
+    error.chain().any(|cause| {
+        if let Some(detail) = cause.downcast_ref::<FtpDetail>() {
+            return matches!(
+                detail,
+                FtpDetail::Reply(421, _)
+                    | FtpDetail::ProtocolReply(421, _)
+                    | FtpDetail::Passive(421, _)
+                    | FtpDetail::Active(421, _)
+                    | FtpDetail::Size(421, _)
+                    | FtpDetail::Modified(421, _)
+            );
+        }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return matches!(
+                io_err.kind(),
+                io::ErrorKind::UnexpectedEof
+                    | io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::TimedOut
+            );
+        }
+        if let Some(loc) = cause.downcast_ref::<crate::file_ops::LocalizedFileError>() {
+            return matches!(
+                loc.0,
+                "msg.8d389fb153a3682e" | "msg.646f87b15b1efb05" | "msg.ef9384b14aef0509"
+            );
+        }
+        false
     })
 }
 
@@ -439,20 +484,24 @@ impl Connection {
 
     pub(crate) fn cancel_current(&self) {
         self.cancel.store(true, Ordering::Release);
-        if let Ok(sockets) = self.sockets.lock() {
-            if let Some(data) = &sockets.data {
-                let _ = data.shutdown(Shutdown::Both);
-            }
+        let sockets = self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(data) = &sockets.data {
+            let _ = data.shutdown(Shutdown::Both);
         }
     }
 
     pub(crate) fn abort_connection(&self) {
         self.cancel.store(true, Ordering::Release);
         self.stop.store(true, Ordering::Release);
-        if let Ok(sockets) = self.sockets.lock() {
-            for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
+        let sockets = self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
 
@@ -462,7 +511,11 @@ impl Connection {
 
     pub(crate) fn shutdown_and_wait(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(sockets) = self.sockets.lock() {
+        {
+            let sockets = self
+                .sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
                 let _ = socket.shutdown(Shutdown::Both);
             }
@@ -476,10 +529,12 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(sockets) = self.sockets.lock() {
-            for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
+        let sockets = self
+            .sockets
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for socket in [&sockets.control, &sockets.data].into_iter().flatten() {
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
@@ -936,19 +991,23 @@ struct FtpsSessionStore {
 
 impl ClientSessionStore for FtpsSessionStore {
     fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
-        if let Ok(mut state) = self.state.lock() {
-            state.kx_hint = Some((server_name, group));
-        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.kx_hint = Some((server_name, group));
     }
 
     fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
-        self.state.lock().ok().and_then(|state| {
-            state
-                .kx_hint
-                .as_ref()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, group)| *group)
-        })
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .kx_hint
+            .as_ref()
+            .filter(|(name, _)| name == server_name)
+            .map(|(_, group)| *group)
     }
 
     fn set_tls12_session(
@@ -956,33 +1015,39 @@ impl ClientSessionStore for FtpsSessionStore {
         server_name: ServerName<'static>,
         value: Tls12ClientSessionValue,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            state.tls12 = Some((server_name, value));
-        }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.tls12 = Some((server_name, value));
     }
 
     fn tls12_session(
         &self,
         server_name: &ServerName<'_>,
     ) -> Option<Tls12ClientSessionValue> {
-        self.state.lock().ok().and_then(|state| {
-            state
-                .tls12
-                .as_ref()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, value)| value.clone())
-        })
+        let state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state
+            .tls12
+            .as_ref()
+            .filter(|(name, _)| name == server_name)
+            .map(|(_, value)| value.clone())
     }
 
     fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
-        if let Ok(mut state) = self.state.lock() {
-            if state
-                .tls12
-                .as_ref()
-                .is_some_and(|(name, _)| name == server_name)
-            {
-                state.tls12 = None;
-            }
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if state
+            .tls12
+            .as_ref()
+            .is_some_and(|(name, _)| name == server_name)
+        {
+            state.tls12 = None;
         }
     }
 
@@ -991,19 +1056,24 @@ impl ClientSessionStore for FtpsSessionStore {
         server_name: ServerName<'static>,
         value: Tls13ClientSessionValue,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            while state.tls13.len() >= MAX_FTPS_TLS13_TICKETS {
-                state.tls13.pop_front();
-            }
-            state.tls13.push_back((server_name, value));
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        while state.tls13.len() >= MAX_FTPS_TLS13_TICKETS {
+            state.tls13.pop_front();
         }
+        state.tls13.push_back((server_name, value));
     }
 
     fn take_tls13_ticket(
         &self,
         server_name: &ServerName<'_>,
     ) -> Option<Tls13ClientSessionValue> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = self
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let index = state
             .tls13
             .iter()
@@ -1012,17 +1082,44 @@ impl ClientSessionStore for FtpsSessionStore {
     }
 }
 
+fn is_tls_version_incompatible(error: &anyhow::Error) -> bool {
+    let check_rustls = |err: &rustls::Error| {
+        matches!(
+            err,
+            rustls::Error::AlertReceived(
+                rustls::AlertDescription::ProtocolVersion
+                    | rustls::AlertDescription::HandshakeFailure
+            ) | rustls::Error::PeerIncompatible(_)
+        )
+    };
+    error.chain().any(|cause| {
+        if let Some(rustls_err) = cause.downcast_ref::<rustls::Error>() {
+            return check_rustls(rustls_err);
+        }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            if let Some(inner) = io_err
+                .get_ref()
+                .and_then(|e| e.downcast_ref::<rustls::Error>())
+            {
+                return check_rustls(inner);
+            }
+        }
+        false
+    })
+}
+
 struct Tls {
     config: Arc<ClientConfig>,
     name: ServerName<'static>,
 }
 
 impl Tls {
-    fn new(
+    fn new_with_versions(
         host: &str,
         port: u16,
         proxy: Option<&crate::network_proxy::Route>,
         trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
+        versions: Option<&'static [&'static rustls::SupportedProtocolVersion]>,
     ) -> Result<Self> {
         let name = ServerName::try_from(host.to_owned())
             .context(crate::file_ops::LocalizedFileError("msg.d5b92661074e35dd"))?;
@@ -1049,8 +1146,12 @@ impl Tls {
             control_leaf: Mutex::new(None),
         });
         let session_store = Arc::new(FtpsSessionStore::default());
-        let mut config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()?
+        let builder = ClientConfig::builder_with_provider(provider);
+        let builder = match versions {
+            Some(list) => builder.with_protocol_versions(list)?,
+            None => builder.with_safe_default_protocol_versions()?,
+        };
+        let mut config = builder
             .dangerous()
             .with_custom_certificate_verifier(verifier)
             .with_no_client_auth();
@@ -1202,6 +1303,69 @@ impl<'a> Client<'a> {
         sockets: &'a Mutex<Sockets>,
         trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
     ) -> Result<Self> {
+        if security == Security::Plain {
+            return Self::connect_with_trust_versions(
+                host,
+                port,
+                user,
+                password,
+                security,
+                active,
+                stop,
+                cancel,
+                sockets,
+                trust_events,
+                None,
+            );
+        }
+        const TLS12_ONLY: &[&rustls::SupportedProtocolVersion] = &[&rustls::version::TLS12];
+        match Self::connect_with_trust_versions(
+            host,
+            port,
+            user,
+            password,
+            security,
+            active,
+            stop,
+            cancel,
+            sockets,
+            trust_events.clone(),
+            Some(TLS12_ONLY),
+        ) {
+            Ok(client) => Ok(client),
+            Err(error) if !stop.load(Ordering::Relaxed) && is_tls_version_incompatible(&error) => {
+                Self::connect_with_trust_versions(
+                    host,
+                    port,
+                    user,
+                    password,
+                    security,
+                    active,
+                    stop,
+                    cancel,
+                    sockets,
+                    trust_events,
+                    None,
+                )
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn connect_with_trust_versions(
+        host: &str,
+        port: u16,
+        user: &str,
+        password: &str,
+        security: Security,
+        active: bool,
+        stop: &'a AtomicBool,
+        cancel: &'a AtomicBool,
+        sockets: &'a Mutex<Sockets>,
+        trust_events: Option<(Sender<Event>, Arc<AtomicBool>)>,
+        tls_versions: Option<&'static [&'static rustls::SupportedProtocolVersion]>,
+    ) -> Result<Self> {
         if !crate::enterprise_policy::current().allow_ftp {
             bail!(crate::file_ops::LocalizedFileError("msg.596ebff47c93b467"));
         }
@@ -1238,9 +1402,7 @@ impl<'a> Client<'a> {
         let stream = configure_socket(stream?)?;
         sockets
             .lock()
-            .map_err(|_| {
-                anyhow::anyhow!(crate::file_ops::LocalizedFileError("msg.4ffecb487a645257"))
-            })?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .control = Some(stream.try_clone()?);
         let tls = if security == Security::Plain {
             None
@@ -1248,7 +1410,13 @@ impl<'a> Client<'a> {
             let active_proxy = uses_proxy
                 .then(|| proxy_route.as_ref().map(|(route, _)| route))
                 .flatten();
-            Some(Tls::new(host, port, active_proxy, trust_events.clone())?)
+            Some(Tls::new_with_versions(
+                host,
+                port,
+                active_proxy,
+                trust_events.clone(),
+                tls_versions,
+            )?)
         };
         let stream = if security == Security::Implicit {
             emit_diag(format!("Starting Implicit TLS handshake with {host}:{port}"));
@@ -1518,6 +1686,9 @@ impl<'a> Client<'a> {
     }
 
     fn passive(&mut self) -> Result<TcpStream> {
+        if self.is_cancelled() {
+            bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
+        }
         let peer = self.control.get_ref().socket().peer_addr()?;
         let uses_proxy = self.uses_proxy;
         let reply = self.command("EPSV", None)?;
@@ -1537,20 +1708,35 @@ impl<'a> Client<'a> {
         if port == 0 {
             bail!(crate::file_ops::LocalizedFileError("msg.e3ef2c498b1cd4f0"));
         }
+        if self.is_cancelled() {
+            bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
+        }
         let stream = if uses_proxy {
             if let Some((route, password)) = &self.proxy_route {
-                crate::network_proxy::connect_explicit_route(
+                crate::network_proxy::connect_route_cancellable(
                     route,
                     password,
                     &self.host,
                     port,
                     Duration::from_secs(8),
+                    Some(self.cancel),
                 )?
             } else {
-                crate::network_proxy::connect(&self.host, port, Duration::from_secs(8))?
+                crate::network_proxy::connect_with_route_cancellable(
+                    &self.host,
+                    port,
+                    Duration::from_secs(8),
+                    self.cancel,
+                )
+                .1?
             }
         } else {
-            crate::network_proxy::direct(&peer.ip().to_string(), port, Duration::from_secs(8))?
+            connect_tcp_cancellable(
+                std::net::SocketAddr::new(peer.ip(), port),
+                Duration::from_secs(8),
+                self.stop,
+                self.cancel,
+            )?
         };
         configure_socket(stream)
             .context(crate::file_ops::LocalizedFileError("msg.6d695a8e340e6e13"))
@@ -1603,7 +1789,11 @@ impl<'a> Client<'a> {
             DataConnection::Passive(self.passive()?)
         };
         let result = self.transfer_on(connection, verb, path, rest_offset, work);
-        if let Ok(mut sockets) = self.sockets.lock() {
+        {
+            let mut sockets = self
+                .sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             sockets.data = None;
         }
         result
@@ -1700,9 +1890,10 @@ impl<'a> Client<'a> {
             }
         };
         {
-            let mut sockets = self.sockets.lock().map_err(|_| {
-                anyhow::anyhow!(crate::file_ops::LocalizedFileError("msg.4ffecb487a645257"))
-            })?;
+            let mut sockets = self
+                .sockets
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if self.is_cancelled() {
                 drop(sockets);
                 let _ = socket.shutdown(Shutdown::Both);
@@ -1830,8 +2021,9 @@ impl<'a> Client<'a> {
                 }
                 return self.download(&remote, &local, overwrite, resume, send);
             }
-            Action::WriteText => {
-                bail!(crate::file_ops::LocalizedFileError("msg.9ffe06a013ed3445"));
+            Action::WriteText { local, remote } => {
+                self.write_text_safe(&local, &remote, send)?;
+                return Ok(());
             }
             Action::Upload {
                 local,
@@ -1871,6 +2063,13 @@ impl<'a> Client<'a> {
                 validate_arg(&remote)?;
                 let size = self.remote_size(&remote)?;
                 send.send(Event::Size(size))?;
+                return Ok(());
+            }
+            Action::Stat(remote) => {
+                validate_arg(&remote)?;
+                let size = self.remote_size(&remote)?;
+                let mtime = self.remote_modified(&remote)?;
+                send.send(Event::Stat { size, mtime })?;
                 return Ok(());
             }
         }
@@ -2247,6 +2446,71 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
+    fn write_text_safe(
+        &mut self,
+        local: &std::path::Path,
+        remote: &str,
+        send: &Sender<Event>,
+    ) -> Result<()> {
+        validate_name(remote)?;
+        let mut source = open_local_readonly_nofollow(local)?;
+        let stamp = stage::local_stamp(&source.metadata()?);
+        if stamp.size > 4 * 1024 * 1024 {
+            bail!(crate::file_ops::LocalizedFileError("msg.4b0676849d7bfcb2"));
+        }
+        let expected_size = self.remote_size(remote)?;
+        let expected_mdtm = self.remote_modified(remote)?;
+        let mut random = [0u8; 8];
+        rand_core::RngCore::try_fill_bytes(&mut rand_core::OsRng, &mut random)
+            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.611a671412c4195d")))?;
+        let nonce: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        let part = format!("{remote}.qz-{nonce}.part");
+        validate_name(&part)?;
+        let stop = self.stop;
+        let cancel = self.cancel;
+        let upload_res = (|| -> Result<()> {
+            source.seek(SeekFrom::Start(0))?;
+            self.transfer("STOR", Some(&part), |data| {
+                copy_from(&mut source, data, 0, Some(stamp.size), send, stop, cancel)
+            })?
+            .context(crate::file_ops::LocalizedFileError("msg.845057ae8f2cab3f"))?;
+            if stage::local_stamp(&source.metadata()?) != stamp {
+                bail!(crate::file_ops::LocalizedFileError("msg.763fd6231598b8cd"));
+            }
+            let uploaded_size = self.remote_size(&part)?;
+            if uploaded_size.is_some_and(|size| size != stamp.size) {
+                bail!(crate::file_ops::LocalizedFileError("msg.5e35dc3afc1203b1"));
+            }
+            Ok(())
+        })();
+        if let Err(err) = upload_res {
+            if !self.unsynchronized {
+                let _ = self.command("DELE", Some(&part));
+            }
+            return Err(err);
+        }
+        let current_size = self.remote_size(remote)?;
+        let current_mdtm = self.remote_modified(remote)?;
+        if current_size != expected_size || current_mdtm != expected_mdtm {
+            if !self.unsynchronized {
+                let _ = self.command("DELE", Some(&part));
+            }
+            bail!(crate::file_ops::LocalizedFileError("msg.402a437ce6a1ef86"));
+        }
+        if self.is_cancelled() {
+            if !self.unsynchronized {
+                let _ = self.command("DELE", Some(&part));
+            }
+            bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
+        }
+        if let Err(rename_err) = self.rename(&part, remote) {
+            let notice = crate::tr_format!("msg.2ef7f650297ab577", remote = remote, part = part);
+            let _ = send.send(Event::Notice(notice));
+            return Err(rename_err);
+        }
+        Ok(())
+    }
+
     fn download_resumable(
         &mut self,
         remote: &str,
@@ -2258,19 +2522,18 @@ impl<'a> Client<'a> {
             return Ok(false);
         };
         let before = self.remote_modified(remote)?;
+        let stamp = Stamp {
+            size,
+            modified_ns: before.as_deref().and_then(parse_mdtm_to_unix_ns),
+        };
         let slot = self.download_slot(remote, local)?;
-        let (part, mut output, offset) = stage::prepare_download(
-            &slot,
-            local,
-            Stamp {
-                size,
-                modified_ns: None,
-            },
-            true,
-        )?;
-        if offset > size {
-            bail!(crate::file_ops::LocalizedFileError("msg.74b5ab0d1c88158c"));
-        }
+        let (part, mut output, offset) = match stage::prepare_download(&slot, local, stamp, true) {
+            Ok(prepared) if prepared.2 <= size => prepared,
+            Ok(_) | Err(_) => {
+                stage::discard_download(&slot, local)?;
+                stage::prepare_download(&slot, local, stamp, true)?
+            }
+        };
         let stop = self.stop;
         let cancel = self.cancel;
         let mut fast_resumed = false;
@@ -2290,6 +2553,19 @@ impl<'a> Client<'a> {
                 .context(crate::file_ops::LocalizedFileError("msg.47b6c75e94bf30a8"))?;
                 fast_resumed = true;
             }
+        }
+        if !fast_resumed && offset > 64 * 1024 && self.supports_rest {
+            let tail_len = 64 * 1024;
+            let tail_start = offset - tail_len;
+            output.seek(SeekFrom::Start(tail_start))?;
+            self.transfer_with_rest("RETR", Some(remote), Some(tail_start), |data| {
+                verify_prefix(data, &mut output, tail_len, None, stop, cancel)?;
+                let _ = send.send(Event::Progress(offset));
+                output.seek(SeekFrom::Start(offset))?;
+                copy_from(data, &mut output, offset, Some(size), send, stop, cancel)
+            })?
+            .context(crate::file_ops::LocalizedFileError("msg.47b6c75e94bf30a8"))?;
+            fast_resumed = true;
         }
         if !fast_resumed {
             output.seek(SeekFrom::Start(0))?;
@@ -2439,18 +2715,99 @@ impl<'a> Client<'a> {
 
 fn upload_part(checkpoint: &Checkpoint) -> String {
     let path = checkpoint.remote_path("file");
-    path.rsplit('/')
-        .next()
-        .expect("checkpoint produces a file name")
-        .into()
+    path.rsplit('/').next().unwrap_or(&path).into()
 }
 
 fn configure_socket(socket: TcpStream) -> io::Result<TcpStream> {
     socket.set_nonblocking(false)?;
     socket.set_read_timeout(Some(Duration::from_secs(15)))?;
     socket.set_write_timeout(Some(Duration::from_secs(15)))?;
-    let _ = crate::sftp::enable_tcp_keepalive(&socket, 60);
+    let _ = quasar_base::net_keepalive::configure_persistent_socket(
+        &socket,
+        quasar_base::net_keepalive::DEFAULT_KEEPALIVE_SECS,
+    );
     Ok(socket)
+}
+
+fn connect_tcp_cancellable(
+    addr: std::net::SocketAddr,
+    timeout: Duration,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+) -> Result<TcpStream> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if stop.load(Ordering::Relaxed) || cancel.load(Ordering::Acquire) {
+            bail!(crate::file_ops::LocalizedFileError("msg.6d19a4cf38193c71"));
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::from(io::ErrorKind::TimedOut).into());
+        }
+        let slice = remaining.min(Duration::from_millis(200));
+        match TcpStream::connect_timeout(&addr, slice) {
+            Ok(stream) => return Ok(stream),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) && Instant::now() < deadline =>
+            {
+                continue;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+fn parse_mdtm_to_unix_ns(raw: &str) -> Option<u128> {
+    let token = raw.trim().split_whitespace().next()?;
+    let (whole, frac) = match token.split_once('.') {
+        Some((w, f)) => (w, f),
+        None => (token, ""),
+    };
+    if whole.len() != 14 || !whole.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let year: i64 = whole[0..4].parse().ok()?;
+    let month: u32 = whole[4..6].parse().ok()?;
+    let day: u32 = whole[6..8].parse().ok()?;
+    let hour: u64 = whole[8..10].parse().ok()?;
+    let minute: u64 = whole[10..12].parse().ok()?;
+    let second: u64 = whole[12..14].parse().ok()?;
+    if !(1970..=9999).contains(&year)
+        || !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    let y = year - i64::from(month <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    if days < 0 {
+        return None;
+    }
+    let secs = (days as u128) * 86_400
+        + u128::from(hour) * 3_600
+        + u128::from(minute) * 60
+        + u128::from(second);
+    let mut nanos: u128 = 0;
+    let mut scale: u128 = 100_000_000;
+    for byte in frac.bytes().take(9) {
+        if !byte.is_ascii_digit() {
+            return None;
+        }
+        nanos += u128::from(byte - b'0') * scale;
+        scale /= 10;
+    }
+    Some(secs * 1_000_000_000 + nanos)
 }
 
 fn accept_data(

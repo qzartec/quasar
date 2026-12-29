@@ -26,6 +26,7 @@ enum Finished<D> {
 
 pub(super) struct State<B: Backend> {
     authenticated: bool,
+    raw_backend: Option<Arc<B>>,
     binding: Option<Arc<B>>,
     pending: Option<mpsc::Receiver<Finished<B::Device>>>,
     pub(super) rows: Option<Vec<B::Device>>,
@@ -37,6 +38,7 @@ impl<B: Backend> Default for State<B> {
     fn default() -> Self {
         Self {
             authenticated: false,
+            raw_backend: None,
             binding: None,
             pending: None,
             rows: None,
@@ -49,22 +51,33 @@ impl<B: Backend> Default for State<B> {
 impl<B: Backend> State<B> {
     pub(super) fn authenticated(&mut self) {
         self.authenticated = true;
+        if self.binding.is_none() {
+            self.binding = self.raw_backend.clone();
+        }
     }
 
     pub(super) fn bind(&mut self, backend: Option<Arc<B>>) {
-        let backend = backend.filter(|_| self.authenticated);
-        if match (&self.binding, &backend) {
+        let same_raw = match (&self.raw_backend, &backend) {
             (Some(old), Some(new)) => Arc::ptr_eq(old, new),
             (None, None) => true,
             _ => false,
-        } {
+        };
+        if same_raw {
+            if self.authenticated && self.binding.is_none() {
+                self.binding = self.raw_backend.clone();
+            }
             self.poll();
             return;
         }
-        if self.binding.is_some() {
+        if self.raw_backend.is_some() {
             self.authenticated = false;
         }
-        self.binding = backend.filter(|_| self.authenticated);
+        self.raw_backend = backend;
+        self.binding = self
+            .raw_backend
+            .as_ref()
+            .filter(|_| self.authenticated)
+            .cloned();
         self.pending = None;
         self.rows = None;
         self.offered = None;
@@ -108,7 +121,7 @@ impl<B: Backend> State<B> {
                         Finished::Offer(backend.offer(&device).then_some(device))
                     }
                     (Action::Revoke, Some(device)) => Finished::Revoke(backend.revoke(&device)),
-                    _ => unreachable!("checked USB tab action"),
+                    _ => return,
                 };
                 let _ = send.send(result);
                 repaint();

@@ -39,9 +39,10 @@ impl MonitorEndpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct LeaseAcquisition {
-    
-    
+    pub refcount: usize,
+    pub should_start_poller: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -58,13 +59,13 @@ impl MonitoringLeases {
     pub fn acquire(&mut self, host: &str, port: u16, user: &str) -> LeaseAcquisition {
         let endpoint = MonitorEndpoint::new(host, port, user);
         let entry = self.leases.entry(endpoint.clone()).or_insert(0);
-        
+        let was_zero = *entry == 0;
         *entry = entry.saturating_add(1);
-        
-        
+        let refcount = *entry;
+        let stopped = self.stopped_agents.contains(&endpoint);
         LeaseAcquisition {
-            
-            
+            refcount,
+            should_start_poller: was_zero && !stopped,
         }
     }
 
@@ -81,7 +82,11 @@ impl MonitoringLeases {
         0
     }
 
-    
+    #[allow(dead_code)]
+    pub fn refcount(&self, host: &str, port: u16, user: &str) -> usize {
+        let endpoint = MonitorEndpoint::new(host, port, user);
+        self.leases.get(&endpoint).copied().unwrap_or(0)
+    }
 
     pub fn active_pollers(&self) -> usize {
         self.leases
@@ -90,9 +95,17 @@ impl MonitoringLeases {
             .count()
     }
 
-    
+    #[allow(dead_code)]
+    pub fn mark_agent_stopped(&mut self, host: &str, port: u16, user: &str) {
+        let endpoint = MonitorEndpoint::new(host, port, user);
+        self.stopped_agents.insert(endpoint);
+    }
 
-    
+    #[allow(dead_code)]
+    pub fn is_agent_stopped(&self, host: &str, port: u16, user: &str) -> bool {
+        let endpoint = MonitorEndpoint::new(host, port, user);
+        self.stopped_agents.contains(&endpoint)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -104,10 +117,11 @@ pub enum RemoteOs {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct RemoteEnvInfo {
     pub os: RemoteOs,
     pub login_shell: String,
-    
+    pub exec_mode: MonitorExecMode,
 }
 
 #[derive(Clone, Debug)]
@@ -128,6 +142,7 @@ impl Default for MonitorPollerState {
 }
 
 impl MonitorPollerState {
+    #[allow(dead_code)]
     pub fn on_agent_refusal(&mut self) {
         self.agent_stopped = true;
     }
@@ -144,7 +159,15 @@ impl MonitorPollerState {
 pub const PHASE1_ENV_PROBE_CMD: &str =
     "env LC_ALL=C uname -s; env LC_ALL=C printf '%s\\n' \"$SHELL\"";
 
-
+#[allow(dead_code)]
+pub fn build_c_locale_command(command: &str) -> String {
+    let trimmed = command.trim();
+    if trimmed.starts_with("env LC_ALL=C ") {
+        trimmed.to_string()
+    } else {
+        format!("env LC_ALL=C {trimmed}")
+    }
+}
 
 pub fn parse_remote_env_info(probe_output: &str) -> RemoteEnvInfo {
     let mut lines = probe_output
@@ -159,11 +182,11 @@ pub fn parse_remote_env_info(probe_output: &str) -> RemoteEnvInfo {
         "darwin" => RemoteOs::MacOs,
         _ => RemoteOs::Unknown,
     };
-    
+    let exec_mode = choose_monitor_exec_mode(shell_line);
     RemoteEnvInfo {
         os,
         login_shell: shell_line.to_string(),
-        
+        exec_mode,
     }
 }
 
@@ -237,23 +260,26 @@ impl CpuCoreSample {
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct MemoryMetrics {
     pub total_kib: u64,
-    
+    pub available_kib: u64,
     pub used_kib: u64,
-    
-    
+    pub swap_used_kib: u64,
+    pub zfs_arc_kib: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[allow(dead_code)]
 pub struct DiskMetrics {
-    
+    pub used_percent: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[allow(dead_code)]
 pub struct NetInterfaceSample {
-    
-    
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
 }
 
 pub fn parse_linux_proc_stat(output: &str) -> Vec<CpuCoreSample> {
@@ -290,8 +316,8 @@ pub fn parse_linux_proc_meminfo(output: &str) -> MemoryMetrics {
     let mut free_kib = 0u64;
     let mut buffers_kib = 0u64;
     let mut cached_kib = 0u64;
-    
-    
+    let mut swap_total_kib = 0u64;
+    let mut swap_free_kib = 0u64;
 
     for line in output.lines() {
         let Some((key, rest)) = line.split_once(':') else {
@@ -308,8 +334,8 @@ pub fn parse_linux_proc_meminfo(output: &str) -> MemoryMetrics {
             "MemFree" => free_kib = value,
             "Buffers" => buffers_kib = value,
             "Cached" => cached_kib = value,
-            
-            
+            "SwapTotal" => swap_total_kib = value,
+            "SwapFree" => swap_free_kib = value,
             _ => {}
         }
     }
@@ -321,14 +347,14 @@ pub fn parse_linux_proc_meminfo(output: &str) -> MemoryMetrics {
             .min(total_kib)
     });
     let used_kib = total_kib.saturating_sub(available);
-    
+    let swap_used_kib = swap_total_kib.saturating_sub(swap_free_kib);
 
     MemoryMetrics {
         total_kib,
-        
+        available_kib: available,
         used_kib,
-        
-        
+        swap_used_kib,
+        zfs_arc_kib: None,
     }
 }
 
@@ -356,16 +382,14 @@ pub fn parse_df_kp(output: &str) -> Vec<DiskMetrics> {
         if parts[3].parse::<u64>().is_err() {
             continue;
         }
-        let _used_percent = parse_decimal_f64(parts[4]).unwrap_or_else(|| {
+        let used_percent = parse_decimal_f64(parts[4]).unwrap_or_else(|| {
             if total_kib == 0 {
                 0.0
             } else {
                 (used_kib as f64) / (total_kib as f64) * 100.0
             }
         });
-        disks.push(DiskMetrics {
-            
-        });
+        disks.push(DiskMetrics { used_percent });
     }
     disks
 }
@@ -388,8 +412,8 @@ pub fn parse_linux_proc_net_dev(output: &str) -> Vec<NetInterfaceSample> {
             continue;
         }
         samples.push(NetInterfaceSample {
-            
-            
+            rx_bytes: cols[0],
+            tx_bytes: cols[8],
         });
     }
     samples
@@ -456,10 +480,10 @@ pub fn parse_freebsd_memory_and_zfs(output: &str) -> MemoryMetrics {
 
     MemoryMetrics {
         total_kib,
-        
+        available_kib,
         used_kib,
-        
-        
+        swap_used_kib: 0,
+        zfs_arc_kib,
     }
 }
 

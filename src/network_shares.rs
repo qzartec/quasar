@@ -595,6 +595,7 @@ fn nfs_tools() -> Option<(PathBuf, PathBuf)> {
             #[cfg(windows)]
             {
                 let mut buffer = vec![0u16; 32768];
+                // SAFETY: buffer is a valid writable UTF-16 slice with length buffer.len().
                 let length = unsafe {
                     windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW(
                         buffer.as_mut_ptr(),
@@ -1906,6 +1907,7 @@ impl Manager {
                                 attempted: worker_profile,
                             }
                         } else {
+                            native::cancel_stale_connection(&candidate);
                             let res = native::connect(
                                 worker_profile.clone(),
                                 password,
@@ -1959,10 +1961,9 @@ impl Manager {
             Err(mpsc::TryRecvError::Empty) => true,
             Err(mpsc::TryRecvError::Disconnected) => false,
         });
-        if let Some(test) = &self.test_pending {
+        if let Some(test) = self.test_pending.take() {
             match test.receiver.try_recv() {
                 Ok(res) => {
-                    let test = self.test_pending.take().expect("test pending");
                     let cancelled = test.cancel.load(Ordering::Acquire);
                     let current_target = TestTarget::from_profile(&self.draft);
                     let matches_current = !cancelled
@@ -1989,9 +1990,10 @@ impl Manager {
                         }
                     }
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.test_pending = Some(test);
+                }
                 Err(mpsc::TryRecvError::Disconnected) => {
-                    let test = self.test_pending.take().expect("test pending");
                     if !test.cancel.load(Ordering::Acquire)
                         && test.revision == self.draft_revision
                         && self.status.as_ref().is_some_and(ShareStatus::is_test_status)

@@ -134,7 +134,7 @@ fn read_ssh_certificate(path: &Path) -> Result<StoredCertificate> {
     let invalid = crate::i18n::text("msg.6c10bf2dab5f38e1");
     anyhow::ensure!(path.is_file(), read_error);
     let mut bytes = Zeroizing::new(Vec::new());
-    File::open(path)
+    storage::retry_fs_sharing(|| File::open(path))
         .and_then(|file| file.take(LIMIT + 1).read_to_end(&mut bytes))
         .map_err(|_| anyhow::anyhow!(read_error))?;
     anyhow::ensure!(bytes.len() as u64 <= LIMIT, invalid);
@@ -515,12 +515,14 @@ fn open_lock_file() -> Result<File> {
         let directory = path.parent().context(crate::i18n::text("msg.74334ee333116f99"))?;
         std::fs::create_dir_all(directory)?;
         std::fs::read_dir(directory)?;
-        Ok(OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)?)
+        Ok(storage::retry_fs_sharing(|| {
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(&path)
+        })?)
     })()
     .context(crate::i18n::text(VAULT_IO_ERROR))
 }
@@ -612,7 +614,9 @@ fn encrypt_with_slots(key: &[u8], salt: &[u8], contents: &Contents, slots: &[key
 
 
 fn read_envelope_with_hash() -> Result<(Envelope, [u8; 32])> {
-    let file = File::open(storage::path(FILE)?).context(crate::i18n::text(VAULT_IO_ERROR))?;
+    let path = storage::path(FILE)?;
+    let file = storage::retry_fs_sharing(|| File::open(&path))
+        .context(crate::i18n::text(VAULT_IO_ERROR))?;
     let mut bytes = Vec::new();
     file.take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -660,7 +664,8 @@ fn decrypt_contents(key: &[u8; 32], envelope: &Envelope) -> Result<Contents> {
 }
 
 fn read_envelope_json(path: &Path) -> Result<Envelope> {
-    let file = File::open(path).context(crate::i18n::text(VAULT_IO_ERROR))?;
+    let file = storage::retry_fs_sharing(|| File::open(path))
+        .context(crate::i18n::text(VAULT_IO_ERROR))?;
     read_envelope_from(file, &mut false)
 }
 
@@ -740,7 +745,7 @@ fn save_envelope_cancellable(
 }
 
 fn write_backup_if_valid(live: &Path) {
-    let Ok(file) = File::open(live) else {
+    let Ok(file) = storage::retry_fs_sharing(|| File::open(live)) else {
         return;
     };
     let mut existing = Vec::new();
@@ -784,7 +789,7 @@ fn restore_from_backup() -> Result<()> {
     let _lock = file_lock()?;
     let backup_path = storage::path(BACKUP_FILE)?;
     let mut bytes = Vec::new();
-    File::open(&backup_path)
+    storage::retry_fs_sharing(|| File::open(&backup_path))
         .context(crate::i18n::text(VAULT_IO_ERROR))?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -811,7 +816,7 @@ fn restore_from_backup() -> Result<()> {
             };
             let corrupt_path = storage::path(&suffix)?;
             if !corrupt_path.try_exists().unwrap_or(true) {
-                if std::fs::rename(&rollback, &corrupt_path).is_ok() {
+                if storage::retry_fs_sharing(|| std::fs::rename(&rollback, &corrupt_path)).is_ok() {
                     quarantined = true;
                 }
                 break;
@@ -839,7 +844,7 @@ fn restore_from_backup() -> Result<()> {
             };
             let corrupt_path = storage::path(&suffix)?;
             if !corrupt_path.try_exists().unwrap_or(true) {
-                let _ = std::fs::rename(&live, &corrupt_path);
+                let _ = storage::retry_fs_sharing(|| std::fs::rename(&live, &corrupt_path));
                 break;
             }
         }
@@ -853,7 +858,7 @@ pub(crate) fn export_encrypted_vault_with_named_meta(
     let _lock = file_lock()?;
     key_files::restore_pending_envelope()?;
     let live = storage::path(FILE)?;
-    let file = match File::open(&live) {
+    let file = match storage::retry_fs_sharing(|| File::open(&live)) {
         Ok(file) => file,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Ok((None, Vec::new()))
@@ -1297,7 +1302,8 @@ fn snapshot(state: &Option<Unlocked>) -> Snapshot {
         }
         let _lock = file_lock()?;
         key_files::restore_pending_envelope()?;
-        let file = match File::open(storage::path(FILE)?) {
+        let live = storage::path(FILE)?;
+        let file = match storage::retry_fs_sharing(|| File::open(&live)) {
             Ok(file) => file,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
             Err(error) => return Err(error).context(crate::i18n::text(VAULT_IO_ERROR)),
@@ -1334,7 +1340,7 @@ fn snapshot(state: &Option<Unlocked>) -> Snapshot {
         auto: state.as_ref().is_some_and(|unlocked| unlocked.remembered),
         key_files,
         pending_factor_cleanup: state.is_some() && key_files::cleanup_pending(),
-        backup_available: storage::path(BACKUP_FILE).is_ok_and(|path| path.is_file()),
+        backup_available: is_valid_backup_available(),
         ssh_certificates: state
             .as_ref()
             .map(|s| s.contents.ssh_certificates.clone())
@@ -1364,10 +1370,38 @@ fn refresh_unlocked_from_disk(unlocked: &mut Unlocked) -> Result<bool> {
     Ok(true)
 }
 
+fn is_valid_backup_available() -> bool {
+    let Ok(path) = storage::path(BACKUP_FILE) else {
+        return false;
+    };
+    if !path.is_file() {
+        return false;
+    }
+    read_envelope_json(&path)
+        .and_then(|envelope| validate_envelope(&envelope))
+        .is_ok()
+}
+
+fn should_lock_on_refresh_error(error: &anyhow::Error) -> bool {
+    let mut saw_io = false;
+    let mut saw_not_found = false;
+    for cause in error.chain() {
+        if let Some(io) = cause.downcast_ref::<std::io::Error>() {
+            saw_io = true;
+            if io.kind() == std::io::ErrorKind::NotFound {
+                saw_not_found = true;
+            }
+        }
+    }
+    !saw_io || saw_not_found
+}
+
 fn refresh_or_lock(state: &mut Option<Unlocked>) -> Result<&mut Unlocked> {
     if let Some(unlocked) = state.as_mut() {
         if let Err(error) = refresh_unlocked_from_disk(unlocked) {
-            *state = None;
+            if should_lock_on_refresh_error(&error) {
+                *state = None;
+            }
             return Err(error);
         }
     }
@@ -1854,7 +1888,9 @@ fn execute_cancellable(
                         }
                     }
                     if let Some(error) = last_err {
-                        *state = None;
+                        if should_lock_on_refresh_error(&error) {
+                            *state = None;
+                        }
                         return Err(error);
                     }
                 }

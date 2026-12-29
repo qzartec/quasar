@@ -981,7 +981,11 @@ fn show_hero_card(
                         #[cfg(windows)]
                         let platform_tag = "Windows x64";
                         #[cfg(not(windows))]
-                        let platform_tag = "Fedora Linux x86_64";
+                        let platform_tag = if env!("QUASAR_RELEASE_VERSION").contains(".fc") {
+                            "Fedora Linux x86_64"
+                        } else {
+                            "Linux x86_64"
+                        };
                         pill_chip(
                             ui,
                             platform_tag,

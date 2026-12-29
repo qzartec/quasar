@@ -17,6 +17,10 @@ use std::{
 
 pub const SERVER_NAME: &str = if cfg!(windows) { "VcXsrv" } else { "Xephyr" };
 
+const MAX_AUTO_RESTARTS: u8 = 3;
+const AUTO_RESTART_DELAYS_MS: [u64; 3] = [0, 1_000, 3_000];
+
+#[derive(Clone)]
 pub struct Query {
     pub host: String,
     pub port: u16,
@@ -33,10 +37,31 @@ impl Query {
     }
 }
 
+#[derive(Clone)]
+struct PinnedSession {
+    display_number: u16,
+    temporary: Arc<tempfile::TempDir>,
+    authority: PathBuf,
+    #[cfg(windows)]
+    cookie: [u8; 16],
+}
+
+#[derive(Clone)]
+struct LaunchSpec {
+    offset: u16,
+    dpi: Option<u16>,
+    query: Option<Query>,
+    access: AccessMode,
+    pinned: Option<PinnedSession>,
+}
+
 #[derive(Default)]
 pub struct Manager {
     pending: Option<Pending>,
     server: Option<Server>,
+    launch_spec: Option<LaunchSpec>,
+    restart_attempts: u8,
+    restart_at: Option<Instant>,
     pub message: String,
     pub error: String,
 }
@@ -65,6 +90,20 @@ impl Manager {
         if self.busy() {
             return;
         }
+        let spec = LaunchSpec {
+            offset,
+            dpi,
+            query,
+            access,
+            pinned: None,
+        };
+        self.launch_spec = Some(spec.clone());
+        self.restart_attempts = 0;
+        self.restart_at = None;
+        self.spawn_from_spec(spec);
+    }
+
+    fn spawn_from_spec(&mut self, spec: LaunchSpec) {
         self.error.clear();
         self.message.clear();
         let (send, receive) = mpsc::channel();
@@ -73,11 +112,12 @@ impl Manager {
         match thread::Builder::new()
             .name("codebase-x11-server".into())
             .spawn(move || {
-                let _ = send.send(Server::start(
-                    offset,
-                    dpi,
-                    query.as_ref(),
-                    access,
+                let _ = send.send(Server::start_with_pinned(
+                    spec.offset,
+                    spec.dpi,
+                    spec.query.as_ref(),
+                    spec.access,
+                    spec.pinned,
                     &cancelled,
                 ));
             }) {
@@ -94,13 +134,16 @@ impl Manager {
     }
 
     pub fn busy(&self) -> bool {
-        self.pending.is_some() || self.server.is_some()
+        self.pending.is_some() || self.server.is_some() || self.restart_at.is_some()
     }
     pub fn starting(&self) -> bool {
-        self.pending.is_some()
+        self.pending.is_some() || self.restart_at.is_some()
     }
 
     pub fn stop(&mut self) {
+        self.restart_at = None;
+        self.restart_attempts = 0;
+        self.launch_spec = None;
         if let Some(pending) = &self.pending {
             pending.cancel.store(true, Ordering::Relaxed);
             self.message = crate::i18n::text("msg.840c8388d7a206de").into();
@@ -111,9 +154,11 @@ impl Manager {
     }
 
     pub fn can_stop(&self) -> bool {
-        self.pending
-            .as_ref()
-            .is_some_and(|pending| !pending.cancel.load(Ordering::Relaxed))
+        self.restart_at.is_some()
+            || self
+                .pending
+                .as_ref()
+                .is_some_and(|pending| !pending.cancel.load(Ordering::Relaxed))
             || self
                 .server
                 .as_ref()
@@ -136,6 +181,14 @@ impl Manager {
     }
 
     pub fn poll(&mut self) {
+        if let Some(at) = self.restart_at {
+            if Instant::now() >= at {
+                self.restart_at = None;
+                if let Some(spec) = self.launch_spec.clone() {
+                    self.spawn_from_spec(spec);
+                }
+            }
+        }
         if let Some(pending) = &self.pending {
             let result = match pending.result.try_recv() {
                 Ok(result) => Some(result),
@@ -146,11 +199,18 @@ impl Manager {
                 )))),
             };
             if let Some(result) = result {
-                let pending = self.pending.take().expect("pending startup");
+                let Some(pending) = self.pending.take() else {
+                    return;
+                };
                 let _ = pending.worker.join();
                 match (pending.cancel.load(Ordering::Relaxed), result) {
                     (true, _) => self.message = crate::i18n::text("msg.06c4f13c434d92dd").into(),
                     (false, Ok(server)) => {
+                        if let Some(spec) = &mut self.launch_spec {
+                            if let Some(pinned) = &server.pinned {
+                                spec.pinned = Some(pinned.clone());
+                            }
+                        }
                         self.message = crate::tr_format!(
                             "msg.f14c574b425b0f61",
                             server.display,
@@ -161,10 +221,13 @@ impl Manager {
                     (false, Err(error)) => {
                         self.message.clear();
                         self.error = format!("{error:#}");
+                        self.schedule_auto_restart();
                     }
                 }
             }
         }
+        let mut exited_unexpectedly = false;
+        let mut clear_server = false;
         if let Some(server) = &mut self.server {
             if let Some(child) = &mut server.child {
                 match child.try_wait() {
@@ -175,10 +238,11 @@ impl Manager {
                                 SERVER_NAME = SERVER_NAME,
                                 status = status
                             );
+                            exited_unexpectedly = true;
                         }
                         self.message =
                             crate::tr_format!("msg.16421b5fd177a0e6", SERVER_NAME = SERVER_NAME);
-                        self.server = None;
+                        clear_server = true;
                     }
                     Ok(None) => {
                         if server
@@ -193,16 +257,40 @@ impl Manager {
                             "msg.6dfdb04faa74a957",
                             SERVER_NAME = SERVER_NAME,
                             error = error
-                        )
+                        );
+                        clear_server = true;
                     }
                 }
             }
         }
+        if clear_server {
+            self.server = None;
+            if exited_unexpectedly {
+                self.schedule_auto_restart();
+            }
+        }
+    }
+
+    fn schedule_auto_restart(&mut self) {
+        if self.launch_spec.is_none() {
+            return;
+        }
+        if self.restart_attempts >= MAX_AUTO_RESTARTS {
+            self.launch_spec = None;
+            self.restart_at = None;
+            return;
+        }
+        let delay_ms = AUTO_RESTART_DELAYS_MS
+            [usize::from(self.restart_attempts).min(AUTO_RESTART_DELAYS_MS.len() - 1)];
+        self.restart_attempts = self.restart_attempts.saturating_add(1);
+        self.restart_at = Some(Instant::now() + Duration::from_millis(delay_ms));
     }
 }
 
 impl Drop for Manager {
     fn drop(&mut self) {
+        self.restart_at = None;
+        self.launch_spec = None;
         if let Some(pending) = self.pending.take() {
             pending.cancel.store(true, Ordering::Relaxed);
             let _ = thread::Builder::new()
@@ -222,16 +310,19 @@ struct Server {
     display: String,
     authority: PathBuf,
     stopping: Option<Instant>,
-    _temporary: Option<tempfile::TempDir>,
+    pinned: Option<PinnedSession>,
 }
 
 impl Server {
+    
+
     #[cfg(target_os = "linux")]
-    fn start(
+    fn start_with_pinned(
         offset: u16,
         dpi: Option<u16>,
         query: Option<&Query>,
         access: AccessMode,
+        pinned: Option<PinnedSession>,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         check_start(cancelled)?;
@@ -239,19 +330,30 @@ impl Server {
             std::env::var_os("DISPLAY").is_some_and(|value| !value.is_empty()),
             crate::i18n::text("msg.949000afd4e809c5")
         );
-        let number = (offset..=offset.saturating_add(127))
-            .find(|number| {
-                !Path::new(&format!("/tmp/.X{number}-lock")).exists()
-                    && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
-                    && ((query.is_none() && access != AccessMode::Full)
-                        || tcp_display_available(*number))
-            })
-            .context(crate::i18n::text("msg.053a85d9f1256513"))?;
-        let temporary = tempfile::Builder::new().prefix("codebase-x11-").tempdir()?;
-        let authority = temporary.path().join("Xauthority");
+        let (number, temporary, authority) = if let Some(pinned) = pinned {
+            (pinned.display_number, pinned.temporary, pinned.authority)
+        } else {
+            let number = (offset..=offset.saturating_add(127))
+                .find(|number| {
+                    !Path::new(&format!("/tmp/.X{number}-lock")).exists()
+                        && !Path::new(&format!("/tmp/.X11-unix/X{number}")).exists()
+                        && ((query.is_none() && access != AccessMode::Full)
+                            || tcp_display_available(*number))
+                })
+                .context(crate::i18n::text("msg.053a85d9f1256513"))?;
+            let temporary = Arc::new(tempfile::Builder::new().prefix("codebase-x11-").tempdir()?);
+            let authority = temporary.path().join("Xauthority");
+            let display_str = format!(":{number}");
+            prepare_authority(&authority, &display_str, cancelled)?;
+            (number, temporary, authority)
+        };
         let display = format!(":{number}");
-        prepare_authority(&authority, &display, cancelled)?;
         let log = temporary.path().join("xephyr.log");
+        let pinned_session = PinnedSession {
+            display_number: number,
+            temporary: Arc::clone(&temporary),
+            authority: authority.clone(),
+        };
         let mut command = Command::new("Xephyr");
         command
             .arg(&display)
@@ -321,7 +423,7 @@ impl Server {
             display,
             authority,
             stopping: None,
-            _temporary: Some(temporary),
+            pinned: Some(pinned_session),
         };
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
@@ -351,25 +453,42 @@ impl Server {
     }
 
     #[cfg(windows)]
-    fn start(
+    fn start_with_pinned(
         offset: u16,
         dpi: Option<u16>,
         query: Option<&Query>,
         access: AccessMode,
+        pinned: Option<PinnedSession>,
         cancelled: &AtomicBool,
     ) -> Result<Self> {
         check_start(cancelled)?;
-        let number = (offset..=offset.saturating_add(127).min(u16::MAX - 6000))
-            .find(|number| tcp_display_available(*number))
-            .context(crate::i18n::text("msg.053a85d9f1256513"))?;
-        let temporary = tempfile::Builder::new().prefix("codebase-x11-").tempdir()?;
-        let authority = temporary.path().join("Xauthority");
-        let mut cookie = [0; 16];
-        OsRng
-            .try_fill_bytes(&mut cookie)
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9be11cf5cef58e9c")))?;
-        write_windows_authority(&authority, number, &cookie)?;
+        let (number, temporary, authority, cookie) = if let Some(pinned) = pinned {
+            (
+                pinned.display_number,
+                pinned.temporary,
+                pinned.authority,
+                pinned.cookie,
+            )
+        } else {
+            let number = (offset..=offset.saturating_add(127).min(u16::MAX - 6000))
+                .find(|number| tcp_display_available(*number))
+                .context(crate::i18n::text("msg.053a85d9f1256513"))?;
+            let temporary = Arc::new(tempfile::Builder::new().prefix("codebase-x11-").tempdir()?);
+            let authority = temporary.path().join("Xauthority");
+            let mut cookie = [0; 16];
+            OsRng
+                .try_fill_bytes(&mut cookie)
+                .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9be11cf5cef58e9c")))?;
+            write_windows_authority(&authority, number, &cookie)?;
+            (number, temporary, authority, cookie)
+        };
         let log = temporary.path().join("vcxsrv.log");
+        let pinned_session = PinnedSession {
+            display_number: number,
+            temporary: Arc::clone(&temporary),
+            authority: authority.clone(),
+            cookie,
+        };
         let program = find_vcxsrv_in(
             ["ProgramFiles", "ProgramFiles(x86)"]
                 .into_iter()
@@ -423,7 +542,7 @@ impl Server {
             display,
             authority,
             stopping: None,
-            _temporary: Some(temporary),
+            pinned: Some(pinned_session),
         };
         let deadline = Instant::now() + Duration::from_secs(6);
         while Instant::now() < deadline {
@@ -458,8 +577,11 @@ impl Server {
             if let Some(child) = &mut self.child {
                 if matches!(child.try_wait(), Ok(None)) {
                     #[cfg(target_os = "linux")]
-                    unsafe {
-                        libc::kill(child.id() as libc::pid_t, libc::SIGTERM);
+                    {
+                        // SAFETY: `child` was spawned with `process_group(0)` so `-(child.id() as pid_t)` targets its own process group.
+                        unsafe {
+                            libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
+                        }
                     }
                     #[cfg(windows)]
                     let _ = child.kill();
@@ -504,10 +626,18 @@ pub fn find_xauth() -> Option<PathBuf> {
 }
 
 fn tcp_display_available(number: u16) -> bool {
-    use std::net::{Ipv4Addr, TcpListener};
-    6000_u16
-        .checked_add(number)
-        .is_some_and(|port| TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_ok())
+    use std::net::{Ipv4Addr, Ipv6Addr, TcpListener};
+    let Some(port) = 6000_u16.checked_add(number) else {
+        return false;
+    };
+    if TcpListener::bind((Ipv4Addr::UNSPECIFIED, port)).is_err() {
+        return false;
+    }
+    match TcpListener::bind((Ipv6Addr::UNSPECIFIED, port)) {
+        Ok(_) => true,
+        Err(err) if err.kind() == std::io::ErrorKind::AddrInUse => false,
+        Err(_) => true,
+    }
 }
 
 fn set_dpi(command: &mut Command, dpi: Option<u16>) {
@@ -531,7 +661,7 @@ impl Drop for Server {
             return;
         };
         let tree = self._tree.take();
-        let temporary = self._temporary.take();
+        let pinned = self.pinned.take();
         if matches!(child.try_wait(), Ok(Some(_))) {
             return;
         }
@@ -543,11 +673,18 @@ impl Drop for Server {
                     thread::sleep(Duration::from_millis(15));
                 }
                 if matches!(child.try_wait(), Ok(None)) {
+                    #[cfg(target_os = "linux")]
+                    {
+                        // SAFETY: `child` is process group leader (`process_group(0)`).
+                        unsafe {
+                            libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+                        }
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
                 }
                 drop(tree);
-                drop(temporary);
+                drop(pinned);
             });
     }
 }
@@ -623,7 +760,7 @@ fn write_windows_authority(path: &Path, number: u16, cookie: &[u8; 16]) -> Resul
         file.write_all(field)?;
     }
     drop(file);
-    let _ = crate::network_proxy::restrict_file_to_current_user(path);
+    crate::network_proxy::restrict_file_to_current_user(path)?;
     Ok(())
 }
 

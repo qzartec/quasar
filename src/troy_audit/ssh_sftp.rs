@@ -452,10 +452,75 @@ impl SshExecTransport for OpenSshExecTransport {
 // In-process pipe adapters + Native `ssh2` Exec / SFTP transports & Hybrid fallback
 // ---------------------------------------------------------------------------
 
+const CHANNEL_PIPE_READ_TIMEOUT: Duration = Duration::from_secs(20);
+const CHANNEL_PIPE_POLL_SLICE: Duration = Duration::from_millis(200);
+
+fn classify_ssh_io_error_kind(message: &str) -> io::ErrorKind {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        io::ErrorKind::TimedOut
+    } else if lower.contains("connection reset") || lower.contains("forcibly closed") {
+        io::ErrorKind::ConnectionReset
+    } else if lower.contains("broken pipe") {
+        io::ErrorKind::BrokenPipe
+    } else if lower.contains("connection aborted") {
+        io::ErrorKind::ConnectionAborted
+    } else if lower.contains("connection refused") {
+        io::ErrorKind::ConnectionRefused
+    } else if lower.contains("unexpected eof")
+        || lower.contains("connection closed")
+        || lower.contains("failed to fill whole buffer")
+        || lower.contains("failed getting banner")
+        || lower.contains("session(-13)")
+    {
+        io::ErrorKind::UnexpectedEof
+    } else if lower.contains("permission denied") || lower.contains("access denied") {
+        io::ErrorKind::PermissionDenied
+    } else if lower.contains("no such file") || lower.contains("not found") {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    }
+}
+
+const SSH_FX_NO_CONNECTION: u32 = 6;
+const SSH_FX_CONNECTION_LOST: u32 = 7;
+
+fn sftp_status_to_io_error(st: &SftpStatusError) -> io::Error {
+    let kind = match st.code {
+        SSH_FX_PERMISSION_DENIED => io::ErrorKind::PermissionDenied,
+        SSH_FX_NO_SUCH_FILE => io::ErrorKind::NotFound,
+        SSH_FX_NO_CONNECTION | SSH_FX_CONNECTION_LOST => io::ErrorKind::ConnectionReset,
+        _ => classify_ssh_io_error_kind(&st.message),
+    };
+    io::Error::new(kind, st.to_string())
+}
+
+fn anyhow_to_typed_io_error(err: anyhow::Error) -> io::Error {
+    if let Some(st) = err.downcast_ref::<SftpStatusError>() {
+        return sftp_status_to_io_error(st);
+    }
+    if let Some(io_err) = err.downcast_ref::<io::Error>() {
+        return io::Error::new(io_err.kind(), err.to_string());
+    }
+    for cause in err.chain() {
+        if let Some(st) = cause.downcast_ref::<SftpStatusError>() {
+            return sftp_status_to_io_error(st);
+        }
+        if let Some(io_err) = cause.downcast_ref::<io::Error>() {
+            return io::Error::new(io_err.kind(), err.to_string());
+        }
+    }
+    let text = err.to_string();
+    io::Error::new(classify_ssh_io_error_kind(&text), text)
+}
+
 struct ChannelPipeReader {
     rx: mpsc::Receiver<io::Result<Vec<u8>>>,
     buf: Vec<u8>,
     pos: usize,
+    read_timeout: Duration,
+    cancel: Option<Arc<AtomicBool>>,
 }
 
 impl ChannelPipeReader {
@@ -464,8 +529,22 @@ impl ChannelPipeReader {
             rx,
             buf: Vec::new(),
             pos: 0,
+            read_timeout: CHANNEL_PIPE_READ_TIMEOUT,
+            cancel: None,
         }
     }
+
+    fn with_cancel(rx: mpsc::Receiver<io::Result<Vec<u8>>>, cancel: Arc<AtomicBool>) -> Self {
+        Self {
+            rx,
+            buf: Vec::new(),
+            pos: 0,
+            read_timeout: CHANNEL_PIPE_READ_TIMEOUT,
+            cancel: Some(cancel),
+        }
+    }
+
+    
 }
 
 impl Read for ChannelPipeReader {
@@ -473,6 +552,7 @@ impl Read for ChannelPipeReader {
         if out.is_empty() {
             return Ok(0);
         }
+        let deadline = Instant::now() + self.read_timeout;
         loop {
             if self.pos < self.buf.len() {
                 let avail = &self.buf[self.pos..];
@@ -485,14 +565,36 @@ impl Read for ChannelPipeReader {
                 }
                 return Ok(take);
             }
-            match self.rx.recv() {
+            if let Some(ref c) = self.cancel {
+                if c.load(Ordering::Acquire) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "SSH channel read cancelled",
+                    ));
+                }
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!(
+                        "SSH channel read timed out after {}s",
+                        self.read_timeout.as_secs().max(1)
+                    ),
+                ));
+            }
+            let slice = deadline
+                .saturating_duration_since(now)
+                .min(CHANNEL_PIPE_POLL_SLICE);
+            match self.rx.recv_timeout(slice) {
                 Ok(Ok(chunk)) if chunk.is_empty() => continue,
                 Ok(Ok(chunk)) => {
                     self.buf = chunk;
                     self.pos = 0;
                 }
                 Ok(Err(err)) => return Err(err),
-                Err(_) => return Ok(0),
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(0),
             }
         }
     }
@@ -703,13 +805,16 @@ impl Ssh2SessionPool {
                 || true,
                 &mut tried_pw,
             ) {
-                Ok(session) => return Ok(session),
+                Ok(session) => {
+                    session.session.set_keepalive(true, 15);
+                    return Ok(session);
+                }
                 Err((status, msg)) => {
                     let text = msg
                         .filter(|m| !m.trim().is_empty())
                         .unwrap_or_else(|| format!("SSH2 connection failed ({status:?})"));
                     let retryable = is_transient_ssh_banner_or_close(&text);
-                    last_err = Some(io::Error::other(text));
+                    last_err = Some(io::Error::new(classify_ssh_io_error_kind(&text), text));
                     if retryable && attempt < BACKOFF_MS.len() {
                         if !sleep_cancellable(Duration::from_millis(BACKOFF_MS[attempt]), cancel) {
                             return Err(io::Error::new(
@@ -723,7 +828,9 @@ impl Ssh2SessionPool {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| io::Error::other("SSH2 connection failed")))
+        Err(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::ConnectionReset, "SSH2 connection failed")
+        }))
     }
 
     /// Checks out a healthy pooled session `(conn, true)` or dials a fresh one `(conn, false)`.
@@ -746,6 +853,7 @@ impl Ssh2SessionPool {
             if returned_at.elapsed() > SSH2_POOL_KEEPALIVE_CHECK_AFTER {
                 conn.session.set_blocking(true);
                 conn.session.set_timeout(3_000);
+                conn.session.set_keepalive(true, 15);
                 if conn.session.keepalive_send().is_err() {
                     drop(conn);
                     continue;
@@ -993,6 +1101,8 @@ impl SshExecTransport for Ssh2ExecTransport {
             })
             .map_err(|e| io::Error::other(format!("failed to spawn ssh2 exec pump: {e}")))?;
 
+        let reader_cancel = Arc::clone(&killed);
+        let stderr_cancel = Arc::clone(&killed);
         let killer: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
             killed.store(true, Ordering::Release);
         });
@@ -1003,8 +1113,8 @@ impl SshExecTransport for Ssh2ExecTransport {
         });
 
         Ok(ExecStreamHandle {
-            stdout: Box::new(ChannelPipeReader::new(stdout_rx)),
-            stderr: Box::new(ChannelPipeReader::new(stderr_rx)),
+            stdout: Box::new(ChannelPipeReader::with_cancel(stdout_rx, reader_cancel)),
+            stderr: Box::new(ChannelPipeReader::with_cancel(stderr_rx, stderr_cancel)),
             killer,
             wait_exit,
         })
@@ -1241,24 +1351,67 @@ pub fn build_hybrid_ssh_transports(
 }
 
 /// Builds the Tier 1 GNU `find` command for `root`.
+///
+/// Traverses `root` with `-xdev` and, on Linux Btrfs volumes, also scans disjoint same-source
+/// Btrfs subvolume mounts beneath `root` (such as `/home` when scanning `/`) while skipping
+/// foreign filesystems, overmounts, and overlapping bind/top-level mounts.
 #[must_use]
 pub fn build_gnu_find_command(root: &str) -> String {
     let q = posix_shell_quote(root);
-    format!(
-        "sh -c 'export LC_ALL=C; exec find -H \"$1\" -xdev -printf \"%y\\0%D\\0%i\\0%n\\0%b\\0%s\\0%u\\0%p\\0\"' _ {q}"
-    )
+    let body = concat!(
+        "export LC_ALL=C; R=$1; ",
+        "find -H \"$1\" -xdev -printf \"%y\\0%D\\0%i\\0%n\\0%b\\0%s\\0%u\\0%p\\0\"; rc=$?; ",
+        "if [ -r /proc/self/mountinfo ]; then ",
+        "set -f; rn=${R%/}; [ -z \"$rn\" ] && rn=/; rmp=; rmr=; rfs=; rsrc=; ",
+        "while IFS= read -r l; do ",
+        "case \"$l\" in *\" - \"*) ;; *) continue ;; esac; ",
+        "lf=${l%% - *}; rf=${l#* - }; ",
+        "set -- $lf; mr=$4; mp=$5; set -- $rf; fs=$1; src=$2; ",
+        "case \"$mp\" in *\\\\*) mp=$(printf \"%b\" \"$mp\") ;; esac; ",
+        "case \"$mr\" in *\\\\*) mr=$(printf \"%b\" \"$mr\") ;; esac; ",
+        "case \"$mp\" in /) ok=1 ;; *) case \"$rn\" in \"$mp\"|\"$mp\"/*) ok=1 ;; *) ok=0 ;; esac ;; esac; ",
+        "if [ \"$ok\" = 1 ] && [ \"${#mp}\" -ge \"${#rmp}\" ]; then rmp=$mp; rmr=$mr; rfs=$fs; rsrc=$src; fi; ",
+        "done < /proc/self/mountinfo; ",
+        "if [ \"$rfs\" = btrfs ]; then ",
+        "if [ \"$rmp\" = / ]; then tl=${rn#/}; else tl=${rn#\"$rmp\"}; tl=${tl#/}; fi; ",
+        "if [ -z \"$tl\" ]; then ri=$rmr; elif [ \"$rmr\" = / ]; then ri=\"/$tl\"; else ri=\"$rmr/$tl\"; fi; ",
+        "seen=\"$ri\"; ",
+        "while IFS= read -r l; do ",
+        "case \"$l\" in *\" - \"*) ;; *) continue ;; esac; ",
+        "lf=${l%% - *}; rf=${l#* - }; ",
+        "set -- $lf; mr=$4; mp=$5; set -- $rf; fs=$1; src=$2; ",
+        "[ \"$fs\" = btrfs ] && [ \"$src\" = \"$rsrc\" ] || continue; ",
+        "case \"$mp\" in *\\\\*) mp=$(printf \"%b\" \"$mp\") ;; esac; ",
+        "case \"$mr\" in *\\\\*) mr=$(printf \"%b\" \"$mr\") ;; esac; ",
+        "[ \"$mp\" = \"$rn\" ] && continue; ",
+        "case \"$rn\" in /) case \"$mp\" in /*) ;; *) continue ;; esac ;; *) case \"$mp\" in \"$rn\"/*) ;; *) continue ;; esac ;; esac; ",
+        "if command -v stat >/dev/null 2>&1; then [ \"$(stat -f -c %T \"$mp\" 2>/dev/null)\" = btrfs ] || continue; fi; ",
+        "ov=0; OLDIFS=$IFS; IFS=\"\n\"; ",
+        "for s in $seen; do ",
+        "if [ \"$s\" = \"$mr\" ] || [ \"$s\" = / ] || [ \"$mr\" = / ]; then ov=1; break; fi; ",
+        "case \"$mr\" in \"$s\"/*) ov=1; break ;; esac; ",
+        "case \"$s\" in \"$mr\"/*) ov=1; break ;; esac; ",
+        "done; IFS=$OLDIFS; ",
+        "[ \"$ov\" = 1 ] && continue; ",
+        "seen=\"$seen\n$mr\"; ",
+        "find -H \"$mp\" -xdev -printf \"%y\\0%D\\0%i\\0%n\\0%b\\0%s\\0%u\\0%p\\0\"; ",
+        "done < /proc/self/mountinfo; ",
+        "fi; fi; exit \"$rc\""
+    );
+    format!("sh -c '{body}' _ {q}")
 }
 
 /// Builds the Tier 2a inline read-only `python3` `os.scandir` command emitting the exact same
-/// 8-field NUL-delimited record format as Tier 1 GNU `find` (`follow_symlinks=False`, same `st_dev`).
+/// 8-field NUL-delimited record format as Tier 1 GNU `find` (`follow_symlinks=False`, same
+/// filesystem including disjoint same-pool Linux Btrfs subvolumes).
 #[must_use]
 pub fn build_python3_scandir_command(root: &str) -> String {
     let q = posix_shell_quote(root);
     // Single-quoted Python script emitting: type\0dev\0ino\0nlink\0blocks\0size\0owner\0path\0
     // Strictly read-only, follows symlinked root once via os.stat(root) while never following child symlinks,
-    // stays on root st_dev, and reports permission errors to stderr.
+    // stays on root filesystem (including disjoint Btrfs subvolumes on the same pool), and reports permission errors to stderr.
     let script = concat!(
-        "import os,sys,stat,pwd\n",
+        "import os,sys,stat,pwd,re\n",
         "root=sys.argv[1]\n",
         "w=sys.stdout.buffer.write\n",
         "uc={}\n",
@@ -1269,8 +1422,68 @@ pub fn build_python3_scandir_command(root: &str) -> String {
         "  except Exception: r=str(u)\n",
         "  uc[u]=r\n",
         " return r\n",
+        "def norm(p):\n",
+        " t=p.rstrip('/')\n",
+        " return '/' if (not t and p.startswith('/')) else t\n",
+        "def sub(a,b):\n",
+        " return a!=b and (b.startswith('/') if a=='/' else b.startswith(a+'/'))\n",
+        "def ov(a,b):\n",
+        " return a==b or sub(a,b) or sub(b,a)\n",
+        "def ue(s):\n",
+        " return os.fsdecode(re.sub(rb'\\\\([0-7]{3})',lambda m:bytes([int(m.group(1),8)]),s.encode('utf-8','surrogateescape')))\n",
         "rs=os.stat(root)\n",
         "rdev=rs.st_dev\n",
+        "sroot=norm(root)\n",
+        "croot=norm(os.path.realpath(root))\n",
+        "btrfs=False;amp=set();bmp=set();adev=set();rfsid=0\n",
+        "try:\n",
+        " act={}\n",
+        " with open('/proc/self/mountinfo','r',encoding='utf-8',errors='surrogateescape') as f:\n",
+        "  for ln in f:\n",
+        "   if ' - ' not in ln: continue\n",
+        "   lf,rf=ln.split(' - ',1);lp=lf.split();rp=rf.split()\n",
+        "   if len(lp)<5 or len(rp)<2: continue\n",
+        "   act[norm(ue(lp[4]))]=(norm(ue(lp[3])),rp[0],ue(rp[1]))\n",
+        " rm=None\n",
+        " for mp,info in act.items():\n",
+        "  if mp=='/' or croot==mp or croot.startswith(mp+'/'):\n",
+        "   if rm is None or len(mp)>=len(rm[0]): rm=(mp,info)\n",
+        " if rm and rm[1][1].lower()=='btrfs':\n",
+        "  btrfs=True;rmp,(rmr,_,rsrc)=rm\n",
+        "  tl=croot[1:] if rmp=='/' else croot[len(rmp):].lstrip('/')\n",
+        "  ri=rmr if not tl else ('/'+tl if rmr=='/' else rmr+'/'+tl)\n",
+        "  cands=[];subs=[]\n",
+        "  for mp,(mr,fs,src) in act.items():\n",
+        "   if sub(croot,mp):\n",
+        "    subs.append(mp)\n",
+        "    if fs.lower()=='btrfs' and src==rsrc: cands.append((mp,mr))\n",
+        "  cands.sort(key=lambda x:(len(x[0]),x[0]))\n",
+        "  cov=[ri]\n",
+        "  for mp,mr in cands:\n",
+        "   if any(ov(x,mr) for x in cov): continue\n",
+        "   cov.append(mr);amp.add(mp)\n",
+        "   try: adev.add(os.stat(mp).st_dev)\n",
+        "   except OSError: pass\n",
+        "  bmp={mp for mp in subs if mp not in amp}\n",
+        "  try: rfsid=os.statvfs(croot).f_fsid\n",
+        "  except OSError: rfsid=0\n",
+        "except OSError: pass\n",
+        "def same_fs(p,dev):\n",
+        " if dev==rdev: return True\n",
+        " if not btrfs: return False\n",
+        " lp=norm(p)\n",
+        " if croot!=sroot:\n",
+        "  if lp==sroot: lp=croot\n",
+        "  elif lp.startswith(sroot+'/'): lp=croot.rstrip('/')+lp[len(sroot):]\n",
+        " if lp in bmp: return False\n",
+        " if lp in amp or dev in adev: return True\n",
+        " if rfsid:\n",
+        "  try:\n",
+        "   if os.statvfs(p).f_fsid==rfsid:\n",
+        "    adev.add(dev)\n",
+        "    return True\n",
+        "  except OSError: pass\n",
+        " return False\n",
         "stk=[root]\n",
         "while stk:\n",
         " d=stk.pop()\n",
@@ -1289,7 +1502,7 @@ pub fn build_python3_scandir_command(root: &str) -> String {
         "    else: k='o'\n",
         "    blk=getattr(st,'st_blocks',(st.st_size+511)//512)\n",
         "    w(f'{k}\\0{st.st_dev}\\0{st.st_ino}\\0{st.st_nlink}\\0{blk}\\0{st.st_size}\\0{owner(st.st_uid)}\\0{e.path}\\0'.encode('utf-8','surrogateescape'))\n",
-        "    if k=='d' and st.st_dev==rdev: stk.append(e.path)\n",
+        "    if k=='d' and same_fs(e.path,st.st_dev): stk.append(e.path)\n",
         " except OSError as ex:\n",
         "  sys.stderr.write(f'Permission denied: {d}: {ex}\\n')\n"
     );
@@ -3270,12 +3483,13 @@ impl SftpChannelFactory for Ssh2SftpChannelFactory {
                 })
                 .map_err(|e| anyhow!("failed to spawn ssh2 sftp pump: {e}"))?;
 
+            let reader_stop = Arc::clone(&drop_stop);
             let on_drop: Box<dyn FnOnce() + Send> = Box::new(move || {
                 drop_stop.store(true, Ordering::Release);
             });
 
             match PipelinedSftpChannel::connect(
-                Box::new(ChannelPipeReader::new(from_remote_rx)),
+                Box::new(ChannelPipeReader::with_cancel(from_remote_rx, reader_stop)),
                 Box::new(ChannelPipeWriter::new(to_remote_tx)),
                 Some(on_drop),
             ) {
@@ -3559,11 +3773,41 @@ impl SftpScanDriver {
                 }
             }
 
+            let requeue_unfinished = |in_flight: &HashMap<u32, BfsInFlight>,
+                                          active_handles: &VecDeque<(String, Vec<u8>, usize)>| {
+                let mut unfinished: HashSet<String> = HashSet::new();
+                for req in in_flight.values() {
+                    match req {
+                        BfsInFlight::OpenDir { dir_path }
+                        | BfsInFlight::ReadDir { dir_path, .. } => {
+                            unfinished.insert(dir_path.clone());
+                        }
+                        BfsInFlight::Close { .. } => {}
+                    }
+                }
+                for (dir_path, _, _) in active_handles {
+                    unfinished.insert(dir_path.clone());
+                }
+                if !unfinished.is_empty() {
+                    let (lock, cv) = &**queue;
+                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let count = unfinished.len();
+                    for dir in unfinished {
+                        st.pending_dirs.push_front(dir);
+                    }
+                    st.active_dirs = st.active_dirs.saturating_sub(count);
+                    cv.notify_all();
+                }
+            };
+
             if sent_any {
-                ch.flush().map_err(|e| ScanError::Io {
-                    path: PathBuf::from(root_str),
-                    message: e.to_string(),
-                })?;
+                if let Err(e) = ch.flush() {
+                    requeue_unfinished(&in_flight, &active_handles);
+                    return Err(ScanError::Io {
+                        path: PathBuf::from(root_str),
+                        message: e.to_string(),
+                    });
+                }
             }
 
             if in_flight.is_empty() {
@@ -3582,26 +3826,28 @@ impl SftpScanDriver {
             waiting_reply.store(true, Ordering::Release);
             let recv_res = ch.recv_packet();
             waiting_reply.store(false, Ordering::Release);
-            let (ptype, payload) = recv_res.map_err(|e| {
-                if cancel.is_stopping() {
-                    return ScanError::Cancelled;
-                }
-                if stalled.load(Ordering::Acquire) {
-                    return ScanError::Io {
+            let (ptype, payload) = match recv_res {
+                Ok(pair) => pair,
+                Err(e) => {
+                    requeue_unfinished(&in_flight, &active_handles);
+                    if cancel.is_stopping() {
+                        return Err(ScanError::Cancelled);
+                    }
+                    if stalled.load(Ordering::Acquire) {
+                        return Err(ScanError::Io {
+                            path: PathBuf::from(root_str),
+                            message: format!(
+                                "SFTP scan stalled (no reply within {}s)",
+                                stall_timeout.as_secs().max(1)
+                            ),
+                        });
+                    }
+                    return Err(ScanError::Io {
                         path: PathBuf::from(root_str),
-                        message: format!(
-                            "SFTP scan stalled (no reply within {}s)",
-                            stall_timeout.as_secs().max(1)
-                        ),
-                    };
+                        message: e.to_string(),
+                    });
                 }
-                // Back off window on transient errors if caller retries.
-                window = (window / 2).max(SFTP_BFS_MIN_WINDOW);
-                ScanError::Io {
-                    path: PathBuf::from(root_str),
-                    message: e.to_string(),
-                }
-            })?;
+            };
             last_activity_ms.store(scan_started.elapsed().as_millis() as u64, Ordering::Release);
             let mut r = WireIn::new(&payload);
             let resp_id = r.u32().map_err(|e| ScanError::Io {
@@ -3860,35 +4106,60 @@ impl ScanDriver for SftpScanDriver {
             if let Ok(mut g) = worker_trackers.lock() {
                 g.push((Arc::clone(&waiting_reply), Arc::clone(&last_activity_ms)));
             }
+            let factory = Arc::clone(&self.factory);
             let q = Arc::clone(&shared);
             let root_owned = root_str.clone();
             let cancel_clone = cancel.clone();
             let tx_clone = tx.clone();
             let err_slot = Arc::clone(&worker_errors);
             let stalled_clone = Arc::clone(&stalled);
+            let killers_arc = Arc::clone(&channel_killers);
             handles.push(std::thread::spawn(move || {
-                if let Err(err) = Self::run_channel_bfs(
-                    &mut primary,
-                    &root_owned,
-                    window_limit,
-                    &q,
-                    &cancel_clone,
-                    &tx_clone,
-                    scan_started,
-                    stall_timeout,
-                    &stalled_clone,
-                    &waiting_reply,
-                    &last_activity_ms,
-                ) {
-                    if let Ok(mut guard) = err_slot.lock() {
-                        if guard.is_none() {
-                            *guard = Some(err);
+                let mut retries = 0usize;
+                loop {
+                    match Self::run_channel_bfs(
+                        &mut primary,
+                        &root_owned,
+                        window_limit,
+                        &q,
+                        &cancel_clone,
+                        &tx_clone,
+                        scan_started,
+                        stall_timeout,
+                        &stalled_clone,
+                        &waiting_reply,
+                        &last_activity_ms,
+                    ) {
+                        Ok(()) => break,
+                        Err(err) => {
+                            if !matches!(err, ScanError::Cancelled)
+                                && !cancel_clone.is_stopping()
+                                && !stalled_clone.load(Ordering::Acquire)
+                                && retries < 3
+                            {
+                                retries += 1;
+                                if let Ok(fresh) = factory.open_channel() {
+                                    if let Some(k) = fresh.killer() {
+                                        if let Ok(mut g) = killers_arc.lock() {
+                                            g.push(k);
+                                        }
+                                    }
+                                    primary = fresh;
+                                    continue;
+                                }
+                            }
+                            if let Ok(mut guard) = err_slot.lock() {
+                                if guard.is_none() {
+                                    *guard = Some(err);
+                                }
+                            }
+                            let (lock, cv) = &*q;
+                            let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            st.done = true;
+                            cv.notify_all();
+                            break;
                         }
                     }
-                    let (lock, cv) = &*q;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.done = true;
-                    cv.notify_all();
                 }
             }));
         }
@@ -3951,28 +4222,46 @@ impl ScanDriver for SftpScanDriver {
                 if let Ok(mut g) = trackers_arc.lock() {
                     g.push((Arc::clone(&waiting_reply), Arc::clone(&last_activity_ms)));
                 }
-                if let Err(err) = Self::run_channel_bfs(
-                    &mut ch,
-                    &root_owned,
-                    window_limit,
-                    &q,
-                    &cancel_clone,
-                    &tx_clone,
-                    scan_started,
-                    stall_timeout,
-                    &stalled_clone,
-                    &waiting_reply,
-                    &last_activity_ms,
-                ) {
-                    if let Ok(mut guard) = err_slot.lock() {
-                        if guard.is_none() {
-                            *guard = Some(err);
+                let mut aux_retries = 0usize;
+                loop {
+                    match Self::run_channel_bfs(
+                        &mut ch,
+                        &root_owned,
+                        window_limit,
+                        &q,
+                        &cancel_clone,
+                        &tx_clone,
+                        scan_started,
+                        stall_timeout,
+                        &stalled_clone,
+                        &waiting_reply,
+                        &last_activity_ms,
+                    ) {
+                        Ok(()) => break,
+                        Err(ScanError::Cancelled) => {
+                            let _ = &err_slot;
+                            break;
+                        }
+                        Err(_) => {
+                            if cancel_clone.is_stopping()
+                                || done_flag.load(Ordering::Acquire)
+                                || stalled_clone.load(Ordering::Acquire)
+                                || aux_retries >= 2
+                            {
+                                break;
+                            }
+                            aux_retries += 1;
+                            let Ok(fresh) = factory.open_channel() else {
+                                break;
+                            };
+                            if let Some(k) = fresh.killer() {
+                                if let Ok(mut g) = killers_arc.lock() {
+                                    g.push(k);
+                                }
+                            }
+                            ch = fresh;
                         }
                     }
-                    let (lock, cv) = &*q;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.done = true;
-                    cv.notify_all();
                 }
             }));
         }
@@ -4156,16 +4445,14 @@ impl SftpReadStream {
             w.u32(len as u32);
             self.ch
                 .send_unflushed(SSH_FXP_READ, &w.into_vec())
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(anyhow_to_typed_io_error)?;
             self.in_flight
                 .insert(id, (self.next_req_offset, len, Instant::now()));
             self.next_req_offset = self.next_req_offset.saturating_add(len as u64);
             sent = true;
         }
         if sent {
-            self.ch
-                .flush()
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.ch.flush().map_err(anyhow_to_typed_io_error)?;
         }
         Ok(())
     }
@@ -4174,9 +4461,9 @@ impl SftpReadStream {
         let (ptype, payload) = self
             .ch
             .recv_packet()
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(anyhow_to_typed_io_error)?;
         let mut r = WireIn::new(&payload);
-        let id = r.u32().map_err(|e| io::Error::other(e.to_string()))?;
+        let id = r.u32().map_err(anyhow_to_typed_io_error)?;
         let Some((off, req_len, sent_at)) = self.in_flight.remove(&id) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4185,7 +4472,7 @@ impl SftpReadStream {
         };
         match ptype {
             SSH_FXP_DATA => {
-                let data = r.bytes().map_err(|e| io::Error::other(e.to_string()))?;
+                let data = r.bytes().map_err(anyhow_to_typed_io_error)?;
                 if data.is_empty() {
                     self.eof_offset = Some(self.eof_offset.map_or(off, |e| e.min(off)));
                 } else {
@@ -4199,12 +4486,12 @@ impl SftpReadStream {
                 Ok(())
             }
             SSH_FXP_STATUS => {
-                let st = r.status().map_err(|e| io::Error::other(e.to_string()))?;
+                let st = r.status().map_err(anyhow_to_typed_io_error)?;
                 if st.code == SSH_FX_EOF {
                     self.eof_offset = Some(self.eof_offset.map_or(off, |e| e.min(off)));
                     Ok(())
                 } else {
-                    Err(io::Error::other(st.to_string()))
+                    Err(sftp_status_to_io_error(&st))
                 }
             }
             _ => Err(io::Error::new(
@@ -4321,14 +4608,12 @@ impl SftpWriteStream {
         w.bytes(data);
         self.ch
             .send_unflushed(SSH_FXP_WRITE, &w.into_vec())
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(anyhow_to_typed_io_error)?;
         self.in_flight.insert(id, (data.len(), Instant::now()));
         self.next_offset = self.next_offset.saturating_add(data.len() as u64);
 
         if self.in_flight.len() >= self.tuner.effective_max_in_flight() {
-            self.ch
-                .flush()
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.ch.flush().map_err(anyhow_to_typed_io_error)?;
             self.recv_one_ack()?;
         }
         Ok(())
@@ -4338,7 +4623,7 @@ impl SftpWriteStream {
         let (ptype, payload) = self
             .ch
             .recv_packet()
-            .map_err(|e| io::Error::other(e.to_string()))?;
+            .map_err(anyhow_to_typed_io_error)?;
         if ptype != SSH_FXP_STATUS {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -4346,16 +4631,16 @@ impl SftpWriteStream {
             ));
         }
         let mut r = WireIn::new(&payload);
-        let id = r.u32().map_err(|e| io::Error::other(e.to_string()))?;
+        let id = r.u32().map_err(anyhow_to_typed_io_error)?;
         let Some((_, sent_at)) = self.in_flight.remove(&id) else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "mismatched SFTP write ack id",
             ));
         };
-        let st = r.status().map_err(|e| io::Error::other(e.to_string()))?;
+        let st = r.status().map_err(anyhow_to_typed_io_error)?;
         if st.code != SSH_FX_OK {
-            return Err(io::Error::other(st.to_string()));
+            return Err(sftp_status_to_io_error(&st));
         }
         self.tuner.on_full_chunk(sent_at.elapsed().as_millis() as u64);
         Ok(())
@@ -4367,9 +4652,7 @@ impl SftpWriteStream {
             self.flush_chunk(&pending)?;
         }
         if !self.in_flight.is_empty() {
-            self.ch
-                .flush()
-                .map_err(|e| io::Error::other(e.to_string()))?;
+            self.ch.flush().map_err(anyhow_to_typed_io_error)?;
         }
         while !self.in_flight.is_empty() {
             self.recv_one_ack()?;
@@ -4657,44 +4940,68 @@ impl SshSftpStorageBackend {
         visited.insert(src_root.to_string());
 
         while let Some((cur_dir, cur_rel)) = stack.pop() {
-            let _open_id = ch
+            let open_id = ch
                 .send_opendir(&cur_dir)
-                .map_err(|e| io::Error::other(e.to_string()))?;
-            ch.flush().map_err(|e| io::Error::other(e.to_string()))?;
-            let (pt, pl) = ch
-                .recv_packet()
-                .map_err(|e| io::Error::other(e.to_string()))?;
+                .map_err(anyhow_to_typed_io_error)?;
+            ch.flush().map_err(anyhow_to_typed_io_error)?;
+            let (pt, pl) = ch.recv_packet().map_err(anyhow_to_typed_io_error)?;
             let mut r = WireIn::new(&pl);
-            let _ = r.u32().map_err(|e| io::Error::other(e.to_string()))?;
+            let reply_id = r.u32().map_err(anyhow_to_typed_io_error)?;
+            if reply_id != open_id {
+                ch.poisoned = true;
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "SFTP opendir request_id mismatch: expected {open_id}, got {reply_id}"
+                    ),
+                ));
+            }
             let handle = match pt {
-                SSH_FXP_HANDLE => r.bytes().map_err(|e| io::Error::other(e.to_string()))?,
+                SSH_FXP_HANDLE => r.bytes().map_err(anyhow_to_typed_io_error)?,
                 SSH_FXP_STATUS => {
-                    let st = r.status().map_err(|e| io::Error::other(e.to_string()))?;
-                    return Err(io::Error::other(st.to_string()));
+                    let st = r.status().map_err(anyhow_to_typed_io_error)?;
+                    if st.code == SSH_FX_PERMISSION_DENIED && cur_dir != src_root {
+                        continue;
+                    }
+                    return Err(sftp_status_to_io_error(&st));
                 }
-                _ => return Err(io::Error::other("unexpected opendir reply")),
+                _ => {
+                    ch.poisoned = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected opendir reply",
+                    ));
+                }
             };
 
             loop {
-                let _rd_id = ch
+                let rd_id = ch
                     .send_readdir(&handle)
-                    .map_err(|e| io::Error::other(e.to_string()))?;
-                ch.flush().map_err(|e| io::Error::other(e.to_string()))?;
-                let (rpt, rpl) = ch
-                    .recv_packet()
-                    .map_err(|e| io::Error::other(e.to_string()))?;
+                    .map_err(anyhow_to_typed_io_error)?;
+                ch.flush().map_err(anyhow_to_typed_io_error)?;
+                let (rpt, rpl) = ch.recv_packet().map_err(anyhow_to_typed_io_error)?;
                 let mut rr = WireIn::new(&rpl);
-                let _ = rr.u32().map_err(|e| io::Error::other(e.to_string()))?;
+                let rd_reply_id = rr.u32().map_err(anyhow_to_typed_io_error)?;
+                if rd_reply_id != rd_id {
+                    ch.poisoned = true;
+                    let _ = ch.close_handle(&handle);
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "SFTP readdir request_id mismatch: expected {rd_id}, got {rd_reply_id}"
+                        ),
+                    ));
+                }
                 match rpt {
                     SSH_FXP_NAME => {
-                        let count = rr.u32().map_err(|e| io::Error::other(e.to_string()))? as usize;
+                        let count = rr.u32().map_err(anyhow_to_typed_io_error)? as usize;
                         if count == 0 {
                             break;
                         }
                         for _ in 0..count {
-                            let name = rr.string().map_err(|e| io::Error::other(e.to_string()))?;
-                            let _ = rr.string().map_err(|e| io::Error::other(e.to_string()))?;
-                            let attrs = rr.attrs().map_err(|e| io::Error::other(e.to_string()))?;
+                            let name = rr.string().map_err(anyhow_to_typed_io_error)?;
+                            let _ = rr.string().map_err(anyhow_to_typed_io_error)?;
+                            let attrs = rr.attrs().map_err(anyhow_to_typed_io_error)?;
                             if name == "." || name == ".." || name.is_empty() || attrs.is_symlink()
                             {
                                 continue;
@@ -4722,16 +5029,23 @@ impl SshSftpStorageBackend {
                         }
                     }
                     SSH_FXP_STATUS => {
-                        let st = rr.status().map_err(|e| io::Error::other(e.to_string()))?;
+                        let st = rr.status().map_err(anyhow_to_typed_io_error)?;
                         if st.code == SSH_FX_EOF {
                             break;
                         }
                         let _ = ch.close_handle(&handle);
-                        return Err(io::Error::other(st.to_string()));
+                        if st.code == SSH_FX_PERMISSION_DENIED && cur_dir != src_root {
+                            break;
+                        }
+                        return Err(sftp_status_to_io_error(&st));
                     }
                     _ => {
+                        ch.poisoned = true;
                         let _ = ch.close_handle(&handle);
-                        return Err(io::Error::other("unexpected readdir reply"));
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "unexpected readdir reply",
+                        ));
                     }
                 }
             }

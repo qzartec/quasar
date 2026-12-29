@@ -9,7 +9,27 @@ use std::{
 };
 
 const FILE_NAME: &str = "crontab.json";
+const CONFIG_FILE_NAME: &str = "scheduler-config.json";
 const MAX_CATCHUP_MINUTES: i64 = 180;
+pub const DEFAULT_MAX_RUNTIME_SECS: u64 = 300;
+
+fn default_max_runtime_secs() -> u64 {
+    DEFAULT_MAX_RUNTIME_SECS
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct JobRuntimeConfig {
+    #[serde(default = "default_max_runtime_secs")]
+    pub max_runtime_secs: u64,
+}
+
+impl Default for JobRuntimeConfig {
+    fn default() -> Self {
+        Self {
+            max_runtime_secs: DEFAULT_MAX_RUNTIME_SECS,
+        }
+    }
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct JobKey {
@@ -33,6 +53,7 @@ struct Job {
     day_wildcard: bool,
     weekday_wildcard: bool,
     command: String,
+    max_runtime_secs: Option<u64>,
 }
 
 impl Job {
@@ -77,6 +98,8 @@ struct Running {
     line: usize,
     key: JobKey,
     child: Child,
+    started_at: Instant,
+    max_runtime_secs: u64,
     #[cfg(windows)]
     _process_tree: Option<crate::process_tree::ProcessTree>,
 }
@@ -111,7 +134,7 @@ impl Drop for Manager {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PendingDiscard {
     Close,
     Reload,
@@ -122,6 +145,7 @@ pub struct Manager {
     draft: String,
     saved: String,
     jobs: Vec<Job>,
+    config: JobRuntimeConfig,
     enabled: Option<File>,
     running: Vec<Running>,
     history: VecDeque<String>,
@@ -147,12 +171,14 @@ impl Default for Manager {
                 true,
             ),
         };
+        let config = crate::storage::load::<JobRuntimeConfig>(CONFIG_FILE_NAME).unwrap_or_default();
         let now = Local::now();
         Self {
             visible: false,
             draft: saved.clone(),
             saved,
             jobs,
+            config,
             enabled: None,
             running: Vec::new(),
             history: VecDeque::new(),
@@ -276,10 +302,43 @@ impl Manager {
         }
     }
 
+    fn effective_max_runtime_secs(&self, job_override: Option<u64>) -> u64 {
+        job_override.unwrap_or(self.config.max_runtime_secs)
+    }
+
+    pub fn stop_running_job(&mut self, index: usize) -> bool {
+        if index >= self.running.len() {
+            return false;
+        }
+        let mut job = self.running.remove(index);
+        job.terminate();
+        self.record(crate::tr_format!("msg.c3790f59b4bd63dd", line = job.line));
+        true
+    }
+
+    pub fn stop_all_running(&mut self) {
+        let lines: Vec<usize> = self
+            .running
+            .drain(..)
+            .map(|mut job| {
+                job.terminate();
+                job.line
+            })
+            .collect();
+        for line in lines {
+            self.record(crate::tr_format!("msg.ce1f74c4c56c4c6e", line = line));
+        }
+    }
+
+    pub fn disable(&mut self) {
+        self.enabled = None;
+        self.stop_all_running();
+    }
+
     fn collect_due_jobs<Tz: TimeZone>(
         &mut self,
         now: &chrono::DateTime<Tz>,
-    ) -> Vec<(usize, JobKey, String)> {
+    ) -> Vec<(usize, JobKey, String, Option<u64>)> {
         let now_local = truncate_minute(now.naive_local());
         let now_offset = now.offset().fix().local_minus_utc();
         let delta_mins = now_local
@@ -315,7 +374,7 @@ impl Manager {
                 if job.matches_naive(minute) {
                     let key = job.key();
                     if seen.insert(key.clone()) {
-                        due.push((job.line, key, job.command.clone()));
+                        due.push((job.line, key, job.command.clone(), job.max_runtime_secs));
                     }
                 }
             }
@@ -352,7 +411,23 @@ impl Manager {
                         status = status
                     ));
                 }
-                Ok(None) => index += 1,
+                Ok(None) => {
+                    let limit = self.running[index].max_runtime_secs;
+                    if limit > 0
+                        && clock.saturating_duration_since(self.running[index].started_at)
+                            >= Duration::from_secs(limit)
+                    {
+                        let mut job = self.running.swap_remove(index);
+                        job.terminate();
+                        self.record(crate::tr_format!(
+                            "msg.76a597656ed672f5",
+                            line = job.line,
+                            secs = limit
+                        ));
+                    } else {
+                        index += 1;
+                    }
+                }
                 Err(error) => {
                     let mut job = self.running.swap_remove(index);
                     job.terminate();
@@ -365,7 +440,7 @@ impl Manager {
             }
         }
         if crate::enterprise_policy::current().is_airgapped() {
-            self.enabled = None;
+            self.disable();
             return;
         }
         if self.enabled.is_none() {
@@ -373,17 +448,20 @@ impl Manager {
         }
         let now = Local::now();
         let due = self.collect_due_jobs(&now);
-        for (line, key, command) in due {
+        for (line, key, command, job_timeout) in due {
             if self.running.len() == 8 || self.is_job_running(&key) {
                 self.record(crate::tr_format!("msg.469bd236d42700b7", line = line));
                 continue;
             }
+            let max_runtime_secs = self.effective_max_runtime_secs(job_timeout);
             match spawn_with_tree(&command) {
                 Ok((child, process_tree)) => {
                     self.running.push(Running {
                         line,
                         key,
                         child,
+                        started_at: clock,
+                        max_runtime_secs,
                         #[cfg(windows)]
                         _process_tree: process_tree,
                     });
@@ -458,10 +536,54 @@ impl Manager {
                         self.jobs.len(),
                         self.running.len()
                     ));
+                    ui.label(crate::i18n::text("msg.58024c6dccbe3986"));
+                    if ui
+                        .add(
+                            egui::DragValue::new(&mut self.config.max_runtime_secs)
+                                .range(0..=86_400)
+                                .suffix(" с"),
+                        )
+                        .changed()
+                    {
+                        let _ = crate::storage::save(CONFIG_FILE_NAME, &self.config);
+                    }
                     if self.draft != self.saved {
                         ui.small(crate::i18n::text("msg.5688d5d6c239249d"));
                     }
                 });
+                if !self.running.is_empty() {
+                    let mut stop_idx = None;
+                    egui::ScrollArea::vertical()
+                        .id_salt("cron-running")
+                        .max_height(110.0)
+                        .show(ui, |ui| {
+                            for (idx, job) in self.running.iter().enumerate() {
+                                ui.horizontal(|ui| {
+                                    let elapsed = job.started_at.elapsed().as_secs();
+                                    let limit_text = if job.max_runtime_secs == 0 {
+                                        "∞".to_owned()
+                                    } else {
+                                        format!("{} с", job.max_runtime_secs)
+                                    };
+                                    let preview: String =
+                                        job.key.command.chars().take(60).collect();
+                                    ui.label(format!(
+                                        "#{} · {} с / {} · {}",
+                                        job.line, elapsed, limit_text, preview
+                                    ));
+                                    if ui
+                                        .button(crate::i18n::text("msg.44e56520e6c71027"))
+                                        .clicked()
+                                    {
+                                        stop_idx = Some(idx);
+                                    }
+                                });
+                            }
+                        });
+                    if let Some(idx) = stop_idx {
+                        self.stop_running_job(idx);
+                    }
+                }
                 crate::ui_widgets::error_notification(ui, &self.error);
                 egui::ScrollArea::vertical()
                     .id_salt("cron-history")
@@ -478,7 +600,7 @@ impl Manager {
                             .button(crate::i18n::text("msg.75bbb8c36d4fde10"))
                             .clicked()
                         {
-                            self.enabled = None;
+                            self.disable();
                         }
                     } else if ui
                         .add_enabled(
@@ -543,13 +665,13 @@ impl Manager {
             let mut save_and_proceed = false;
             let mut discard_and_proceed = false;
             let mut cancel = false;
-            crate::ui_dialogs::Window::new("msg.01860c0dd0ce24cd")
+            crate::ui_dialogs::Window::new("msg.1a271400d5dc8ba2")
                 .id(egui::Id::unique("scheduler-unsaved-changes"))
                 .open(&mut dialog_open)
                 .collapsible(false)
                 .modal(true)
                 .show(ctx, |ui| {
-                    ui.label(crate::i18n::text("msg.d9d788daff5c4123"));
+                    ui.label(crate::i18n::text("msg.35fb6e3c2ae97d6b"));
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         cancel = ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -632,6 +754,17 @@ fn run_lock() -> Result<File> {
 }
 
 fn parse_line(mut rest: &str, line: usize) -> Result<Job> {
+    let mut max_runtime_secs = None;
+    if let Some(after_prefix) = rest.strip_prefix("timeout=") {
+        let end = after_prefix
+            .find(char::is_whitespace)
+            .context(crate::i18n::text("msg.ed3ef6e90779b79a"))?;
+        let secs = after_prefix[..end]
+            .parse::<u64>()
+            .context(crate::i18n::text("msg.ed3ef6e90779b79a"))?;
+        max_runtime_secs = Some(secs);
+        rest = after_prefix[end..].trim_start();
+    }
     let mut parts = [""; 5];
     for part in &mut parts {
         let end = rest
@@ -656,6 +789,7 @@ fn parse_line(mut rest: &str, line: usize) -> Result<Job> {
         day_wildcard: day == "*",
         weekday_wildcard: weekday == "*",
         command: rest.into(),
+        max_runtime_secs,
     })
 }
 

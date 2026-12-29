@@ -1,7 +1,10 @@
 use std::{
     collections::HashSet,
+    sync::atomic::{AtomicU64, Ordering},
     time::{Duration, Instant},
 };
+
+static BREAKER_SEED_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ForwardDescriptor {
@@ -14,8 +17,8 @@ pub struct ForwardDescriptor {
 pub struct GraceSnapshot {
     pub cwd: Option<String>,
     pub active_forward_ids: Vec<String>,
-    
-    
+    pub sftp_remote_path: Option<String>,
+    pub has_unsaved_editor: bool,
 }
 
 impl GraceSnapshot {
@@ -25,8 +28,6 @@ impl GraceSnapshot {
         sftp_remote_path: Option<String>,
         has_unsaved_editor: bool,
     ) -> Self {
-        #[cfg(not(test))]
-        let _ = (sftp_remote_path, has_unsaved_editor);
         let mut seen = HashSet::new();
         let mut active_forward_ids = Vec::new();
         for entry in forwards {
@@ -41,8 +42,8 @@ impl GraceSnapshot {
         Self {
             cwd: cwd.filter(|dir| !dir.trim().is_empty()),
             active_forward_ids,
-            
-            
+            sftp_remote_path: sftp_remote_path.filter(|path| !path.trim().is_empty()),
+            has_unsaved_editor,
         }
     }
 
@@ -63,10 +64,13 @@ impl GraceSnapshot {
 #[derive(Clone, Debug)]
 pub struct ReconnectBreaker {
     connected_at: Option<Instant>,
-    unstable_drops: u32,
+    offline_attempts: u32,
+    post_auth_flap_drops: u32,
     circuit_open: bool,
+    immediate_delay: Duration,
     base_backoff: Duration,
     max_backoff: Duration,
+    rng_state: u64,
 }
 
 impl Default for ReconnectBreaker {
@@ -77,49 +81,121 @@ impl Default for ReconnectBreaker {
 
 impl ReconnectBreaker {
     pub const MAX_UNSTABLE: u32 = 5;
+    pub const MAX_OFFLINE_ATTEMPTS: u32 = 8;
     pub const STABLE_UPTIME: Duration = Duration::from_secs(60);
+    pub const DEFAULT_IMMEDIATE_DELAY: Duration = Duration::from_millis(50);
+    pub const MAX_IMMEDIATE_DELAY: Duration = Duration::from_millis(80);
+    pub const BACKOFF_SCHEDULE_MS: [u64; 7] = [
+        1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 30_000,
+    ];
+    pub const JITTER_PERCENT: u64 = 20;
 
     pub fn new() -> Self {
+        let seq = BREAKER_SEED_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let seed = seq
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            .wrapping_add(0xBF58_476D_1CE4_E5B9);
+        Self::with_seed(seed)
+    }
+
+    pub fn with_seed(seed: u64) -> Self {
         Self {
             connected_at: None,
-            unstable_drops: 0,
+            offline_attempts: 0,
+            post_auth_flap_drops: 0,
             circuit_open: false,
+            immediate_delay: Self::DEFAULT_IMMEDIATE_DELAY,
             base_backoff: Duration::from_secs(1),
             max_backoff: Duration::from_secs(30),
+            rng_state: if seed == 0 {
+                0x9E37_79B9_7F4A_7C15
+            } else {
+                seed
+            },
         }
     }
 
     pub fn record_connected(&mut self, now: Instant) {
         self.connected_at = Some(now);
+        self.offline_attempts = 0;
+        self.circuit_open = false;
+    }
+
+    #[allow(dead_code)]
+    pub fn reset_manual(&mut self) {
+        self.connected_at = None;
+        self.offline_attempts = 0;
+        self.post_auth_flap_drops = 0;
         self.circuit_open = false;
     }
 
     pub fn on_disconnect(&mut self, now: Instant) -> Option<Duration> {
         if let Some(connected_at) = self.connected_at.take() {
             if now.saturating_duration_since(connected_at) >= Self::STABLE_UPTIME {
-                self.unstable_drops = 0;
+                self.post_auth_flap_drops = 0;
                 self.circuit_open = false;
+            } else {
+                self.post_auth_flap_drops = self.post_auth_flap_drops.saturating_add(1);
+                if self.post_auth_flap_drops >= Self::MAX_UNSTABLE {
+                    self.circuit_open = true;
+                    return None;
+                }
             }
+            self.offline_attempts = 0;
         }
         if self.circuit_open {
             return None;
         }
-        self.unstable_drops = self.unstable_drops.saturating_add(1);
-        if self.unstable_drops >= Self::MAX_UNSTABLE {
-            self.circuit_open = true;
+        if self.offline_attempts >= Self::MAX_OFFLINE_ATTEMPTS {
             return None;
         }
-        let shift = self.unstable_drops.saturating_sub(1).min(10);
-        let factor = 1u32 << shift;
-        let delay = self
-            .base_backoff
-            .saturating_mul(factor)
-            .min(self.max_backoff);
-        Some(delay)
+        self.offline_attempts = self.offline_attempts.saturating_add(1);
+        if self.offline_attempts == 1 {
+            return Some(self.immediate_delay.min(Self::MAX_IMMEDIATE_DELAY));
+        }
+        let idx = ((self.offline_attempts - 2) as usize).min(Self::BACKOFF_SCHEDULE_MS.len() - 1);
+        let scheduled_ms = Self::BACKOFF_SCHEDULE_MS[idx];
+        let min_ms = self.base_backoff.as_millis().min(u128::from(u64::MAX)) as u64;
+        let max_ms = self.max_backoff.as_millis().min(u128::from(u64::MAX)) as u64;
+        let clamped_ms = scheduled_ms.clamp(min_ms.min(max_ms), max_ms.max(1));
+        let jittered_ms = self.apply_jitter_ms(clamped_ms);
+        Some(Duration::from_millis(jittered_ms))
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.rng_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.rng_state = x;
+        x
+    }
+
+    fn apply_jitter_ms(&mut self, base_ms: u64) -> u64 {
+        if base_ms == 0 {
+            return 0;
+        }
+        let span = base_ms.saturating_mul(Self::JITTER_PERCENT) / 100;
+        if span == 0 {
+            return base_ms;
+        }
+        let range = span.saturating_mul(2).saturating_add(1);
+        let offset = self.next_u64() % range;
+        base_ms.saturating_sub(span).saturating_add(offset).max(1)
     }
 
     pub fn is_open(&self) -> bool {
         self.circuit_open
+    }
+
+    #[allow(dead_code)]
+    pub fn offline_attempts(&self) -> u32 {
+        self.offline_attempts
+    }
+
+    #[allow(dead_code)]
+    pub fn post_auth_flap_drops(&self) -> u32 {
+        self.post_auth_flap_drops
     }
 
     
@@ -176,18 +252,11 @@ pub fn build_post_reconnect_commands_for_prod(
     is_prod: bool,
     interrupted_command: Option<&str>,
 ) -> Vec<String> {
+    let _ = (is_prod, interrupted_command);
     let mut commands = Vec::new();
     if let Some(cwd) = snapshot.cwd.as_deref() {
         if let Some(cd_cmd) = build_reconnect_cwd_command(cwd) {
             commands.push(cd_cmd);
-        }
-    }
-    if !is_prod {
-        if let Some(cmd) = interrupted_command {
-            let trimmed = cmd.trim();
-            if !trimmed.is_empty() && !trimmed.chars().any(char::is_control) {
-                commands.push(format!("{trimmed}\n"));
-            }
         }
     }
     commands
@@ -261,7 +330,30 @@ pub fn extract_trailing_sgr_state(scrollback: &[u8]) -> Vec<u8> {
     }
 }
 
-
+#[allow(dead_code)]
+pub fn strip_scrollback_clear_sequences(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b {
+            if i + 1 < bytes.len() && bytes[i + 1] == b'c' {
+                i += 2;
+                continue;
+            }
+            if i + 3 < bytes.len()
+                && bytes[i + 1] == b'['
+                && bytes[i + 2] == b'3'
+                && bytes[i + 3] == b'J'
+            {
+                i += 4;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    out
+}
 
 pub fn format_reconnect_scrollback_marker(banner_text: &str, prior_scrollback: &[u8]) -> Vec<u8> {
     let clean_banner: String = banner_text

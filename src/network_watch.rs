@@ -64,6 +64,7 @@ mod platform {
     use super::*;
     use anyhow::bail;
     use std::ffi::c_void;
+    use std::sync::Mutex;
 
     const AF_UNSPEC: u16 = 0;
     const AF_INET: u16 = 2;
@@ -81,11 +82,25 @@ mod platform {
         notification_type: u32,
     );
 
+    type IpForwardChangeCallback = unsafe extern "system" fn(
+        caller_context: *mut c_void,
+        row: *const c_void,
+        notification_type: u32,
+    );
+
     #[link(name = "iphlpapi")]
     extern "system" {
         fn NotifyUnicastIpAddressChange(
             family: u16,
             callback: UnicastIpAddressChangeCallback,
+            caller_context: *mut c_void,
+            initial_notification: u8,
+            notification_handle: *mut *mut c_void,
+        ) -> u32;
+
+        fn NotifyRouteChange2(
+            family: u16,
+            callback: IpForwardChangeCallback,
             caller_context: *mut c_void,
             initial_notification: u8,
             notification_handle: *mut *mut c_void,
@@ -124,37 +139,57 @@ mod platform {
                 }
             }
         }
-        // SAFETY: `caller_context` is a valid `SyncSender<()>` owned by `NetworkWatcher` until `CancelMibChangeNotify2` returns in `Drop`.
-        let tx = unsafe { &*(caller_context as *const SyncSender<()>) };
-        let _ = tx.try_send(());
+        // SAFETY: `caller_context` is a valid `Mutex<SyncSender<()>>` owned by `NetworkWatcher` until all OS callbacks are cancelled in `Drop`.
+        let tx = unsafe { &*(caller_context as *const Mutex<SyncSender<()>>) };
+        let guard = tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.try_send(());
+    }
+
+    unsafe extern "system" fn route_change_callback(
+        caller_context: *mut c_void,
+        _row: *const c_void,
+        _notification_type: u32,
+    ) {
+        if caller_context.is_null() {
+            return;
+        }
+        // SAFETY: `caller_context` is a valid `Mutex<SyncSender<()>>` owned by `NetworkWatcher` until all OS callbacks are cancelled in `Drop`.
+        let tx = unsafe { &*(caller_context as *const Mutex<SyncSender<()>>) };
+        let guard = tx
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _ = guard.try_send(());
     }
 
     pub struct NetworkWatcher {
-        handle: *mut c_void,
-        context: *mut SyncSender<()>,
+        unicast_handle: *mut c_void,
+        route_handle: *mut c_void,
+        context: *mut Mutex<SyncSender<()>>,
         debounce_thread: Option<JoinHandle<()>>,
     }
 
-    // SAFETY: `NetworkWatcher` exclusively owns `handle` and `context` and cancels the OS callback before freeing `context` in `Drop`.
+    // SAFETY: `NetworkWatcher` exclusively owns `unicast_handle`, `route_handle`, and `context`, cancelling both OS callbacks before freeing `context` in `Drop`.
     unsafe impl Send for NetworkWatcher {}
 
     impl NetworkWatcher {
         pub fn start(on_change: SyncSender<()>) -> Result<Self> {
             let (raw_tx, raw_rx) = mpsc::sync_channel::<()>(8);
             let debounce_thread = spawn_debounce_worker(raw_rx, on_change, DEBOUNCE_WINDOW)?;
-            let context = Box::into_raw(Box::new(raw_tx));
-            let mut handle: *mut c_void = std::ptr::null_mut();
-            // SAFETY: `unicast_change_callback` has the required `extern "system"` ABI, `context` stays alive until `CancelMibChangeNotify2` completes, and `handle` is a valid output pointer.
+            let context = Box::into_raw(Box::new(Mutex::new(raw_tx)));
+            let mut unicast_handle: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `unicast_change_callback` has the required `extern "system"` ABI, `context` stays alive until `CancelMibChangeNotify2` completes, and `unicast_handle` is a valid output pointer.
             let status = unsafe {
                 NotifyUnicastIpAddressChange(
                     AF_UNSPEC,
                     unicast_change_callback,
                     context.cast(),
                     0,
-                    &mut handle,
+                    &mut unicast_handle,
                 )
             };
-            if status != 0 || handle.is_null() {
+            if status != 0 || unicast_handle.is_null() {
                 // SAFETY: Registration failed so no callback was registered; reclaim `context`.
                 unsafe {
                     drop(Box::from_raw(context));
@@ -162,8 +197,23 @@ mod platform {
                 let _ = debounce_thread.join();
                 bail!("NotifyUnicastIpAddressChange failed with status {status}");
             }
+            let mut route_handle: *mut c_void = std::ptr::null_mut();
+            // SAFETY: `route_change_callback` has the required `extern "system"` ABI, `context` is synchronized via `Mutex` and outlives the registration, and `route_handle` is a valid output pointer.
+            let route_status = unsafe {
+                NotifyRouteChange2(
+                    AF_UNSPEC,
+                    route_change_callback,
+                    context.cast(),
+                    0,
+                    &mut route_handle,
+                )
+            };
+            if route_status != 0 {
+                route_handle = std::ptr::null_mut();
+            }
             Ok(Self {
-                handle,
+                unicast_handle,
+                route_handle,
                 context,
                 debounce_thread: Some(debounce_thread),
             })
@@ -172,15 +222,22 @@ mod platform {
 
     impl Drop for NetworkWatcher {
         fn drop(&mut self) {
-            if !self.handle.is_null() {
-                // SAFETY: `self.handle` was returned by `NotifyUnicastIpAddressChange` and is cancelled synchronously before freeing `self.context`.
+            if !self.route_handle.is_null() {
+                // SAFETY: `self.route_handle` was returned by `NotifyRouteChange2` and is cancelled synchronously before freeing `self.context`.
                 unsafe {
-                    let _ = CancelMibChangeNotify2(self.handle);
+                    let _ = CancelMibChangeNotify2(self.route_handle);
                 }
-                self.handle = std::ptr::null_mut();
+                self.route_handle = std::ptr::null_mut();
+            }
+            if !self.unicast_handle.is_null() {
+                // SAFETY: `self.unicast_handle` was returned by `NotifyUnicastIpAddressChange` and is cancelled synchronously before freeing `self.context`.
+                unsafe {
+                    let _ = CancelMibChangeNotify2(self.unicast_handle);
+                }
+                self.unicast_handle = std::ptr::null_mut();
             }
             if !self.context.is_null() {
-                // SAFETY: `CancelMibChangeNotify2` has completed, so no callback can dereference `self.context`.
+                // SAFETY: Both `CancelMibChangeNotify2` calls have completed, so no callback can dereference `self.context`.
                 unsafe {
                     drop(Box::from_raw(self.context));
                 }
@@ -204,10 +261,15 @@ mod platform {
     };
 
     const RTMGRP_IPV4_IFADDR: u32 = 0x10;
+    const RTMGRP_IPV4_ROUTE: u32 = 0x40;
     const RTMGRP_IPV6_IFADDR: u32 = 0x100;
+    const RTMGRP_IPV6_ROUTE: u32 = 0x400;
     const RTM_NEWADDR: u16 = 20;
     const RTM_DELADDR: u16 = 21;
+    const RTM_NEWROUTE: u16 = 24;
+    const RTM_DELROUTE: u16 = 25;
     const RT_SCOPE_UNIVERSE: u8 = 0;
+    const RTN_UNICAST: u8 = 1;
     const IFA_ADDRESS: u16 = 1;
     const IFA_LOCAL: u16 = 2;
 
@@ -233,6 +295,20 @@ mod platform {
 
     #[repr(C)]
     #[derive(Clone, Copy)]
+    struct RtMsg {
+        rtm_family: u8,
+        _rtm_dst_len: u8,
+        _rtm_src_len: u8,
+        _rtm_tos: u8,
+        _rtm_table: u8,
+        _rtm_protocol: u8,
+        _rtm_scope: u8,
+        rtm_type: u8,
+        _rtm_flags: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
     struct RtAttr {
         rta_len: u16,
         rta_type: u16,
@@ -245,6 +321,7 @@ mod platform {
     fn parse_netlink_addr_change(buf: &[u8]) -> bool {
         let hdr_len = std::mem::size_of::<NlMsgHdr>();
         let ifa_len = std::mem::size_of::<IfAddrMsg>();
+        let rtm_len = std::mem::size_of::<RtMsg>();
         let rta_len = std::mem::size_of::<RtAttr>();
         let mut offset = 0usize;
         while offset + hdr_len <= buf.len() {
@@ -253,6 +330,20 @@ mod platform {
             let msg_len = hdr.nlmsg_len as usize;
             if msg_len < hdr_len || offset + msg_len > buf.len() {
                 break;
+            }
+            if (hdr.nlmsg_type == RTM_NEWROUTE || hdr.nlmsg_type == RTM_DELROUTE)
+                && msg_len >= hdr_len + rtm_len
+            {
+                // SAFETY: Bounds `offset + hdr_len + rtm_len <= buf.len()` verified above.
+                let rtm = unsafe {
+                    std::ptr::read_unaligned(buf.as_ptr().add(offset + hdr_len).cast::<RtMsg>())
+                };
+                if rtm.rtm_type == RTN_UNICAST
+                    && (rtm.rtm_family as i32 == libc::AF_INET
+                        || rtm.rtm_family as i32 == libc::AF_INET6)
+                {
+                    return true;
+                }
             }
             if (hdr.nlmsg_type == RTM_NEWADDR || hdr.nlmsg_type == RTM_DELADDR)
                 && msg_len >= hdr_len + ifa_len
@@ -326,7 +417,10 @@ mod platform {
             // SAFETY: Zero-initializing C `sockaddr_nl` struct.
             let mut addr: libc::sockaddr_nl = unsafe { std::mem::zeroed() };
             addr.nl_family = libc::AF_NETLINK as libc::sa_family_t;
-            addr.nl_groups = RTMGRP_IPV4_IFADDR | RTMGRP_IPV6_IFADDR;
+            addr.nl_groups = RTMGRP_IPV4_IFADDR
+                | RTMGRP_IPV6_IFADDR
+                | RTMGRP_IPV4_ROUTE
+                | RTMGRP_IPV6_ROUTE;
             // SAFETY: `fd` is a valid netlink socket and `addr` is a properly initialized `sockaddr_nl`.
             if unsafe {
                 libc::bind(

@@ -967,6 +967,17 @@ impl<R: Read, W: Write> SftpTransport<R, W> {
         path: &str,
         out: &mut dyn Write,
         cancel: &AtomicBool,
+        on_progress: impl FnMut(u64),
+    ) -> Result<u64> {
+        self.read_file_from_offset_to_writer_with_progress(path, 0, out, cancel, on_progress)
+    }
+
+    pub fn read_file_from_offset_to_writer_with_progress(
+        &mut self,
+        path: &str,
+        start_offset: u64,
+        out: &mut dyn Write,
+        cancel: &AtomicBool,
         mut on_progress: impl FnMut(u64),
     ) -> Result<u64> {
         if cancel.load(Ordering::Relaxed) {
@@ -976,6 +987,12 @@ impl<R: Read, W: Write> SftpTransport<R, W> {
             bail!(crate::i18n::text("msg.12eaccb666110278"));
         }
         let known_size = self.stat_or_readdir_fallback(path).ok().and_then(|a| a.size);
+        if let Some(sz) = known_size {
+            if start_offset >= sz {
+                on_progress(sz);
+                return Ok(sz);
+            }
+        }
 
         let open_id = self.alloc_id();
         let mut w = WireWriter::new();
@@ -993,8 +1010,8 @@ impl<R: Read, W: Write> SftpTransport<R, W> {
         let mut retry_queue: VecDeque<(u64, usize)> = VecDeque::new();
         let mut bytes_in_flight = 0usize;
         let mut ready_bytes = 0usize;
-        let mut next_request_offset = 0u64;
-        let mut next_write_offset = 0u64;
+        let mut next_request_offset = start_offset;
+        let mut next_write_offset = start_offset;
         let mut eof_offset = known_size;
 
         let result: Result<()> = (|| loop {

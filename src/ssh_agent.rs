@@ -276,7 +276,7 @@ impl Manager {
                                 match std::path::absolute(expanded_key) {
                                     Ok(path) => {
                                         let mut ssh_add = CommandBuilder::new("ssh-add");
-                                        if let Some(socket) = self.socket() {
+                                        if let Some(socket) = self.effective_socket() {
                                             ssh_add.env("SSH_AUTH_SOCK", socket);
                                         }
                                         if remove {
@@ -941,18 +941,48 @@ pub fn discover_agent_sockets_in(
     out
 }
 
+pub fn is_live_agent_socket(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        std::os::unix::net::UnixStream::connect(path).is_ok()
+    }
+    #[cfg(windows)]
+    {
+        if is_windows_pipe_path(path) {
+            match std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+            {
+                Ok(_) => true,
+                Err(err) => err.raw_os_error() == Some(231), // ERROR_PIPE_BUSY => server is alive
+            }
+        } else {
+            path.exists()
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        path.exists()
+    }
+}
+
 pub fn discover_agent_sockets(identity_agent: Option<&str>) -> Vec<DiscoveredAgent> {
     let home = directories::BaseDirs::new().map(|d| d.home_dir().to_path_buf());
     let xdg = std::env::var_os("XDG_RUNTIME_DIR").map(PathBuf::from);
     let env_sock = std::env::var("SSH_AUTH_SOCK").ok();
     let windows_pipe = cfg!(windows);
-    discover_agent_sockets_in(
+    let mut found = discover_agent_sockets_in(
         home.as_deref(),
         xdg.as_deref(),
         env_sock.as_deref(),
         identity_agent,
         windows_pipe,
-    )
+    );
+    found.retain(|agent| {
+        agent.provider == AgentProvider::Explicit || is_live_agent_socket(&agent.endpoint)
+    });
+    found
 }
 
 pub fn parse_authorized_key_line(line: &str, source_path: Option<PathBuf>) -> Option<AgentIdentity> {

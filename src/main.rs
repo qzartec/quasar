@@ -110,6 +110,7 @@ mod remembered_decisions;
 
 mod remote_external_edit;
 mod remote_monitor;
+mod remote_processes;
 mod rfb;
 pub(crate) use rfb::vnc_tls;
 mod run_on_hosts;
@@ -304,6 +305,7 @@ pub(crate) fn remote_sessions_menu(
     }
 }
 
+#[allow(dead_code)]
 fn ssh_cpu_sample_color(sample: u8, accent: egui::Color32) -> egui::Color32 {
     if sample >= 85 {
         egui::Color32::from_rgb(240, 96, 96)
@@ -314,6 +316,7 @@ fn ssh_cpu_sample_color(sample: u8, accent: egui::Color32) -> egui::Color32 {
     }
 }
 
+#[allow(dead_code)]
 fn format_ssh_cpu_time(timestamp: Option<i64>, fallback_index: usize) -> String {
     timestamp
         .and_then(|ts| chrono::DateTime::from_timestamp(ts, 0))
@@ -321,6 +324,7 @@ fn format_ssh_cpu_time(timestamp: Option<i64>, fallback_index: usize) -> String 
         .unwrap_or_else(|| format!("#{}", fallback_index + 1))
 }
 
+#[allow(dead_code)]
 fn show_ssh_cpu_indicator(
     ui: &mut egui::Ui,
     tab_id: u64,
@@ -653,6 +657,7 @@ fn show_ssh_cpu_indicator(
     }
 }
 
+#[allow(dead_code)]
 fn ssh_uptime_label(seconds: u64) -> String {
     const MINUTE: u64 = 60;
     const HOUR: u64 = 60 * MINUTE;
@@ -723,6 +728,7 @@ pub(crate) fn paint_ssh_top_frame_header(ui: &mut egui::Ui, header: &str) {
     response.on_hover_text(header);
 }
 
+#[allow(dead_code)]
 pub(crate) struct SshStatusBarData<'a> {
     pub(crate) tab_id: u64,
     pub(crate) jump: &'a str,
@@ -739,11 +745,17 @@ pub(crate) struct SshStatusBarData<'a> {
     pub(crate) monitoring_enabled: bool,
 }
 
+pub(crate) struct SshStatusBarOutcome {
+    pub(crate) toggled_monitoring: Option<bool>,
+    pub(crate) open_processes: bool,
+}
+
 pub(crate) fn show_ssh_status_bar_contents(
     ui: &mut egui::Ui,
     data: &SshStatusBarData<'_>,
-) -> Option<bool> {
-    let mut toggled = None;
+) -> SshStatusBarOutcome {
+    let toggled = None;
+    let open_processes = false;
     ui.spacing_mut().item_spacing.x = 5.0;
     ui.spacing_mut().icon_spacing = 4.0;
     ui.horizontal_wrapped(|ui| {
@@ -769,48 +781,9 @@ pub(crate) fn show_ssh_status_bar_contents(
             sep(ui, &mut has_prev);
             copyable_small(ui, path, path);
         }
-        sep(ui, &mut has_prev);
-        let mut monitoring_checked = data.monitoring_enabled;
-        let checkbox = ui
-            .checkbox(
-                &mut monitoring_checked,
-                egui::RichText::new(crate::i18n::text("msg.863e17f201cf1c59")).small(),
-            )
-            .on_hover_text(crate::i18n::text("msg.8f3d7841ee39725a"));
-        if checkbox.changed() {
-            toggled = Some(monitoring_checked);
-        }
         if data.monitoring_enabled {
-            ui.small("·");
-            show_ssh_cpu_indicator(
-                ui,
-                data.tab_id,
-                data.title_host,
-                data.cpu,
-                data.cpu_times,
-                data.accent,
-            );
-            if let Some(load) = data.load {
-                ui.small("·");
-                let load_str = format!("{load:.2}");
-                let label = crate::tr_format!("msg.0a288c8ae9bc935e", load = load_str);
-                copyable_small(ui, &label, &label);
-            }
-            if let Some(percent) = data.memory {
-                ui.small("·");
-                let text = crate::tr_format!("msg.ae0af2edf43051f4", percent = percent);
-                copyable_small(ui, &text, &text);
-            }
-            if let Some(percent) = data.disk {
-                ui.small("·");
-                let text = crate::tr_format!("msg.d15f01bdd890e0e6", percent = percent);
-                copyable_small(ui, &text, &text);
-            }
-            if let Some(seconds) = data.uptime {
-                ui.small("·");
-                let uptime = ssh_uptime_label(seconds);
-                copyable_small(ui, &uptime, &uptime);
-            }
+            // Monitoring is now opened as a dedicated window from the top toolbar.
+            let _ = data.tab_id;
         } else {
             let popup = ui.make_persistent_id(("ssh-cpu-graph-popup", data.tab_id));
             if egui::Popup::is_id_open(ui.ctx(), popup) {
@@ -818,7 +791,10 @@ pub(crate) fn show_ssh_status_bar_contents(
             }
         }
     });
-    toggled
+    SshStatusBarOutcome {
+        toggled_monitoring: toggled,
+        open_processes,
+    }
 }
 
 
@@ -1420,7 +1396,7 @@ struct PostReconnectRestore {
 
 enum AsciicastIoResult {
     Exported {
-        path: std::path::PathBuf,
+        path: std::result::Result<std::path::PathBuf, String>,
         cast_text: String,
         player: asciicast::AsciicastPlayer,
     },
@@ -1438,6 +1414,11 @@ enum HighlightRulesIoResult {
     Exported,
     Imported(terminal_highlight::HighlightConfig),
     Failed(String),
+}
+
+enum SessionSaveMsg {
+    Save(Option<std::path::PathBuf>, Vec<Session>, Vec<Session>),
+    Flush(std::sync::mpsc::SyncSender<()>),
 }
 
 fn ssh_tab_ready_for_write(tab: &Terminal) -> bool {
@@ -1593,6 +1574,7 @@ struct App {
     pending_prod_close: Option<Vec<ProdCloseTarget>>,
     pending_broadcast_prod_confirm: bool,
     broadcast_include_prod: bool,
+    broadcast_prod_guard: env_labels::RecipientConfirmationGuard,
     closed_tabs: std::collections::VecDeque<ClosedWorkspaceTab>,
     wave_launcher: workspace_tabs::WaveLauncher,
     wave_sessions: std::collections::HashMap<u64, terminal::Reconnect>,
@@ -1622,12 +1604,20 @@ struct App {
     snippets_controller: saved_snippets::SnippetStoreController,
     snippets_ui: saved_snippets::SnippetLibraryUi,
     snippets_visible: bool,
+    workspace_view: WorkspaceView,
     host_tools_state: host_tools::HostToolsPanelState,
+    remote_processes: remote_processes::RemoteProcessesWindow,
     host_tools_next_req_id: u64,
     host_tools_pending_req: Option<(u64, u64, u64, HostToolsRequestKind)>,
     monitoring_leases: remote_monitor::MonitoringLeases,
     monitoring_lease_tabs: std::collections::HashMap<u64, (String, u16, String)>,
     streamer_mode: streamer_mode::StreamerModeConfig,
+    tools_tile_menu_open: bool,
+    tools_tile_menu_anchor: Option<egui::Rect>,
+    open_tools_order: Vec<ActiveToolId>,
+    active_tool: Option<ActiveToolId>,
+    last_focused_tool_viewport: Option<ActiveToolId>,
+    tools_taskbar_scroll: usize,
     #[allow(dead_code)]
     network_watcher: Option<network_watch::NetworkWatcher>,
     network_watch_rx: Option<std::sync::mpsc::Receiver<()>>,
@@ -1690,6 +1680,7 @@ struct App {
     pending_network_share_label: Option<String>,
     bg_save_error_tx: std::sync::mpsc::Sender<String>,
     bg_save_error_rx: std::sync::mpsc::Receiver<String>,
+    session_save_tx: std::sync::mpsc::Sender<SessionSaveMsg>,
     remembered_decisions: remembered_decisions::WindowState,
     decision_undo_banner: Option<remembered_decisions::DecisionUndoBanner>,
     cert_trust_ui: saved_connections::CertTrustUi,
@@ -1723,6 +1714,156 @@ enum SshProfileFile {
     LogFolder,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WorkspaceView {
+    Connections,
+    Sessions,
+    FileManager,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActiveToolId {
+    CommandPalette,
+    Macros,
+    SessionLog,
+    Calculator,
+    TextEditor,
+    ImageViewer,
+    WakeOnLan,
+    LocalServers,
+    OpenPorts,
+    PortScanner,
+    NetworkTopology,
+    Ping,
+    Traceroute,
+    TracerouteMap,
+    RunOnHosts,
+    KnownHosts,
+    WorkspaceSets,
+    Scheduler,
+    KeyGenerator,
+    SshAgent,
+    Tunnels,
+    WinRm,
+    DiskAuditor,
+}
+
+impl ActiveToolId {
+    const ALL: [Self; 23] = [
+        Self::CommandPalette,
+        Self::Macros,
+        Self::SessionLog,
+        Self::Calculator,
+        Self::TextEditor,
+        Self::ImageViewer,
+        Self::WakeOnLan,
+        Self::LocalServers,
+        Self::OpenPorts,
+        Self::PortScanner,
+        Self::NetworkTopology,
+        Self::Ping,
+        Self::Traceroute,
+        Self::TracerouteMap,
+        Self::RunOnHosts,
+        Self::KnownHosts,
+        Self::WorkspaceSets,
+        Self::Scheduler,
+        Self::KeyGenerator,
+        Self::SshAgent,
+        Self::Tunnels,
+        Self::WinRm,
+        Self::DiskAuditor,
+    ];
+
+    fn id(self) -> &'static str {
+        match self {
+            Self::CommandPalette => "command-palette",
+            Self::Macros => "macros",
+            Self::SessionLog => "session-log",
+            Self::Calculator => "calculator",
+            Self::TextEditor => "text-editor",
+            Self::ImageViewer => "image-viewer",
+            Self::WakeOnLan => "wake-on-lan",
+            Self::LocalServers => "local-servers",
+            Self::OpenPorts => "open-ports",
+            Self::PortScanner => "port-scanner",
+            Self::NetworkTopology => "network-topology",
+            Self::Ping => "ping",
+            Self::Traceroute => "traceroute",
+            Self::TracerouteMap => "traceroute-map",
+            Self::RunOnHosts => "run-on-hosts",
+            Self::KnownHosts => "known-hosts",
+            Self::WorkspaceSets => "workspace-sets",
+            Self::Scheduler => "scheduler",
+            Self::KeyGenerator => "key-generator",
+            Self::SshAgent => "ssh-agent",
+            Self::Tunnels => "tunnels",
+            Self::WinRm => "winrm",
+            Self::DiskAuditor => "disk-auditor",
+        }
+    }
+
+    fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|tool| tool.id() == id)
+    }
+
+    fn icon(self) -> ui_widgets::Icon {
+        match self {
+            Self::CommandPalette => ui_widgets::Icon::CommandPalette,
+            Self::Macros => ui_widgets::Icon::Macros,
+            Self::SessionLog => ui_widgets::Icon::Log,
+            Self::Calculator => ui_widgets::Icon::Calculator,
+            Self::TextEditor => ui_widgets::Icon::TextEditor,
+            Self::ImageViewer => ui_widgets::Icon::ImageViewer,
+            Self::WakeOnLan => ui_widgets::Icon::WakeOnLan,
+            Self::LocalServers => ui_widgets::Icon::LocalServers,
+            Self::OpenPorts => ui_widgets::Icon::OpenPorts,
+            Self::PortScanner => ui_widgets::Icon::PortScanner,
+            Self::NetworkTopology => ui_widgets::Icon::NetworkTopology,
+            Self::Ping => ui_widgets::Icon::Ping,
+            Self::Traceroute => ui_widgets::Icon::Traceroute,
+            Self::TracerouteMap => ui_widgets::Icon::TracerouteMap,
+            Self::RunOnHosts => ui_widgets::Icon::RunOnHosts,
+            Self::KnownHosts => ui_widgets::Icon::KnownHosts,
+            Self::WorkspaceSets => ui_widgets::Icon::WorkspaceSets,
+            Self::Scheduler => ui_widgets::Icon::Schedule,
+            Self::KeyGenerator => ui_widgets::Icon::KeyGenerator,
+            Self::SshAgent => ui_widgets::Icon::SshAgent,
+            Self::Tunnels => ui_widgets::Icon::Tunnels,
+            Self::WinRm => ui_widgets::Icon::WinRm,
+            Self::DiskAuditor => ui_widgets::Icon::DiskAuditor,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::CommandPalette => crate::i18n::text(command_palette::TITLE),
+            Self::Macros => crate::i18n::text("msg.29ae685bab4346fe"),
+            Self::SessionLog => crate::i18n::text("msg.7a388eee87a7e5ed"),
+            Self::Calculator => crate::i18n::text("msg.4dd4c346d55b7200"),
+            Self::TextEditor => crate::i18n::text("msg.7ae4f502fdcd7830"),
+            Self::ImageViewer => crate::i18n::text("msg.0a6258a5f30f27c8"),
+            Self::WakeOnLan => crate::i18n::text("msg.7b7b66bbe4d80741"),
+            Self::LocalServers => crate::i18n::text("msg.28af2c489a8b3957"),
+            Self::OpenPorts => crate::i18n::text("msg.74160c38485f6064"),
+            Self::PortScanner => crate::i18n::text("msg.e50df7e7e82f7aed"),
+            Self::NetworkTopology => crate::i18n::text("msg.ad8b443d19becb9a"),
+            Self::Ping => crate::i18n::text("msg.906055e56391a936"),
+            Self::Traceroute => crate::i18n::text("msg.5e472e4e9f363779"),
+            Self::TracerouteMap => crate::i18n::text("msg.c46aa4cf35cbe90f"),
+            Self::RunOnHosts => crate::i18n::text("msg.d5c89404dda1b3cc"),
+            Self::KnownHosts => crate::i18n::text("msg.45c0ac83a98580ef"),
+            Self::WorkspaceSets => crate::i18n::text("msg.8c1fa0735628fc17"),
+            Self::Scheduler => crate::i18n::text("msg.0fa1b7cf60e1047d"),
+            Self::KeyGenerator => crate::i18n::text("msg.73517405b2d07909"),
+            Self::SshAgent => crate::i18n::text("msg.ec942199fad7c98b"),
+            Self::Tunnels => crate::i18n::text("msg.234f173aaf851294"),
+            Self::WinRm => crate::i18n::text("msg.a84920d37bc8ffb1"),
+            Self::DiskAuditor => crate::troy_audit::strings::toolbar_tooltip(),
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum NavigationRailRegion {
     Navigation,
@@ -1735,7 +1876,7 @@ fn render_root_navigation_rail(
 ) {
     
     egui::Panel::left("workspace-sidebar-tabs")
-        .exact_size(52.0)
+        .exact_size(64.0)
         .resizable(false)
         .show(ui, |ui| {
             
@@ -1746,12 +1887,13 @@ fn render_root_navigation_rail(
                     top: 6,
                     bottom: 2,
                 }))
-                .exact_size(40.0)
+                .exact_size(52.0)
                 .show(ui, |ui| {
-                    let menu = ui_widgets::upward_icon_menu(
+                    let menu = ui_widgets::sized_upward_icon_menu(
                         ui,
                         ui_widgets::Icon::Settings,
                         crate::i18n::text("msg.985b5e0f2ccf1ba0"),
+                        ui_widgets::RAIL_CONTROL,
                         |ui| contents(ui, NavigationRailRegion::SettingsMenu),
                     );
                     
@@ -1761,9 +1903,7 @@ fn render_root_navigation_rail(
             let body = egui::CentralPanel::default()
                 .frame(egui::Frame::NONE)
                 .show(ui, |ui| {
-                    egui::ScrollArea::vertical()
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| contents(ui, NavigationRailRegion::Navigation))
+                    contents(ui, NavigationRailRegion::Navigation);
                 });
             
             #[cfg(not(test))]
@@ -1774,296 +1914,594 @@ fn render_root_navigation_rail(
 #[cfg_attr(not(test), allow(dead_code))]
 impl App {
     fn navigation(&mut self, ui: &mut egui::Ui) {
-        let local_tip = ui_widgets::tooltip_with_shortcut(
-            crate::i18n::text("msg.8927965126ebb27d"),
-            "Ctrl+T",
-        );
-        if ui_widgets::icon_button(
-            ui,
-            ui_widgets::Icon::NewConnection,
-            &local_tip,
-            false,
-            true,
-        )
-        .clicked()
-        {
-            self.open(None);
-        }
-        if !self.sessions_visible {
-            self.add_connection_menu(ui);
-        }
-        ui.separator();
-        if ui_widgets::icon_button(
+        ui.add_space(4.0);
+        // Block 1: 3 mutually exclusive full-screen workspace views (42x42 icons).
+        let connections_active = self.workspace_view == WorkspaceView::Connections;
+        if ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::Connections,
             crate::i18n::text("msg.1c2864a6fbe0c097"),
-            !self.sessions_visible,
+            connections_active,
             true,
         )
         .clicked()
         {
-            self.sessions_visible = !self.sessions_visible;
-            self.save_pinned_tabs();
+            self.workspace_view = WorkspaceView::Connections;
+            self.files.embedded_in_workspace = false;
         }
-        let policy_for_nav = enterprise_policy::current();
-        let explorer_policy_allowed = policy_for_nav.allow_sftp || policy_for_nav.allow_scp;
-        if explorer_policy_allowed || !policy_for_nav.hide_disabled_ui {
-            let explorer_available = self.ssh_explorer_available();
-            let explorer_hidden = explorer_available && !self.ssh_explorer_open();
-            let remind = explorer_hidden
-                && !self.appearance.reduced_motion()
-                && self
-                    .attached_selected_terminal()
-                    .is_some_and(Terminal::ssh_authenticated);
-            if ui_widgets::pulsing_icon_button(
-                ui,
-                ui_widgets::Icon::Explorer,
-                crate::i18n::text("msg.f5490274fdd0011d"),
-                explorer_hidden,
-                explorer_available,
-                remind,
-            )
-            .clicked()
-            {
-                self.set_ssh_explorer_visible(!self.ssh_explorer_open());
-            }
+        let sessions_active = self.workspace_view == WorkspaceView::Sessions;
+        let active_count = self.attached_terminal_indices().len() + self.attached_rdp_entries().len();
+        let sessions_btn = ui_widgets::rail_icon_button(
+            ui,
+            ui_widgets::Icon::Tabs,
+            crate::i18n::text("msg.88c8a1d4339e4ffc"),
+            sessions_active,
+            true,
+        );
+        if active_count > 0 {
+            let badge_center = egui::pos2(
+                sessions_btn.rect.right() - 8.0,
+                sessions_btn.rect.top() + 8.0,
+            );
+            ui.painter().circle_filled(
+                badge_center,
+                7.5,
+                crate::theme::rgb(crate::theme::active_colors(ui.ctx()).cursor),
+            );
+            ui.painter().text(
+                badge_center,
+                egui::Align2::CENTER_CENTER,
+                active_count.min(99).to_string(),
+                egui::FontId::proportional(9.0),
+                egui::Color32::from_rgb(10, 14, 12),
+            );
         }
-        if ui_widgets::icon_button(
+        if sessions_btn.clicked() {
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
+        }
+        let fm_active = self.workspace_view == WorkspaceView::FileManager;
+        if ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::DualPane,
             crate::i18n::text("msg.39f4cacf5bc9a21c"),
-            self.files.visible,
+            fm_active,
             true,
         )
         .clicked()
         {
-            self.open_file_manager(ui.ctx());
+            self.workspace_view = WorkspaceView::FileManager;
+            self.files.visible = false;
+            self.files.embedded_in_workspace = true;
         }
-        if ui_widgets::icon_button(
-            ui,
-            ui_widgets::Icon::Macros,
-            crate::i18n::text("msg.29ae685bab4346fe"),
-            self.macros.visible,
-            true,
-        )
-        .clicked()
-        {
-            self.macros.open_editor(ui.ctx());
-        }
-        if ui_widgets::icon_button(
-            ui,
-            ui_widgets::Icon::Schedule,
-            crate::i18n::text("msg.6e327a2e148c0053"),
-            self.scheduler.visible,
-            true,
-        )
-        .clicked()
-        {
-            open_window(
-                ui.ctx(),
-                &mut self.scheduler.visible,
-                ui_dialogs::Window::new("msg.0fa1b7cf60e1047d"),
-            );
-        }
-        let log_button = ui_widgets::icon_button(
-            ui,
-            ui_widgets::Icon::Log,
-            crate::i18n::text("msg.7a388eee87a7e5ed"),
-            self.connection_error_log.visible,
-            true,
-        );
-        if self.connection_error_log.entry_count() > 0 {
-            let dot = egui::pos2(log_button.rect.right() - 6.0, log_button.rect.top() + 6.0);
-            ui.painter()
-                .circle_filled(dot, 3.5, egui::Color32::from_rgb(245, 166, 35));
-        }
-        if log_button.clicked() {
-            open_window(
-                ui.ctx(),
-                &mut self.connection_error_log.visible,
-                ui_dialogs::Window::new("msg.7a388eee87a7e5ed"),
-            );
-        }
+        ui.add_space(6.0);
         ui.separator();
-        let _tools_menu = ui_widgets::icon_menu(
+        ui.add_space(6.0);
+        let tools_enabled = !ui_dialogs::modal_blocks_viewport(ui.ctx(), ui.ctx().viewport_id());
+        let tools_btn = ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::Tools,
             crate::i18n::text("msg.4e90074f740b0f43"),
-            |ui| {
-                ui.strong(crate::i18n::text("msg.4e90074f740b0f43"));
-                if navigation_menu::window_item_with_shortcut(
-                    ui,
-                    crate::i18n::text(command_palette::TITLE),
-                    self.command_palette.is_open(),
-                    true,
-                    Some("Ctrl+Shift+P"),
-                )
-                .clicked()
-                {
-                    self.command_palette.open(ui.ctx());
-                    ui.close();
-                }
-                ui.separator();
-                let calculator_key = "msg.4dd4c346d55b7200";
-                let _calculator_item = navigation_menu::toggle_window(
-                    ui, crate::i18n::text(calculator_key), &mut self.calculator.visible,
-                    ui_dialogs::Window::new(calculator_key),
-                );
-                
-                let editor_item = navigation_menu::window_item(
-                    ui, crate::i18n::text("msg.7ae4f502fdcd7830"), self.editor.visible, true,
-                );
-                
-                if editor_item.clicked() {
-                    if self.editor.visible {
-                        self.editor.request_window_close();
-                    } else {
-                        let id = self.editor.window_id();
-                        open_window(ui.ctx(), &mut self.editor.visible, ui_dialogs::Window::new("msg.7ae4f502fdcd7830").id(id));
-                    }
-                    ui.close();
-                }
-                let images_item = navigation_menu::window_item(
-                    ui, crate::i18n::text("msg.0a6258a5f30f27c8"), self.images.visible, true,
-                );
-                
-                if images_item.clicked() {
-                    if self.images.visible {
-                        let target = ui_dialogs::Window::new("msg.0a6258a5f30f27c8");
-                        if !target.request_modeless_close(ui.ctx()) {
-                            self.images.visible = false;
-                        }
-                    } else {
-                        self.images.choose_file(ui.ctx(), self.file_picker_broker.as_mut());
-                    }
-                    ui.close();
-                }
-                ui.separator();
-                let policy = enterprise_policy::current();
-                let policy_menu_window =
-                    |ui: &mut egui::Ui, label: &str, open: &mut bool, win: ui_dialogs::Window<'_>, allowed: bool| {
-                        if !allowed {
-                            if !policy.hide_disabled_ui {
-                                ui_widgets::tree_menu_item(ui, label, false)
-                                    .on_disabled_hover_text(crate::i18n::text("msg.7f4038cdff214ba3"));
-                            }
-                            return;
-                        }
-                        menu_window(ui, label, open, win);
-                    };
-                let policy_menu_item =
-                    |ui: &mut egui::Ui, key: &'static str, open: &mut bool, allowed: bool| {
-                        if !allowed {
-                            if !policy.hide_disabled_ui {
-                                ui_widgets::tree_menu_item(ui, crate::i18n::text(key), false)
-                                    .on_disabled_hover_text(crate::i18n::text("msg.7f4038cdff214ba3"));
-                            }
-                            return;
-                        }
-                        menu_item(ui, key, open);
-                    };
-                policy_menu_window(
-                    ui, crate::i18n::text("msg.7b7b66bbe4d80741"), &mut self.wake.visible,
-                    ui_dialogs::Window::new("msg.08527d733696b982"),
-                    policy.allow_wol,
-                );
-                policy_menu_window(
-                    ui,
-                    crate::i18n::text("msg.28af2c489a8b3957"),
-                    &mut self.servers.visible,
-                    ui_dialogs::Window::new("msg.28af2c489a8b3957"),
-                    policy.allow_local_servers,
-                );
-                menu_item(
-                    ui,
-                    "msg.74160c38485f6064",
-                    &mut self.sockets.visible,
-                );
-                policy_menu_item(
-                    ui,
-                    "msg.e50df7e7e82f7aed",
-                    &mut self.scanner.visible,
-                    policy.allow_network_scanner,
-                );
-                policy_menu_item(
-                    ui,
-                    "msg.ad8b443d19becb9a",
-                    &mut self.diagnostics.visible,
-                    policy.allow_network_scanner,
-                );
-                if policy.allow_ping {
-                    self.diagnostics.ping_menu_item(ui);
-                }
-                if policy.allow_traceroute {
-                    self.diagnostics.trace_menu_item(ui, false);
-                    if policy.allow_online_maps {
-                        self.diagnostics.trace_menu_item(ui, true);
-                    }
-                }
-                ui.separator();
-                if policy.allow_ssh || !policy.hide_disabled_ui {
-                    let run_item = navigation_menu::window_item(
-                        ui,
-                        crate::i18n::text("msg.d5c89404dda1b3cc"),
-                        self.run_on_hosts.visible,
-                        policy.allow_ssh,
-                    );
-                    if !policy.allow_ssh {
-                        run_item.on_disabled_hover_text(crate::i18n::text("msg.7f4038cdff214ba3"));
-                    } else if run_item.clicked() {
-                        if self.run_on_hosts.visible {
-                            self.run_on_hosts.visible = false;
-                        } else {
-                            self.open_run_on_hosts_for_sessions(self.sessions.clone());
-                        }
-                        ui.close();
-                    }
-                }
-                if navigation_menu::window_item(
-                    ui,
-                    crate::i18n::text("msg.45c0ac83a98580ef"),
-                    self.known_hosts.visible,
-                    true,
-                )
-                .clicked()
-                {
-                    if self.known_hosts.visible {
-                        self.known_hosts.visible = false;
-                    } else {
-                        self.known_hosts.open();
-                    }
-                    ui.close();
-                }
-                ui.separator();
-                if ui_widgets::tree_menu_item(
-                    ui,
-                    crate::i18n::text("msg.a2b3bf60f1d5e6c7"),
-                    !self.tabs.is_empty(),
-                )
-                .on_disabled_hover_text(crate::i18n::text("msg.ba573cd783f25203"))
-                .clicked()
-                {
-                    self.open_workspace_sets_window(ui.ctx(), true);
-                    ui.close();
-                }
-                if navigation_menu::window_item(
-                    ui,
-                    crate::i18n::text("msg.8c1fa0735628fc17"),
-                    self.workspace_sets_open,
-                    true,
-                )
-                .clicked()
-                {
-                    if self.workspace_sets_open {
-                        self.workspace_sets_open = false;
-                    } else {
-                        self.open_workspace_sets_window(ui.ctx(), false);
-                    }
-                    ui.close();
-                }
-            },
+            self.tools_tile_menu_open,
+            tools_enabled,
         );
         
+        self.tools_tile_menu_anchor = Some(tools_btn.rect);
+        let mut opened_this_frame = false;
+        if tools_btn.clicked() {
+            self.tools_tile_menu_open = !self.tools_tile_menu_open;
+            opened_this_frame = self.tools_tile_menu_open;
+        }
+        if !tools_enabled {
+            self.tools_tile_menu_open = false;
+        }
+
+        self.sync_open_tools_taskbar(ui.ctx());
+        if !self.open_tools_order.is_empty() {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+            let entries: Vec<navigation_menu::ActiveToolEntry> = self
+                .open_tools_order
+                .iter()
+                .map(|&tool| navigation_menu::ActiveToolEntry {
+                    id: tool.id(),
+                    icon: tool.icon(),
+                    label: tool.label(),
+                    active: self.active_tool == Some(tool),
+                })
+                .collect();
+            if let Some(clicked_id) = navigation_menu::show_active_tools_taskbar(
+                ui,
+                &entries,
+                &mut self.tools_taskbar_scroll,
+            ) {
+                if let Some(tool) = ActiveToolId::from_id(clicked_id) {
+                    self.activate_tool(ui.ctx(), tool);
+                }
+            }
+        }
+
+        if self.tools_tile_menu_open {
+            let tiles = self.build_tools_tile_specs();
+            let trigger_rect = self.tools_tile_menu_anchor.unwrap_or(tools_btn.rect);
+            if let Some(selected_id) = navigation_menu::show_tools_tile_menu(
+                ui.ctx(),
+                &mut self.tools_tile_menu_open,
+                opened_this_frame,
+                trigger_rect,
+                &tiles,
+            ) {
+                self.dispatch_tool_tile(ui.ctx(), selected_id);
+            }
+        }
+    }
+
+    fn is_tool_open(&self, tool: ActiveToolId) -> bool {
+        match tool {
+            ActiveToolId::CommandPalette => self.command_palette.is_open(),
+            ActiveToolId::Macros => self.macros.visible,
+            ActiveToolId::SessionLog => self.connection_error_log.visible,
+            ActiveToolId::Calculator => self.calculator.visible,
+            ActiveToolId::TextEditor => self.editor.visible,
+            ActiveToolId::ImageViewer => self.images.visible,
+            ActiveToolId::WakeOnLan => self.wake.visible,
+            ActiveToolId::LocalServers => self.servers.visible,
+            ActiveToolId::OpenPorts => self.sockets.visible,
+            ActiveToolId::PortScanner => self.scanner.visible,
+            ActiveToolId::NetworkTopology => self.diagnostics.visible,
+            ActiveToolId::Ping => self.diagnostics.ping_visible,
+            ActiveToolId::Traceroute => {
+                self.diagnostics.trace_visible && !self.diagnostics.map_visible
+            }
+            ActiveToolId::TracerouteMap => {
+                self.diagnostics.trace_visible && self.diagnostics.map_visible
+            }
+            ActiveToolId::RunOnHosts => self.run_on_hosts.visible,
+            ActiveToolId::KnownHosts => self.known_hosts.visible,
+            ActiveToolId::WorkspaceSets => self.workspace_sets_open,
+            ActiveToolId::Scheduler => self.scheduler.visible,
+            ActiveToolId::KeyGenerator => self.key_generator.visible,
+            ActiveToolId::SshAgent => self.ssh_agent.visible,
+            ActiveToolId::Tunnels => self.tunnels.visible,
+            ActiveToolId::WinRm => self.winrm.open,
+            ActiveToolId::DiskAuditor => self.troy_audit.is_open(),
+        }
+    }
+
+    fn tool_viewport_id(&self, tool: ActiveToolId) -> egui::ViewportId {
+        match tool {
+            ActiveToolId::CommandPalette => {
+                ui_dialogs::Window::new(command_palette::TITLE).viewport_id()
+            }
+            ActiveToolId::Macros => ui_dialogs::Window::new("msg.29ae685bab4346fe").viewport_id(),
+            ActiveToolId::SessionLog => {
+                ui_dialogs::Window::new("msg.7a388eee87a7e5ed").viewport_id()
+            }
+            ActiveToolId::Calculator => {
+                ui_dialogs::Window::new("msg.4dd4c346d55b7200").viewport_id()
+            }
+            ActiveToolId::TextEditor => ui_dialogs::Window::new("msg.7ae4f502fdcd7830")
+                .id(self.editor.window_id())
+                .viewport_id(),
+            ActiveToolId::ImageViewer => {
+                ui_dialogs::Window::new("msg.0a6258a5f30f27c8").viewport_id()
+            }
+            ActiveToolId::WakeOnLan => {
+                ui_dialogs::Window::new("msg.08527d733696b982").viewport_id()
+            }
+            ActiveToolId::LocalServers => {
+                ui_dialogs::Window::new("msg.28af2c489a8b3957").viewport_id()
+            }
+            ActiveToolId::OpenPorts => {
+                ui_dialogs::Window::new("msg.74160c38485f6064").viewport_id()
+            }
+            ActiveToolId::PortScanner => {
+                ui_dialogs::Window::new("msg.e50df7e7e82f7aed").viewport_id()
+            }
+            ActiveToolId::NetworkTopology => {
+                ui_dialogs::Window::new("msg.ad8b443d19becb9a").viewport_id()
+            }
+            ActiveToolId::Ping => ui_dialogs::Window::new("msg.906055e56391a936").viewport_id(),
+            ActiveToolId::Traceroute | ActiveToolId::TracerouteMap => {
+                ui_dialogs::Window::new_display("")
+                    .id(egui::Id::unique("network-trace"))
+                    .viewport_id()
+            }
+            ActiveToolId::RunOnHosts => ui_dialogs::Window::new("msg.dd43b61dc7167a31")
+                .id(egui::Id::unique("run-on-hosts-window"))
+                .viewport_id(),
+            ActiveToolId::KnownHosts => ui_dialogs::Window::new("msg.45c0ac83a98580ef")
+                .id(egui::Id::unique("known-hosts-manager"))
+                .viewport_id(),
+            ActiveToolId::WorkspaceSets => ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
+                .id(egui::Id::unique("workspace-sets-window"))
+                .viewport_id(),
+            ActiveToolId::Scheduler => {
+                ui_dialogs::Window::new("msg.0fa1b7cf60e1047d").viewport_id()
+            }
+            ActiveToolId::KeyGenerator => {
+                ui_dialogs::Window::new("msg.73517405b2d07909").viewport_id()
+            }
+            ActiveToolId::SshAgent => {
+                ui_dialogs::Window::new("msg.ec942199fad7c98b").viewport_id()
+            }
+            ActiveToolId::Tunnels => {
+                ui_dialogs::Window::new("msg.234f173aaf851294").viewport_id()
+            }
+            ActiveToolId::WinRm => ui_dialogs::Window::new("msg.a84920d37bc8ffb1")
+                .id(egui::Id::unique("winrm-connect"))
+                .viewport_id(),
+            ActiveToolId::DiskAuditor => ui_dialogs::Window::new_display("")
+                .id(egui::Id::unique("quasar-troy-disk-auditor"))
+                .viewport_id(),
+        }
+    }
+
+    fn sync_open_tools_taskbar(&mut self, ctx: &egui::Context) {
+        let mut order = std::mem::take(&mut self.open_tools_order);
+        order.retain(|&tool| self.is_tool_open(tool));
+        self.open_tools_order = order;
+        for tool in ActiveToolId::ALL {
+            if self.is_tool_open(tool) && !self.open_tools_order.contains(&tool) {
+                self.open_tools_order.push(tool);
+                self.active_tool = Some(tool);
+            }
+        }
+        let focused_now = self
+            .open_tools_order
+            .iter()
+            .copied()
+            .find(|&tool| ui_dialogs::is_viewport_focused(ctx, self.tool_viewport_id(tool)));
+        if focused_now != self.last_focused_tool_viewport {
+            self.last_focused_tool_viewport = focused_now;
+            if let Some(tool) = focused_now {
+                self.active_tool = Some(tool);
+            }
+        }
+        if let Some(active) = self.active_tool {
+            if !self.open_tools_order.contains(&active) {
+                self.active_tool = self.open_tools_order.last().copied();
+            }
+        } else if !self.open_tools_order.is_empty() {
+            self.active_tool = self.open_tools_order.last().copied();
+        }
+    }
+
+    fn activate_tool(&mut self, ctx: &egui::Context, tool: ActiveToolId) {
+        self.active_tool = Some(tool);
+        match tool {
+            ActiveToolId::CommandPalette => {
+                ui_dialogs::Window::new(command_palette::TITLE).focus_existing(ctx);
+            }
+            ActiveToolId::Macros => {
+                ui_dialogs::Window::new("msg.29ae685bab4346fe").focus_existing(ctx);
+            }
+            ActiveToolId::SessionLog => {
+                ui_dialogs::Window::new("msg.7a388eee87a7e5ed").focus_existing(ctx);
+            }
+            ActiveToolId::Calculator => {
+                ui_dialogs::Window::new("msg.4dd4c346d55b7200").focus_existing(ctx);
+            }
+            ActiveToolId::TextEditor => {
+                ui_dialogs::Window::new("msg.7ae4f502fdcd7830")
+                    .id(self.editor.window_id())
+                    .focus_existing(ctx);
+            }
+            ActiveToolId::ImageViewer => {
+                ui_dialogs::Window::new("msg.0a6258a5f30f27c8").focus_existing(ctx);
+            }
+            ActiveToolId::WakeOnLan => {
+                ui_dialogs::Window::new("msg.08527d733696b982").focus_existing(ctx);
+            }
+            ActiveToolId::LocalServers => {
+                ui_dialogs::Window::new("msg.28af2c489a8b3957").focus_existing(ctx);
+            }
+            ActiveToolId::OpenPorts => {
+                ui_dialogs::Window::new("msg.74160c38485f6064").focus_existing(ctx);
+            }
+            ActiveToolId::PortScanner => {
+                ui_dialogs::Window::new("msg.e50df7e7e82f7aed").focus_existing(ctx);
+            }
+            ActiveToolId::NetworkTopology => {
+                ui_dialogs::Window::new("msg.ad8b443d19becb9a").focus_existing(ctx);
+            }
+            ActiveToolId::Ping => {
+                ui_dialogs::Window::new("msg.906055e56391a936").focus_existing(ctx);
+            }
+            ActiveToolId::Traceroute | ActiveToolId::TracerouteMap => {
+                network_diagnostics::Manager::focus_trace(ctx);
+            }
+            ActiveToolId::RunOnHosts => {
+                ui_dialogs::Window::new("msg.dd43b61dc7167a31")
+                    .id(egui::Id::unique("run-on-hosts-window"))
+                    .focus_existing(ctx);
+            }
+            ActiveToolId::KnownHosts => {
+                ui_dialogs::Window::new("msg.45c0ac83a98580ef")
+                    .id(egui::Id::unique("known-hosts-manager"))
+                    .focus_existing(ctx);
+            }
+            ActiveToolId::WorkspaceSets => {
+                ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
+                    .id(egui::Id::unique("workspace-sets-window"))
+                    .focus_existing(ctx);
+            }
+            ActiveToolId::Scheduler => {
+                ui_dialogs::Window::new("msg.0fa1b7cf60e1047d").focus_existing(ctx);
+            }
+            ActiveToolId::KeyGenerator => {
+                ui_dialogs::Window::new("msg.73517405b2d07909").focus_existing(ctx);
+            }
+            ActiveToolId::SshAgent => {
+                ui_dialogs::Window::new("msg.ec942199fad7c98b").focus_existing(ctx);
+            }
+            ActiveToolId::Tunnels => {
+                ui_dialogs::Window::new("msg.234f173aaf851294").focus_existing(ctx);
+            }
+            ActiveToolId::WinRm => {
+                ui_dialogs::Window::new("msg.a84920d37bc8ffb1")
+                    .id(egui::Id::unique("winrm-connect"))
+                    .focus_existing(ctx);
+            }
+            ActiveToolId::DiskAuditor => {
+                ui_dialogs::focus_existing_dialog(ctx, egui::Id::unique("quasar-troy-disk-auditor"));
+            }
+        }
+    }
+
+    fn build_tools_tile_specs(&self) -> Vec<navigation_menu::ToolTile> {
+        let policy = enterprise_policy::current();
+        let policy_tip = crate::i18n::text("msg.7f4038cdff214ba3");
+        let mut tiles = Vec::with_capacity(18);
+        let push_tool = |tiles: &mut Vec<navigation_menu::ToolTile>,
+                         tool: ActiveToolId,
+                         allowed: bool,
+                         disabled_tip: Option<&'static str>,
+                         probe_action: Option<&'static str>| {
+            if !allowed && policy.hide_disabled_ui {
+                return;
+            }
+            tiles.push(navigation_menu::ToolTile {
+                id: tool.id(),
+                icon: tool.icon(),
+                label: tool.label(),
+                open: self.is_tool_open(tool),
+                enabled: allowed,
+                disabled_tip,
+                probe_action,
+            });
+        };
+
+        push_tool(&mut tiles, ActiveToolId::CommandPalette, true, None, None);
+        push_tool(&mut tiles, ActiveToolId::Macros, true, None, None);
+        push_tool(&mut tiles, ActiveToolId::SessionLog, true, None, None);
+        push_tool(
+            &mut tiles,
+            ActiveToolId::Calculator,
+            true,
+            None,
+            Some("calculator"),
+        );
+        push_tool(
+            &mut tiles,
+            ActiveToolId::TextEditor,
+            true,
+            None,
+            Some("editor"),
+        );
+        push_tool(
+            &mut tiles,
+            ActiveToolId::ImageViewer,
+            true,
+            None,
+            Some("images"),
+        );
+        push_tool(
+            &mut tiles,
+            ActiveToolId::WakeOnLan,
+            policy.allow_wol,
+            Some(policy_tip),
+            None,
+        );
+        push_tool(
+            &mut tiles,
+            ActiveToolId::LocalServers,
+            policy.allow_local_servers,
+            Some(policy_tip),
+            None,
+        );
+        push_tool(&mut tiles, ActiveToolId::OpenPorts, true, None, None);
+        push_tool(
+            &mut tiles,
+            ActiveToolId::PortScanner,
+            policy.allow_network_scanner,
+            Some(policy_tip),
+            None,
+        );
+        push_tool(
+            &mut tiles,
+            ActiveToolId::NetworkTopology,
+            policy.allow_network_scanner,
+            Some(policy_tip),
+            None,
+        );
+        if policy.allow_ping || !policy.hide_disabled_ui {
+            push_tool(
+                &mut tiles,
+                ActiveToolId::Ping,
+                policy.allow_ping,
+                Some(policy_tip),
+                None,
+            );
+        }
+        if policy.allow_traceroute || !policy.hide_disabled_ui {
+            push_tool(
+                &mut tiles,
+                ActiveToolId::Traceroute,
+                policy.allow_traceroute,
+                Some(policy_tip),
+                None,
+            );
+            if policy.allow_online_maps || !policy.hide_disabled_ui {
+                push_tool(
+                    &mut tiles,
+                    ActiveToolId::TracerouteMap,
+                    policy.allow_traceroute && policy.allow_online_maps,
+                    Some(policy_tip),
+                    None,
+                );
+            }
+        }
+        push_tool(
+            &mut tiles,
+            ActiveToolId::RunOnHosts,
+            policy.allow_ssh,
+            Some(policy_tip),
+            None,
+        );
+        push_tool(&mut tiles, ActiveToolId::KnownHosts, true, None, None);
+        tiles.push(navigation_menu::ToolTile {
+            id: "save-workspace-set",
+            icon: ui_widgets::Icon::SaveWorkspaceSet,
+            label: crate::i18n::text("msg.a2b3bf60f1d5e6c7"),
+            open: false,
+            enabled: !self.tabs.is_empty(),
+            disabled_tip: Some(crate::i18n::text("msg.ba573cd783f25203")),
+            probe_action: None,
+        });
+        push_tool(&mut tiles, ActiveToolId::WorkspaceSets, true, None, None);
+        tiles
+    }
+
+    fn dispatch_tool_tile(&mut self, ctx: &egui::Context, id: &str) {
+        if id == "save-workspace-set" {
+            self.open_workspace_sets_window(ctx, true);
+            self.active_tool = Some(ActiveToolId::WorkspaceSets);
+            return;
+        }
+        let Some(tool) = ActiveToolId::from_id(id) else {
+            return;
+        };
+        match tool {
+            ActiveToolId::CommandPalette => {
+                self.command_palette.open(ctx);
+            }
+            ActiveToolId::Macros => {
+                self.macros.open_editor(ctx);
+            }
+            ActiveToolId::SessionLog => {
+                open_window(
+                    ctx,
+                    &mut self.connection_error_log.visible,
+                    ui_dialogs::Window::new("msg.7a388eee87a7e5ed"),
+                );
+            }
+            ActiveToolId::Calculator => {
+                open_window(
+                    ctx,
+                    &mut self.calculator.visible,
+                    ui_dialogs::Window::new("msg.4dd4c346d55b7200"),
+                );
+            }
+            ActiveToolId::TextEditor => {
+                let win_id = self.editor.window_id();
+                open_window(
+                    ctx,
+                    &mut self.editor.visible,
+                    ui_dialogs::Window::new("msg.7ae4f502fdcd7830").id(win_id),
+                );
+            }
+            ActiveToolId::ImageViewer => {
+                if self.images.visible {
+                    ui_dialogs::Window::new("msg.0a6258a5f30f27c8").focus_existing(ctx);
+                } else {
+                    self.images.choose_file(ctx, self.file_picker_broker.as_mut());
+                }
+            }
+            ActiveToolId::WakeOnLan => {
+                open_window(
+                    ctx,
+                    &mut self.wake.visible,
+                    ui_dialogs::Window::new("msg.08527d733696b982"),
+                );
+            }
+            ActiveToolId::LocalServers => {
+                open_window(
+                    ctx,
+                    &mut self.servers.visible,
+                    ui_dialogs::Window::new("msg.28af2c489a8b3957"),
+                );
+            }
+            ActiveToolId::OpenPorts => {
+                open_window(
+                    ctx,
+                    &mut self.sockets.visible,
+                    ui_dialogs::Window::new("msg.74160c38485f6064"),
+                );
+            }
+            ActiveToolId::PortScanner => {
+                open_window(
+                    ctx,
+                    &mut self.scanner.visible,
+                    ui_dialogs::Window::new("msg.e50df7e7e82f7aed"),
+                );
+            }
+            ActiveToolId::NetworkTopology => {
+                open_window(
+                    ctx,
+                    &mut self.diagnostics.visible,
+                    ui_dialogs::Window::new("msg.ad8b443d19becb9a"),
+                );
+            }
+            ActiveToolId::Ping => {
+                if !self.diagnostics.ping_visible {
+                    self.diagnostics.open_ping("");
+                }
+                ui_dialogs::Window::new("msg.906055e56391a936").focus_existing(ctx);
+            }
+            ActiveToolId::Traceroute => {
+                self.diagnostics.open_trace(false);
+                network_diagnostics::Manager::focus_trace(ctx);
+            }
+            ActiveToolId::TracerouteMap => {
+                self.diagnostics.open_trace(true);
+                network_diagnostics::Manager::focus_trace(ctx);
+            }
+            ActiveToolId::RunOnHosts => {
+                if self.run_on_hosts.visible {
+                    ui_dialogs::Window::new("msg.dd43b61dc7167a31")
+                        .id(egui::Id::unique("run-on-hosts-window"))
+                        .focus_existing(ctx);
+                } else {
+                    self.open_run_on_hosts_for_sessions(self.sessions.clone());
+                }
+            }
+            ActiveToolId::KnownHosts => {
+                if self.known_hosts.visible {
+                    ui_dialogs::Window::new("msg.45c0ac83a98580ef")
+                        .id(egui::Id::unique("known-hosts-manager"))
+                        .focus_existing(ctx);
+                } else {
+                    self.known_hosts.open();
+                }
+            }
+            ActiveToolId::WorkspaceSets => {
+                if self.workspace_sets_open {
+                    ui_dialogs::Window::new("msg.8a992f069b2eb3fe")
+                        .id(egui::Id::unique("workspace-sets-window"))
+                        .focus_existing(ctx);
+                } else {
+                    self.open_workspace_sets_window(ctx, false);
+                }
+            }
+            _ => {
+                self.activate_tool(ctx, tool);
+                return;
+            }
+        }
+        self.active_tool = Some(tool);
+        self.sync_open_tools_taskbar(ctx);
     }
 
     fn add_connection_menu(&mut self, ui: &mut egui::Ui) {
@@ -2205,13 +2643,10 @@ impl App {
         chosen
     }
 
-    fn open_file_manager(&mut self, ctx: &egui::Context) {
-        open_window(
-            ctx,
-            &mut self.files.visible,
-            ui_dialogs::Window::new("msg.39f4cacf5bc9a21c")
-                .id(egui::Id::unique(files::MANAGER_WINDOW_ID)),
-        );
+    fn open_file_manager(&mut self, _ctx: &egui::Context) {
+        self.workspace_view = WorkspaceView::FileManager;
+        self.files.visible = false;
+        self.files.embedded_in_workspace = true;
     }
 
     fn rdp_tab_active(&self) -> bool {
@@ -2362,11 +2797,7 @@ impl App {
     }
 
     fn saved_connections_contents(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(12.0);
-        if sidebar_panel_header(ui, "msg.1c2864a6fbe0c097", false) {
-            self.sessions_visible = false;
-            self.save_pinned_tabs();
-        }
+        ui.add_space(6.0);
         let mut focus_search = false;
         let mut sort_requested = false;
         let other_profiles = self.other_saved_entries();
@@ -2466,6 +2897,22 @@ impl App {
             ui.data_mut(|d| d.insert_temp(filter_had_focus_id, false));
         }
         ui.separator();
+        let local_card = saved_connections::card_predefined(
+            ui,
+            crate::i18n::text("msg.25e6167fd50c87a3"),
+            "localhost",
+            "Local · PTY",
+            false,
+        );
+        if local_card.response.clicked()
+            || local_card.action(None) == Some(saved_connections::CardAction::Connect)
+        {
+            self.active_rdp_tab = None;
+            self.open(None);
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
+        }
+        ui.add_space(2.0);
         let mut launch = None;
         let mut remove = None;
         let mut edit = None;
@@ -2951,8 +3398,9 @@ impl App {
         if let Some(item) = duplicate {
             let result = match item {
                 BookmarkEntry::Ssh(index) => self.duplicate_saved_ssh(index),
-                BookmarkEntry::Other(index) => self.duplicate_other_saved(&other_profiles[index])
-                    .map(|entry| self.saved_launch_queue.push_back((entry, false, self.vault.cancellation_epoch()))),
+                BookmarkEntry::Other(index) => self
+                    .duplicate_other_saved(&other_profiles[index])
+                    .and_then(|dup| self.open_saved_editor(&dup, ui.ctx())),
             };
             if let Err(error) = result {
                 self.error = error.to_string();
@@ -3112,7 +3560,12 @@ impl App {
                         ui.close();
                     }
                 }
-                Setting::OutputTriggers => menu_item(ui, key, &mut self.output_triggers_visible),
+                Setting::OutputTriggers => menu_window(
+                    ui,
+                    label,
+                    &mut self.output_triggers_visible,
+                    ui_dialogs::Window::new(key).id(egui::Id::unique("output-triggers-window")),
+                ),
                 Setting::HostTools => {
                     let host_tools_open = self.host_tools_state.is_open;
                     if navigation_menu::window_item(ui, label, host_tools_open, true).clicked() {
@@ -3125,13 +3578,18 @@ impl App {
                         ui.close();
                     }
                 }
-                Setting::AsciicastPlayer => menu_item(ui, key, &mut self.asciicast_player_visible),
-                Setting::SummonHotkey => {
-                    if navigation_menu::window_item(ui, label, self.summon_hotkey_visible, true).clicked() {
-                        self.summon_hotkey_visible = !self.summon_hotkey_visible;
-                        ui.close();
-                    }
-                }
+                Setting::AsciicastPlayer => menu_window(
+                    ui,
+                    label,
+                    &mut self.asciicast_player_visible,
+                    ui_dialogs::Window::new(key).id(egui::Id::unique("asciicast-player-window")),
+                ),
+                Setting::SummonHotkey => menu_window(
+                    ui,
+                    label,
+                    &mut self.summon_hotkey_visible,
+                    ui_dialogs::Window::new(key).id(egui::Id::unique("summon-hotkey-window")),
+                ),
                 Setting::StreamerMode => {
                     if navigation_menu::window_item(ui, label, self.streamer_mode.enabled, true).clicked() {
                         self.streamer_mode.enabled = !self.streamer_mode.enabled;
@@ -4152,6 +4610,17 @@ impl App {
         if !self.pending_broadcast_prod_confirm {
             return;
         }
+        let env_registry = self.appearance.env_registry().clone();
+        let recipient_ids = self.broadcast_recipient_ids(true);
+        let prod_servers: Vec<String> = self
+            .tabs
+            .iter()
+            .filter(|tab| recipient_ids.contains(&tab.id) && self.tab_is_prod(tab))
+            .filter_map(|tab| self.terminal_server_identity(tab))
+            .collect();
+        let prod_server_summary = (!prod_servers.is_empty()).then(|| prod_servers.join(", "));
+        let prod_env = env_labels::ResolvedEnvironment::from_built_in(env_labels::BuiltIn::Prod);
+        let recipient_count = recipient_ids.len();
         let mut open = true;
         let mut confirm = false;
         let mut cancel = false;
@@ -4182,6 +4651,13 @@ impl App {
                     .inner_margin(egui::Margin::symmetric(8, 6))
                     .corner_radius(4.0)
                     .show(ui, |ui| {
+                        env_labels::draw_action_context(
+                            ui,
+                            &prod_env,
+                            prod_server_summary.as_deref(),
+                            Some(recipient_count),
+                        );
+                        ui.add_space(4.0);
                         ui.add(
                             egui::Label::new(
                                 egui::RichText::new(crate::i18n::text("msg.d05b6283b10f7119"))
@@ -4202,11 +4678,14 @@ impl App {
                     .clicked();
                 });
             });
+        let _ = env_registry;
         if escape || ctx.input(|i| i.key_pressed(egui::Key::Escape)) || !open || cancel {
             self.pending_broadcast_prod_confirm = false;
         } else if confirm {
             self.pending_broadcast_prod_confirm = false;
             self.broadcast_include_prod = true;
+            let confirmed_ids = self.broadcast_recipient_ids(true);
+            self.broadcast_prod_guard.confirm(&confirmed_ids);
         }
     }
 
@@ -4239,6 +4718,8 @@ impl App {
                 .viewport_id()
         } else {
             self.selected = idx;
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
             egui::ViewportId::ROOT
         };
         self.tabs[idx].mark_output_read();
@@ -4433,6 +4914,7 @@ impl App {
                     self.multi_split = Some(ms);
                 }
                 self.split_tabs = Some([primary_id, secondary_id]);
+                self.group_split_tabs_adjacent();
                 let mut resp = runtime_ctl::CtlResponse::ok("");
                 resp.tab_id = Some(secondary_id.to_string());
                 resp
@@ -5616,6 +6098,7 @@ impl App {
         self.split_layout = layout;
         self.multi_split = Some(ms);
         self.split_tabs = (target_ids.len() >= 2).then_some([target_ids[0], target_ids[1]]);
+        self.group_split_tabs_adjacent();
         Ok(self.build_split_snapshot())
     }
 
@@ -5769,6 +6252,14 @@ impl App {
             for pending in self.auto_reconnect_pending.values_mut() {
                 pending.next_attempt_at = now;
             }
+            for tab in &mut self.tabs {
+                if tab.reboot_reconnecting && tab.reboot_next_attempt.is_some() {
+                    tab.reboot_next_attempt = Some(now);
+                }
+            }
+            self.ssh_reachability.on_network_change();
+            self.diagnostics.on_network_change();
+            self.vnc.on_network_change();
             ctx.request_repaint();
         }
     }
@@ -5838,6 +6329,31 @@ impl App {
                                     policy.local_cli_ctl,
                                     policy.allow_winrm,
                                 );
+                                let mut host_sources: Vec<String> = Vec::new();
+                                for s in &self.sessions {
+                                    if !s.host.trim().is_empty() {
+                                        host_sources.push(s.host.clone());
+                                    }
+                                    if !s.jump.trim().is_empty() {
+                                        host_sources.push(s.jump.clone());
+                                    }
+                                }
+                                for (host, _) in self
+                                    .rdp
+                                    .reachability_endpoints()
+                                    .into_iter()
+                                    .chain(self.vnc.reachability_endpoints())
+                                    .chain(self.ftp.reachability_endpoints())
+                                    .chain(self.s3.reachability_endpoints())
+                                    .chain(self.network_shares.reachability_endpoints())
+                                    .chain(self.ports.reachability_endpoints())
+                                {
+                                    if !host.trim().is_empty() {
+                                        host_sources.push(host);
+                                    }
+                                }
+                                let extra_hosts =
+                                    diagnostic_bundle::collect_extra_hosts(&host_sources);
                                 let input = diagnostic_bundle::DiagnosticBundleInput {
                                     app_info,
                                     policy_info,
@@ -5852,12 +6368,7 @@ impl App {
                                     update_protocol_log: None,
                                     update_protocol_log_path: storage::path("update-protocol.log")
                                         .ok(),
-                                    extra_hosts: self
-                                        .sessions
-                                        .iter()
-                                        .map(|s| s.host.clone())
-                                        .filter(|h| !h.trim().is_empty())
-                                        .collect(),
+                                    extra_hosts,
                                     readme: None,
                                 };
                                 let (tx, rx) = std::sync::mpsc::channel();
@@ -7227,8 +7738,10 @@ impl App {
     }
 
     fn new_asciicast_parser(header: &asciicast::AsciicastHeader) -> vt100::Parser {
-        let rows = std::num::NonZeroU16::new(header.height.clamp(4, 200)).unwrap();
-        let cols = std::num::NonZeroU16::new(header.width.clamp(20, 400)).unwrap();
+        let rows = std::num::NonZeroU16::new(header.height.clamp(4, 200))
+            .unwrap_or(std::num::NonZeroU16::MIN);
+        let cols = std::num::NonZeroU16::new(header.width.clamp(20, 400))
+            .unwrap_or(std::num::NonZeroU16::MIN);
         vt100::Parser::new(rows, cols, 2000)
     }
 
@@ -7249,15 +7762,17 @@ impl App {
         if let Err(err) = std::thread::Builder::new()
             .name("asciicast-export".into())
             .spawn(move || {
-                let res = match recorder.export_to_file_and_return(&target, true) {
-                    Ok(cast_text) => match asciicast::AsciicastPlayer::from_cast_v2(&cast_text) {
-                        Ok(player) => AsciicastIoResult::Exported {
-                            path: target,
-                            cast_text,
-                            player,
-                        },
-                        Err(err) => AsciicastIoResult::Failed(format!("{err:#}")),
-                    },
+                let res = match recorder.export_to_exclusive_file_and_return(&target, true) {
+                    Ok((cast_text, saved_res)) => {
+                        match asciicast::AsciicastPlayer::from_cast_v2(&cast_text) {
+                            Ok(player) => AsciicastIoResult::Exported {
+                                path: saved_res.map_err(|e| format!("{e:#}")),
+                                cast_text,
+                                player,
+                            },
+                            Err(err) => AsciicastIoResult::Failed(format!("{err:#}")),
+                        }
+                    }
                     Err(err) => AsciicastIoResult::Failed(format!("{err:#}")),
                 };
                 let _ = tx.send(res);
@@ -7307,7 +7822,7 @@ impl App {
                                 } else if let Err(err) = std::thread::Builder::new()
                                     .name("asciicast-load".into())
                                     .spawn(move || {
-                                        let outcome = match std::fs::read_to_string(&path) {
+                                        let outcome = match asciicast::read_cast_v2_file(&path) {
                                             Ok(cast_text) => {
                                                 match asciicast::AsciicastPlayer::from_cast_v2(
                                                     &cast_text,
@@ -7321,7 +7836,7 @@ impl App {
                                                     }
                                                 }
                                             }
-                                            Err(e) => AsciicastIoResult::Failed(e.to_string()),
+                                            Err(e) => AsciicastIoResult::Failed(format!("{e:#}")),
                                         };
                                         let _ = tx.send(outcome);
                                         ctx_wake.request_repaint();
@@ -7349,11 +7864,23 @@ impl App {
                     player,
                 }) => {
                     self.asciicast_io_rx = None;
-                    let msg = crate::tr_format!("msg.ef9345e09ecc40d5", path = path.display());
-                    self.asciicast_export_status = Some(msg.clone());
-                    self.message_log.push(msg.clone());
-                    self.record_diagnostic_message(msg.clone());
-                    ui_widgets::success_message(ctx, msg);
+                    match path {
+                        Ok(saved_path) => {
+                            let msg = crate::tr_format!(
+                                "msg.ef9345e09ecc40d5",
+                                path = saved_path.display()
+                            );
+                            self.asciicast_export_status = Some(msg.clone());
+                            self.message_log.push(msg.clone());
+                            self.record_diagnostic_message(msg.clone());
+                            ui_widgets::success_message(ctx, msg);
+                        }
+                        Err(save_err) => {
+                            self.error = save_err.clone();
+                            self.message_log.push(save_err.clone());
+                            self.record_diagnostic_message(save_err);
+                        }
+                    }
                     self.asciicast_player_parser = Some(Self::new_asciicast_parser(player.header()));
                     self.asciicast_player = Some(player);
                     self.asciicast_last_cast_text = Some(cast_text);
@@ -7644,7 +8171,7 @@ impl App {
             return;
         }
         if let Some(idx) = tab_idx {
-            if let Some(tab) = self.tabs.get(idx) {
+            if let Some(tab) = self.tabs.get_mut(idx) {
                 for cmd in pending_cmds {
                     if !tab.send_forward_command(cmd) {
                         self.port_forwards_state.error =
@@ -7666,14 +8193,12 @@ impl App {
                             .position(|s| vault::profile_key(s) == target_key)
                     })
                 {
-                    let mut updated = self.sessions.clone();
+                    let prev = self.sessions.clone();
+                    let mut updated = prev.clone();
                     updated[idx].port_forwards = active_forwards;
-                    if let Err(err) = session::save(&self.sessions, &updated) {
-                        self.port_forwards_state.error = format!("{err:#}");
-                    } else {
-                        self.sessions = updated;
-                        ui_widgets::success_notification(ctx, "msg.8c1b1ee782b216df");
-                    }
+                    self.sessions = updated.clone();
+                    self.enqueue_session_save(prev, updated);
+                    ui_widgets::success_notification(ctx, "msg.8c1b1ee782b216df");
                 }
             }
         }
@@ -7695,10 +8220,11 @@ impl App {
                     .map(|prev| (now_time - prev).clamp(0.0, 0.25))
                     .unwrap_or(0.0);
                 self.asciicast_player_last_time = Some(now_time);
-                let parser = self.asciicast_player_parser.as_mut().unwrap();
-                for ev in player.advance(dt) {
-                    if ev.kind == asciicast::AsciicastEventKind::Output {
-                        parser.process(ev.data.as_bytes());
+                if let Some(parser) = self.asciicast_player_parser.as_mut() {
+                    for ev in player.advance(dt) {
+                        if ev.kind == asciicast::AsciicastEventKind::Output {
+                            parser.process(ev.data.as_bytes());
+                        }
                     }
                 }
                 if player.state() == asciicast::PlaybackState::Playing {
@@ -8918,8 +9444,9 @@ impl App {
             self.output_triggers_manager.retry_save();
         }
         if discard_clicked {
-            if let Err(err) = self.output_triggers_manager.discard_unsaved_and_reload() {
-                self.error = err.to_string();
+            match self.output_triggers_manager.discard_unsaved_and_reload() {
+                Ok(()) => store_changed = true,
+                Err(err) => self.error = err.to_string(),
             }
             self.output_trigger_draft = OutputTriggerDraft::default();
         }
@@ -9192,6 +9719,85 @@ impl App {
         self.split_tabs = None;
     }
 
+    fn group_split_tabs_adjacent(&mut self) {
+        let Some(ms) = &self.multi_split else {
+            return;
+        };
+        let mut split_ids: Vec<u64> = Vec::new();
+        if ms.uses_slots() {
+            for id in ms.slot_tab_ids.iter().flatten() {
+                if !split_ids.contains(id) {
+                    split_ids.push(*id);
+                }
+            }
+        }
+        if ms.uses_tab_ids() {
+            for &id in &ms.tab_ids {
+                if !split_ids.contains(&id) {
+                    split_ids.push(id);
+                }
+            }
+        } else {
+            for &idx in &ms.tabs {
+                if let Some(tab) = self.tabs.get(idx) {
+                    if !split_ids.contains(&tab.id) {
+                        split_ids.push(tab.id);
+                    }
+                }
+            }
+        }
+        split_ids.retain(|id| {
+            !self.detached_tabs.contains(id) && self.tabs.iter().any(|tab| tab.id == *id)
+        });
+        if split_ids.len() < 2 {
+            return;
+        }
+        let attached_indices = self.attached_terminal_indices();
+        let attached_split_positions: Vec<usize> = attached_indices
+            .iter()
+            .enumerate()
+            .filter_map(|(pos, &real_idx)| {
+                split_ids
+                    .contains(&self.tabs[real_idx].id)
+                    .then_some(pos)
+            })
+            .collect();
+        if attached_split_positions.len() < 2 {
+            return;
+        }
+        let min_attached = *attached_split_positions.first().unwrap();
+        let max_attached = *attached_split_positions.last().unwrap();
+        if max_attached - min_attached + 1 == attached_split_positions.len() {
+            return;
+        }
+        let selected_id = self.tabs.get(self.selected).map(|tab| tab.id);
+        let anchor_real = attached_indices[min_attached];
+        let mut before = Vec::with_capacity(self.tabs.len());
+        let mut split_map = std::collections::HashMap::with_capacity(split_ids.len());
+        let mut after = Vec::with_capacity(self.tabs.len());
+        for (idx, tab) in self.tabs.drain(..).enumerate() {
+            if split_ids.contains(&tab.id) {
+                split_map.insert(tab.id, tab);
+            } else if idx < anchor_real {
+                before.push(tab);
+            } else {
+                after.push(tab);
+            }
+        }
+        self.tabs.extend(before);
+        for id in split_ids {
+            if let Some(tab) = split_map.remove(&id) {
+                self.tabs.push(tab);
+            }
+        }
+        self.tabs.extend(after);
+        if let Some(id) = selected_id {
+            if let Some(pos) = self.tabs.iter().position(|tab| tab.id == id) {
+                self.selected = pos;
+            }
+        }
+    }
+
     fn toggle_active_pane_zoom(&mut self, active_pane: usize) {
         if self.multi_split.is_none() {
             if let Some([left, right]) = self.split_tabs {
@@ -9250,6 +9856,7 @@ impl App {
             return;
         }
         self.sync_split_tabs_from_multi_split();
+        self.group_split_tabs_adjacent();
         if !self.confirm_application_exit
             && !ui_dialogs::modal_is_open(ctx)
             && !self.screensaver.is_active()
@@ -9592,6 +10199,30 @@ impl App {
         let summon_hotkey: Option<tray::SummonHotkey> =
             storage::load("summon-hotkey.json").ok().flatten();
         let (bg_save_error_tx, bg_save_error_rx) = std::sync::mpsc::channel();
+        let (session_save_tx, session_save_rx) = std::sync::mpsc::channel::<SessionSaveMsg>();
+        {
+            let err_tx = bg_save_error_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("session-save-worker".into())
+                .spawn(move || {
+                    while let Ok(msg) = session_save_rx.recv() {
+                        match msg {
+                            SessionSaveMsg::Save(dir, prev, next) => {
+                                let res = match dir {
+                                    Some(dir) => session::save_in_dir(&dir, &prev, &next),
+                                    None => session::save(&prev, &next),
+                                };
+                                if let Err(err) = res {
+                                    let _ = err_tx.send(format!("{err:#}"));
+                                }
+                            }
+                            SessionSaveMsg::Flush(done) => {
+                                let _ = done.send(());
+                            }
+                        }
+                    }
+                });
+        }
         let (agent_screenshot_audit_tx, agent_screenshot_audit_rx) = std::sync::mpsc::channel();
         let mut app = Self {
             file_picker_broker: Some(file_picker_broker::Broker::new(ctx)),
@@ -9722,6 +10353,7 @@ impl App {
             pending_prod_close: None,
             pending_broadcast_prod_confirm: false,
             broadcast_include_prod: false,
+            broadcast_prod_guard: env_labels::RecipientConfirmationGuard::default(),
             closed_tabs: std::collections::VecDeque::new(),
             wave_launcher: workspace_tabs::WaveLauncher::new(),
             wave_sessions: std::collections::HashMap::new(),
@@ -9753,12 +10385,20 @@ impl App {
             snippets_controller: saved_snippets::SnippetStoreController::load_sync(),
             snippets_ui: saved_snippets::SnippetLibraryUi::default(),
             snippets_visible: false,
+            workspace_view: WorkspaceView::Connections,
             host_tools_state: host_tools::HostToolsPanelState::default(),
+            remote_processes: remote_processes::RemoteProcessesWindow::default(),
             host_tools_next_req_id: 1,
             host_tools_pending_req: None,
             monitoring_leases: remote_monitor::MonitoringLeases::new(),
             monitoring_lease_tabs: std::collections::HashMap::new(),
             streamer_mode,
+            tools_tile_menu_open: false,
+            tools_tile_menu_anchor: None,
+            open_tools_order: Vec::new(),
+            active_tool: None,
+            last_focused_tool_viewport: None,
+            tools_taskbar_scroll: 0,
             network_watcher,
             network_watch_rx,
             network_change_count: 0,
@@ -9816,6 +10456,7 @@ impl App {
             pending_network_share_label: None,
             bg_save_error_tx,
             bg_save_error_rx,
+            session_save_tx,
             remembered_decisions: remembered_decisions::WindowState::default(),
             decision_undo_banner: None,
             cert_trust_ui: saved_connections::CertTrustUi::new(),
@@ -10060,14 +10701,17 @@ impl App {
                 return;
             }
         }
-        if profile.is_some() && !network_proxy::credentials_ready() {
-            self.vault.visible = true;
-            if self.proxy_pending_profiles.len() < 16 {
-                self.proxy_pending_profiles.push_back((self.vault.cancellation_epoch(), profile.unwrap()));
-            } else {
-                self.error = crate::i18n::text("msg.f1638430783afb97").into();
+        if !network_proxy::credentials_ready() {
+            if let Some(profile) = profile {
+                self.vault.visible = true;
+                if self.proxy_pending_profiles.len() < 16 {
+                    self.proxy_pending_profiles
+                        .push_back((self.vault.cancellation_epoch(), profile));
+                } else {
+                    self.error = crate::i18n::text("msg.f1638430783afb97").into();
+                }
+                return;
             }
-            return;
         }
         if let Some(profile) = profile {
             let needs_disk_cert_check = profile.vault_certificate.is_none()
@@ -10324,17 +10968,36 @@ impl App {
             });
         if let Some(idx) = matched_idx {
             if self.sessions[idx].options.connect_method != method {
-                let mut updated = self.sessions.clone();
+                let prev = self.sessions.clone();
+                let mut updated = prev.clone();
                 updated[idx].options.connect_method = method;
-                if session::save(&self.sessions, &updated).is_ok() {
-                    self.sessions = updated;
-                    if self.editing_session == Some(idx) {
-                        self.draft.options.connect_method = method;
-                    }
+                self.sessions = updated.clone();
+                self.enqueue_session_save(prev, updated);
+                if self.editing_session == Some(idx) {
+                    self.draft.options.connect_method = method;
                 }
             } else if self.editing_session == Some(idx) {
                 self.draft.options.connect_method = method;
             }
+        }
+    }
+
+    fn enqueue_session_save(&self, prev: Vec<Session>, next: Vec<Session>) {
+        let dir = storage::path("sessions.json")
+            .ok()
+            .and_then(|p| p.parent().map(std::path::Path::to_path_buf));
+        if let Err(err) = self
+            .session_save_tx
+            .send(SessionSaveMsg::Save(dir, prev, next))
+        {
+            let _ = self.bg_save_error_tx.send(format!("{err}"));
+        }
+    }
+
+    fn flush_session_saves(&self) {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        if self.session_save_tx.send(SessionSaveMsg::Flush(tx)).is_ok() {
+            let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
         }
     }
 
@@ -10628,6 +11291,8 @@ impl App {
         self.broadcast_groups.register_tab(tab_id, is_prod);
         self.tabs.push(terminal);
         self.selected = self.tabs.len() - 1;
+        self.workspace_view = WorkspaceView::Sessions;
+        self.files.embedded_in_workspace = false;
     }
 
     fn push_terminal_background(&mut self, mut terminal: Terminal) {
@@ -10864,6 +11529,9 @@ impl App {
                 .local_terminal(encoding)
                 .and_then(|tab| self.replace_terminal_background(target, tab, preserve_selection)),
             terminal::Reconnect::Ssh(profile) => {
+                if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == target) {
+                    tab.reconnect_breaker.reset_manual();
+                }
                 let has_named_cred = profile
                     .credential_id
                     .as_deref()
@@ -10887,6 +11555,11 @@ impl App {
                         self.replace_terminal_background(target, opened.terminal, preserve_selection)
                     }
                     None => Ok(()),
+                }),
+            terminal::Reconnect::WinRm(winrm_target) => winrm::connect(&winrm_target)
+                .and_then(|mut tab| {
+                    tab.set_winrm_target(winrm_target);
+                    self.replace_terminal_background(target, tab, preserve_selection)
                 }),
             terminal::Reconnect::Launcher(_) => Ok(()),
         };
@@ -11012,6 +11685,8 @@ impl App {
                 }
                 let id = self.rdp.open_cold_tab(profile);
                 self.active_rdp_tab = Some(id);
+                self.workspace_view = WorkspaceView::Sessions;
+                self.files.embedded_in_workspace = false;
             }
         }
     }
@@ -11115,7 +11790,7 @@ impl App {
                         Err(err) => self.error = format!("{err:#}"),
                     }
                 }
-                terminal::Reconnect::Launcher(_) => {}
+                terminal::Reconnect::Launcher(_) | terminal::Reconnect::WinRm(_) => {}
             }
         }
         if !had_tabs && !self.tabs.is_empty() {
@@ -11302,6 +11977,10 @@ impl App {
     fn launch_workspace_set_wave(&mut self, set: &workspace_tabs::WorkspaceSet) {
         let registry = self.appearance.env_registry().clone();
         let snapshot = set.to_restore_snapshot(Some(&registry));
+        if !snapshot.tabs.is_empty() {
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
+        }
         let policy = enterprise_policy::current();
         let mut wave_targets = Vec::new();
         let mut opened_ids: Vec<Option<u64>> = vec![None; snapshot.tabs.len()];
@@ -11790,28 +12469,13 @@ impl App {
             } else if force_replace {
                 self.workspace_set_conflict = None;
                 if let Some(set) = pending_set {
-                    let fresh_stamp = match workspace_tabs::load_workspace_sets_checked() {
-                        workspace_tabs::WorkspaceSetsLoadOutcome::Loaded { stamp, .. }
-                        | workspace_tabs::WorkspaceSetsLoadOutcome::NotFound { stamp } => {
-                            Some(stamp)
-                        }
-                        workspace_tabs::WorkspaceSetsLoadOutcome::CorruptOrReadError { error } => {
-                            self.workspace_sets_corrupt_error = Some(error);
-                            None
-                        }
-                    };
-                    if let Some(stamp) = fresh_stamp {
-                        self.workspace_sets_stamp = stamp.clone();
-                        self.workspace_set_pending_save = Some(set.clone());
-                        if let Err(err) = self.workspace_sets_worker.start_upsert(
-                            Some(ctx.clone()),
-                            set,
-                            stamp,
-                            workspace_tabs::CollisionPolicy::ReplaceExisting,
-                        ) {
-                            self.workspace_set_pending_save = None;
-                            self.workspace_sets_error = format!("{err:#}");
-                        }
+                    self.workspace_set_pending_save = Some(set.clone());
+                    if let Err(err) = self
+                        .workspace_sets_worker
+                        .start_force_replace(Some(ctx.clone()), set)
+                    {
+                        self.workspace_set_pending_save = None;
+                        self.workspace_sets_error = format!("{err:#}");
                     }
                 }
             } else if cancel || !modal_open {
@@ -11853,6 +12517,7 @@ impl App {
         if text.is_empty() {
             return;
         }
+        self.sync_broadcast_prod_confirmation();
         let Some(selected_tab) = self.tabs.get(index) else {
             return;
         };
@@ -12079,6 +12744,10 @@ impl App {
     }
 
     fn reopen_tabs(&mut self, snapshot: workspace_tabs::Snapshot) {
+        if !snapshot.tabs.is_empty() {
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
+        }
         if snapshot.sessions_collapsed
             && !snapshot.tabs.is_empty()
             && snapshot.tab_meta.iter().any(|meta| meta.pinned)
@@ -12586,7 +13255,87 @@ impl App {
         }
     }
 
+    fn terminal_server_identity(&self, tab: &Terminal) -> Option<String> {
+        let raw = if let Some(profile) = tab.ssh_profile_for_navigation() {
+            if profile.user.trim().is_empty() {
+                profile.host.clone()
+            } else {
+                format!("{}@{}", profile.user, profile.host)
+            }
+        } else if let Some(host) = tab.ssh_host().filter(|h| !h.trim().is_empty()) {
+            host.to_owned()
+        } else {
+            return None;
+        };
+        Some(self.streamer_mode.mask_display(&raw))
+    }
+
+    fn broadcast_recipient_ids(&self, include_prod: bool) -> Vec<u64> {
+        let broadcast = self.broadcast && self.multiple_live_terminals();
+        let env_registry = self.appearance.env_registry().clone();
+        let selected_id = self.tabs.get(self.selected).map(|tab| tab.id);
+        let sender_group =
+            selected_id.and_then(|id| self.broadcast_groups.group_of(id).map(str::to_owned));
+        let group_targets: std::collections::HashSet<u64> = selected_id
+            .filter(|_| sender_group.is_some())
+            .map(|id| {
+                self.broadcast_groups
+                    .targets_for_sender(id)
+                    .into_iter()
+                    .collect()
+            })
+            .unwrap_or_default();
+        let agent_selected = self
+            .tabs
+            .get(self.selected)
+            .is_some_and(|tab| Some(tab.id) == self.ssh_agent_tab);
+        let selected_unauth_ssh = self
+            .tabs
+            .get(self.selected)
+            .is_some_and(|tab| tab.ssh_host().is_some() && !tab.ssh_authenticated());
+        let mut ids = Vec::new();
+        for (i, tab) in self.tabs.iter().enumerate() {
+            let agent = Some(tab.id) == self.ssh_agent_tab;
+            let unauth_ssh = tab.ssh_host().is_some() && !tab.ssh_authenticated();
+            let detached = self.detached_tabs.contains(&tab.id);
+            let is_prod = env_registry.is_prod(tab.environment());
+            let excluded_by_group = if sender_group.is_some() {
+                !group_targets.contains(&tab.id)
+            } else {
+                self.broadcast_groups.group_of(tab.id).is_some()
+                    || self.broadcast_groups.is_receive_excluded(tab.id)
+            };
+            let excluded_prod = (!include_prod && is_prod) || excluded_by_group;
+            if !tab.ended
+                && !detached
+                && (i == self.selected
+                    || (broadcast
+                        && !agent_selected
+                        && !selected_unauth_ssh
+                        && !agent
+                        && !unauth_ssh
+                        && !excluded_prod))
+            {
+                ids.push(tab.id);
+            }
+        }
+        ids
+    }
+
+    fn sync_broadcast_prod_confirmation(&mut self) {
+        if !self.broadcast_include_prod {
+            self.broadcast_prod_guard.clear();
+            return;
+        }
+        let current = self.broadcast_recipient_ids(true);
+        if !self.broadcast_prod_guard.is_confirmed_for(&current) {
+            self.broadcast_include_prod = false;
+            self.broadcast_prod_guard.clear();
+        }
+    }
+
     fn send_terminal_input(&mut self, send: impl Fn(&mut Terminal) -> anyhow::Result<Vec<u8>>) {
+        self.sync_broadcast_prod_confirmation();
         let mut recorded = None;
         let broadcast = self.broadcast && self.multiple_live_terminals();
         let include_prod = self.broadcast_include_prod;
@@ -12813,9 +13562,17 @@ impl App {
             let Some(index) = self.tabs.iter().position(|t| t.id == tab_id) else {
                 continue;
             };
-            let title = self
-                .streamer_mode
-                .mask_display(&self.tabs[index].tab_title());
+            let raw_title = self.tabs[index]
+                .custom_title
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.tabs[index].tab_title().into_owned());
+            let server_identity = self.terminal_server_identity(&self.tabs[index]);
+            let title = env_labels::format_persistent_tab_title(
+                &self.streamer_mode.mask_display(&raw_title),
+                server_identity.as_deref(),
+            );
             let resolved_env = env_registry.resolve(self.tabs[index].environment());
             let tab_activity = self.tabs[index].activity();
             let detected_agent = self.tabs[index].detected_agent();
@@ -12850,8 +13607,13 @@ impl App {
                         {
                             reattach = true;
                         }
-                        if !resolved_env.is_none() {
-                            env_labels::draw_badge(ui, &resolved_env);
+                        if !resolved_env.is_none() || server_identity.is_some() {
+                            env_labels::draw_action_context(
+                                ui,
+                                &resolved_env,
+                                server_identity.as_deref(),
+                                None,
+                            );
                         }
                         match tab_activity {
                             terminal_activity::TabActivity::Idle => {}
@@ -12896,6 +13658,10 @@ impl App {
                             .resizable(true)
                             .default_size(240.0)
                             .show(ui, |ui| {
+                                if sidebar_panel_header(ui, "msg.f5490274fdd0011d", false) {
+                                    self.ssh_explorer_visible.insert(tab_id, false);
+                                }
+                                ui.separator();
                                 self.files.render_detached_ssh_explorer(ui, tab_id);
                             });
                     }
@@ -13454,7 +14220,44 @@ impl App {
         }
         let palette_owns_input = self.command_palette.is_open();
         self.show_command_palette(ctx);
-        self.show_sessions_panel(ui);
+        match self.workspace_view {
+            WorkspaceView::Connections => {
+                // Grouped Saved Connections panel on the left of the Quasar welcome screen.
+                let total = ui.available_width();
+                let max_width = (total * 0.47).clamp(128.0, 440.0);
+                ui_widgets::restore_side_panel(ctx, "sessions");
+                let panel = egui::Panel::left("sessions")
+                    .frame(
+                        egui::Frame::side_top_panel(&ctx.global_style()).inner_margin(
+                            egui::Margin {
+                                left: 8,
+                                right: 5,
+                                top: 8,
+                                bottom: 8,
+                            },
+                        ),
+                    )
+                    .default_size(244.0_f32.min(max_width))
+                    .size_range(max_width.min(188.0)..=max_width)
+                    .show(ui, |ui| {
+                        self.saved_connections_contents(ui);
+                    });
+                ui_widgets::remember_side_panel(ctx, "sessions", panel.response.rect.width());
+                self.ssh_explorer_rect = None;
+                self.ssh_ai_panel_rect = None;
+            }
+            WorkspaceView::Sessions => {
+                // Full-width Active Sessions + SSH Explorer (no saved-connections sidebar).
+                let saved_visible = self.sessions_visible;
+                self.sessions_visible = false;
+                self.show_sessions_panel(ui);
+                self.sessions_visible = saved_visible;
+            }
+            WorkspaceView::FileManager => {
+                self.ssh_explorer_rect = None;
+                self.ssh_ai_panel_rect = None;
+            }
+        }
         while let Some(profile) = self.saved_ssh_queue.front() {
             let needs_vault_unlock = (profile.vault_certificate.is_some()
                 || (!profile.uses_openssh()
@@ -13473,8 +14276,12 @@ impl App {
             if !available {
                 break;
             }
-            let profile = self.saved_ssh_queue.pop_front().expect("queued profile");
+            let Some(profile) = self.saved_ssh_queue.pop_front() else {
+                break;
+            };
             self.open(Some(profile));
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
         }
         self.advance_saved_launch_queue(ctx);
         if let Some(entry) = self.pending_other_remove.clone() {
@@ -13613,25 +14420,22 @@ impl App {
                 if let Some(i) = self.sessions.iter().position(|saved| {
                     expected.is_some() && serde_json::to_value(saved).ok() == expected
                 }) {
-                    let mut updated = self.sessions.clone();
+                    let prev = self.sessions.clone();
+                    let mut updated = prev.clone();
                     updated.remove(i);
-                    match session::save(&self.sessions, &updated) {
-                        Ok(()) => {
-                            self.sessions = updated;
-                            if let Some(editing) = self.editing_session {
-                                if editing == i {
-                                    self.dialog = false;
-                                    self.editing_session = None;
-                                    self.draft = Session::default();
-                                    self.draft_password = zeroize::Zeroizing::new(String::new());
-                                    self.draft_password_changed = false;
-                                    self.connect_after_certificate_import = false;
-                                } else if editing > i {
-                                    self.editing_session = Some(editing - 1);
-                                }
-                            }
+                    self.sessions = updated.clone();
+                    self.enqueue_session_save(prev, updated);
+                    if let Some(editing) = self.editing_session {
+                        if editing == i {
+                            self.dialog = false;
+                            self.editing_session = None;
+                            self.draft = Session::default();
+                            self.draft_password = zeroize::Zeroizing::new(String::new());
+                            self.draft_password_changed = false;
+                            self.connect_after_certificate_import = false;
+                        } else if editing > i {
+                            self.editing_session = Some(editing - 1);
                         }
-                        Err(e) => self.error = e.to_string(),
                     }
                 } else {
                     self.error = crate::i18n::text("msg.ee3e080c2f8e02e7").into();
@@ -13662,10 +14466,42 @@ impl App {
                 }),
             )
             .show(ui, |ui| {
+                if self.workspace_view == WorkspaceView::FileManager {
+                    self.files.embedded_in_workspace = true;
+                    self.files.show_embedded_ui(
+                        ui,
+                        &self.sessions,
+                        &mut self.vault,
+                        self.ssh_agent.socket(),
+                    );
+                    return;
+                }
                 let attached_terms = self.attached_terminal_indices();
                 let attached_rdp = self.attached_rdp_entries();
-                if attached_terms.is_empty() && attached_rdp.is_empty() {
-                    self.active_rdp_tab = None;
+                if self.workspace_view == WorkspaceView::Connections || (attached_terms.is_empty() && attached_rdp.is_empty()) {
+                    if attached_terms.is_empty() && attached_rdp.is_empty() && self.workspace_view == WorkspaceView::Sessions {
+                        ui.centered_and_justified(|ui| {
+                            ui.vertical_centered(|ui| {
+                                ui.add_space(40.0);
+                                ui.heading(crate::i18n::text("msg.a3a300a37312d76a"));
+                                ui.add_space(12.0);
+                                if ui.add(ui_widgets::primary_button(ui, crate::i18n::text("msg.25e6167fd50c87a3"))).clicked() {
+                                    self.active_rdp_tab = None;
+                                    self.open(None);
+                                    self.workspace_view = WorkspaceView::Sessions;
+                                    self.files.embedded_in_workspace = false;
+                                }
+                                ui.add_space(6.0);
+                                if ui.button(crate::i18n::text("msg.1c2864a6fbe0c097")).clicked() {
+                                    self.workspace_view = WorkspaceView::Connections;
+                                }
+                            });
+                        });
+                        return;
+                    }
+                    if attached_rdp.is_empty() {
+                        self.active_rdp_tab = None;
+                    }
                     if !self.closed_tabs.is_empty() {
                         let mut reopen_clicked = false;
                         ui.horizontal_wrapped(|ui| {
@@ -13922,7 +14758,8 @@ impl App {
                             .as_deref()
                             .filter(|s| !s.trim().is_empty())
                         {
-                            custom.to_owned()
+                            let identity = self.terminal_server_identity(tab);
+                            env_labels::format_persistent_tab_title(custom, identity.as_deref())
                         } else {
                             match tab.ssh_profile_for_navigation() {
                                 Some(profile) if profile.name.trim().is_empty() => {
@@ -14101,27 +14938,7 @@ impl App {
                                 )
                             })
                             .flatten();
-                        if active_rdp_strip_index.is_none()
-                            && (self.split_tabs.is_some() || self.multi_split.is_some())
-                        {
-                            if ui_widgets::icon_button(
-                                ui,
-                                ui_widgets::Icon::ResetSplit,
-                                crate::i18n::text("msg.df9cc9068b5cd284"),
-                                true,
-                                true,
-                            )
-                            .clicked()
-                            {
-                                self.split_tabs = None;
-                                self.multi_split = None;
-                                self.compact_inactive_terminals();
-                                if self.tabs.iter().any(|t| t.pinned) {
-                                    self.save_pinned_tabs();
-                                }
-                                focus_terminal = true;
-                            }
-                        }
+                        let _ = active_rdp_strip_index;
                         let env_registry = self.appearance.env_registry().clone();
                         let mut environments: Vec<env_labels::ResolvedEnvironment> = attached_terms
                             .iter()
@@ -14185,8 +15002,7 @@ impl App {
                     })
                     .inner;
                 if action.reset_split {
-                    self.split_tabs = None;
-                    self.multi_split = None;
+                    self.reset_split_layout();
                     self.compact_inactive_terminals();
                     if self.tabs.iter().any(|t| t.pinned) {
                         self.save_pinned_tabs();
@@ -14215,13 +15031,19 @@ impl App {
                             self.split_layout = ms.layout;
                         }
                         self.sync_split_tabs_from_multi_split();
+                        self.group_split_tabs_adjacent();
+                        let updated_idx = self
+                            .tabs
+                            .iter()
+                            .position(|tab| tab.id == tab_id)
+                            .unwrap_or(real_idx.min(self.tabs.len().saturating_sub(1)));
                         if self.tabs.iter().any(|t| t.pinned) {
                             self.save_pinned_tabs();
                         }
-                        self.selected = real_idx;
+                        self.selected = updated_idx;
                         self.compact_inactive_terminals();
-                        self.tabs[real_idx].mark_output_read();
-                        self.tabs[real_idx].reconnected_attention = false;
+                        self.tabs[updated_idx].mark_output_read();
+                        self.tabs[updated_idx].reconnected_attention = false;
                         focus_terminal = true;
                     }
                 }
@@ -14395,6 +15217,15 @@ impl App {
                                     match self.ports.reconnect(p, 0) {
                                         Ok(Some(opened)) => self.push_terminal(opened.terminal),
                                         Ok(None) => {}
+                                        Err(error) => self.error = format!("{error:#}"),
+                                    }
+                                }
+                                terminal::Reconnect::WinRm(winrm_target) => {
+                                    match winrm::connect(&winrm_target) {
+                                        Ok(mut term) => {
+                                            term.set_winrm_target(winrm_target);
+                                            self.push_terminal(term);
+                                        }
                                         Err(error) => self.error = format!("{error:#}"),
                                     }
                                 }
@@ -14791,9 +15622,7 @@ impl App {
                 }
             });
         if let Some((target, profile)) = reconnect {
-            if self.tabs.iter().any(|tab| {
-                tab.id == target && (tab.ended || matches!(profile, terminal::Reconnect::Ssh(_)))
-            }) {
+            if self.tabs.iter().any(|tab| tab.id == target) {
                 let result = match profile {
                     terminal::Reconnect::Local(encoding) => self
                         .local_terminal(encoding)
@@ -14807,6 +15636,13 @@ impl App {
                     }
                     terminal::Reconnect::Port(profile) => {
                         self.reconnect_terminal_tab(target, terminal::Reconnect::Port(profile));
+                        Ok(())
+                    }
+                    terminal::Reconnect::WinRm(winrm_target) => {
+                        self.reconnect_terminal_tab(
+                            target,
+                            terminal::Reconnect::WinRm(winrm_target),
+                        );
                         Ok(())
                     }
                 };
@@ -14871,18 +15707,35 @@ impl App {
                     let _ = broadcast;
                 }
                 if self.broadcast && self.multiple_live_terminals() {
-                    ui.colored_label(
-                        Color32::YELLOW,
-                        if short_terminal {
-                            "●"
-                        } else {
-                            crate::i18n::text("msg.1c47eef7622a2f11")
-                        },
-                    )
-                    .on_hover_text(crate::i18n::text("msg.1c47eef7622a2f11"));
+                    self.sync_broadcast_prod_confirmation();
+                    let active_recipient_ids =
+                        self.broadcast_recipient_ids(self.broadcast_include_prod);
+                    let recipient_count = active_recipient_ids.len();
+                    let active_tab = self.tabs.get(self.selected);
+                    let active_server = active_tab.and_then(|t| self.terminal_server_identity(t));
                     let has_live_prod = self.tabs.iter().any(|tab| {
                         !tab.ended && !self.detached_tabs.contains(&tab.id) && self.tab_is_prod(tab)
                     });
+                    let broadcast_env = if has_live_prod && self.broadcast_include_prod {
+                        env_labels::ResolvedEnvironment::from_built_in(env_labels::BuiltIn::Prod)
+                    } else {
+                        active_tab
+                            .map(|t| self.appearance.env_registry().resolve(t.environment()))
+                            .unwrap_or_else(env_labels::ResolvedEnvironment::none)
+                    };
+                    env_labels::draw_action_context(
+                        ui,
+                        &broadcast_env,
+                        active_server.as_deref(),
+                        Some(recipient_count),
+                    );
+                    if !short_terminal {
+                        ui.colored_label(
+                            Color32::YELLOW,
+                            crate::i18n::text("msg.1c47eef7622a2f11"),
+                        )
+                        .on_hover_text(crate::i18n::text("msg.1c47eef7622a2f11"));
+                    }
                     if has_live_prod && !self.broadcast_include_prod {
                         if ui
                             .small_button(
@@ -14903,6 +15756,7 @@ impl App {
                             .clicked()
                         {
                             self.broadcast_include_prod = false;
+                            self.broadcast_prod_guard.clear();
                         }
                     }
                 }
@@ -15282,10 +16136,21 @@ impl App {
             && tab.bell_age().is_some())
         .then(|| self.appearance.accent());
         tab.log.notify(ui);
+        let ssh_explorer_collapsed = {
+            let policy = enterprise_policy::current();
+            (policy.allow_sftp || policy.allow_scp)
+                && tab.has_ssh_explorer()
+                && !self
+                    .ssh_explorer_visible
+                    .get(&tab.id)
+                    .copied()
+                    .unwrap_or(false)
+        };
         let toolbar_extras = terminal_toolbar::ToolbarExtras {
             active_port_forwards: tab.active_port_forwards().len(),
             streamer_mode: self.streamer_mode.enabled,
             host_tools_available: tab.ssh_authenticated() || tab.shell_directory().is_some(),
+            show_collapsed_explorer: ssh_explorer_collapsed,
         };
         let animate_motion =
             !self.appearance.minimalist_mode() && !self.appearance.reduced_motion();
@@ -15298,13 +16163,13 @@ impl App {
             tab_is_prod,
             toolbar_extras,
             |ui, tab, error| {
-                use terminal_toolbar::{command_button, command_menu};
+                use terminal_toolbar::command_button;
                 use ui_widgets::Icon;
 
                 if let Some(mut profile) = tab.ssh_profile_for_navigation().cloned() {
                     if command_button(
                         ui,
-                        Icon::Refresh,
+                        Icon::Reconnect,
                         crate::i18n::text("msg.67c06a6c012f69b0"),
                         false,
                         true,
@@ -15316,23 +16181,16 @@ impl App {
                     }
                 }
 
-                let log_menu = command_menu(
+                let log_menu = ui_widgets::command_menu_keep_open(
                     ui,
                     Icon::Log,
                     crate::i18n::text("msg.97c459a6bb7c9174"),
                     |ui| {
                         tab.log.show(ui, tab.ended, self.file_picker_broker.as_mut(), tab.id);
                         ui.separator();
-                        for (label_key, kind) in [
-                            ("msg.d23cab316034de0d", terminal_export::ExportKind::FullTxt),
-                            ("msg.213a4a7dacf2f9a4", terminal_export::ExportKind::FullHtml),
-                            ("msg.010cd4579f7d2df1", terminal_export::ExportKind::VisibleTxt),
-                            ("msg.9840d1046916b0bb", terminal_export::ExportKind::VisibleHtml),
-                        ] {
-                            if ui.button(crate::i18n::text(label_key)).clicked() {
-                                requested_export = Some((tab.id, kind));
-                                ui.close();
-                            }
+                        if ui.button(crate::i18n::text("msg.d23cab316034de0d")).clicked() {
+                            requested_export = Some((tab.id, terminal_export::ExportKind::FullTxt));
+                            ui.close();
                         }
                     },
                 );
@@ -15344,43 +16202,87 @@ impl App {
                     ui.painter()
                         .circle_filled(dot, 3.5, egui::Color32::from_rgb(230, 68, 68));
                 }
-                if command_button(
-                    ui,
-                    Icon::Break,
-                    crate::i18n::text("msg.485dfe8d43d07dea"),
-                    false,
-                    !tab.ended && tab.can_break(),
-                ).clicked() {
-                    if let Err(failure) = tab.send_break() {
-                        *error = failure.to_string();
-                    }
-                }
+                        if !tab.ended && tab.can_break() {
+                            if command_button(
+                                ui,
+                                Icon::Break,
+                                crate::i18n::text("msg.485dfe8d43d07dea"),
+                                false,
+                                true,
+                            ).clicked() {
+                                if let Err(failure) = tab.send_break() {
+                                    *error = failure.to_string();
+                                }
+                            }
+                        }
                 if enterprise_policy::current().allow_ai_assistant {
                     self.ai.toolbar(ui, tab);
                 }
+                if tab.shell_directory().is_some() {
+                    let mon_open = self.remote_processes.visible
+                        && self.remote_processes.tab_id == Some(tab.id);
+                    if command_button(
+                        ui,
+                        Icon::Monitor,
+                        crate::i18n::text("msg.863e17f201cf1c59"),
+                        mon_open,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if mon_open {
+                            self.remote_processes.visible = false;
+                        } else {
+                            let host_label = tab
+                                .ssh_profile_for_navigation()
+                                .map(|p| {
+                                    let h = p.host.trim();
+                                    if p.name.trim().is_empty() {
+                                        h.to_owned()
+                                    } else {
+                                        p.name.trim().to_owned()
+                                    }
+                                })
+                                .unwrap_or_else(|| tab.title.clone());
+                            let connection_key = tab
+                                .ssh_profile_for_navigation()
+                                .map(ssh_view_zoom::profile_key)
+                                .unwrap_or_else(|| {
+                                    remote_processes::fallback_connection_key(&host_label)
+                                });
+                            self.remote_processes.open_for_tab(
+                                tab.id,
+                                connection_key,
+                                self.streamer_mode.mask_display(&host_label),
+                                tab_is_prod,
+                            );
+                        }
+                    }
+                }
                 let hl_active = tab.highlight_enabled();
-                if command_button(
+                let hl_btn = command_button(
                     ui,
                     Icon::Compare,
                     crate::i18n::text("msg.1471ad0bd54983fe"),
                     hl_active,
                     true,
-                )
-                .clicked()
-                {
+                );
+                if hl_btn.clicked() {
                     tab.set_highlight_enabled(!hl_active);
                 }
-                if command_button(
-                    ui,
-                    Icon::Edit,
-                    crate::i18n::text("msg.8462cc50c43007c8"),
-                    self.highlight_editor_open,
-                    true,
-                )
-                .clicked()
-                {
-                    self.highlight_editor_open = !self.highlight_editor_open;
-                }
+                hl_btn.context_menu(|ui| {
+                    ui_widgets::configure_singleline_menu(ui);
+                    if ui
+                        .button(crate::i18n::text("msg.8462cc50c43007c8"))
+                        .clicked()
+                    {
+                        self.highlight_editor_open = true;
+                        ui_dialogs::Window::new("msg.8462cc50c43007c8")
+                            .id(egui::Id::unique("terminal-highlight-rules-editor"))
+                            .focus_existing(ui.ctx());
+                        ui.close();
+                    }
+                });
                 let title = tab.tab_title();
                 self.macros.terminal_toolbar(
                     ui,
@@ -15390,7 +16292,7 @@ impl App {
                 if command_button(
                     ui,
                     Icon::Plus,
-                    crate::i18n::text("msg.9d39bf25612f9fb2"),
+                    crate::i18n::text("msg.6f59fe838f86f422"),
                     false,
                     true,
                 ).clicked() {
@@ -15420,8 +16322,12 @@ impl App {
         let mut toggle_port_forwards_for_tab: Option<u64> = None;
         let mut toggle_host_tools_for_tab: Option<u64> = None;
         let mut open_disk_auditor_for_tab: Option<u64> = None;
+        let mut open_explorer_for_tab: Option<u64> = None;
         for toolbar_action in toolbar_actions {
             match toolbar_action {
+                terminal_toolbar::ToolbarAction::OpenExplorer => {
+                    open_explorer_for_tab = Some(tab.id);
+                }
                 terminal_toolbar::ToolbarAction::OpenSnippets => {
                     open_snippets_for_tab = Some(tab.id);
                 }
@@ -15454,6 +16360,7 @@ impl App {
             deferred_paste = Some(cmd);
         }
         let mut toggled_ssh_monitoring: Option<bool> = None;
+        let mut open_processes_for_tab: Option<(u64, String, String, bool)> = None;
         if let Some(directory) = tab
             .shell_directory()
             .filter(|_| ui.available_height() > 100.)
@@ -15501,8 +16408,18 @@ impl App {
                 .show_separator_line(true)
                 .show(ui, |ui| {
                     ui.visuals_mut().override_text_color = Some(egui::Color32::from_gray(210));
-                    toggled_ssh_monitoring = show_ssh_status_bar_contents(ui, &status_data);
+                    let outcome = show_ssh_status_bar_contents(ui, &status_data);
+                    toggled_ssh_monitoring = outcome.toggled_monitoring;
+                    if outcome.open_processes {
+                        let conn_key = ssh_view_zoom::profile_key(profile);
+                        open_processes_for_tab =
+                            Some((tab.id, conn_key, title_host.clone(), tab_is_prod));
+                    }
                 });
+        }
+        if let Some((pid_tab, conn_key, host_label, is_prod)) = open_processes_for_tab {
+            self.remote_processes
+                .open_for_tab(pid_tab, conn_key, host_label, is_prod);
         }
         if let Some(enabled) = toggled_ssh_monitoring {
             if let Err(err) = self.appearance.try_set_ssh_monitoring_enabled(enabled) {
@@ -16531,6 +17448,9 @@ impl App {
                 Some(remembered_decisions::DecisionTopic::MouseAndMenus),
             );
         }
+        if let Some(tab_id) = open_explorer_for_tab {
+            self.ssh_explorer_visible.insert(tab_id, true);
+        }
         if let Some(tab_id) = open_snippets_for_tab {
             self.open_snippets_for_tab(&ctx, Some(tab_id));
         }
@@ -16801,7 +17721,7 @@ impl App {
                                         && self.multiple_live_terminals();
                                     self.start_clipboard_intake_for_tab(ctx, tab_id, broadcast);
                                 }
-                                _ => unreachable!(),
+                                _ => {}
                             }
                             continue;
                         }
@@ -17543,21 +18463,39 @@ impl App {
             }
             false
         });
-        let ssh_endpoints: Vec<(String, u16)> =
+        let (ssh_endpoints, jump_endpoints): (Vec<(String, u16)>, Vec<(String, u16, String)>) =
             if enterprise_policy::current().allow_ping {
                 let mut seen: std::collections::HashSet<(String, u16)> =
                     std::collections::HashSet::new();
+                let mut seen_jumps: std::collections::HashSet<(String, u16, String)> =
+                    std::collections::HashSet::new();
                 for tab in &self.tabs {
                     if let Some(profile) = tab.ssh_profile_for_navigation() {
-                        if profile.jump.trim().is_empty() && profile.file_proxy.is_none() {
-                            seen.insert((profile.host.clone(), profile.port));
+                        if profile.file_proxy.is_none() {
+                            if profile.jump.trim().is_empty() {
+                                seen.insert((profile.host.clone(), profile.port));
+                            } else {
+                                seen_jumps.insert((
+                                    profile.host.clone(),
+                                    profile.port,
+                                    profile.jump.clone(),
+                                ));
+                            }
                         }
                     }
                 }
                 if self.sessions_visible && !cfg!(test) {
                     for profile in &self.sessions {
-                        if profile.jump.trim().is_empty() && profile.file_proxy.is_none() {
-                            seen.insert((profile.host.clone(), profile.port));
+                        if profile.file_proxy.is_none() {
+                            if profile.jump.trim().is_empty() {
+                                seen.insert((profile.host.clone(), profile.port));
+                            } else {
+                                seen_jumps.insert((
+                                    profile.host.clone(),
+                                    profile.port,
+                                    profile.jump.clone(),
+                                ));
+                            }
                         }
                     }
                     for endpoint in self.rdp.reachability_endpoints() {
@@ -17579,13 +18517,14 @@ impl App {
                         seen.insert(endpoint);
                     }
                 }
-                seen.into_iter().collect()
+                (seen.into_iter().collect(), seen_jumps.into_iter().collect())
             } else {
-                Vec::new()
+                (Vec::new(), Vec::new())
             };
         self.ssh_reachability
             .set_mode(self.appearance.reachability_mode());
-        self.ssh_reachability.watch_endpoints(&ssh_endpoints);
+        self.ssh_reachability
+            .watch_endpoints_with_jumps(&ssh_endpoints, &jump_endpoints);
         let mut prepared = Vec::new();
         self.ssh_preflights
             .retain(|(name, endpoint, job)| match job.try_recv() {
@@ -17672,9 +18611,13 @@ impl App {
         if !self.multiple_live_terminals() {
             self.broadcast = false;
             self.broadcast_include_prod = false;
+            self.broadcast_prod_guard.clear();
         }
         if !self.broadcast {
             self.broadcast_include_prod = false;
+            self.broadcast_prod_guard.clear();
+        } else {
+            self.sync_broadcast_prod_confirmation();
         }
         if !self.confirm_application_exit
             && !ui_dialogs::modal_is_open(ctx)
@@ -17944,8 +18887,14 @@ impl App {
             }
         }
         if let Some(result) = self.winrm.show(ctx) {
+            let last_target = self.winrm.take_last_target();
             match result {
-                Ok(terminal) => self.push_terminal(terminal),
+                Ok(mut terminal) => {
+                    if let Some(target) = last_target {
+                        terminal.set_winrm_target(target);
+                    }
+                    self.push_terminal(terminal);
+                }
                 Err(error) => self.error = format!("{error:#}"),
             }
         }
@@ -18029,7 +18978,11 @@ impl App {
         self.poll_network_watch(ctx);
         self.poll_async_background_tasks(ctx);
         self.sync_multi_split_and_zoom(ctx);
-        self.tunnels.poll(self.ssh_agent.socket());
+        let effective_agent_socket = self.ssh_agent.effective_socket();
+        self.tunnels.poll(effective_agent_socket.as_deref());
+        if let Some(delay) = self.tunnels.next_reconnect_delay(std::time::Instant::now()) {
+            ctx.request_repaint_after(delay);
+        }
         if !self.x11_settings.starting() {
             while let Some(profile) = self.x11_pending_profiles.pop_front() {
                 self.open(Some(profile));
@@ -18053,7 +19006,13 @@ impl App {
         }
         self.handle_peer_events(ctx);
         let mut quiet_close = Vec::new();
-        let mut reboot_retries: Vec<(u64, Session, Option<std::time::Instant>, u32)> = Vec::new();
+        let mut reboot_retries: Vec<(
+            u64,
+            Session,
+            Option<std::time::Instant>,
+            u32,
+            PostReconnectRestore,
+        )> = Vec::new();
         let mut resolved_connect_methods: Vec<(Session, ssh_options::ConnectMethod)> = Vec::new();
         let mut ssh_fallbacks: Vec<(
             u64,
@@ -18133,7 +19092,13 @@ impl App {
                 intake_upload_pastes.push((tab.id, upload_res));
             }
             for (req_id, res) in tab.take_host_tools_results() {
-                host_tools_results.push((tab.id, req_id, res));
+                if remote_processes::is_process_req_id(req_id) {
+                    if self.remote_processes.tab_id == Some(tab.id) {
+                        self.remote_processes.ingest_result(req_id, res);
+                    }
+                } else {
+                    host_tools_results.push((tab.id, req_id, res));
+                }
             }
             if completion_mode != terminal_completion::CompletionMode::Off
                 && !tab.ended
@@ -18236,11 +19201,17 @@ impl App {
                 self.auto_reconnect_seen_ended.remove(&tab.id);
                 if let Some(profile) = tab.ssh_profile_for_navigation() {
                     if !self.monitoring_lease_tabs.contains_key(&tab.id) {
-                        let _ = self.monitoring_leases.acquire(
+                        let lease = self.monitoring_leases.acquire(
                             &profile.host,
                             profile.port,
                             &profile.user,
                         );
+                        if !lease.should_start_poller {
+                            shell_proxy_warnings.push(format!(
+                                "monitoring lease deduplicated for {}@{}:{} (refcount={})",
+                                profile.user, profile.host, profile.port, lease.refcount
+                            ));
+                        }
                         self.monitoring_lease_tabs.insert(
                             tab.id,
                             (profile.host.clone(), profile.port, profile.user.clone()),
@@ -18267,7 +19238,9 @@ impl App {
                     }
                     let now_hms = chrono::Local::now().format("%H:%M:%S").to_string();
                     let banner = crate::tr_format!("msg.8d1264b0d5152380", time = now_hms);
-                    let marker = ssh_reconnect::format_reconnect_scrollback_marker(&banner, &[]);
+                    let tail = tab.recent_scrollback_lines(5).join("\n");
+                    let marker =
+                        ssh_reconnect::format_reconnect_scrollback_marker(&banner, tail.as_bytes());
                     tab.parser.process(&marker);
                     let cmds = ssh_reconnect::build_post_reconnect_commands_with_registry(
                         &restore.snapshot,
@@ -18409,24 +19382,32 @@ impl App {
                     self.auto_reconnect_seen_ended.insert(tab.id);
                     if !tab.reconnect_breaker.is_open() {
                         if let Some(delay) = tab.reconnect_breaker.on_disconnect(now) {
-                            let saved_forwards = tab.active_port_forwards();
-                            let descriptors: Vec<ssh_reconnect::ForwardDescriptor> = saved_forwards
-                                .iter()
-                                .map(|r| ssh_reconnect::ForwardDescriptor {
-                                    id: r.id.clone(),
-                                    active: true,
-                                    manually_stopped: false,
-                                })
-                                .collect();
-                            let remote_cwd = tab
-                                .shell_directory()
-                                .and_then(|dir| dir.path().map(str::to_owned));
-                            let snapshot = ssh_reconnect::GraceSnapshot::capture(
-                                remote_cwd.clone(),
-                                &descriptors,
-                                remote_cwd,
-                                false,
-                            );
+                            let (snapshot, saved_forwards) = if let Some(existing) =
+                                self.post_reconnect_restore.remove(&tab.id)
+                            {
+                                (existing.snapshot, existing.forwards)
+                            } else {
+                                let saved_forwards = tab.active_port_forwards();
+                                let descriptors: Vec<ssh_reconnect::ForwardDescriptor> =
+                                    saved_forwards
+                                        .iter()
+                                        .map(|r| ssh_reconnect::ForwardDescriptor {
+                                            id: r.id.clone(),
+                                            active: true,
+                                            manually_stopped: false,
+                                        })
+                                        .collect();
+                                let remote_cwd = tab
+                                    .shell_directory()
+                                    .and_then(|dir| dir.path().map(str::to_owned));
+                                let snapshot = ssh_reconnect::GraceSnapshot::capture(
+                                    remote_cwd.clone(),
+                                    &descriptors,
+                                    remote_cwd,
+                                    false,
+                                );
+                                (snapshot, saved_forwards)
+                            };
                             self.auto_reconnect_pending.insert(
                                 tab.id,
                                 PendingAutoReconnect {
@@ -18445,11 +19426,39 @@ impl App {
                     if now >= next_at {
                         if tab.schedule_next_reboot_attempt() {
                             if let Some(profile) = tab.ssh_profile_for_navigation().cloned() {
+                                let restore = self
+                                    .post_reconnect_restore
+                                    .remove(&tab.id)
+                                    .unwrap_or_else(|| {
+                                        let saved_forwards = tab.active_port_forwards();
+                                        let descriptors: Vec<ssh_reconnect::ForwardDescriptor> =
+                                            saved_forwards
+                                                .iter()
+                                                .map(|r| ssh_reconnect::ForwardDescriptor {
+                                                    id: r.id.clone(),
+                                                    active: true,
+                                                    manually_stopped: false,
+                                                })
+                                                .collect();
+                                        let remote_cwd = tab
+                                            .shell_directory()
+                                            .and_then(|dir| dir.path().map(str::to_owned));
+                                        PostReconnectRestore {
+                                            snapshot: ssh_reconnect::GraceSnapshot::capture(
+                                                remote_cwd.clone(),
+                                                &descriptors,
+                                                remote_cwd,
+                                                false,
+                                            ),
+                                            forwards: saved_forwards,
+                                        }
+                                    });
                                 reboot_retries.push((
                                     tab.id,
                                     profile,
                                     tab.reboot_deadline,
                                     tab.reboot_attempts,
+                                    restore,
                                 ));
                             }
                         }
@@ -18512,7 +19521,11 @@ impl App {
                             &error,
                         );
                     }
-                    self.error = format!("{}: {}", tab.title, error);
+                    let auto_reconnecting =
+                        self.auto_reconnect_pending.contains_key(&tab.id) || tab.reboot_reconnecting;
+                    if !auto_reconnecting {
+                        self.error = format!("{}: {}", tab.title, error);
+                    }
                 }
             }
         }
@@ -18709,27 +19722,47 @@ impl App {
                 .find(|t| t.id == target_id)
                 .map(|t| t.reconnect_breaker.clone());
             let saved_password = self.files.terminal_password(target_id);
-            if let Ok(mut replacement) = self.connect_ssh_terminal_with_options(
-                pending.profile,
+            match self.connect_ssh_terminal_with_options(
+                pending.profile.clone(),
                 saved_password.clone(),
                 false,
             ) {
-                if let Some(password) = saved_password {
-                    self.files.set_terminal_password(replacement.id, password);
+                Ok(mut replacement) => {
+                    if let Some(password) = saved_password {
+                        self.files.set_terminal_password(replacement.id, password);
+                    }
+                    if let Some(breaker) = breaker {
+                        replacement.reconnect_breaker = breaker;
+                    }
+                    replacement.desired_port_forwards = pending.saved_forwards.clone();
+                    replacement.preserve_ssh_ever_authenticated();
+                    let replacement_id = replacement.id;
+                    self.post_reconnect_restore.insert(
+                        replacement_id,
+                        PostReconnectRestore {
+                            snapshot: pending.snapshot,
+                            forwards: pending.saved_forwards,
+                        },
+                    );
+                    let _ = self.replace_terminal_background(target_id, replacement, true);
                 }
-                if let Some(breaker) = breaker {
-                    replacement.reconnect_breaker = breaker;
+                Err(_) => {
+                    self.post_reconnect_restore.insert(
+                        target_id,
+                        PostReconnectRestore {
+                            snapshot: pending.snapshot,
+                            forwards: pending.saved_forwards,
+                        },
+                    );
+                    let epoch = self.vault.cancellation_epoch();
+                    if self.vault_pending_reconnect.len() < 16 {
+                        self.vault_pending_reconnect.push_back((
+                            epoch,
+                            target_id,
+                            pending.profile,
+                        ));
+                    }
                 }
-                replacement.preserve_ssh_ever_authenticated();
-                let replacement_id = replacement.id;
-                self.post_reconnect_restore.insert(
-                    replacement_id,
-                    PostReconnectRestore {
-                        snapshot: pending.snapshot,
-                        forwards: pending.saved_forwards,
-                    },
-                );
-                let _ = self.replace_terminal_background(target_id, replacement, true);
             }
         }
         for (origin, method) in resolved_connect_methods {
@@ -18790,7 +19823,7 @@ impl App {
         for id in quiet_close {
             self.close_terminal_tab(id);
         }
-        for (target_id, profile, deadline, attempts) in reboot_retries {
+        for (target_id, profile, deadline, attempts, restore) in reboot_retries {
             let saved_password = self.files.terminal_password(target_id);
             if let Ok(mut replacement) =
                 self.connect_ssh_terminal_with_options(profile, saved_password.clone(), false)
@@ -18801,9 +19834,15 @@ impl App {
                 replacement.awaiting_reboot_restore = true;
                 replacement.reboot_deadline = deadline;
                 replacement.reboot_attempts = attempts;
+                replacement.desired_port_forwards = restore.forwards.clone();
+                let replacement_id = replacement.id;
+                self.post_reconnect_restore.insert(replacement_id, restore);
                 let _ = self.replace_terminal_background(target_id, replacement, true);
-            } else if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == target_id) {
-                tab.cancel_reboot_reconnect();
+            } else {
+                self.post_reconnect_restore.insert(target_id, restore);
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == target_id) {
+                    tab.cancel_reboot_reconnect();
+                }
             }
         }
         if self.active_rdp_tab.is_none() {
@@ -19099,6 +20138,17 @@ impl App {
             && !self.vault.visible
             && !self.vault.is_busy()
             && self.vault.is_status_loaded();
+        if vault_unlock_abandoned {
+            let had_pending =
+                !self.vault_pending_ssh.is_empty() || !self.proxy_pending_profiles.is_empty();
+            self.vault_pending_ssh.clear();
+            self.proxy_pending_profiles.clear();
+            if had_pending {
+                let msg = crate::i18n::text("msg.c2fc8187ead7bd24").to_owned();
+                self.message_log.push(msg.clone());
+                self.record_diagnostic_message(msg);
+            }
+        }
         let mut dropped_wave_targets = Vec::new();
         self.vault_pending_reconnect.retain(|(epoch, target, _)| {
             let keep = *epoch == vault_epoch && !vault_unlock_abandoned;
@@ -19724,7 +20774,8 @@ impl App {
             self.files.pending_reauthentication.take()
         {
             if update {
-                let mut updated = self.sessions.clone();
+                let prev = self.sessions.clone();
+                let mut updated = prev.clone();
                 for saved in &mut updated {
                     if saved.name == old.name
                         && vault::profile_key(saved) == vault::profile_key(&old)
@@ -19732,15 +20783,9 @@ impl App {
                         saved.user = profile.user.clone();
                     }
                 }
-                match session::save(&self.sessions, &updated) {
-                    Ok(()) => {
-                        self.sessions = updated;
-                        self.offer_profile_move(Some(old), profile.clone(), password.clone());
-                    }
-                    Err(error) => {
-                        self.error = crate::tr_format!("msg.4a206d31e5bb6789", error = error)
-                    }
-                }
+                self.sessions = updated.clone();
+                self.enqueue_session_save(prev, updated);
+                self.offer_profile_move(Some(old), profile.clone(), password.clone());
             }
             match self
                 .files
@@ -19876,14 +20921,12 @@ impl App {
         }
         if let Some((idx, path)) = key_applied {
             if idx < self.sessions.len() {
-                let mut updated = self.sessions.clone();
+                let prev = self.sessions.clone();
+                let mut updated = prev.clone();
                 key_generator::Manager::apply_private_key_to_session(&mut updated[idx], &path);
-                if let Err(err) = session::save(&self.sessions, &updated) {
-                    self.error = format!("{err:#}");
-                } else {
-                    self.sessions = updated;
-                    ui_widgets::success_notification(ctx, "msg.9946f90564b334c8");
-                }
+                self.sessions = updated.clone();
+                self.enqueue_session_save(prev, updated);
+                ui_widgets::success_notification(ctx, "msg.9946f90564b334c8");
             }
         }
         let revision = self.profiles_revision_hash();
@@ -20032,6 +21075,8 @@ impl App {
         );
         if let Some(id) = self.rdp.take_newly_opened_client_id() {
             self.active_rdp_tab = Some(id);
+            self.workspace_view = WorkspaceView::Sessions;
+            self.files.embedded_in_workspace = false;
         }
         if let Some(error) = self.rdp.take_launch_error() {
             self.error = error;
@@ -20097,6 +21142,29 @@ impl App {
         self.show_link_confirm_dialog(ctx);
         self.show_prod_close_dialog(ctx);
         self.show_highlight_rules_editor(ctx);
+        if self.remote_processes.visible {
+            let (request_refresh, confirmed_kill) = self.remote_processes.show(ctx);
+            if let Some(target_tab_id) = self.remote_processes.tab_id {
+                let now = std::time::Instant::now();
+                if let Some((pid, signal)) = confirmed_kill {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.id == target_tab_id) {
+                        let sig = if signal == "KILL" { "KILL" } else { "TERM" };
+                        let req_id = self.remote_processes.alloc_req_id();
+                        let _ = tab.send_host_tools_exec(req_id, format!("kill -{sig} {pid}"));
+                    }
+                }
+                if request_refresh || self.remote_processes.should_poll_now(now) {
+                    if let Some(tab) = self.tabs.iter().find(|t| t.id == target_tab_id && !t.ended) {
+                        let req_id = self.remote_processes.alloc_req_id();
+                        if tab.send_host_tools_exec(req_id, remote_processes::COLLECT_COMMAND.to_owned()) {
+                            self.remote_processes.in_flight_req = Some(req_id);
+                            self.remote_processes.last_poll = Some(now);
+                        }
+                    }
+                }
+                ctx.request_repaint_after(remote_processes::REFRESH_INTERVAL);
+            }
+        }
         self.protocol_settings.show(ctx);
         self.x11_settings.show(ctx);
         self.confirm_connection_link(ctx);
@@ -21012,7 +22080,9 @@ impl App {
             let lines: Vec<String> = self
                 .ssh_preflights
                 .iter()
-                .map(|(name, endpoint, _)| format!("Connecting to {name} ({endpoint})..."))
+                .map(|(name, endpoint, _)| {
+                    crate::tr_format!("msg.b4b17bd30ef4cfdb", name = name, endpoint = endpoint)
+                })
                 .collect();
             egui::Area::new(egui::Id::unique("ssh-connecting-log-overlay"))
                 .order(egui::Order::Foreground)
@@ -21084,7 +22154,7 @@ fn paint_ssh_connect_screen(
     let soft_green = Color32::from_rgb(92, 184, 116);
     let accent_green = Color32::from_rgb(138, 224, 156);
     let text_lines: Vec<String> = if lines.is_empty() {
-        vec!["Connecting...".into()]
+        vec![crate::i18n::text("msg.e2449ea8e46ec3c3").into()]
     } else {
         lines.to_vec()
     };
@@ -23799,8 +24869,12 @@ impl agent_dispatch::AgentHost for App {
                 "ui_context_unavailable".to_owned(),
             ));
         };
-        App::run_command(self, &ctx, command);
-        Ok(())
+        App::try_run_command(self, &ctx, command).map_err(|reason| {
+            (
+                agent_protocol::AgentErrorCode::InvalidRequest,
+                reason,
+            )
+        })
     }
 
     fn tab_open(
@@ -24489,9 +25563,6 @@ fn render_main_window_header_full(
                 .response
                 .on_hover_text(i18n::text("msg.940f64d84ef4c68b"));
         }
-        if agent_settings_ui::render_active_agent_badge(ui, active_agent_clients) {
-            revoke_agent = true;
-        }
         
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             let mut caption_right = ui.max_rect().right();
@@ -24515,6 +25586,14 @@ fn render_main_window_header_full(
             caption_right = caption_right.min(palette_btn.rect.left());
             if palette_btn.clicked() {
                 open_palette = true;
+            }
+            if let Some(badge_resp) =
+                agent_settings_ui::render_active_agent_badge_response(ui, active_agent_clients)
+            {
+                caption_right = caption_right.min(badge_resp.rect.left());
+                if badge_resp.clicked() {
+                    revoke_agent = true;
+                }
             }
             if ui.available_width() >= 108.0 {
                 ui.add_space(12.0);

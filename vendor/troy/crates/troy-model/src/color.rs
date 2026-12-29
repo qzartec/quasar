@@ -1,10 +1,5 @@
-//! "Luminous Precision" color system: pure-Rust OKLCH conversion with gamut
-//! clamping, WCAG contrast helpers, jewel-tone hue inheritance, theme tokens,
-//! and motion presets.
-
 use serde::{Deserialize, Serialize};
 
-/// 8-bit sRGBA color.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct Rgba8 {
     pub r: u8,
@@ -14,19 +9,16 @@ pub struct Rgba8 {
 }
 
 impl Rgba8 {
-    /// Creates an opaque sRGB color.
     #[must_use]
     pub const fn rgb(r: u8, g: u8, b: u8) -> Self {
         Self { r, g, b, a: 255 }
     }
 
-    /// Creates an sRGBA color.
     #[must_use]
     pub const fn rgba(r: u8, g: u8, b: u8, a: u8) -> Self {
         Self { r, g, b, a }
     }
 
-    /// Creates a color from a `0xRRGGBB` hex literal.
     #[must_use]
     pub const fn from_hex(hex: u32) -> Self {
         Self {
@@ -37,13 +29,11 @@ impl Rgba8 {
         }
     }
 
-    /// Returns `[r, g, b, a]`.
     #[must_use]
     pub const fn to_array(self) -> [u8; 4] {
         [self.r, self.g, self.b, self.a]
     }
 
-    /// Relative luminance per WCAG 2.1 in `[0.0, 1.0]`.
     #[must_use]
     pub fn relative_luminance(self) -> f32 {
         let r = srgb_to_linear(self.r as f32 / 255.0);
@@ -52,7 +42,6 @@ impl Rgba8 {
         0.2126 * r + 0.7152 * g + 0.0722 * b
     }
 
-    /// WCAG contrast ratio between two opaque colors in `[1.0, 21.0]`.
     #[must_use]
     pub fn contrast_ratio(self, other: Self) -> f32 {
         let l1 = self.relative_luminance();
@@ -62,7 +51,35 @@ impl Rgba8 {
     }
 }
 
-/// Perceptually uniform OKLCH color (`l` in `[0, 1]`, `c >= 0`, `h` in degrees `[0, 360)`, `a` in `[0, 1]`).
+const MAX_FINITE_CHROMA: f32 = 1.0;
+
+#[inline]
+fn sanitize_unit(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_chroma(v: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(0.0, MAX_FINITE_CHROMA)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn sanitize_hue(v: f32) -> f32 {
+    if v.is_finite() {
+        v.rem_euclid(360.0)
+    } else {
+        0.0
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct OklchColor {
     pub l: f32,
@@ -72,66 +89,62 @@ pub struct OklchColor {
 }
 
 impl OklchColor {
-    /// Constructs a normalized `OklchColor`.
     #[must_use]
     pub fn new(l: f32, c: f32, h: f32, a: f32) -> Self {
         Self {
-            l: l.clamp(0.0, 1.0),
-            c: c.max(0.0),
-            h: h.rem_euclid(360.0),
-            a: a.clamp(0.0, 1.0),
+            l: sanitize_unit(l),
+            c: sanitize_chroma(c),
+            h: sanitize_hue(h),
+            a: sanitize_unit(a),
         }
     }
 
-    /// Returns a copy with adjusted lightness clamped to `[0.0, 1.0]`.
     #[must_use]
     pub fn with_lightness(self, l: f32) -> Self {
         Self {
-            l: l.clamp(0.0, 1.0),
+            l: sanitize_unit(l),
             ..self
         }
     }
 
-    /// Returns a copy with adjusted chroma clamped to `>= 0.0`.
     #[must_use]
     pub fn with_chroma(self, c: f32) -> Self {
         Self {
-            c: c.max(0.0),
+            c: sanitize_chroma(c),
             ..self
         }
     }
 
-    /// Returns a copy with its hue shifted by `delta_deg` wrapped into `[0, 360)`.
     #[must_use]
     pub fn with_hue_shift(self, delta_deg: f32) -> Self {
+        let base = sanitize_hue(self.h);
+        let delta = if delta_deg.is_finite() { delta_deg } else { 0.0 };
         Self {
-            h: (self.h + delta_deg).rem_euclid(360.0),
+            h: sanitize_hue(base + delta),
             ..self
         }
     }
 
-    /// Returns a copy with adjusted alpha clamped to `[0.0, 1.0]`.
     #[must_use]
     pub fn with_alpha(self, a: f32) -> Self {
         Self {
-            a: a.clamp(0.0, 1.0),
+            a: sanitize_unit(a),
             ..self
         }
     }
 
-    /// Converts OKLCH to 8-bit sRGBA, clamping out-of-gamut colors by binary
-    /// searching chroma down toward the neutral axis to preserve perceived
-    /// lightness and hue.
     #[must_use]
     pub fn to_srgba8(self) -> Rgba8 {
-        let l = self.l.clamp(0.0, 1.0);
-        let h_rad = self.h.rem_euclid(360.0).to_radians();
+        let l = sanitize_unit(self.l);
+        let c = sanitize_chroma(self.c);
+        let h_rad = sanitize_hue(self.h).to_radians();
+        let alpha = sanitize_unit(self.a);
         let (sin_h, cos_h) = h_rad.sin_cos();
 
-        let mut rgb = oklch_to_linear_rgb(l, self.c.max(0.0), cos_h, sin_h);
+        let mut rgb = oklch_to_linear_rgb(l, c, cos_h, sin_h);
         if !in_srgb_gamut(rgb) {
             let mut lo = 0.0f32;
-            let mut hi = self.c.max(0.0);
+            let mut hi = c;
             for _ in 0..12 {
                 let mid = 0.5 * (lo + hi);
                 let candidate = oklch_to_linear_rgb(l, mid, cos_h, sin_h);
@@ -144,10 +157,10 @@ impl OklchColor {
             rgb = oklch_to_linear_rgb(l, lo, cos_h, sin_h);
         }
 
-        let r = (linear_to_srgb(rgb[0].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let g = (linear_to_srgb(rgb[1].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let b = (linear_to_srgb(rgb[2].clamp(0.0, 1.0)) * 255.0).round() as u8;
-        let a = (self.a.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let r = (linear_to_srgb(sanitize_unit(rgb[0])) * 255.0).round() as u8;
+        let g = (linear_to_srgb(sanitize_unit(rgb[1])) * 255.0).round() as u8;
+        let b = (linear_to_srgb(sanitize_unit(rgb[2])) * 255.0).round() as u8;
+        let a = (alpha * 255.0).round() as u8;
         Rgba8 { r, g, b, a }
     }
 }
@@ -171,7 +184,7 @@ fn oklch_to_linear_rgb(l: f32, c: f32, cos_h: f32, sin_h: f32) -> [f32; 3] {
 }
 
 fn in_srgb_gamut(rgb: [f32; 3]) -> bool {
-    rgb.iter().all(|&v| (0.0..=1.0).contains(&v))
+    rgb.iter().all(|&v| v.is_finite() && (0.0..=1.0).contains(&v))
 }
 
 fn srgb_to_linear(v: f32) -> f32 {
@@ -190,37 +203,33 @@ fn linear_to_srgb(v: f32) -> f32 {
     }
 }
 
-/// Spread adjacent folder branches across clearly separated hue families.
-/// Orange is reserved for deletion and amethyst for restricted content.
 pub const TOP_LEVEL_HUES: &[f32] = &[
     249.0, 165.0, 348.0, 208.0, 132.0, 270.0, 183.0, 331.0, 228.0, 148.0,
 ];
 
-/// The map and the sidebar use the same rank in size order.
 #[must_use]
 pub fn top_level_hue(index: usize) -> f32 {
     TOP_LEVEL_HUES[index % TOP_LEVEL_HUES.len()]
 }
 
-/// Deterministically derives a child folder hue from its parent hue within
-/// `±6°..±12°` so sibling subtrees remain visually related yet distinguishable.
 #[must_use]
 pub fn child_hue(parent_hue: f32, child_index: usize, child_count: usize) -> f32 {
+    let base_hue = sanitize_hue(parent_hue);
     let shift = if child_count <= 1 {
         6.0
     } else {
-        let t = (child_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0; // [-1, 1]
-        let magnitude = 6.0 + 6.0 * t.abs(); // [6, 12]
+        let clamped_index = child_index.min(child_count - 1);
+        let t = (clamped_index as f32 / (child_count - 1) as f32) * 2.0 - 1.0;
+        let magnitude = 6.0 + 6.0 * t.abs();
         if t < 0.0 {
             -magnitude
         } else {
             magnitude
         }
     };
-    (parent_hue + shift).rem_euclid(360.0)
+    sanitize_hue(base_hue + shift)
 }
 
-/// Computes the OKLCH color for a folder sector at the given depth.
 #[must_use]
 pub fn folder_color(hue_deg: f32, depth: usize, dark_mode: bool) -> OklchColor {
     let step = depth.min(6) as f32;
@@ -228,8 +237,6 @@ pub fn folder_color(hue_deg: f32, depth: usize, dark_mode: bool) -> OklchColor {
     OklchColor::new(lightness, 0.185 - step * 0.006, hue_deg, 1.0)
 }
 
-/// The legend and sidebar share this extension-based classification with the map.
-/// It is only a display hint and never affects actions on the file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum FileCategory {
     Image,
@@ -245,21 +252,32 @@ pub enum FileCategory {
 impl FileCategory {
     #[must_use]
     pub fn from_name(name: &str) -> Self {
-        let Some((stem, ext)) = name.rsplit_once('.') else { return Self::Other };
-        if stem.is_empty() || ext.len() > 8 {
+        let Some((stem, ext)) = name.rsplit_once('.') else {
+            return Self::Other;
+        };
+        if stem.is_empty() || ext.is_empty() || ext.len() > 8 {
             return Self::Other;
         }
-        match ext.to_ascii_lowercase().as_str() {
-            "png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "svg" | "avif" | "bmp" | "ico"
-            | "raw" | "tif" | "tiff" | "psd" => Self::Image,
-            "mp4" | "mov" | "mkv" | "avi" | "webm" | "wmv" | "m4v" | "flv" | "mpeg" => Self::Video,
-            "mp3" | "wav" | "flac" | "m4a" | "ogg" | "aac" | "opus" | "wma" => Self::Audio,
-            "pdf" | "doc" | "docx" | "txt" | "xls" | "xlsx" | "ppt" | "pptx" | "rtf" | "csv"
-            | "md" | "epub" | "odt" => Self::Document,
-            "zip" | "7z" | "rar" | "tar" | "gz" | "xz" | "bz2" | "zst" | "iso" | "vhd" | "vhdx" => Self::Archive,
-            "rs" | "py" | "js" | "ts" | "tsx" | "jsx" | "cs" | "go" | "cpp" | "h" | "c" | "java"
-            | "css" | "html" | "json" | "toml" | "yaml" | "yml" | "xml" | "sql" | "ps1" | "sh" => Self::Code,
-            "exe" | "dll" | "msi" | "msix" | "sys" | "appx" | "apk" | "jar" | "so" | "dylib" => Self::Application,
+        let mut lower = [0u8; 8];
+        for (dst, &src) in lower.iter_mut().zip(ext.as_bytes()) {
+            *dst = src.to_ascii_lowercase();
+        }
+        match &lower[..ext.len()] {
+            b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"heic" | b"svg" | b"avif" | b"bmp"
+            | b"ico" | b"raw" | b"tif" | b"tiff" | b"psd" => Self::Image,
+            b"mp4" | b"mov" | b"mkv" | b"avi" | b"webm" | b"wmv" | b"m4v" | b"flv" | b"mpeg" => {
+                Self::Video
+            }
+            b"mp3" | b"wav" | b"flac" | b"m4a" | b"ogg" | b"aac" | b"opus" | b"wma" => Self::Audio,
+            b"pdf" | b"doc" | b"docx" | b"txt" | b"xls" | b"xlsx" | b"ppt" | b"pptx" | b"rtf"
+            | b"csv" | b"md" | b"epub" | b"odt" => Self::Document,
+            b"zip" | b"7z" | b"rar" | b"tar" | b"gz" | b"xz" | b"bz2" | b"zst" | b"iso" | b"vhd"
+            | b"vhdx" => Self::Archive,
+            b"rs" | b"py" | b"js" | b"ts" | b"tsx" | b"jsx" | b"cs" | b"go" | b"cpp" | b"h"
+            | b"c" | b"java" | b"css" | b"html" | b"json" | b"toml" | b"yaml" | b"yml" | b"xml"
+            | b"sql" | b"ps1" | b"sh" => Self::Code,
+            b"exe" | b"dll" | b"msi" | b"msix" | b"sys" | b"appx" | b"apk" | b"jar" | b"so"
+            | b"dylib" => Self::Application,
             _ => Self::Other,
         }
     }
@@ -280,33 +298,30 @@ impl FileCategory {
 
     const fn hue(self) -> f32 {
         match self {
-            // Standard UI/UX disk-analyzer semantic file colors:
-            // Green images, Red video, Violet audio, Blue documents,
-            // Gold/ochre archives, Cyan code, Slate apps/libs, Neutral gray other.
-            Self::Image => 152.0,
-            Self::Video => 22.0,
-            Self::Audio => 278.0,
-            Self::Document => 248.0,
-            Self::Archive => 86.0,
-            Self::Code => 198.0,
-            Self::Application => 235.0,
-            Self::Other => 255.0,
+            Self::Image => 144.0,
+            Self::Video => 24.0,
+            Self::Audio => 306.0,
+            Self::Document => 260.0,
+            Self::Archive => 102.0,
+            Self::Code => 196.0,
+            Self::Application => 350.0,
+            Self::Other => 76.0,
         }
     }
 
     const fn chroma(self) -> f32 {
         match self {
-            Self::Video => 0.165,
-            Self::Image | Self::Audio | Self::Archive => 0.145,
-            Self::Document => 0.140,
-            Self::Code => 0.135,
-            Self::Application => 0.045,
-            Self::Other => 0.022,
+            Self::Audio => 0.255,
+            Self::Document | Self::Application => 0.245,
+            Self::Video => 0.240,
+            Self::Image => 0.235,
+            Self::Archive => 0.215,
+            Self::Code => 0.180,
+            Self::Other => 0.135,
         }
     }
 }
 
-/// Files have a lighter base than folders in both themes.
 #[must_use]
 pub fn file_color(depth: usize, dark_mode: bool) -> OklchColor {
     let step = depth.min(6) as f32;
@@ -314,7 +329,6 @@ pub fn file_color(depth: usize, dark_mode: bool) -> OklchColor {
     OklchColor::new(lightness, 0.135, 232.0, 1.0)
 }
 
-/// User-selectable color theme mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum ThemeMode {
     #[default]
@@ -323,19 +337,14 @@ pub enum ThemeMode {
     System,
 }
 
-/// Energy-efficiency and accessibility motion preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum MotionPreset {
-    /// Full damped-spring choreography at display refresh rate (0% idle GPU).
     #[default]
     FullMotion,
-    /// Battery-saver mode: shorter springs, no ghost arcs, capped scan rate.
     Eco,
-    /// Accessibility reduced motion: instant transitions or minimal cross-fades.
     Reduced,
 }
 
-/// Semantic color tokens for the "Luminous Precision" themes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ThemePalette {
     pub canvas: Rgba8,
@@ -354,17 +363,19 @@ pub struct ThemePalette {
 }
 
 impl ThemePalette {
-    /// File hue is stable across scans and folders. Lightness separates adjacent
-    /// files with the same extension, even in a folder full of one file type.
     #[must_use]
     pub fn map_file_color(&self, category: FileCategory, depth: usize, index: usize) -> OklchColor {
         let base = file_color(depth, self.is_dark);
         let variation = [0.0, -0.075, 0.050, -0.040][index % 4];
         let l_bias = match category {
-            FileCategory::Other => if self.is_dark { -0.14 } else { -0.04 },
-            FileCategory::Application => if self.is_dark { -0.08 } else { -0.02 },
-            FileCategory::Video => if self.is_dark { -0.05 } else { -0.04 },
-            _ => 0.0,
+            FileCategory::Video => if self.is_dark { -0.17 } else { -0.13 },
+            FileCategory::Archive => if self.is_dark { 0.11 } else { 0.14 },
+            FileCategory::Image => -0.02,
+            FileCategory::Code => if self.is_dark { 0.06 } else { 0.04 },
+            FileCategory::Document => if self.is_dark { -0.19 } else { -0.15 },
+            FileCategory::Audio => if self.is_dark { -0.15 } else { -0.12 },
+            FileCategory::Application => 0.0,
+            FileCategory::Other => if self.is_dark { -0.21 } else { -0.19 },
         };
         OklchColor::new(
             base.l + l_bias + variation,
@@ -374,13 +385,11 @@ impl ThemePalette {
         )
     }
 
-    /// Merge tiny entries into a translucent band in their branch's hue.
     #[must_use]
     pub fn grouped_color(&self, hue: f32) -> OklchColor {
         OklchColor::new(if self.is_dark { 0.71 } else { 0.56 }, 0.14, hue, 0.74)
     }
 
-    /// Obsidian Dark OLED-friendly palette (`#0B0D12` / `#12161F`).
     #[must_use]
     pub const fn obsidian_dark() -> Self {
         Self {
@@ -400,7 +409,6 @@ impl ThemePalette {
         }
     }
 
-    /// Daylight Light palette (`#F4F6FA` / `#FFFFFF`).
     #[must_use]
     pub const fn daylight_light() -> Self {
         Self {
@@ -420,7 +428,6 @@ impl ThemePalette {
         }
     }
 
-    /// Admin Mode Royal Amethyst overlay (`#120B1F` / `#7C3AED` / `#A855F7` for dark).
     #[must_use]
     pub const fn admin_overlay(dark: bool) -> Self {
         if dark {
@@ -474,20 +481,18 @@ mod tests {
         assert!((black.contrast_ratio(white) - 21.0).abs() < 0.05);
         assert!((white.contrast_ratio(white) - 1.0).abs() < 1e-4);
 
-        // Linear segment branch (<= 0.04045)
         let dark = Rgba8::rgb(5, 5, 5);
         assert!(dark.relative_luminance() > 0.0);
     }
 
     #[test]
-    fn oklch_conversion_and_gamut_clamping() {
+    fn oklch_conversion_gamut_clamping_and_nan_inf_safety() {
         let black = OklchColor::new(0.0, 0.0, 0.0, 1.0).to_srgba8();
         assert_eq!(black, Rgba8::rgb(0, 0, 0));
 
         let white = OklchColor::new(1.0, 0.0, 0.0, 1.0).to_srgba8();
         assert_eq!(white, Rgba8::rgb(255, 255, 255));
 
-        // Out-of-gamut high chroma clamps safely without panicking or wrapping.
         let extreme = OklchColor::new(0.7, 0.5, 145.0, 0.5).to_srgba8();
         assert_eq!(extreme.a, 128);
         assert!(extreme.g > extreme.r && extreme.g > extreme.b);
@@ -501,15 +506,28 @@ mod tests {
         assert_eq!(shifted.l, 1.0);
         assert_eq!(shifted.c, 0.0);
         assert_eq!(shifted.a, 1.0);
+
+        let non_finite = OklchColor {
+            l: f32::NAN,
+            c: f32::INFINITY,
+            h: f32::NEG_INFINITY,
+            a: f32::NAN,
+        };
+        assert_eq!(non_finite.to_srgba8(), Rgba8::rgba(0, 0, 0, 0));
+        let sanitized = OklchColor::new(f32::NAN, f32::INFINITY, f32::NAN, f32::INFINITY)
+            .with_hue_shift(f32::NAN);
+        assert_eq!(sanitized.l, 0.0);
+        assert_eq!(sanitized.c, 0.0);
+        assert_eq!(sanitized.h, 0.0);
+        assert_eq!(sanitized.a, 0.0);
     }
 
     #[test]
-    fn hue_palette_and_inheritance() {
+    fn hue_palette_and_inheritance_clamps_index() {
         assert!(!TOP_LEVEL_HUES.is_empty());
         assert_eq!(top_level_hue(0), TOP_LEVEL_HUES[0]);
         assert_eq!(top_level_hue(TOP_LEVEL_HUES.len()), TOP_LEVEL_HUES[0]);
 
-        // Avoids restricted/admin amethyst band (~285..320).
         for &h in TOP_LEVEL_HUES {
             assert!(!(285.0..=320.0).contains(&h), "hue {h} collides with admin band");
         }
@@ -520,9 +538,12 @@ mod tests {
         let first = child_hue(200.0, 0, 3);
         let mid = child_hue(200.0, 1, 3);
         let last = child_hue(200.0, 2, 3);
+        let out_of_range = child_hue(200.0, 999, 3);
         assert!((first - 188.0).abs() < 1e-4);
         assert!((mid - 206.0).abs() < 1e-4);
         assert!((last - 212.0).abs() < 1e-4);
+        assert!((out_of_range - 212.0).abs() < 1e-4);
+        assert!((child_hue(f32::NAN, 0, 1) - 6.0).abs() < 1e-4);
 
         let f_dark = folder_color(200.0, 2, true);
         let f_light = folder_color(200.0, 2, false);
@@ -545,16 +566,59 @@ mod tests {
             ("photo.jpg.exe", FileCategory::Application),
             (".zip", FileCategory::Other),
             ("README", FileCategory::Other),
+            ("trailing.", FileCategory::Other),
         ] {
             assert_eq!(FileCategory::from_name(name), category);
+            assert!(!category.label().is_empty());
             let dark = ThemePalette::obsidian_dark().map_file_color(category, 0, 0);
             let light = ThemePalette::daylight_light().map_file_color(category, 3, 1);
             assert_eq!(dark.h, light.h);
             assert!(!(25.0..=75.0).contains(&dark.h));
-            if matches!(category, FileCategory::Application | FileCategory::Other) {
-                assert!(dark.c < 0.06 && light.c < 0.06);
-            } else {
-                assert!(dark.c > 0.12 && light.c > 0.12);
+            assert!(dark.c >= 0.13 && light.c >= 0.13);
+        }
+
+        let srgb_to_oklab = |c: Rgba8| -> [f32; 3] {
+            let rl = srgb_to_linear(c.r as f32 / 255.0);
+            let gl = srgb_to_linear(c.g as f32 / 255.0);
+            let bl = srgb_to_linear(c.b as f32 / 255.0);
+            let l_ = (0.412_221_47 * rl + 0.536_332_55 * gl + 0.051_445_995 * bl).cbrt();
+            let m_ = (0.211_903_5 * rl + 0.680_699_5 * gl + 0.107_396_96 * bl).cbrt();
+            let s_ = (0.088_302_46 * rl + 0.281_718_84 * gl + 0.629_978_7 * bl).cbrt();
+            [
+                0.210_454_26 * l_ + 0.793_617_8 * m_ - 0.004_072_047 * s_,
+                1.977_998_5 * l_ - 2.428_592_2 * m_ + 0.450_593_7 * s_,
+                0.025_904_037 * l_ + 0.782_771_77 * m_ - 0.808_675_77 * s_,
+            ]
+        };
+        let all_cats = [
+            FileCategory::Video,
+            FileCategory::Image,
+            FileCategory::Audio,
+            FileCategory::Archive,
+            FileCategory::Document,
+            FileCategory::Code,
+            FileCategory::Application,
+            FileCategory::Other,
+        ];
+        for pal in [ThemePalette::obsidian_dark(), ThemePalette::daylight_light()] {
+            let labs: Vec<[f32; 3]> = all_cats
+                .iter()
+                .map(|&cat| srgb_to_oklab(pal.map_file_color(cat, 0, 0).to_srgba8()))
+                .collect();
+            for i in 0..labs.len() {
+                for j in (i + 1)..labs.len() {
+                    let dl = labs[i][0] - labs[j][0];
+                    let da = labs[i][1] - labs[j][1];
+                    let db = labs[i][2] - labs[j][2];
+                    let de = (dl * dl + da * da + db * db).sqrt();
+                    assert!(
+                        de >= 0.16,
+                        "categories {:?} and {:?} too close (dE={de:.3}, dark={})",
+                        all_cats[i],
+                        all_cats[j],
+                        pal.is_dark
+                    );
+                }
             }
         }
     }
@@ -588,5 +652,7 @@ mod tests {
 
         assert_eq!(ThemeMode::default(), ThemeMode::Dark);
         assert_eq!(MotionPreset::default(), MotionPreset::FullMotion);
+        assert!(dark.grouped_color(200.0).a > 0.0);
+        assert!(light.grouped_color(200.0).a > 0.0);
     }
 }

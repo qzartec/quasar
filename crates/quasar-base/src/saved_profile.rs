@@ -194,15 +194,11 @@ pub fn save_with_lock<T: Serialize + DeserializeOwned>(
             .parent()
             .context(crate::i18n::text("msg.5aae4ec17d590778"))?,
     )?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
+    let lock = crate::storage::open_lock_file(&lock_path)?;
     crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))
         .context(crate::i18n::text("msg.5e681c777f955499"))?;
-    let current: Vec<T> = match crate::storage::read_profile_bytes(&crate::storage::path(file)?)? {
+    let target_path = crate::storage::path(file)?;
+    let current: Vec<T> = match crate::storage::read_profile_bytes(&target_path)? {
         Some(bytes) => {
             serde_json::from_slice(&bytes).context(crate::i18n::text("msg.3a231260b0b4234d"))?
         }
@@ -211,7 +207,55 @@ pub fn save_with_lock<T: Serialize + DeserializeOwned>(
     if serde_json::to_value(&current)? != serde_json::to_value(expected)? {
         bail!(crate::i18n::text("msg.a042641ce000729d"));
     }
+    let _ = crate::storage::save_valid_json_backup(&target_path);
     crate::storage::save(file, &updated)
+}
+
+pub fn restore_profiles_from_backup<T: DeserializeOwned>(
+    file: &str,
+) -> Result<crate::storage::RestoreFromBackupResult> {
+    let lock_path = crate::storage::path(&format!("{file}.lock"))?;
+    std::fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::i18n::text("msg.5aae4ec17d590778"))?,
+    )?;
+    let lock = crate::storage::open_lock_file(&lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))
+        .context(crate::i18n::text("msg.5e681c777f955499"))?;
+    let target_path = crate::storage::path(file)?;
+    crate::storage::restore_json_from_backup::<Vec<T>>(&target_path)
+}
+
+pub fn quarantine_corrupt_profiles(file: &str) -> Result<Option<std::path::PathBuf>> {
+    let lock_path = crate::storage::path(&format!("{file}.lock"))?;
+    std::fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::i18n::text("msg.5aae4ec17d590778"))?,
+    )?;
+    let lock = crate::storage::open_lock_file(&lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))
+        .context(crate::i18n::text("msg.5e681c777f955499"))?;
+    let target_path = crate::storage::path(file)?;
+    crate::storage::quarantine_corrupt_json(&target_path)
+}
+
+pub fn quarantine_corrupt_profiles_and_reset<T: Serialize>(
+    file: &str,
+) -> Result<Option<std::path::PathBuf>> {
+    let lock_path = crate::storage::path(&format!("{file}.lock"))?;
+    std::fs::create_dir_all(
+        lock_path
+            .parent()
+            .context(crate::i18n::text("msg.5aae4ec17d590778"))?,
+    )?;
+    let lock = crate::storage::open_lock_file(&lock_path)?;
+    crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))
+        .context(crate::i18n::text("msg.5e681c777f955499"))?;
+    let target_path = crate::storage::path(file)?;
+    let empty: Vec<T> = Vec::new();
+    crate::storage::quarantine_corrupt_json_and_reset(&target_path, &empty)
 }
 pub fn remove<T: Serialize + DeserializeOwned + Clone>(
     file: &str,

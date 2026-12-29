@@ -337,18 +337,96 @@ fn replace_file_transactional(
     Ok(())
 }
 
-fn rollback_changes(changes: &[AppliedChange]) {
+struct UpdateLockGuard {
+    _file: File,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(not(windows))]
+impl Drop for UpdateLockGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn acquire_update_lock(install_dir: &Path) -> Result<UpdateLockGuard, String> {
+    let lock_path = install_dir.join(".batat-update.lock");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "Another QUASAR update or installation is already in progress ({}): {e}",
+                    lock_path.display()
+                )
+            })?;
+        Ok(UpdateLockGuard { _file: file })
+    }
+    #[cfg(not(windows))]
+    {
+        let file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&lock_path)
+            .map_err(|e| {
+                format!(
+                    "Another QUASAR update or installation is already in progress ({}): {e}",
+                    lock_path.display()
+                )
+            })?;
+        Ok(UpdateLockGuard {
+            _file: file,
+            path: lock_path,
+        })
+    }
+}
+
+fn rollback_changes(changes: &[AppliedChange]) -> Result<(), String> {
+    let mut errors = Vec::new();
     for change in changes.iter().rev() {
         if change.existed {
             if change.target.exists() {
-                let _ = delete_with_retry(&change.target);
+                if let Err(err) = delete_with_retry(&change.target) {
+                    errors.push(format!("delete {}: {err}", change.target.display()));
+                    continue;
+                }
             }
             if change.backup.exists() {
-                let _ = move_with_retry(&change.backup, &change.target);
+                if let Err(err) = move_with_retry(&change.backup, &change.target) {
+                    errors.push(format!(
+                        "restore {} from {}: {err}",
+                        change.target.display(),
+                        change.backup.display()
+                    ));
+                }
+            } else {
+                errors.push(format!(
+                    "missing backup {} for {}",
+                    change.backup.display(),
+                    change.target.display()
+                ));
             }
-        } else {
-            let _ = delete_with_retry(&change.target);
+        } else if change.target.exists() {
+            if let Err(err) = delete_with_retry(&change.target) {
+                errors.push(format!("remove {}: {err}", change.target.display()));
+            }
         }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(errors.join("; "))
     }
 }
 
@@ -406,6 +484,7 @@ fn run_install_from_binary(
             config.install_dir.display()
         )
     })?;
+    let _update_lock = acquire_update_lock(&config.install_dir)?;
 
     let mut self_file =
         File::open(&self_exe).map_err(|e| format!("Failed to open installer binary: {e}"))?;
@@ -611,16 +690,33 @@ fn run_install_from_binary(
             detail: err.clone(),
             rollback: true,
         });
-        rollback_changes(&changes);
-        let _ = fs::remove_dir_all(&tx_dir);
-        log_protocol(log, "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ===");
-        if system_integration && config.is_update && target_exe.exists() {
-            let _ = launch_quasar(&target_exe, &config.install_dir, config.portable);
+        match rollback_changes(&changes) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&tx_dir);
+                log_protocol(log, "=== END OF UPDATE PROTOCOL (STATUS=FAILED) ===");
+                if system_integration && config.is_update && target_exe.exists() {
+                    let _ = launch_quasar(&target_exe, &config.install_dir, config.portable);
+                }
+                if system_integration && config.is_update {
+                    schedule_update_stage_cleanup();
+                }
+                return Err(err);
+            }
+            Err(rb_err) => {
+                log_protocol(
+                    log,
+                    &format!(
+                        "Rollback FAILED ({rb_err}); preserving backup directory {}",
+                        tx_dir.display()
+                    ),
+                );
+                log_protocol(log, "=== END OF UPDATE PROTOCOL (STATUS=ROLLBACK_FAILED) ===");
+                return Err(format!(
+                    "{err}\nRollback failed ({rb_err}). Backups were preserved in: {}",
+                    tx_dir.display()
+                ));
+            }
         }
-        if system_integration && config.is_update {
-            schedule_update_stage_cleanup();
-        }
-        return Err(err);
     }
 
     let _ = fs::remove_dir_all(&tx_dir);
@@ -684,11 +780,22 @@ fn run_uninstall_in(install_dir: &Path, system_integration: bool) -> Result<(), 
     }
 
     let installed = read_installed_manifest_paths(install_dir);
+    let mut remaining_files = Vec::new();
     for rel in &installed {
         let path = install_dir.join(rel.replace('/', "\\"));
         if path.exists() {
-            let _ = delete_with_retry(&path);
+            if let Err(err) = delete_with_retry(&path) {
+                remaining_files.push(format!("{}: {err}", path.display()));
+            } else if path.exists() {
+                remaining_files.push(path.display().to_string());
+            }
         }
+    }
+    if !remaining_files.is_empty() {
+        return Err(format!(
+            "Failed to remove installed files (Uninstall registry entry preserved): {}",
+            remaining_files.join("; ")
+        ));
     }
     for sub in ["licenses", "sources"] {
         let sub_dir = install_dir.join(sub);
@@ -1124,13 +1231,14 @@ fn create_windows_shortcut(
 fn schedule_self_delete(install_dir: &Path) {
     use std::os::windows::process::CommandExt;
     if let Ok(self_exe) = std::env::current_exe() {
-        let cmd = format!(
-            "ping 127.0.0.1 -n 3 > nul & del /f /q \"{}\" & rmdir \"{}\"",
-            self_exe.to_string_lossy(),
-            install_dir.to_string_lossy()
-        );
         let _ = std::process::Command::new("cmd.exe")
-            .args(["/C", &cmd])
+            .args([
+                "/D",
+                "/C",
+                "ping 127.0.0.1 -n 3 > nul & del /f /q \"%QUASAR_CLEAN_EXE%\" & rmdir \"%QUASAR_CLEAN_DIR%\"",
+            ])
+            .env("QUASAR_CLEAN_EXE", &self_exe)
+            .env("QUASAR_CLEAN_DIR", install_dir)
             .creation_flags(0x08000000)
             .spawn();
     }
@@ -1159,13 +1267,14 @@ fn schedule_update_stage_cleanup() {
     if stage_canon.parent() != Some(temp_root.as_path()) {
         return;
     }
-    let cmd = format!(
-        "ping 127.0.0.1 -n 4 > nul & del /f /q \"{}\" & rmdir \"{}\"",
-        self_exe.to_string_lossy(),
-        stage_dir.to_string_lossy()
-    );
     let _ = std::process::Command::new("cmd.exe")
-        .args(["/C", &cmd])
+        .args([
+            "/D",
+            "/C",
+            "ping 127.0.0.1 -n 4 > nul & del /f /q \"%QUASAR_CLEAN_EXE%\" & rmdir \"%QUASAR_CLEAN_DIR%\"",
+        ])
+        .env("QUASAR_CLEAN_EXE", &self_exe)
+        .env("QUASAR_CLEAN_DIR", stage_dir)
         .creation_flags(0x08000000)
         .spawn();
 }

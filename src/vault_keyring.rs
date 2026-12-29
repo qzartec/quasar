@@ -54,9 +54,43 @@ pub(super) fn entry() -> Result<Entry> {
     entry_for_id(&id)
 }
 
+#[cfg(target_os = "linux")]
+const KEYRING_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[cfg(any(target_os = "linux", test))]
+fn keyring_timeout_error() -> anyhow::Error {
+    let base = crate::i18n::text("msg.bf04d7db77104996");
+    anyhow::anyhow!("{base} (keyring timeout)")
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn run_with_timeout<T: Send + 'static>(
+    timeout: std::time::Duration,
+    op: impl FnOnce() -> Result<T> + Send + 'static,
+) -> Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("quasar-keyring-op".into())
+        .spawn(move || {
+            let _ = tx.send(op());
+        })
+        .map_err(|_| access_error())?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => Err(keyring_timeout_error()),
+    }
+}
+
 fn entry_for_id(id: &str) -> Result<Entry> {
     
-    #[cfg(all(not(test), any(windows, target_os = "linux")))]
+    #[cfg(all(not(test), target_os = "linux"))]
+    {
+        let id = id.to_owned();
+        return run_with_timeout(KEYRING_OP_TIMEOUT, move || {
+            Entry::new(SERVICE, &id).map_err(map_keyring_error)
+        });
+    }
+    #[cfg(all(not(test), windows))]
     return Entry::new(SERVICE, id).map_err(map_keyring_error);
     #[cfg(not(any(test, windows, target_os = "linux")))]
     {
@@ -190,7 +224,7 @@ fn probe_dbus_locked_with_program(program: &str, timeout: std::time::Duration) -
 
 #[cfg(target_os = "linux")]
 fn try_unlock_default_collection() -> bool {
-    let timeout = std::time::Duration::from_secs(5);
+    let timeout = KEYRING_OP_TIMEOUT;
     if probe_dbus_locked_with_program("dbus-send", timeout) != Some(true) {
         return false;
     }
@@ -213,7 +247,7 @@ fn try_unlock_default_collection() -> bool {
     run_bounded_stdout("secret-tool", &["unlock"], timeout).is_some()
 }
 
-pub(super) fn exists(entry: &Entry) -> Result<bool> {
+fn exists_sync(entry: &Entry) -> Result<bool> {
     match entry.get_attributes() {
         Ok(_) => Ok(true),
         #[cfg(target_os = "linux")]
@@ -236,7 +270,23 @@ pub(super) fn exists(entry: &Entry) -> Result<bool> {
     }
 }
 
-pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
+#[cfg(all(not(test), target_os = "linux"))]
+fn clone_linux_entry(entry: &Entry) -> Option<Entry> {
+    entry
+        .get_credential()
+        .downcast_ref::<keyring::secret_service::SsCredential>()
+        .map(|ss| Entry::new_with_credential(Box::new(ss.clone())))
+}
+
+pub(super) fn exists(entry: &Entry) -> Result<bool> {
+    #[cfg(all(not(test), target_os = "linux"))]
+    if let Some(cloned) = clone_linux_entry(entry) {
+        return run_with_timeout(KEYRING_OP_TIMEOUT, move || exists_sync(&cloned));
+    }
+    exists_sync(entry)
+}
+
+fn read_sync(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
     match entry.get_password() {
         Ok(password) => Ok(Some(Zeroizing::new(password))),
         #[cfg(target_os = "linux")]
@@ -251,7 +301,7 @@ pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
                     }
                     Err(Error::BadEncoding(mut raw)) => {
                         raw.zeroize();
-                        delete(entry)?;
+                        delete_sync(entry)?;
                         Ok(None)
                     }
                     Err(error) => Err(map_keyring_error(error)),
@@ -269,14 +319,22 @@ pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
         }
         Err(Error::BadEncoding(mut raw)) => {
             raw.zeroize();
-            delete(entry)?;
+            delete_sync(entry)?;
             Ok(None)
         }
         Err(error) => Err(map_keyring_error(error)),
     }
 }
 
-pub(super) fn save(entry: &Entry, password: &str) -> Result<()> {
+pub(super) fn read(entry: &Entry) -> Result<Option<Zeroizing<String>>> {
+    #[cfg(all(not(test), target_os = "linux"))]
+    if let Some(cloned) = clone_linux_entry(entry) {
+        return run_with_timeout(KEYRING_OP_TIMEOUT, move || read_sync(&cloned));
+    }
+    read_sync(entry)
+}
+
+fn save_sync(entry: &Entry, password: &str) -> Result<()> {
     match entry.set_password(password) {
         Ok(()) => Ok(()),
         #[cfg(target_os = "linux")]
@@ -288,13 +346,30 @@ pub(super) fn save(entry: &Entry, password: &str) -> Result<()> {
     }
 }
 
-pub(super) fn delete(entry: &Entry) -> Result<()> {
+pub(super) fn save(entry: &Entry, password: &str) -> Result<()> {
+    #[cfg(all(not(test), target_os = "linux"))]
+    if let Some(cloned) = clone_linux_entry(entry) {
+        let secret = Zeroizing::new(password.to_owned());
+        return run_with_timeout(KEYRING_OP_TIMEOUT, move || save_sync(&cloned, &secret));
+    }
+    save_sync(entry, password)
+}
+
+fn delete_sync(entry: &Entry) -> Result<()> {
     match entry.delete_credential() {
         Ok(()) | Err(Error::NoEntry) => Ok(()),
         #[cfg(target_os = "linux")]
         Err(Error::Ambiguous(_)) => clear_ambiguous(entry),
         Err(error) => Err(map_keyring_error(error)),
     }
+}
+
+pub(super) fn delete(entry: &Entry) -> Result<()> {
+    #[cfg(all(not(test), target_os = "linux"))]
+    if let Some(cloned) = clone_linux_entry(entry) {
+        return run_with_timeout(KEYRING_OP_TIMEOUT, move || delete_sync(&cloned));
+    }
+    delete_sync(entry)
 }
 
 

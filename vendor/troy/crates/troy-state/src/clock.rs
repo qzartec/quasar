@@ -1,21 +1,16 @@
-//! Event-driven animation clock enforcing "Zero-Waste Motion" auto-sleep.
-
 use troy_model::MotionPreset;
 use troy_sunburst::{MotionController, ECO_SCAN_THROTTLE_HZ, SCAN_THROTTLE_HZ};
 
-/// Repaint schedule returned to the GUI event loop after each clock tick.
+const MAX_TOAST_SLEEP_MS: f32 = 60_000.0;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepaintSchedule {
-    /// Completely idle: host should sleep (**0% GPU / < 0.5% CPU**).
     None,
-    /// Wake again after the given delay in milliseconds (throttled scan/countdown/toast).
     AfterMs(u64),
-    /// Request an immediate next frame for active springs.
     Immediate,
 }
 
 impl RepaintSchedule {
-    /// Combines two schedules, choosing the more urgent one.
     #[must_use]
     pub const fn merge(self, other: Self) -> Self {
         match (self, other) {
@@ -28,8 +23,6 @@ impl RepaintSchedule {
     }
 }
 
-/// Coordinates [`MotionController`], scan throttling, Orbital Fuse countdown,
-/// and toast expiration under the active [`MotionPreset`].
 #[derive(Debug, Clone)]
 pub struct AnimationClock {
     pub motion: MotionController,
@@ -45,7 +38,6 @@ impl Default for AnimationClock {
 }
 
 impl AnimationClock {
-    /// Creates an idle clock with the given [`MotionPreset`].
     #[must_use]
     pub fn new(preset: MotionPreset) -> Self {
         Self {
@@ -56,19 +48,16 @@ impl AnimationClock {
         }
     }
 
-    /// Returns the active [`MotionPreset`].
     #[must_use]
     pub const fn preset(&self) -> MotionPreset {
         self.preset
     }
 
-    /// Switches the motion preset and propagates it to [`MotionController`].
     pub fn set_preset(&mut self, preset: MotionPreset) {
         self.preset = preset;
         self.motion.set_preset(preset);
     }
 
-    /// Maximum scan progress update interval in milliseconds for the current preset.
     #[must_use]
     pub fn scan_throttle_ms(&self) -> u64 {
         let hz = if self.preset == MotionPreset::Eco {
@@ -79,13 +68,12 @@ impl AnimationClock {
         (1000.0 / hz).round() as u64
     }
 
-    /// Informs the clock whether a toast notification is currently visible and how
-    /// long until it expires.
     pub fn sync_toast(&mut self, remaining_sec: Option<f32>) {
         match remaining_sec {
             Some(sec) if sec > 0.0 && sec.is_finite() => {
                 self.toast_active = true;
-                self.toast_remaining_ms = Some((sec * 1000.0).ceil().clamp(16.0, 500.0) as u64);
+                self.toast_remaining_ms =
+                    Some((sec * 1000.0).ceil().clamp(16.0, MAX_TOAST_SLEEP_MS) as u64);
             }
             _ => {
                 self.toast_active = false;
@@ -94,10 +82,6 @@ impl AnimationClock {
         }
     }
 
-    /// Advances all active springs and returns the next [`RepaintSchedule`].
-    ///
-    /// Guaranteed to return [`RepaintSchedule::None`] as soon as all springs,
-    /// active scans, deletion countdowns, and toasts have settled.
     pub fn tick(
         &mut self,
         dt_sec: f32,
@@ -138,7 +122,6 @@ impl AnimationClock {
         schedule
     }
 
-    /// Returns `true` if no spring animation or scan sweep is currently running.
     #[must_use]
     pub const fn is_idle(&self) -> bool {
         !self.motion.is_animating() && !self.toast_active
@@ -210,7 +193,6 @@ mod tests {
             RepaintSchedule::AfterMs(50)
         );
 
-        // Countdown wakes at 16 ms in Eco, Immediate in FullMotion for smooth pulsing.
         assert_eq!(
             clock.tick(0.016, false, true),
             RepaintSchedule::AfterMs(16)
@@ -221,11 +203,15 @@ mod tests {
             RepaintSchedule::Immediate
         );
 
-        // Toast wakes until cleared.
         clock.sync_toast(Some(0.2));
         assert_eq!(
             clock.tick(0.016, false, false),
             RepaintSchedule::AfterMs(200)
+        );
+        clock.sync_toast(Some(3.5));
+        assert_eq!(
+            clock.tick(0.016, false, false),
+            RepaintSchedule::AfterMs(3500)
         );
         clock.sync_toast(None);
         assert_eq!(clock.tick(0.016, false, false), RepaintSchedule::None);

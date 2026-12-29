@@ -222,22 +222,35 @@ pub fn prepare_download(
 ) -> Result<(PathBuf, File, u64)> {
     if !resume {
         discard_download(slot, destination)?;
-    } else if let Some(previous) = slot.load()? {
+    } else if let Some(previous) = slot.load_or_clear_corrupt()? {
         let part = previous.local_path(destination);
-        previous.verify_source(stamp)?;
-        match open_local(&part, false) {
-            Ok(mut file) => {
-                previous.verify_local(&file)?;
-                use std::io::Seek;
-                file.rewind()?;
-                let offset = file.metadata()?.len();
-                return Ok((part, file, offset));
+        if previous.verify_source(stamp).is_err() {
+            let _ = discard_download(slot, destination);
+        } else {
+            match open_local(&part, false) {
+                Ok(mut file) => {
+                    if previous.verify_local(&file).is_ok() {
+                        use std::io::{Seek, SeekFrom};
+                        let offset = file.metadata()?.len();
+                        if offset <= stamp.size {
+                            file.seek(SeekFrom::Start(offset))?;
+                            return Ok((part, file, offset));
+                        }
+                    }
+                    drop(file);
+                    let _ = discard_download(slot, destination);
+                }
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+                {
+                    let _ = slot.clear();
+                }
+                Err(_) => {
+                    let _ = discard_download(slot, destination);
+                }
             }
-            Err(error)
-                if error
-                    .downcast_ref::<std::io::Error>()
-                    .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) => {}
-            Err(error) => return Err(error),
         }
     }
     let mut checkpoint = Checkpoint::new(stamp)?;

@@ -668,9 +668,9 @@ fn parse_certificate_key(der: &[u8]) -> Result<PivPublicKey> {
             .saturating_mul(8)
             .saturating_sub(n_bytes[0].leading_zeros() as usize);
         let (modulus_bytes, piv_alg) = match modulus_bits {
-            2048 => (256, PIV_ALG_RSA_2048),
-            3072 => (384, PIV_ALG_RSA_3072),
-            4096 => (512, PIV_ALG_RSA_4096),
+            2047..=2048 => (256, PIV_ALG_RSA_2048),
+            3071..=3072 => (384, PIV_ALG_RSA_3072),
+            4095..=4096 => (512, PIV_ALG_RSA_4096),
             _ => bail!("unsupported RSA modulus length: {modulus_bits} bits"),
         };
         let rsa_pub = ssh_key::public::RsaPublicKey {
@@ -1676,10 +1676,16 @@ pub(crate) fn sign_in(
     _username: &str,
     _preferred_slot: PivSlot,
     _stop: &AtomicBool,
-    _log: Option<&crate::terminal_io::Output>,
+    log: Option<&crate::terminal_io::Output>,
     _ask_pin: &mut dyn FnMut(u8, Option<u8>) -> Result<Option<Zeroizing<String>>>,
     _on_touch: &mut dyn FnMut(Option<u8>),
 ) -> Result<SignInOutcome> {
+    if let Some(out) = log {
+        let _ = out.try_send(crate::terminal_io::Event::ConnectLog(
+            "PIV hardware smartcard sign-in is only available on Windows; falling back to standard SSH authentication."
+                .to_owned(),
+        ));
+    }
     Ok(SignInOutcome::Fallback)
 }
 

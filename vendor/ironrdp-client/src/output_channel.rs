@@ -12,12 +12,14 @@
 
 use core::num::NonZeroU16;
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError};
 
 use ironrdp_graphics::pointer::DecodedPointer;
 use tokio::sync::{Notify, mpsc, watch};
 
 use crate::rdp::RdpOutputEvent;
+
+const MAX_DEFERRED_EVENTS: usize = 4096;
 
 /// How an [`RdpOutputEvent`] should be queued when the consumer can't keep up.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -103,15 +105,16 @@ impl<T> LatestSlot<T> {
         }
     }
 
-    /// Replaces whatever's pending. Never blocks.
     fn send(&self, value: T) {
-        *self.value.lock().expect("not poisoned") = Some(value);
+        *self.value.lock().unwrap_or_else(PoisonError::into_inner) = Some(value);
         self.notify.notify_one();
     }
 
-    /// Takes the pending value without waiting, if there is one.
     fn try_take(&self) -> Option<T> {
-        self.value.lock().expect("not poisoned").take()
+        self.value
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take()
     }
 
     /// Waits for a value to be pending, then takes it, leaving the slot empty.
@@ -211,19 +214,14 @@ impl OutputEventSender {
         }
     }
 
-    /// Queues `event` for [`Self::send_deferred`] without blocking or dropping it.
-    ///
-    /// For callbacks that run synchronously inside the session loop, such as dynamic channel handlers, which cannot
-    /// `.await` and must not lose a [`DropPolicy::MustDeliver`] event to a full channel.
-    /// Clones of this sender share one queue.
     pub(crate) fn defer(&self, event: RdpOutputEvent) {
-        self.deferred.lock().expect("not poisoned").push_back(event);
+        let mut queue = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.len() >= MAX_DEFERRED_EVENTS {
+            queue.pop_front();
+        }
+        queue.push_back(event);
     }
 
-    /// Sends every event queued by [`Self::defer`] in order, each as [`Self::send_cancellable`] would.
-    ///
-    /// Yields `Ok(false)` if `close_receiver` fires first; events not sent yet, including the one waiting for room,
-    /// stay queued.
     pub(crate) async fn send_deferred(
         &self,
         close_receiver: &mut watch::Receiver<bool>,
@@ -232,19 +230,26 @@ impl OutputEventSender {
             if *close_receiver.borrow_and_update() {
                 return Ok(false);
             }
-            let Some(event) = self.deferred.lock().expect("not poisoned").pop_front() else {
+            let Some(event) = self
+                .deferred
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pop_front()
+            else {
                 return Ok(true);
             };
             match Self::split(event) {
                 Ok(must_deliver) => {
-                    // Waiting for a permit rather than inside `send` keeps the event if the close wins.
                     tokio::select! {
                         permit = self.must_deliver.reserve() => match permit {
                             Ok(permit) => permit.send(must_deliver),
                             Err(_) => return Err(mpsc::error::SendError(must_deliver)),
                         },
                         _ = close_receiver.changed() => {
-                            self.deferred.lock().expect("not poisoned").push_front(must_deliver);
+                            let mut queue = self.deferred.lock().unwrap_or_else(PoisonError::into_inner);
+                            if queue.len() < MAX_DEFERRED_EVENTS {
+                                queue.push_front(must_deliver);
+                            }
                             return Ok(false);
                         }
                     }
@@ -294,7 +299,7 @@ impl OutputEventSender {
             RdpOutputEvent::PointerBitmap(pointer) => {
                 LatestPayload::PointerAppearance(PointerAppearance::Bitmap(pointer))
             }
-            other => unreachable!("drop_policy() said LatestOnly for a variant split() doesn't handle: {other:?}"),
+            other => return Ok(other),
         })
     }
 
@@ -380,5 +385,19 @@ mod cancellation_tests {
         ).await.expect("cancel without waiting for output capacity").unwrap());
         assert!(!tokio::time::timeout(timeout, output.send_deferred(&mut cancellation))
             .await.expect("cancel deferred output without waiting for capacity").unwrap());
+    }
+
+    #[test]
+    fn deferred_queue_is_bounded_to_max_capacity() {
+        let (output, _receiver) = output_channel(1);
+        for _ in 0..(MAX_DEFERRED_EVENTS + 128) {
+            output.defer(RdpOutputEvent::Connected);
+        }
+        let len = output
+            .deferred
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len();
+        assert_eq!(len, MAX_DEFERRED_EVENTS);
     }
 }

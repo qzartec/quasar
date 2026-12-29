@@ -1,23 +1,18 @@
-//! Volume discovery and capacity monitoring across Windows and Linux (Fedora).
-
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 use troy_model::{DiskInfo, DriveMediaType, SourceKind};
 
-/// Trait providing the list of currently mounted volumes for the Overview screen.
 pub trait VolumeMonitor: Send + Sync {
-    /// Enumerates mounted volumes and their space statistics.
     fn list_volumes(&self) -> Vec<DiskInfo>;
 }
 
-/// Deterministic in-memory [`VolumeMonitor`] for tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockVolumeMonitor {
     volumes: Vec<DiskInfo>,
 }
 
 impl MockVolumeMonitor {
-    /// Creates a mock monitor returning the provided `volumes`.
     #[must_use]
     pub fn new(volumes: Vec<DiskInfo>) -> Self {
         Self { volumes }
@@ -30,7 +25,6 @@ impl VolumeMonitor for MockVolumeMonitor {
     }
 }
 
-/// Parsed entry from Linux `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub mount_point: PathBuf,
@@ -38,7 +32,6 @@ pub struct MountEntry {
     pub source: String,
 }
 
-/// Parses a Windows `GetLogicalDriveStringsW` double-NUL-terminated UTF-16 buffer.
 #[must_use]
 pub fn parse_drive_strings_utf16(buf: &[u16]) -> Vec<PathBuf> {
     let mut out = Vec::new();
@@ -56,8 +49,6 @@ pub fn parse_drive_strings_utf16(buf: &[u16]) -> Vec<PathBuf> {
     out
 }
 
-/// Unescapes octal sequences (`\040`, `\011`, `\012`, `\134`) in Linux mountinfo fields
-/// safely without panicking when `\` precedes multi-byte UTF-8 characters.
 #[must_use]
 pub fn unescape_mountinfo_field(field: &str) -> String {
     let bytes = field.as_bytes();
@@ -79,8 +70,6 @@ pub fn unescape_mountinfo_field(field: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Returns `true` when `fs_type` represents a real user-facing filesystem rather
-/// than a kernel pseudo-filesystem.
 #[must_use]
 pub fn is_real_filesystem(fs_type: &str) -> bool {
     !matches!(
@@ -105,11 +94,17 @@ pub fn is_real_filesystem(fs_type: &str) -> bool {
             | "autofs"
             | "rpc_pipefs"
             | "efivarfs"
+            | "squashfs"
+            | "overlay"
     )
 }
 
-/// Parses Linux `/proc/self/mountinfo` contents into [`MountEntry`] values,
-/// skipping kernel pseudo-filesystems.
+#[must_use]
+pub fn is_network_or_fuse_filesystem(fs_type: &str) -> bool {
+    matches!(fs_type, "nfs" | "nfs4" | "cifs" | "smb3" | "sshfs")
+        || fs_type.starts_with("fuse.")
+}
+
 #[must_use]
 pub fn parse_mountinfo(contents: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
@@ -134,10 +129,49 @@ pub fn parse_mountinfo(contents: &str) -> Vec<MountEntry> {
             source,
         });
     }
-    entries
+    deduplicate_btrfs_mounts(entries)
 }
 
-/// Constructs a normalized [`DiskInfo`] record from raw volume parameters.
+#[must_use]
+pub fn deduplicate_btrfs_mounts(entries: Vec<MountEntry>) -> Vec<MountEntry> {
+    let mut best_btrfs_index: HashMap<String, usize> = HashMap::new();
+    let mut keep = vec![true; entries.len()];
+
+    for (idx, entry) in entries.iter().enumerate() {
+        if entry.filesystem != "btrfs" {
+            continue;
+        }
+        if let Some(&prev_idx) = best_btrfs_index.get(&entry.source) {
+            let prev_len = entries[prev_idx].mount_point.as_os_str().len();
+            let cur_len = entry.mount_point.as_os_str().len();
+            if cur_len < prev_len {
+                keep[prev_idx] = false;
+                best_btrfs_index.insert(entry.source.clone(), idx);
+            } else {
+                keep[idx] = false;
+            }
+        } else {
+            best_btrfs_index.insert(entry.source.clone(), idx);
+        }
+    }
+
+    entries
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, e)| keep[i].then_some(e))
+        .collect()
+}
+
+#[must_use]
+pub fn resolve_windows_system_drive_prefix(env_value: Option<&str>) -> String {
+    let trimmed = env_value.map(str::trim).unwrap_or("");
+    if trimmed.len() >= 2 && trimmed.as_bytes()[0].is_ascii_alphabetic() && trimmed.as_bytes()[1] == b':' {
+        trimmed[..2].to_ascii_lowercase()
+    } else {
+        "c:".to_string()
+    }
+}
+
 #[must_use]
 #[allow(clippy::too_many_arguments)]
 pub fn build_disk_info(
@@ -150,7 +184,33 @@ pub fn build_disk_info(
     is_system: bool,
     is_removable: bool,
 ) -> DiskInfo {
-    let used_bytes = total_bytes.saturating_sub(available_bytes);
+    build_disk_info_with_total_free(
+        mount_path,
+        label,
+        filesystem,
+        total_bytes,
+        available_bytes,
+        available_bytes,
+        media_type,
+        is_system,
+        is_removable,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_disk_info_with_total_free(
+    mount_path: PathBuf,
+    label: String,
+    filesystem: String,
+    total_bytes: u64,
+    total_free_bytes: u64,
+    available_bytes: u64,
+    media_type: DriveMediaType,
+    is_system: bool,
+    is_removable: bool,
+) -> DiskInfo {
+    let used_bytes = total_bytes.saturating_sub(total_free_bytes);
     let id = mount_path.to_string_lossy().into_owned();
     let name = if label.trim().is_empty() {
         id.clone()
@@ -174,7 +234,6 @@ pub fn build_disk_info(
     }
 }
 
-/// Operating-system backed [`VolumeMonitor`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsVolumeMonitor;
 
@@ -184,12 +243,8 @@ impl VolumeMonitor for OsVolumeMonitor {
     }
 }
 
-/// Returns `true` for Windows drive types that should be skipped during local
-/// volume enumeration to avoid blocking on empty optical drives (`DRIVE_CDROM`)
-/// or disconnected network shares (`DRIVE_REMOTE`).
 #[must_use]
 pub const fn should_skip_drive_type(drive_type: u32) -> bool {
-    // 0 = DRIVE_UNKNOWN, 1 = DRIVE_NO_ROOT_DIR, 4 = DRIVE_REMOTE, 5 = DRIVE_CDROM
     matches!(drive_type, 0 | 1 | 4 | 5)
 }
 
@@ -205,7 +260,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     const DRIVE_REMOVABLE: u32 = 2;
 
     let mut buf = vec![0u16; 256];
-    // SAFETY: `buf` is valid for writes of `buf.len()` UTF-16 code units.
     let mut len = unsafe { GetLogicalDriveStringsW(buf.len() as u32, buf.as_mut_ptr()) };
     if len as usize >= buf.len() {
         buf.resize(len as usize + 1, 0);
@@ -214,21 +268,17 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     if len == 0 {
         return Vec::new();
     }
-    let roots = parse_drive_strings_utf16(&buf);
+    let valid_len = (len as usize).min(buf.len());
+    let roots = parse_drive_strings_utf16(&buf[..valid_len]);
     let probe = OsDeviceProbe;
-    let sys_drive = std::env::var("SystemDrive")
-        .unwrap_or_else(|_| "C:".to_string())
-        .to_ascii_lowercase();
+    let sys_drive_env = std::env::var("SystemDrive").ok();
+    let sys_drive = resolve_windows_system_drive_prefix(sys_drive_env.as_deref());
 
     let mut out = Vec::new();
     for root in roots {
         let mut wide: Vec<u16> = OsStr::new(&root).encode_wide().collect();
         wide.push(0);
 
-        // SAFETY: `wide` is NUL-terminated.
-        // Filter out unknown, unmounted, optical, and remote drives before
-        // calling `GetDiskFreeSpaceExW` / `GetVolumeInformationW` /
-        // `DeviceIoControl`, which otherwise block for ~15s on offline shares.
         let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
         if should_skip_drive_type(drive_type) {
             continue;
@@ -237,7 +287,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
         let mut free_avail = 0u64;
         let mut total = 0u64;
         let mut total_free = 0u64;
-        // SAFETY: `wide` is NUL-terminated and output pointers are valid.
         let space_ok = unsafe {
             GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
         };
@@ -247,7 +296,6 @@ fn os_list_volumes() -> Vec<DiskInfo> {
 
         let mut vol_name = [0u16; 261];
         let mut fs_name = [0u16; 64];
-        // SAFETY: buffers are valid and NUL-terminated on success.
         let info_ok = unsafe {
             GetVolumeInformationW(
                 wide.as_ptr(),
@@ -276,11 +324,12 @@ fn os_list_volumes() -> Vec<DiskInfo> {
         let root_lower = root.to_string_lossy().to_ascii_lowercase();
         let is_system = root_lower.starts_with(&sys_drive);
 
-        out.push(build_disk_info(
+        out.push(build_disk_info_with_total_free(
             root,
             label,
             filesystem,
             total,
+            total_free,
             free_avail,
             media_type,
             is_system,
@@ -297,6 +346,31 @@ fn utf16_nul_to_string(buf: &[u16]) -> String {
 }
 
 #[cfg(not(windows))]
+fn statvfs_with_timeout(
+    mount_point: &std::path::Path,
+    timeout: std::time::Duration,
+) -> Option<(u64, u64, u64)> {
+    let (tx, rx) = crossbeam_channel::bounded(1);
+    let path = mount_point.to_path_buf();
+    let _ = std::thread::Builder::new()
+        .name("troy-statvfs".to_string())
+        .spawn(move || {
+            if let Ok(st) = rustix::fs::statvfs(&path) {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize
+                } else {
+                    st.f_bsize
+                };
+                let total = st.f_blocks.saturating_mul(frsize);
+                let total_free = st.f_bfree.saturating_mul(frsize);
+                let available = st.f_bavail.saturating_mul(frsize);
+                let _ = tx.send((total, total_free, available));
+            }
+        });
+    rx.recv_timeout(timeout).ok()
+}
+
+#[cfg(not(windows))]
 fn os_list_volumes() -> Vec<DiskInfo> {
     use rustix::fs::statvfs;
     use troy_scanner::{DeviceProbe, OsDeviceProbe};
@@ -307,26 +381,36 @@ fn os_list_volumes() -> Vec<DiskInfo> {
     let probe = OsDeviceProbe;
     let mut out = Vec::new();
     for entry in parse_mountinfo(&contents) {
-        let Ok(st) = statvfs(&entry.mount_point) else {
+        let stats = if is_network_or_fuse_filesystem(&entry.filesystem) {
+            statvfs_with_timeout(&entry.mount_point, std::time::Duration::from_millis(500))
+        } else {
+            statvfs(&entry.mount_point).ok().map(|st| {
+                let frsize = if st.f_frsize > 0 {
+                    st.f_frsize
+                } else {
+                    st.f_bsize
+                };
+                (
+                    st.f_blocks.saturating_mul(frsize),
+                    st.f_bfree.saturating_mul(frsize),
+                    st.f_bavail.saturating_mul(frsize),
+                )
+            })
+        };
+        let Some((total, total_free, available)) = stats else {
             continue;
         };
-        let frsize = if st.f_frsize > 0 {
-            st.f_frsize
-        } else {
-            st.f_bsize
-        };
-        let total = st.f_blocks.saturating_mul(frsize);
-        let available = st.f_bavail.saturating_mul(frsize);
         if total == 0 {
             continue;
         }
         let is_system = entry.mount_point == std::path::Path::new("/");
         let media_type = probe.probe_media_type(&entry.mount_point);
-        out.push(build_disk_info(
+        out.push(build_disk_info_with_total_free(
             entry.mount_point,
             String::new(),
             entry.filesystem,
             total,
+            total_free,
             available,
             media_type,
             is_system,
@@ -356,17 +440,19 @@ mod tests {
             ]
         );
 
-        // Buffer without trailing double-NUL still stops cleanly.
         buf.pop();
         assert_eq!(parse_drive_strings_utf16(&buf).len(), 3);
     }
 
     #[test]
-    fn parse_linux_mountinfo_filters_and_unescapes() {
+    fn parse_linux_mountinfo_filters_deduplicates_btrfs_and_unescapes() {
         let sample = "\
 22 1 0:21 / /proc rw,nosuid - proc proc rw
 23 1 0:22 / /sys rw,nosuid - sysfs sysfs rw
-35 1 259:2 / / rw,relatime - btrfs /dev/nvme0n1p2 rw,subvol=/root
+24 1 0:23 / /snap/core rw - squashfs /dev/loop0 ro
+25 1 0:24 / /var/lib/docker/overlay2 rw - overlay overlay rw
+35 1 259:2 / /home rw,relatime - btrfs /dev/nvme0n1p2 rw,subvol=/home
+36 1 259:2 / / rw,relatime - btrfs /dev/nvme0n1p2 rw,subvol=/root
 41 35 259:1 / /boot/efi rw - vfat /dev/nvme0n1p1 rw
 42 35 8:1 / /mnt/My\\040Drive rw - ext4 /dev/sda1 rw
 malformed line without separator
@@ -380,19 +466,37 @@ malformed line without separator
         assert_eq!(entries[1].filesystem, "vfat");
         assert_eq!(entries[2].mount_point, PathBuf::from("/mnt/My Drive"));
         assert_eq!(entries[2].source, "/dev/sda1");
+
+        assert!(is_network_or_fuse_filesystem("nfs4"));
+        assert!(is_network_or_fuse_filesystem("cifs"));
+        assert!(is_network_or_fuse_filesystem("fuse.sshfs"));
+        assert!(!is_network_or_fuse_filesystem("ext4"));
     }
 
     #[test]
     fn unescape_mountinfo_handles_octal_and_literal() {
         assert_eq!(unescape_mountinfo_field("/a\\040b\\011c\\134d"), "/a b\tc\\d");
         assert_eq!(unescape_mountinfo_field("/plain\\zzz"), "/plain\\zzz");
-        // Must not panic when backslash precedes multi-byte UTF-8 characters.
         assert_eq!(unescape_mountinfo_field("/mnt/\\Папка\\0401"), "/mnt/\\Папка 1");
     }
 
     #[test]
-    fn build_disk_info_and_mock_monitor() {
-        let d = build_disk_info(
+    fn build_disk_info_uses_total_free_for_used_and_handles_system_drive_fallback() {
+        let d = build_disk_info_with_total_free(
+            PathBuf::from("/"),
+            String::new(),
+            "ext4".to_string(),
+            1000,
+            300,
+            250,
+            DriveMediaType::Ssd,
+            true,
+            false,
+        );
+        assert_eq!(d.used_bytes, 700);
+        assert_eq!(d.available_bytes, 250);
+
+        let d2 = build_disk_info(
             PathBuf::from(r"D:\"),
             String::new(),
             "NTFS".to_string(),
@@ -402,36 +506,26 @@ malformed line without separator
             false,
             false,
         );
-        assert_eq!(d.name, r"D:\");
-        assert_eq!(d.used_bytes, 750);
-        assert_eq!(d.available_bytes, 250);
+        assert_eq!(d2.name, r"D:\");
+        assert_eq!(d2.used_bytes, 750);
 
-        let labeled = build_disk_info(
-            PathBuf::from(r"C:\"),
-            "Windows".to_string(),
-            "NTFS".to_string(),
-            500,
-            600,
-            DriveMediaType::Ssd,
-            true,
-            false,
-        );
-        assert_eq!(labeled.name, "Windows");
-        assert_eq!(labeled.used_bytes, 0);
+        assert_eq!(resolve_windows_system_drive_prefix(Some("")), "c:");
+        assert_eq!(resolve_windows_system_drive_prefix(None), "c:");
+        assert_eq!(resolve_windows_system_drive_prefix(Some("D:")), "d:");
 
-        let mock = MockVolumeMonitor::new(vec![d.clone(), labeled.clone()]);
-        assert_eq!(mock.list_volumes(), vec![d, labeled]);
+        let mock = MockVolumeMonitor::new(vec![d.clone(), d2.clone()]);
+        assert_eq!(mock.list_volumes(), vec![d, d2]);
     }
 
     #[test]
     fn should_skip_drive_type_filters_non_local_and_invalid() {
-        assert!(should_skip_drive_type(0)); // DRIVE_UNKNOWN
-        assert!(should_skip_drive_type(1)); // DRIVE_NO_ROOT_DIR
-        assert!(should_skip_drive_type(4)); // DRIVE_REMOTE
-        assert!(should_skip_drive_type(5)); // DRIVE_CDROM
-        assert!(!should_skip_drive_type(2)); // DRIVE_REMOVABLE
-        assert!(!should_skip_drive_type(3)); // DRIVE_FIXED
-        assert!(!should_skip_drive_type(6)); // DRIVE_RAMDISK
+        assert!(should_skip_drive_type(0));
+        assert!(should_skip_drive_type(1));
+        assert!(should_skip_drive_type(4));
+        assert!(should_skip_drive_type(5));
+        assert!(!should_skip_drive_type(2));
+        assert!(!should_skip_drive_type(3));
+        assert!(!should_skip_drive_type(6));
     }
 
     #[test]

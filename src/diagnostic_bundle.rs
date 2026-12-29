@@ -137,22 +137,83 @@ fn strip_pem_and_ppk_blocks(text: &str) -> String {
 }
 
 pub fn redact_diagnostic_text(content: &str, extra_hosts: &[&str]) -> String {
-    static BEARER_RE: OnceLock<Regex> = OnceLock::new();
-    static PASS_KV_RE: OnceLock<Regex> = OnceLock::new();
+    static BEARER_RE: OnceLock<Option<Regex>> = OnceLock::new();
+    static PASS_KV_RE: OnceLock<Option<Regex>> = OnceLock::new();
 
-    let bearer_re = BEARER_RE.get_or_init(|| {
-        Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}\b").expect("valid bearer regex")
-    });
+    let bearer_re = BEARER_RE
+        .get_or_init(|| Regex::new(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{6,}\b").ok());
     let pass_kv_re = PASS_KV_RE.get_or_init(|| {
         Regex::new(r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|client[_-]?secret|auth[_-]?token)\s*[:=]\s*[^\s,;]+")
-            .expect("valid kv secret regex")
+            .ok()
     });
 
     let stripped = strip_pem_and_ppk_blocks(content);
     let ai_redacted = crate::ai_security::redact_text(&stripped);
-    let no_bearer = bearer_re.replace_all(&ai_redacted, "Bearer [REDACTED]");
-    let no_kv = pass_kv_re.replace_all(&no_bearer, "$1=[REDACTED]");
+    let no_bearer = match bearer_re {
+        Some(re) => re.replace_all(&ai_redacted, "Bearer [REDACTED]").into_owned(),
+        None => ai_redacted,
+    };
+    let no_kv = match pass_kv_re {
+        Some(re) => re.replace_all(&no_bearer, "$1=[REDACTED]").into_owned(),
+        None => no_bearer,
+    };
     crate::shell_lexer::mask_network_identifiers(&no_kv, extra_hosts)
+}
+
+#[allow(dead_code)]
+pub fn extract_host_tokens(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for segment in raw.split(',') {
+        let mut s = segment.trim();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some((_, rest)) = s.split_once("://") {
+            s = rest;
+        }
+        s = s.trim_start_matches(['\\', '/']);
+        if let Some((_, after_at)) = s.rsplit_once('@') {
+            s = after_at;
+        }
+        if let Some((before_slash, _)) = s.split_once(['/', '\\', '?', '#']) {
+            s = before_slash;
+        }
+        let host = if let Some(rest) = s.strip_prefix('[') {
+            rest.split_once(']').map(|(h, _)| h).unwrap_or(rest)
+        } else if s.matches(':').count() == 1 {
+            s.split_once(':').map(|(h, _)| h).unwrap_or(s)
+        } else {
+            s
+        };
+        let cleaned = host.trim().trim_end_matches('.');
+        if cleaned.is_empty()
+            || cleaned.eq_ignore_ascii_case("localhost")
+            || cleaned.parse::<std::net::IpAddr>().is_ok()
+        {
+            continue;
+        }
+        out.push(cleaned.to_owned());
+    }
+    out
+}
+
+#[allow(dead_code)]
+pub fn collect_extra_hosts<I, S>(host_sources: I) -> Vec<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut seen = std::collections::HashSet::new();
+    let mut hosts = Vec::new();
+    for source in host_sources {
+        for host in extract_host_tokens(source.as_ref()) {
+            let key = host.to_ascii_lowercase();
+            if seen.insert(key) {
+                hosts.push(host);
+            }
+        }
+    }
+    hosts
 }
 
 struct CentralEntry {
@@ -296,6 +357,17 @@ pub struct DiagnosticBundleInput {
 }
 
 impl DiagnosticBundleInput {
+    #[allow(dead_code)]
+    pub fn extend_extra_hosts<I, S>(&mut self, hosts: I)
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let mut combined: Vec<String> = self.extra_hosts.clone();
+        combined.extend(hosts.into_iter().map(|s| s.as_ref().to_owned()));
+        self.extra_hosts = collect_extra_hosts(combined);
+    }
+
     pub fn build_zip(&self) -> Result<Vec<u8>> {
         let message_log_text = self.message_log.join("\n");
         let update_log_text = self

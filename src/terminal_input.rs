@@ -241,11 +241,59 @@ pub fn encode_key_with_logical(
     encode_key(resolved, m, application_cursor)
 }
 
+#[cfg(all(windows, not(test)))]
+fn os_keyboard_layout_is_non_latin() -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetKeyboardLayout(id_thread: u32) -> isize;
+    }
+    // SAFETY: `GetKeyboardLayout(0)` queries the calling thread's active input locale identifier without dereferencing pointers.
+    let hkl = unsafe { GetKeyboardLayout(0) } as usize;
+    let primary_lang = (hkl & 0x3FF) as u16;
+    matches!(
+        primary_lang,
+        0x01 | 0x02
+            | 0x04
+            | 0x08
+            | 0x0D
+            | 0x11
+            | 0x12
+            | 0x19
+            | 0x1E
+            | 0x22
+            | 0x23
+            | 0x2B
+            | 0x2F
+            | 0x37
+            | 0x39..=0x4E
+            | 0x50
+    )
+}
+
+#[cfg(any(not(windows), test))]
+fn os_keyboard_layout_is_non_latin() -> bool {
+    false
+}
+
 
 pub fn events_with_explicit_paste(
     events: &[egui::Event],
     current: Modifiers,
     explicit_paste: bool,
+) -> Vec<Input> {
+    events_with_explicit_paste_and_layout(
+        events,
+        current,
+        explicit_paste,
+        os_keyboard_layout_is_non_latin(),
+    )
+}
+
+pub fn events_with_explicit_paste_and_layout(
+    events: &[egui::Event],
+    current: Modifiers,
+    explicit_paste: bool,
+    non_latin_layout: bool,
 ) -> Vec<Input> {
     let mut result = Vec::new();
     let mut index = 0;
@@ -285,7 +333,13 @@ pub fn events_with_explicit_paste(
                 } else {
                     None
                 };
-                let effective_key = resolve_ctrl_key(*key, *physical_key, *modifiers, logical_text);
+                let effective_key = resolve_ctrl_key_with_layout(
+                    *key,
+                    *physical_key,
+                    *modifiers,
+                    logical_text,
+                    non_latin_layout,
+                );
                 let altgr = modifiers.ctrl
                     && modifiers.alt
                     && !modifiers.mac_cmd

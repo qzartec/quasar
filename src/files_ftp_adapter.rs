@@ -1,7 +1,9 @@
 use crate::{ftp, sftp};
 use anyhow::{bail, ensure, Context, Result};
+use sha2::{Digest, Sha256};
 use std::{
-    path::PathBuf,
+    io::Read,
+    path::{Path, PathBuf},
     sync::{
         atomic::{AtomicBool, Ordering},
         mpsc,
@@ -133,6 +135,290 @@ fn ftp_wire_path(path: &str) -> String {
 struct ActionOutput {
     listing: Option<(String, Vec<ftp::Entry>)>,
     size: Option<u64>,
+    stat: Option<(Option<u64>, Option<String>)>,
+}
+
+struct ReconnectContext<'a> {
+    profile: &'a Profile,
+    password: &'a Zeroizing<String>,
+    send: &'a sftp::EventSender,
+    stop: &'a AtomicBool,
+}
+
+fn is_reconnectable_adapter_error(error: &anyhow::Error) -> bool {
+    if ftp::is_reconnectable_error(error) {
+        return true;
+    }
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<FtpFailure>()
+            .is_some_and(|failure| ftp::is_reconnectable_error(&failure.0))
+    })
+}
+
+fn sleep_with_cancel(delay: Duration, stop: &AtomicBool, cancel: Option<&AtomicBool>) -> bool {
+    if delay.is_zero() {
+        return !stop.load(Ordering::Relaxed)
+            && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed));
+    }
+    let deadline = std::time::Instant::now() + delay;
+    while std::time::Instant::now() < deadline {
+        if stop.load(Ordering::Relaxed)
+            || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            return false;
+        }
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        std::thread::sleep(remaining.min(Duration::from_millis(50)));
+    }
+    !stop.load(Ordering::Relaxed) && !cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+}
+
+fn connect_ftp_once(
+    profile: &Profile,
+    password: &Zeroizing<String>,
+    send: &sftp::EventSender,
+    stop: &AtomicBool,
+    cancel: Option<&AtomicBool>,
+) -> std::result::Result<(ftp::Connection, String), (Option<Arc<anyhow::Error>>, String)> {
+    let mut connection = ftp::Connection::start_for_adapter(
+        profile.host.clone(),
+        profile.port,
+        profile.user.clone(),
+        password.clone(),
+        profile.security,
+        profile.active,
+        profile.effective_ftp_keepalive(),
+    );
+    let mut failure = None;
+    loop {
+        if stop.load(Ordering::Relaxed)
+            || cancel.is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            connection.shutdown_and_wait();
+            return Err((
+                None,
+                crate::i18n::text("msg.efdfb28539c04e04").to_owned(),
+            ));
+        }
+        match connection.events.recv_timeout(Duration::from_millis(50)) {
+            Ok(ftp::Event::Trust {
+                host,
+                fingerprint,
+                previous_fingerprint,
+                answer,
+            }) => {
+                let _ = send.send(sftp::Event::Diagnostic {
+                    message: format!("FTPS certificate verification requested for {host}"),
+                    is_error: false,
+                });
+                if send
+                    .send(sftp::Event::Trust {
+                        host,
+                        fingerprint,
+                        previous_fingerprint,
+                        answer,
+                    })
+                    .is_err()
+                {
+                    connection.shutdown_and_wait();
+                    return Err((
+                        None,
+                        crate::i18n::text("msg.ef9384b14aef0509").to_owned(),
+                    ));
+                }
+            }
+            Ok(ftp::Event::Diagnostic(message)) => {
+                let _ = send.send(sftp::Event::Diagnostic {
+                    message,
+                    is_error: false,
+                });
+            }
+            Ok(ftp::Event::Home(home)) | Ok(ftp::Event::Listed(home, _)) => {
+                return Ok((connection, normalize_ftp_dir(&home)));
+            }
+            Ok(ftp::Event::FailureDetail(error)) => failure = Some(error),
+            Ok(ftp::Event::Failed(error)) => {
+                connection.shutdown_and_wait();
+                return Err((failure.take(), error));
+            }
+            Ok(ftp::Event::Closed) => {
+                connection.shutdown_and_wait();
+                return Err((
+                    failure.take(),
+                    crate::i18n::text("msg.eb238482b89dd92a").into(),
+                ));
+            }
+            Ok(_) => {}
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(_) => {
+                connection.shutdown_and_wait();
+                return Err((
+                    None,
+                    crate::i18n::text("msg.ef9384b14aef0509").into(),
+                ));
+            }
+        }
+    }
+}
+
+fn reconnect_ftp_session(
+    connection: &mut ftp::Connection,
+    ctx: &ReconnectContext<'_>,
+    cancel: Option<&AtomicBool>,
+) -> Result<()> {
+    const DELAYS_MS: [u64; 4] = [0, 500, 1_500, 4_000];
+    connection.shutdown_and_wait();
+    let mut last_error: Option<anyhow::Error> = None;
+    for (idx, delay_ms) in DELAYS_MS.iter().enumerate() {
+        if !sleep_with_cancel(Duration::from_millis(*delay_ms), ctx.stop, cancel) {
+            bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
+        }
+        let _ = ctx.send.send(sftp::Event::Diagnostic {
+            message: format!("Reconnecting FTP (attempt {}/{})", idx + 1, DELAYS_MS.len()),
+            is_error: false,
+        });
+        match connect_ftp_once(ctx.profile, ctx.password, ctx.send, ctx.stop, cancel) {
+            Ok((new_conn, _home)) => {
+                *connection = new_conn;
+                let _ = ctx.send.send(sftp::Event::Diagnostic {
+                    message: format!("FTP reconnected on attempt {}", idx + 1),
+                    is_error: false,
+                });
+                return Ok(());
+            }
+            Err((detail, error)) => {
+                let is_auth = detail.as_ref().is_some_and(|e| ftp::is_auth_failure(e));
+                let err = match detail {
+                    Some(d) => anyhow::anyhow!(FtpFailure(d)),
+                    None => anyhow::anyhow!("{error}"),
+                };
+                if is_auth {
+                    return Err(err);
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error
+        .unwrap_or_else(|| anyhow::anyhow!(crate::file_ops::LocalizedFileError("msg.8d389fb153a3682e"))))
+}
+
+fn hash_local_file(path: &Path, cancel: &AtomicBool) -> Result<(u64, [u8; 32])> {
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_file() && !crate::sftp::local_link(&meta),
+        crate::file_ops::LocalizedFileError("msg.439456a514bdf91b")
+    );
+    let mut file = std::fs::File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        ensure!(
+            !cancel.load(Ordering::Relaxed),
+            crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
+        );
+        let n = file.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+        total = total.saturating_add(n as u64);
+    }
+    Ok((total, hasher.finalize().into()))
+}
+
+fn hash_local_tree(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    cancel: &AtomicBool,
+    hasher: &mut Sha256,
+    total_bytes: &mut u64,
+) -> Result<()> {
+    ensure!(
+        depth <= 128,
+        crate::file_ops::LocalizedFileError("msg.fd8e03f3545ab423")
+    );
+    ensure!(
+        !cancel.load(Ordering::Relaxed),
+        crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
+    );
+    let mut entries = std::fs::read_dir(root)?
+        .collect::<std::io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
+    for entry in entries {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let child_path = entry.path();
+        let child_rel = if rel.is_empty() {
+            name
+        } else {
+            format!("{rel}/{name}")
+        };
+        let meta = std::fs::symlink_metadata(&child_path)?;
+        ensure!(
+            !crate::sftp::local_link(&meta),
+            crate::file_ops::LocalizedFileError("msg.439456a514bdf91b")
+        );
+        if meta.is_dir() {
+            hasher.update(b"D:");
+            hasher.update(child_rel.as_bytes());
+            hasher.update(b"\0");
+            hash_local_tree(&child_path, &child_rel, depth + 1, cancel, hasher, total_bytes)?;
+        } else if meta.is_file() {
+            let (sz, digest) = hash_local_file(&child_path, cancel)?;
+            *total_bytes = total_bytes.saturating_add(sz);
+            hasher.update(b"F:");
+            hasher.update(child_rel.as_bytes());
+            hasher.update(b"\0");
+            hasher.update(sz.to_le_bytes());
+            hasher.update(digest);
+        } else {
+            bail!(crate::file_ops::LocalizedFileError("msg.439456a514bdf91b"));
+        }
+    }
+    Ok(())
+}
+
+fn staged_digest(path: &Path, directory: bool, cancel: &AtomicBool) -> Result<(u64, [u8; 32])> {
+    if !directory {
+        return hash_local_file(path, cancel);
+    }
+    let meta = std::fs::symlink_metadata(path)?;
+    ensure!(
+        meta.is_dir() && !crate::sftp::local_link(&meta),
+        crate::file_ops::LocalizedFileError("msg.439456a514bdf91b")
+    );
+    let mut hasher = Sha256::new();
+    let mut total_bytes = 0u64;
+    hash_local_tree(path, "", 0, cancel, &mut hasher, &mut total_bytes)?;
+    Ok((total_bytes, hasher.finalize().into()))
+}
+
+fn remote_stat(
+    connection: &ftp::Connection,
+    parent: &str,
+    name: &str,
+    request: &sftp::Request,
+    send: &sftp::EventSender,
+    stop: &AtomicBool,
+) -> Result<(Option<u64>, Option<String>)> {
+    action(
+        connection,
+        ftp::Action::Cwd(ftp_wire_path(parent)),
+        request,
+        send,
+        stop,
+    )?;
+    let output = action(
+        connection,
+        ftp::Action::Stat(name.to_owned()),
+        request,
+        send,
+        stop,
+    )?;
+    Ok(output.stat.unwrap_or((None, None)))
 }
 
 fn action(
@@ -153,6 +439,7 @@ fn action(
         .context(crate::file_ops::LocalizedFileError("msg.12f63ca8eb2e8956"))?;
     let mut listing = None;
     let mut size = None;
+    let mut stat = None;
     let mut failure = None;
     let mut cancelling = false;
     let mut cancel_deadline = None;
@@ -186,6 +473,8 @@ fn action(
             Ok(ftp::Event::Listed(..)) => {}
             Ok(ftp::Event::Size(value)) if !cancelling => size = value,
             Ok(ftp::Event::Size(_)) => {}
+            Ok(ftp::Event::Stat { size: s, mtime }) if !cancelling => stat = Some((s, mtime)),
+            Ok(ftp::Event::Stat { .. }) => {}
             Ok(ftp::Event::Progress(done)) if !cancelling => {
                 let _ = send.send(sftp::Event::Progress {
                     id: request.id,
@@ -221,7 +510,11 @@ fn action(
                 if cancelling {
                     bail!(crate::file_ops::LocalizedFileError("msg.00cbde2e74dd1cfc"));
                 }
-                return Ok(ActionOutput { listing, size });
+                return Ok(ActionOutput {
+                    listing,
+                    size,
+                    stat,
+                });
             }
             Ok(ftp::Event::FailureDetail(error)) if !cancelling => failure = Some(error),
             Ok(ftp::Event::FailureDetail(_)) => {}
@@ -481,13 +774,16 @@ fn remove(
     Ok(())
 }
 fn execute(
-    connection: &ftp::Connection,
+    connection: &mut ftp::Connection,
+    ctx: &ReconnectContext<'_>,
     request: &sftp::Request,
     send: &sftp::EventSender,
     stop: &AtomicBool,
 ) -> Result<()> {
     use sftp::Operation;
-    if let Some(result) = request.run_backup(stop, |download| execute(connection, download, send, stop)) {
+    if let Some(result) =
+        request.run_backup(stop, |download| execute(connection, ctx, download, send, stop))
+    {
         return result;
     }
     match &request.operation {
@@ -512,7 +808,9 @@ fn execute(
                 warnings,
             })?;
         }
-        Operation::BackupDownload { .. } => unreachable!("backup request was prepared"),
+        Operation::BackupDownload { .. } => {
+            bail!(crate::file_ops::LocalizedFileError("msg.ef9384b14aef0509"))
+        }
         Operation::Download {
             remote,
             local,
@@ -666,73 +964,144 @@ fn execute(
             staged,
             directory,
         } => {
-            let temp = tempfile::tempdir()?;
-            let checked = temp.path().join("verified-source");
-            download(
-                connection,
-                path,
-                checked.clone(),
-                *directory,
-                false,
-                false,
-                request,
-                send,
-                stop,
-            )?;
-            crate::file_ops::verify_same_tree(&checked, staged, &request.cancel)?;
+            let local_before = staged_digest(staged, *directory, &request.cancel)?;
             ensure!(
                 !cancelled(stop, request),
                 crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
             );
+            let (parent, name) = split(path)?;
+            let (_, items) = list(connection, &parent, request, send, stop)?;
+            let source_entry = items
+                .iter()
+                .find(|item| item.name == name)
+                .cloned()
+                .context(crate::file_ops::LocalizedFileError("msg.43e1e0bafbc16b49"))?;
+            ensure!(
+                source_entry.directory == *directory
+                    && (*directory || source_entry.regular),
+                crate::file_ops::LocalizedFileError("msg.af6f902e0515b407")
+            );
+            if !*directory {
+                ensure!(
+                    source_entry
+                        .size
+                        .is_none_or(|sz| sz == local_before.0),
+                    crate::file_ops::LocalizedFileError("msg.966464da2bb4c253")
+                );
+            }
+            let before_stat = if !*directory {
+                let stat = remote_stat(connection, &parent, &name, request, send, stop)?;
+                ensure!(
+                    stat.0.is_none_or(|sz| sz == local_before.0),
+                    crate::file_ops::LocalizedFileError("msg.966464da2bb4c253")
+                );
+                Some(stat)
+            } else {
+                None
+            };
             let token = crate::transfer_stage::Checkpoint::new(crate::transfer_stage::Stamp {
-                size: 0,
+                size: local_before.0,
                 modified_ns: None,
             })?;
             let captured = format!("{}.move", token.remote_path(path));
-            let (parent, name) = split(path)?;
             let (_, capture_name) = split(&captured)?;
-            let (_, items) = list(connection, &parent, request, send, stop)?;
             ensure!(
                 !items.iter().any(|item| item.name == capture_name),
                 crate::file_ops::LocalizedFileError("msg.b4be0c8928aa4f2f")
             );
+            cd_parent(connection, path, request, send, stop)?;
             action(
                 connection,
                 ftp::Action::Rename {
                     from: name.clone(),
-                    to: capture_name,
+                    to: capture_name.clone(),
                 },
                 request,
                 send,
                 stop,
             )?;
             let result = (|| -> Result<()> {
-                let checked = temp.path().join("captured-source");
-                download(
-                    connection,
-                    &captured,
-                    checked.clone(),
-                    *directory,
-                    false,
-                    false,
-                    request,
-                    send,
-                    stop,
-                )?;
-                crate::file_ops::verify_same_tree(&checked, staged, &request.cancel)?;
-                let (_, items) = list(connection, &parent, request, send, stop)?;
+                if let Some(expected_stat) = &before_stat {
+                    let after_stat =
+                        remote_stat(connection, &parent, &capture_name, request, send, stop)?;
+                    ensure!(
+                        after_stat == *expected_stat
+                            && after_stat.0.is_none_or(|sz| sz == local_before.0),
+                        crate::file_ops::LocalizedFileError("msg.966464da2bb4c253")
+                    );
+                }
+                let (_, after_items) = list(connection, &parent, request, send, stop)?;
                 ensure!(
-                    !items.iter().any(|item| item.name == name),
+                    !after_items.iter().any(|item| item.name == name),
                     crate::file_ops::LocalizedFileError("msg.70777488b7259898")
+                );
+                ensure!(
+                    after_items.iter().any(|item| item.name == capture_name),
+                    crate::file_ops::LocalizedFileError("msg.43e1e0bafbc16b49")
+                );
+                ensure!(
+                    staged_digest(staged, *directory, &request.cancel)? == local_before,
+                    crate::file_ops::LocalizedFileError("msg.966464da2bb4c253")
                 );
                 ensure!(
                     !cancelled(stop, request),
                     crate::file_ops::LocalizedFileError("msg.37f35410635b4fad")
                 );
-                sftp::retained_backup_notice(send, &captured)?;
+                remove(
+                    connection,
+                    &captured,
+                    *directory,
+                    *directory,
+                    0,
+                    request,
+                    send,
+                    stop,
+                )?;
                 Ok(())
             })();
-            result.with_context(|| crate::tr_format!("msg.0e772a52bcd66da9", path = captured))?;
+            if let Err(err) = result {
+                let rollback_req = sftp::Request {
+                    id: request.id,
+                    operation: sftp::Operation::List(parent.clone()),
+                    cancel: Arc::new(AtomicBool::new(false)),
+                    completion: None,
+                };
+                let try_rollback = |conn: &ftp::Connection| -> Result<()> {
+                    action(
+                        conn,
+                        ftp::Action::Cwd(ftp_wire_path(&parent)),
+                        &rollback_req,
+                        send,
+                        stop,
+                    )?;
+                    action(
+                        conn,
+                        ftp::Action::Rename {
+                            from: capture_name.clone(),
+                            to: name.clone(),
+                        },
+                        &rollback_req,
+                        send,
+                        stop,
+                    )?;
+                    Ok(())
+                };
+                let rolled_back = if !connection.is_stopped() && try_rollback(connection).is_ok() {
+                    true
+                } else if !stop.load(Ordering::Relaxed)
+                    && reconnect_ftp_session(connection, ctx, None).is_ok()
+                {
+                    try_rollback(connection).is_ok()
+                } else {
+                    false
+                };
+                if rolled_back {
+                    return Err(err);
+                }
+                return Err(err).with_context(|| {
+                    crate::tr_format!("msg.0e772a52bcd66da9", path = captured)
+                });
+            }
         }
         Operation::Remove {
             path,
@@ -765,8 +1134,17 @@ fn execute(
             let temp = tempfile::tempdir()?;
             let local = temp.path().join("document");
             std::fs::write(&local, text.as_bytes())?;
-            let _name = cd_parent(connection, path, request, send, stop)?;
-            action(connection, ftp::Action::WriteText, request, send, stop)?;
+            let name = cd_parent(connection, path, request, send, stop)?;
+            action(
+                connection,
+                ftp::Action::WriteText {
+                    local,
+                    remote: name,
+                },
+                request,
+                send,
+                stop,
+            )?;
             send.send(sftp::Event::TextSaved(path.clone()))?;
         }
         Operation::CopyRemote {
@@ -910,65 +1288,8 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                         &stop,
                     )?;
                 }
-                let mut connection = ftp::Connection::start_for_adapter(
-                    profile.host.clone(),
-                    profile.port,
-                    profile.user.clone(),
-                    std::mem::take(&mut password),
-                    profile.security,
-                    profile.active,
-                    profile.effective_ftp_keepalive(),
-                );
-                let mut failure = None;
-                let outcome = loop {
-                    ensure!(
-                        !stop.load(Ordering::Relaxed),
-                        crate::file_ops::LocalizedFileError("msg.efdfb28539c04e04")
-                    );
-                    match connection.events.recv_timeout(Duration::from_millis(50)) {
-                        Ok(ftp::Event::Trust {
-                            host,
-                            fingerprint,
-                            previous_fingerprint,
-                            answer,
-                        }) => {
-                            let _ = send.send(sftp::Event::Diagnostic {
-                                message: format!("FTPS certificate verification requested for {host}"),
-                                is_error: false,
-                            });
-                            send.send(sftp::Event::Trust {
-                                host,
-                                fingerprint,
-                                previous_fingerprint,
-                                answer,
-                            })?;
-                        }
-                        Ok(ftp::Event::Diagnostic(message)) => {
-                            let _ = send.send(sftp::Event::Diagnostic {
-                                message,
-                                is_error: false,
-                            });
-                        }
-                        Ok(ftp::Event::Home(home)) | Ok(ftp::Event::Listed(home, _)) => {
-                            break Ok(normalize_ftp_dir(&home));
-                        }
-                        Ok(ftp::Event::FailureDetail(error)) => failure = Some(error),
-                        Ok(ftp::Event::Failed(error)) => break Err((failure.take(), error)),
-                        Ok(ftp::Event::Closed) => {
-                            break Err((
-                                failure.take(),
-                                crate::i18n::text("msg.eb238482b89dd92a").into(),
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(mpsc::RecvTimeoutError::Timeout) => {}
-                        Err(_) => {
-                            bail!(crate::file_ops::LocalizedFileError("msg.ef9384b14aef0509"))
-                        }
-                    }
-                };
-                match outcome {
-                    Ok(home) => break (connection, home),
+                match connect_ftp_once(&profile, &password, &send, &stop, None) {
+                    Ok((connection, home)) => break (connection, home),
                     Err((detail, error)) => {
                         let is_530 = detail.as_ref().is_some_and(|e| ftp::is_auth_failure(e));
                         if is_530 && auth_retries < 8 && !stop.load(Ordering::Relaxed) {
@@ -997,10 +1318,8 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                             auth_retries += 1;
                             retrying_auth = true;
                             password = Zeroizing::new(String::new());
-                            connection.shutdown_and_wait();
                             continue;
                         }
-                        connection.shutdown_and_wait();
                         match detail {
                             Some(detail) => return Err(anyhow::anyhow!(FtpFailure(detail))),
                             None => bail!("{error}"),
@@ -1008,17 +1327,50 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     }
                 }
             };
+            let reconnect_ctx = ReconnectContext {
+                profile: &profile,
+                password: &password,
+                send: &send,
+                stop: &stop,
+            };
             send.send(sftp::Event::Connected { home })?;
             let mut idle_failure: Option<Arc<anyhow::Error>> = None;
             while !stop.load(Ordering::Relaxed) {
                 let closed = match drain_idle_events(&connection, &mut idle_failure) {
                     Ok(closed) => closed,
                     Err(error) => {
+                        if !stop.load(Ordering::Relaxed) && is_reconnectable_adapter_error(&error) {
+                            idle_failure = None;
+                            if reconnect_ftp_session(&mut connection, &reconnect_ctx, None).is_ok()
+                            {
+                                continue;
+                            }
+                            connection.shutdown_and_wait();
+                            return Err(error);
+                        }
                         connection.shutdown_and_wait();
                         return Err(error);
                     }
                 };
                 if closed || connection.is_stopped() {
+                    if !stop.load(Ordering::Relaxed) {
+                        let _ = drain_idle_events(&connection, &mut idle_failure);
+                        let can_reconnect = idle_failure
+                            .as_ref()
+                            .is_none_or(|detail| ftp::is_reconnectable_error(detail));
+                        if can_reconnect {
+                            let prev_failure = idle_failure.take();
+                            if let Err(reconnect_err) =
+                                reconnect_ftp_session(&mut connection, &reconnect_ctx, None)
+                            {
+                                return Err(match prev_failure {
+                                    Some(detail) => anyhow::anyhow!(FtpFailure(detail)),
+                                    None => reconnect_err,
+                                });
+                            }
+                            continue;
+                        }
+                    }
                     connection.shutdown_and_wait();
                     let _ = drain_idle_events(&connection, &mut idle_failure)?;
                     match idle_failure.take() {
@@ -1034,7 +1386,118 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     Err(_) => break,
                 };
                 send.send(sftp::Event::Started(request.id))?;
-                let (event, op_error) = match execute(&connection, &request, &send, &stop) {
+                let first_result =
+                    execute(&mut connection, &reconnect_ctx, &request, &send, &stop);
+                let mut reconnect_attempted = false;
+                let final_result = match first_result {
+                    Ok(()) => Ok(()),
+                    Err(error)
+                        if !cancelled(&stop, &request)
+                            && (connection.is_stopped()
+                                || is_reconnectable_adapter_error(&error)) =>
+                    {
+                        reconnect_attempted = true;
+                        match &request.operation {
+                            sftp::Operation::List(_)
+                            | sftp::Operation::SearchNames { .. }
+                            | sftp::Operation::ReadText(_) => {
+                                match reconnect_ftp_session(
+                                    &mut connection,
+                                    &reconnect_ctx,
+                                    Some(&request.cancel),
+                                ) {
+                                    Ok(()) => execute(
+                                        &mut connection,
+                                        &reconnect_ctx,
+                                        &request,
+                                        &send,
+                                        &stop,
+                                    ),
+                                    Err(_) => Err(error),
+                                }
+                            }
+                            sftp::Operation::Download {
+                                remote,
+                                local,
+                                directory,
+                                options,
+                                protocol,
+                            } => {
+                                match reconnect_ftp_session(
+                                    &mut connection,
+                                    &reconnect_ctx,
+                                    Some(&request.cancel),
+                                ) {
+                                    Ok(()) => {
+                                        let mut resumed_opts = *options;
+                                        resumed_opts.resume = true;
+                                        let resumed_req = sftp::Request {
+                                            id: request.id,
+                                            operation: sftp::Operation::Download {
+                                                remote: remote.clone(),
+                                                local: local.clone(),
+                                                directory: *directory,
+                                                options: resumed_opts,
+                                                protocol: *protocol,
+                                            },
+                                            cancel: request.cancel.clone(),
+                                            completion: None,
+                                        };
+                                        execute(
+                                            &mut connection,
+                                            &reconnect_ctx,
+                                            &resumed_req,
+                                            &send,
+                                            &stop,
+                                        )
+                                    }
+                                    Err(_) => Err(error),
+                                }
+                            }
+                            sftp::Operation::Upload {
+                                local,
+                                remote,
+                                directory,
+                                options,
+                                protocol,
+                            } => {
+                                match reconnect_ftp_session(
+                                    &mut connection,
+                                    &reconnect_ctx,
+                                    Some(&request.cancel),
+                                ) {
+                                    Ok(()) => {
+                                        let mut resumed_opts = *options;
+                                        resumed_opts.resume = true;
+                                        let resumed_req = sftp::Request {
+                                            id: request.id,
+                                            operation: sftp::Operation::Upload {
+                                                local: local.clone(),
+                                                remote: remote.clone(),
+                                                directory: *directory,
+                                                options: resumed_opts,
+                                                protocol: *protocol,
+                                            },
+                                            cancel: request.cancel.clone(),
+                                            completion: None,
+                                        };
+                                        execute(
+                                            &mut connection,
+                                            &reconnect_ctx,
+                                            &resumed_req,
+                                            &send,
+                                            &stop,
+                                        )
+                                    }
+                                    Err(_) => Err(error),
+                                }
+                            }
+                            _ => Err(error),
+                        }
+                    }
+                    Err(error) => Err(error),
+                };
+                let (event, op_error) = match final_result {
                     Ok(()) => (sftp::Event::Finished { id: request.id }, None),
                     Err(error) => {
                         let error = std::sync::Arc::new(error);
@@ -1052,6 +1515,16 @@ pub(super) fn start(profile: Profile, mut password: Zeroizing<String>) -> sftp::
                     }
                 };
                 if stop.load(Ordering::Relaxed) || connection.is_stopped() {
+                    if !reconnect_attempted
+                        && !stop.load(Ordering::Relaxed)
+                        && connection.is_stopped()
+                    {
+                        if reconnect_ftp_session(&mut connection, &reconnect_ctx, None).is_ok() {
+                            send.send(event)?;
+                            drop(request);
+                            continue;
+                        }
+                    }
                     connection.shutdown_and_wait();
                     send.send(event)?;
                     drop(request);

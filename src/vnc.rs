@@ -4,10 +4,26 @@ use crate::{
 };
 use anyhow::{ensure, Result};
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
+use quasar_base::{
+    connection_errors::FailureCategory,
+    remote_surface::{RgbaRegion, Surface},
+    resilient_session::{ReconnectDecision, ResilientSessionEngine},
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 use zeroize::{Zeroize, Zeroizing};
+
+const VNC_RECONNECT_TITLE: &str = "msg.92610a0ea44000af";
+const VNC_RECONNECT_CONNECTING: &str = "msg.e2449ea8e46ec3c3";
+const VNC_RECONNECT_NOW_BTN: &str = "msg.460b59b99f031449";
+const VNC_RECONNECT_CANCEL_BTN: &str = "msg.8fbe9b75cbdfbfa6";
+const VNC_RECONNECT_EXIT_FS_BTN: &str = "msg.303d7a0f748f8799";
+const VNC_DISCONNECTED_TITLE: &str = "msg.300f1430988eb3d6";
+const VNC_RECONNECT_RETRY_BTN: &str = "msg.f5f84b959a73999f";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -126,13 +142,6 @@ struct Cursor {
     texture: TextureHandle,
     size: egui::Vec2,
     hotspot: egui::Vec2,
-}
-struct ScreenTile {
-    texture: TextureHandle,
-    x: usize,
-    y: usize,
-    width: usize,
-    height: usize,
 }
 
 const RECORD_LIMIT: usize = 100_000;
@@ -263,9 +272,14 @@ struct Client {
     connection: Option<Connection>,
     connected: bool,
     password: Zeroizing<String>,
+    session_password: Zeroizing<String>,
+    agent_socket: Option<std::path::PathBuf>,
+    resilient: ResilientSessionEngine,
+    last_disconnect_category: Option<FailureCategory>,
+    last_disconnect_reason: String,
     vault_password: bool,
     auto_requested_key: Option<(String, u64)>,
-    tiles: Vec<ScreenTile>,
+    surface: Surface,
     cursor: Option<Cursor>,
     width: u16,
     height: u16,
@@ -318,6 +332,9 @@ impl Client {
     }
 
     fn detached(id: u64, profile: &Profile) -> Self {
+        let seed = id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0x564E_4300_0000_0001u64;
         Self {
             id,
             profile: profile.clone(),
@@ -326,9 +343,14 @@ impl Client {
             connection: None,
             connected: false,
             password: Zeroizing::new(String::new()),
+            session_password: Zeroizing::new(String::new()),
+            agent_socket: None,
+            resilient: ResilientSessionEngine::with_defaults(seed),
+            last_disconnect_category: None,
+            last_disconnect_reason: String::new(),
             vault_password: false,
             auto_requested_key: None,
-            tiles: Vec::new(),
+            surface: Surface::new(format!("vnc-screen-{id}")),
             cursor: None,
             width: 0,
             height: 0,
@@ -362,6 +384,13 @@ impl Client {
         }
     }
 
+    fn is_reconnecting(&self) -> bool {
+        self.resilient.is_recovering()
+            || (self.connection.is_some()
+                && !self.connected
+                && self.resilient.offline_attempts() > 0)
+    }
+
     fn start(&mut self, agent_socket: Option<&std::path::Path>) {
         if !crate::enterprise_policy::current().allow_vnc {
             let msg = crate::i18n::text("msg.596ebff47c93b467").to_owned();
@@ -374,10 +403,28 @@ impl Client {
             self.error_detail = Some((self.error.clone(), std::sync::Arc::new(error)));
             return;
         }
+        self.resilient.reset_manual();
+        self.last_disconnect_category = None;
+        self.last_disconnect_reason.clear();
+        self.agent_socket = agent_socket.map(std::path::Path::to_owned);
+        if !self.password.is_empty() {
+            self.session_password = std::mem::take(&mut self.password);
+        } else {
+            self.password.zeroize();
+        }
+        self.vault_password = false;
+        self.auto_requested_key = None;
+        self.surface = Surface::new(format!("vnc-screen-{}", self.id));
+        self.launch_connection(false);
+    }
+
+    fn launch_connection(&mut self, is_reconnect: bool) {
         self.release();
         self.ssh_dialog.clear();
-        self.tiles.clear();
-        self.cursor = None;
+        self.certificate = None;
+        if !is_reconnect {
+            self.cursor = None;
+        }
         self.held.clear();
         self.pending_key_releases.clear();
         self.pending_pointer_release = None;
@@ -385,28 +432,34 @@ impl Client {
         self.connected = false;
         self.paused = false;
         self.live_jpeg_quality = self.profile.jpeg_quality;
-        let transport = if self.ssh_gateway.is_some() {
-            "SSH tunnel"
-        } else {
-            "RFB/VeNCrypt"
-        };
-        self.pending_lifecycle_logs.push(format!(
-            "Connecting VNC to {} ({transport})",
-            self.endpoint
-        ));
-        self.error.clear();
-        self.error_fatal = false;
-        self.error_phrase = None;
-        self.error_detail = None;
-        self.status = VncStatus::Connecting(self.profile.host.clone(), self.profile.port);
         self.ssh_gateway = self
             .profile
             .ssh
             .as_ref()
             .map(|profile| format!("{}@{}:{}", profile.user, profile.host, profile.port));
-        let password = std::mem::take(&mut self.password);
-        self.vault_password = false;
-        self.auto_requested_key = None;
+        let transport = if self.ssh_gateway.is_some() {
+            "SSH tunnel"
+        } else {
+            "RFB/VeNCrypt"
+        };
+        if is_reconnect {
+            self.pending_lifecycle_logs.push(format!(
+                "Reconnecting VNC to {} ({transport}, attempt {}/{})",
+                self.endpoint,
+                self.resilient.offline_attempts().max(1),
+                self.resilient.config().max_offline_attempts
+            ));
+        } else {
+            self.pending_lifecycle_logs.push(format!(
+                "Connecting VNC to {} ({transport})",
+                self.endpoint
+            ));
+        }
+        self.error.clear();
+        self.error_fatal = false;
+        self.error_phrase = None;
+        self.error_detail = None;
+        self.status = VncStatus::Connecting(self.profile.host.clone(), self.profile.port);
         self.connection = Some(Connection::start(
             crate::rfb::Options {
                 host: self.profile.host.clone(),
@@ -416,33 +469,100 @@ impl Client {
                 jpeg_quality: self.profile.jpeg_quality,
                 tls: self.profile.tls,
                 ssh: self.profile.ssh.clone(),
-                agent_socket: agent_socket.map(std::path::Path::to_owned),
+                agent_socket: self.agent_socket.clone(),
             },
-            password,
+            self.session_password.clone(),
         ));
+    }
+
+    fn retry_reconnect_now(&mut self) {
+        if !crate::enterprise_policy::current().allow_vnc {
+            return;
+        }
+        if self.profile.validate().is_err() {
+            return;
+        }
+        self.connection = None;
+        self.connected = false;
+        if !self.resilient.is_recovering() {
+            self.resilient.reset_manual();
+        }
+        self.launch_connection(true);
     }
 
     fn disconnect(&mut self, status: &'static str) {
         self.release();
+        self.resilient.on_closed_by_user();
+        self.last_disconnect_category = None;
+        self.last_disconnect_reason.clear();
         self.ssh_dialog.clear();
         self.certificate = None;
         self.connection = None;
         self.connected = false;
         self.paused = false;
-        self.tiles.clear();
+        self.surface = Surface::new(format!("vnc-screen-{}", self.id));
         self.cursor = None;
         self.held.clear();
         self.pending_key_releases.clear();
         self.pending_pointer_release = None;
         self.pointer = None;
         self.password.zeroize();
+        self.session_password.zeroize();
         self.vault_password = false;
         self.clipboard.zeroize();
         self.status = VncStatus::Phrase(status);
     }
 
+    fn apply_cursor(
+        &mut self,
+        ctx: &egui::Context,
+        width: u16,
+        height: u16,
+        x: u16,
+        y: u16,
+        rgba: &[u8],
+    ) {
+        if width == 0 || height == 0 {
+            self.cursor = None;
+            return;
+        }
+        if width as usize > ctx.input(|i| i.max_texture_side)
+            || height as usize > ctx.input(|i| i.max_texture_side)
+        {
+            const CURSOR_LIMIT_ERROR: &str = "msg.40ea58aa24c47807";
+            if !self.error_fatal {
+                self.error = crate::i18n::text(CURSOR_LIMIT_ERROR).into();
+                self.error_phrase = Some((CURSOR_LIMIT_ERROR, self.error.clone()));
+                self.error_detail = None;
+            }
+            self.cursor = None;
+            return;
+        }
+        let image =
+            egui::ColorImage::from_rgba_unmultiplied([width as usize, height as usize], rgba);
+        if let Some(cursor) = &mut self.cursor {
+            cursor.texture.set(image, TextureOptions::LINEAR);
+            cursor.size = egui::vec2(width as f32, height as f32);
+            cursor.hotspot = egui::vec2(x as f32, y as f32);
+        } else {
+            let texture = ctx.load_texture(
+                format!("vnc-cursor-{}", self.id),
+                image,
+                TextureOptions::LINEAR,
+            );
+            self.cursor = Some(Cursor {
+                texture,
+                size: egui::vec2(width as f32, height as f32),
+                hotspot: egui::vec2(x as f32, y as f32),
+            });
+        }
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         let mut had_activity = false;
+        if self.connected {
+            self.resilient.check_stable_uptime(Instant::now());
+        }
         if let Some(connection) = &self.connection {
             while let Ok(request) = connection.certificates.try_recv() {
                 self.certificate = Some(request);
@@ -452,13 +572,15 @@ impl Client {
         let events: Vec<_> = self
             .connection
             .as_ref()
-            .map(|c| c.events.try_iter().take(16).collect())
+            .map(|c| c.events.try_iter().take(64).collect())
             .unwrap_or_default();
         if !events.is_empty() {
             had_activity = true;
         }
         let mut newest: Option<(u16, u16, Vec<u8>)> = None;
+        let mut newest_cursor: Option<(u16, u16, u16, u16, Vec<u8>)> = None;
         let mut saw_channel_frame = false;
+        let mut saw_channel_cursor = false;
         for event in events {
             match event {
                 Event::Ssh(event) => {
@@ -489,6 +611,13 @@ impl Client {
                     encrypted,
                 } => {
                     self.connected = true;
+                    self.resilient.record_authenticated(Instant::now());
+                    self.last_disconnect_category = None;
+                    self.last_disconnect_reason.clear();
+                    self.error.clear();
+                    self.error_fatal = false;
+                    self.error_phrase = None;
+                    self.error_detail = None;
                     self.width = width;
                     self.height = height;
                     self.pending_lifecycle_logs.push(format!(
@@ -522,34 +651,8 @@ impl Client {
                     y,
                     rgba,
                 } => {
-                    if width == 0 || height == 0 {
-                        self.cursor = None;
-                    } else if width as usize > ctx.input(|i| i.max_texture_side)
-                        || height as usize > ctx.input(|i| i.max_texture_side)
-                    {
-                        const CURSOR_LIMIT_ERROR: &str = "msg.40ea58aa24c47807";
-                        if !self.error_fatal {
-                            self.error = crate::i18n::text(CURSOR_LIMIT_ERROR).into();
-                            self.error_phrase = Some((CURSOR_LIMIT_ERROR, self.error.clone()));
-                            self.error_detail = None;
-                        }
-                        self.cursor = None;
-                    } else {
-                        let image = egui::ColorImage::from_rgba_unmultiplied(
-                            [width as usize, height as usize],
-                            &rgba,
-                        );
-                        let texture = ctx.load_texture(
-                            format!("vnc-cursor-{}", self.id),
-                            image,
-                            TextureOptions::LINEAR,
-                        );
-                        self.cursor = Some(Cursor {
-                            texture,
-                            size: egui::vec2(width as f32, height as f32),
-                            hotspot: egui::vec2(x as f32, y as f32),
-                        });
-                    }
+                    saw_channel_cursor = true;
+                    newest_cursor = Some((width, height, x, y, rgba));
                 }
                 Event::Clipboard(text) => {
                     self.clipboard.zeroize();
@@ -575,6 +678,12 @@ impl Client {
                     let nonfatal = detail
                         .as_ref()
                         .is_some_and(|(_, err)| crate::rfb::is_nonfatal_error(err));
+                    if !nonfatal {
+                        if let Some((_, err)) = &detail {
+                            self.last_disconnect_category = Some(crate::rfb::classify_error(err));
+                        }
+                        self.last_disconnect_reason = error.clone();
+                    }
                     if !self.error_fatal {
                         self.error = error;
                         self.error_detail = detail;
@@ -599,10 +708,46 @@ impl Client {
                     self.pending_key_releases.clear();
                     self.pending_pointer_release = None;
                     self.pointer = None;
-                    self.status = VncStatus::Phrase("msg.f60fc92b2f4245b3");
+                    let category = self
+                        .last_disconnect_category
+                        .take()
+                        .unwrap_or(FailureCategory::TransientNetwork);
+                    let decision = self.resilient.on_failure(
+                        Instant::now(),
+                        category,
+                        "VNC_DISCONNECT",
+                        "VNC auto-reconnect",
+                    );
+                    match decision {
+                        ReconnectDecision::RetryAfter {
+                            attempt,
+                            max_attempts,
+                            delay,
+                            ..
+                        } => {
+                            self.error.clear();
+                            self.error_fatal = false;
+                            self.error_phrase = None;
+                            self.error_detail = None;
+                            self.status = VncStatus::External(format!(
+                                "{VNC_RECONNECT_TITLE} ({attempt}/{max_attempts})"
+                            ));
+                            ctx.request_repaint_after(delay.min(Duration::from_millis(250)));
+                        }
+                        ReconnectDecision::StopFatal { .. }
+                        | ReconnectDecision::Exhausted { .. }
+                        | ReconnectDecision::AwaitVaultOrAuth => {
+                            if self.error.is_empty() && !self.last_disconnect_reason.is_empty() {
+                                self.error = self.last_disconnect_reason.clone();
+                                self.error_fatal = true;
+                            }
+                            self.status = VncStatus::Phrase("msg.f60fc92b2f4245b3");
+                        }
+                    }
                 }
             }
         }
+        let mut dirty_region = None;
         if let Some(connection) = &self.connection {
             if let Some((width, height, rgba)) = connection.take_latest_frame(saw_channel_frame) {
                 had_activity = true;
@@ -612,6 +757,16 @@ impl Client {
                     connection.recycle_frame(old);
                 }
             }
+            if newest.is_some() {
+                dirty_region = connection.take_dirty_region();
+            }
+            if let Some(cursor_update) = connection.take_latest_cursor(saw_channel_cursor) {
+                had_activity = true;
+                newest_cursor = Some(cursor_update);
+            }
+        }
+        if let Some((width, height, x, y, rgba)) = newest_cursor {
+            self.apply_cursor(ctx, width, height, x, y, &rgba);
         }
         if self.connected {
             for symbol in self.pending_key_releases.clone() {
@@ -623,16 +778,26 @@ impl Client {
         }
         if let Some((width, height, pixels)) = newest {
             had_activity = true;
-            if let Err(error) = self.update_frame(ctx, width as usize, height as usize, &pixels) {
+            if let Err(error) = self.update_frame(ctx, width, height, &pixels, dirty_region) {
                 self.error = error.to_string();
                 self.error_fatal = true;
                 self.error_phrase = None;
                 self.error_detail = Some((self.error.clone(), std::sync::Arc::new(error)));
                 self.connection = None;
                 self.connected = false;
-                self.tiles.clear();
+                self.resilient.on_closed_by_user();
+                self.surface = Surface::new(format!("vnc-screen-{}", self.id));
             } else if let Some(connection) = &self.connection {
                 connection.recycle_frame(pixels);
+            }
+        }
+        if self.connection.is_none() && self.resilient.is_recovering() {
+            let now = Instant::now();
+            if self.resilient.is_attempt_due(now) {
+                self.launch_connection(true);
+                had_activity = true;
+            } else if let Some(remaining) = self.resilient.time_until_next_attempt(now) {
+                ctx.request_repaint_after(remaining.min(Duration::from_millis(250)));
             }
         }
         if had_activity {
@@ -643,51 +808,58 @@ impl Client {
     fn update_frame(
         &mut self,
         ctx: &egui::Context,
-        width: usize,
-        height: usize,
+        width: u16,
+        height: u16,
         pixels: &[u8],
+        dirty: Option<RgbaRegion>,
     ) -> Result<()> {
-        let side = ctx.input(|i| i.max_texture_side).min(4096);
-        if side < 64 {
-            anyhow::bail!(crate::rfb::RfbText("msg.ed589740562ad5ab"));
+        let full = RgbaRegion {
+            left: 0,
+            top: 0,
+            right: width,
+            bottom: height,
+        };
+        if self.surface.width != width || self.surface.height != height {
+            return self.surface.update_rgba_region(ctx, (width, height), full, pixels);
         }
-        let mut index = 0;
-        for y in (0..height).step_by(side) {
-            for x in (0..width).step_by(side) {
-                let tile_width = (width - x).min(side);
-                let tile_height = (height - y).min(side);
-                let mut patch = Vec::new();
-                patch.try_reserve_exact(tile_width * tile_height * 4)?;
-                for row in y..y + tile_height {
-                    let start = (row * width + x) * 4;
-                    patch.extend_from_slice(&pixels[start..start + tile_width * 4]);
-                }
-                let image =
-                    egui::ColorImage::from_rgba_unmultiplied([tile_width, tile_height], &patch);
-                if let Some(tile) = self.tiles.get_mut(index) {
-                    tile.texture.set(image, TextureOptions::LINEAR);
-                    tile.x = x;
-                    tile.y = y;
-                    tile.width = tile_width;
-                    tile.height = tile_height;
-                } else {
-                    self.tiles.push(ScreenTile {
-                        texture: ctx.load_texture(
-                            format!("vnc-screen-{}-{index}", self.id),
-                            image,
-                            TextureOptions::LINEAR,
-                        ),
-                        x,
-                        y,
-                        width: tile_width,
-                        height: tile_height,
-                    });
-                }
-                index += 1;
+        let region = match dirty {
+            Some(reg)
+                if reg.left < reg.right
+                    && reg.top < reg.bottom
+                    && reg.right <= width
+                    && reg.bottom <= height =>
+            {
+                reg
             }
+            _ => full,
+        };
+        if region.left == 0 && region.right == width {
+            let row_bytes = usize::from(width) * 4;
+            let start = usize::from(region.top) * row_bytes;
+            let end = usize::from(region.bottom) * row_bytes;
+            if end <= pixels.len() {
+                return self.surface.update_rgba_region(
+                    ctx,
+                    (width, height),
+                    region,
+                    &pixels[start..end],
+                );
+            }
+            return self.surface.update_rgba_region(ctx, (width, height), full, pixels);
         }
-        self.tiles.truncate(index);
-        Ok(())
+        let sub_w = usize::from(region.right - region.left);
+        let sub_h = usize::from(region.bottom - region.top);
+        let mut patch = Vec::new();
+        patch.try_reserve_exact(sub_w * sub_h * 4)?;
+        let stride = usize::from(width) * 4;
+        let x_off = usize::from(region.left) * 4;
+        let copy_len = sub_w * 4;
+        for row in usize::from(region.top)..usize::from(region.bottom) {
+            let start = row * stride + x_off;
+            patch.extend_from_slice(&pixels[start..start + copy_len]);
+        }
+        self.surface
+            .update_rgba_region(ctx, (width, height), region, &patch)
     }
 
     fn sync_paused(&mut self, paused: bool) {
@@ -1096,7 +1268,7 @@ impl Client {
         if self.bell_count > 0 {
             ui.small(crate::tr_format!("msg.228db1916caa3423", self.bell_count));
         }
-        if self.connection.is_none() {
+        if self.connection.is_none() && !self.is_reconnecting() {
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.password.is_empty()
                     && ui
@@ -1163,7 +1335,7 @@ impl Client {
         }
         ui.horizontal_wrapped(|ui| {
             let disconnect = ui.add_enabled(
-                self.connection.is_some(),
+                self.connection.is_some() || self.is_reconnecting(),
                 egui::Button::new(if self.connected {
                     crate::i18n::text("msg.396b1abe59ed4bc8")
                 } else {
@@ -1325,14 +1497,35 @@ impl Client {
             ui,
             &crate::connection_errors::describe("VNC", shown_error),
         );
-        if !self.tiles.is_empty() {
-            self.show_canvas(ui, fit, view_only, clipboard_sync, is_prod, false);
-        } else if self.connection.is_some() {
+        let reconnecting = self.is_reconnecting();
+        if self.surface.ready() {
+            let canvas_rect =
+                self.show_canvas(ui, fit, view_only, clipboard_sync, is_prod, reconnecting);
+            if reconnecting {
+                let (retry_now, cancel_reconnect, _) =
+                    self.show_reconnect_overlay(ui, canvas_rect, false);
+                if retry_now {
+                    self.retry_reconnect_now();
+                } else if cancel_reconnect {
+                    self.disconnect("msg.569aae7b3b6e4117");
+                    outgoing.zeroize();
+                }
+            }
+        } else if self.connection.is_some() || reconnecting {
             let size = ui.available_size().max(egui::vec2(320.0, 220.0));
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             crate::connecting_swarm::paint(ui, rect, false);
             if is_prod {
                 crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
+            }
+            if reconnecting {
+                let (retry_now, cancel_reconnect, _) = self.show_reconnect_overlay(ui, rect, false);
+                if retry_now {
+                    self.retry_reconnect_now();
+                } else if cancel_reconnect {
+                    self.disconnect("msg.569aae7b3b6e4117");
+                    outgoing.zeroize();
+                }
             }
         } else if let Some(ssh) = &self.profile.ssh {
             ui.add_space(20.0);
@@ -1363,8 +1556,8 @@ impl Client {
         clipboard_sync: bool,
         is_prod: bool,
         captures_pointer: bool,
-    ) {
-        let natural = egui::vec2(self.width as f32, self.height as f32);
+    ) -> egui::Rect {
+        let natural = egui::vec2(self.width.max(1) as f32, self.height.max(1) as f32);
         let available = egui::vec2(ui.available_width(), ui.available_height().max(160.0));
         let scale = if fit {
             (available.x / natural.x)
@@ -1373,30 +1566,167 @@ impl Client {
         } else {
             1.0
         };
-        egui::ScrollArea::both()
+        let output = egui::ScrollArea::both()
             .id_salt(("vnc-screen", self.id))
-            .scroll_source(egui::scroll_area::ScrollSource::SCROLL_BAR | egui::scroll_area::ScrollSource::MOUSE_WHEEL)
+            .scroll_source(
+                egui::scroll_area::ScrollSource::SCROLL_BAR
+                    | egui::scroll_area::ScrollSource::MOUSE_WHEEL,
+            )
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let (rect, response) =
-                    ui.allocate_exact_size(natural * scale, egui::Sense::click_and_drag());
-                for tile in &self.tiles {
-                    let target = egui::Rect::from_min_size(
-                        rect.min + egui::vec2(tile.x as f32, tile.y as f32) * scale,
-                        egui::vec2(tile.width as f32, tile.height as f32) * scale,
-                    );
-                    ui.painter().image(
-                        tile.texture.id(),
-                        target,
-                        egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
-                        Color32::WHITE,
-                    );
-                }
-                if is_prod && (self.connected || self.connection.is_some()) {
+                let (response, _) = self.surface.show_scaled(ui, scale);
+                let rect = response.rect;
+                if is_prod && (self.connected || self.connection.is_some() || self.is_reconnecting())
+                {
                     crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
                 }
-                self.input(ui, &response, scale, view_only, clipboard_sync, captures_pointer);
+                self.input(
+                    ui,
+                    &response,
+                    scale,
+                    view_only,
+                    clipboard_sync,
+                    captures_pointer,
+                );
             });
+        output.inner_rect
+    }
+
+    fn show_reconnect_overlay(
+        &self,
+        ui: &mut egui::Ui,
+        canvas_rect: egui::Rect,
+        fullscreen: bool,
+    ) -> (bool, bool, bool) {
+        let mut retry_now = false;
+        let mut cancel_reconnect = false;
+        let mut exit_fullscreen = false;
+        ui.painter().rect_filled(
+            canvas_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(12, 16, 22, 148),
+        );
+        let attempt = self.resilient.offline_attempts().max(1);
+        let max_attempts = self.resilient.config().max_offline_attempts;
+        let countdown_text = if self.connection.is_some() {
+            crate::i18n::text(VNC_RECONNECT_CONNECTING).to_owned()
+        } else if let Some(remaining) = self.resilient.time_until_next_attempt(Instant::now()) {
+            ui.ctx().request_repaint_after(Duration::from_millis(200));
+            let secs = format!("{:.1}", remaining.as_secs_f32());
+            crate::tr_format!("msg.e981dbf66d04cd99", secs = secs)
+        } else {
+            crate::i18n::text(VNC_RECONNECT_CONNECTING).to_owned()
+        };
+        let area_id = egui::Id::unique(("vnc-reconnect-overlay", self.id, fullscreen));
+        egui::Area::new(area_id)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(canvas_rect.center())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(20, 26, 34, 236))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(76, 132, 102)))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.vertical_centered(|ui| {
+                            ui.strong(crate::i18n::text(VNC_RECONNECT_TITLE));
+                            ui.add_space(4.0);
+                            ui.label(crate::tr_format!(
+                                "msg.658b62290bea99ea",
+                                attempt = attempt,
+                                max_attempts = max_attempts
+                            ));
+                            ui.small(&countdown_text);
+                            ui.small(&self.endpoint);
+                            if let Some(gateway) = &self.ssh_gateway {
+                                ui.small(format!("SSH: {gateway}"));
+                            }
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if crate::ui_widgets::primary_action(
+                                    ui,
+                                    crate::i18n::text(VNC_RECONNECT_NOW_BTN),
+                                )
+                                .clicked()
+                                {
+                                    retry_now = true;
+                                }
+                                if ui.button(crate::i18n::text(VNC_RECONNECT_CANCEL_BTN)).clicked() {
+                                    cancel_reconnect = true;
+                                }
+                                if fullscreen
+                                    && ui
+                                        .button(crate::i18n::text(VNC_RECONNECT_EXIT_FS_BTN))
+                                        .clicked()
+                                {
+                                    exit_fullscreen = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        (retry_now, cancel_reconnect, exit_fullscreen)
+    }
+
+    fn show_fullscreen_disconnected_overlay(
+        &self,
+        ui: &mut egui::Ui,
+        canvas_rect: egui::Rect,
+    ) -> (bool, bool) {
+        let mut retry = false;
+        let mut exit_fullscreen = false;
+        ui.painter().rect_filled(
+            canvas_rect,
+            0.0,
+            Color32::from_rgba_unmultiplied(12, 16, 22, 176),
+        );
+        let shown_error = if !self.error.is_empty() {
+            crate::connection_errors::describe("VNC", &self.error)
+        } else {
+            self.status.display()
+        };
+        let area_id = egui::Id::unique(("vnc-fs-disconnected-overlay", self.id));
+        egui::Area::new(area_id)
+            .order(egui::Order::Foreground)
+            .movable(false)
+            .pivot(egui::Align2::CENTER_CENTER)
+            .fixed_pos(canvas_rect.center())
+            .show(ui.ctx(), |ui| {
+                egui::Frame::popup(ui.style())
+                    .fill(Color32::from_rgba_unmultiplied(28, 20, 22, 240))
+                    .stroke(egui::Stroke::new(1.0, Color32::from_rgb(190, 78, 78)))
+                    .inner_margin(egui::Margin::symmetric(16, 12))
+                    .corner_radius(6.0)
+                    .show(ui, |ui| {
+                        ui.set_max_width(460.0);
+                        ui.vertical_centered(|ui| {
+                            ui.strong(crate::i18n::text(VNC_DISCONNECTED_TITLE));
+                            ui.add_space(4.0);
+                            ui.add(egui::Label::new(shown_error).wrap());
+                            ui.add_space(8.0);
+                            ui.horizontal_wrapped(|ui| {
+                                if crate::ui_widgets::primary_action(
+                                    ui,
+                                    crate::i18n::text(VNC_RECONNECT_RETRY_BTN),
+                                )
+                                .clicked()
+                                {
+                                    retry = true;
+                                }
+                                if ui
+                                    .button(crate::i18n::text(VNC_RECONNECT_EXIT_FS_BTN))
+                                    .clicked()
+                                {
+                                    exit_fullscreen = true;
+                                }
+                            });
+                        });
+                    });
+            });
+        (retry, exit_fullscreen)
     }
 }
 
@@ -1404,6 +1734,7 @@ impl Drop for Client {
     fn drop(&mut self) {
         self.clipboard.zeroize();
         self.password.zeroize();
+        self.session_password.zeroize();
     }
 }
 
@@ -1554,7 +1885,7 @@ impl Manager {
                 (
                     client.id,
                     title,
-                    client.connected || client.connection.is_some(),
+                    client.connected || client.connection.is_some() || client.is_reconnecting(),
                     client.profile.environment.clone(),
                 )
             })
@@ -1573,7 +1904,7 @@ impl Manager {
                 (
                     client.id,
                     title,
-                    !client.connected && client.connection.is_none(),
+                    !client.connected && client.connection.is_none() && !client.is_reconnecting(),
                     client.profile.environment.clone(),
                     client.profile.host.clone(),
                     client.profile.port,
@@ -1992,8 +2323,16 @@ impl Manager {
     pub fn live_count(&self) -> usize {
         self.clients
             .iter()
-            .filter(|c| c.connection.is_some())
+            .filter(|c| c.connection.is_some() || c.is_reconnecting())
             .count()
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_network_change(&mut self) {
+        let now = Instant::now();
+        for client in &mut self.clients {
+            client.resilient.on_network_change(now);
+        }
     }
     pub fn disconnect_all(&mut self) {
         self.cancel_clipboard_type_request();
@@ -2015,7 +2354,9 @@ impl Manager {
             if target {
                 self.fullscreen_peek_until = ctx.input(|input| input.time) + 1.5;
             }
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(target));
+            let viewport = crate::ui_dialogs::Window::new(Self::WINDOW_TITLE).viewport_id();
+            ctx.send_viewport_cmd_to(viewport, egui::ViewportCommand::Fullscreen(target));
+            ctx.request_repaint_of(viewport);
             ctx.request_repaint();
         }
     }
@@ -2040,6 +2381,7 @@ impl Manager {
         ui: &mut egui::Ui,
         client_id: u64,
         connected: bool,
+        can_disconnect: bool,
         has_remote_clipboard: bool,
         has_unread_remote_clipboard: bool,
     ) -> (bool, bool, bool, bool, bool, bool) {
@@ -2165,7 +2507,7 @@ impl Manager {
                             crate::ui_widgets::Icon::Close,
                             crate::i18n::text("msg.396b1abe59ed4bc8"),
                             false,
-                            connected,
+                            can_disconnect,
                         )
                         .clicked()
                         {
@@ -2320,6 +2662,63 @@ impl Manager {
         credential_key(&self.draft)
     }
 
+    fn profiles_equal(a: &Profile, b: &Profile) -> bool {
+        serde_json::to_vec(a).ok() == serde_json::to_vec(b).ok()
+    }
+
+    fn connect_will_save_profile(&self) -> bool {
+        if self.draft.name.trim().is_empty() {
+            return false;
+        }
+        match self
+            .profiles
+            .iter()
+            .find(|p| p.name == self.draft.name && p.group == self.draft.group)
+        {
+            Some(saved) => !Self::profiles_equal(saved, &self.draft),
+            None => true,
+        }
+    }
+
+    fn connect_action_label(&self) -> &'static str {
+        if self.connect_will_save_profile() {
+            crate::i18n::text("msg.593d5054bd3ab148")
+        } else {
+            crate::i18n::text("msg.36b4c0b07f08c596")
+        }
+    }
+
+    fn workspace_recovery_reason(&self) -> crate::ui_widgets::SnapshotRecoveryReason {
+        match self.own_error.as_ref().map(|(_, kind)| kind) {
+            Some(ManagerError::Save(_)) => crate::ui_widgets::SnapshotRecoveryReason::Conflict,
+            Some(ManagerError::Workspace(_)) => {
+                crate::ui_widgets::SnapshotRecoveryReason::Corrupted
+            }
+            _ => {
+                if self.error.contains(crate::i18n::text("msg.ff608b8147525391")) {
+                    crate::ui_widgets::SnapshotRecoveryReason::Conflict
+                } else {
+                    crate::ui_widgets::SnapshotRecoveryReason::Corrupted
+                }
+            }
+        }
+    }
+
+    fn request_password_save(&mut self, vault: &mut vault::Manager) {
+        if !self.password.is_empty() {
+            self.credential_save.request(
+                vault,
+                self.credential_key(),
+                format!("VNC · {}", self.draft.name),
+                vault::Credentials {
+                    password: self.password.clone(),
+                    passphrase: String::new(),
+                    gateway_password: String::new(),
+                },
+            );
+        }
+    }
+
     fn save_profile_with_credentials(&mut self, vault: &mut vault::Manager) -> Result<()> {
         let previous = self.save_named_profile_with_previous()?;
         if let Some(old_profile) = previous {
@@ -2340,19 +2739,59 @@ impl Manager {
                 );
             }
         }
-        if !self.password.is_empty() {
-            self.credential_save.request(
-                vault,
-                self.credential_key(),
-                format!("VNC · {}", self.draft.name),
-                vault::Credentials {
-                    password: self.password.clone(),
-                    passphrase: String::new(),
-                    gateway_password: String::new(),
-                },
-            );
-        }
+        self.request_password_save(vault);
         Ok(())
+    }
+
+    fn trigger_connect(
+        &mut self,
+        vault: &mut vault::Manager,
+        agent_socket: Option<&std::path::Path>,
+        vnc_allowed: bool,
+    ) -> bool {
+        self.connect_saved_requested = false;
+        if !vnc_allowed {
+            self.set_error_detail(anyhow::anyhow!(
+                "{}",
+                crate::i18n::text("msg.596ebff47c93b467")
+            ));
+            return false;
+        }
+        if self.clients.len() >= TAB_LIMIT {
+            let kind = ManagerError::TabLimit;
+            self.error = kind.display();
+            self.own_error = Some((self.error.clone(), kind));
+            return false;
+        }
+        if let Err(error) = self.draft.validate() {
+            self.set_error_detail(error);
+            return false;
+        }
+        if self.connect_will_save_profile() {
+            if let Err(error) = self.save_profile_with_credentials(vault) {
+                self.set_error_detail(error);
+                return false;
+            }
+        } else if !self.draft.name.trim().is_empty() {
+            self.request_password_save(vault);
+        }
+        if let Some(client) = self.clients.get_mut(self.selected) {
+            client.release();
+        }
+        self.connection_form_open = Some(false);
+        self.clients.push(Client::new(
+            self.next_id,
+            &self.draft,
+            Zeroizing::new(std::mem::take(&mut self.password)),
+            agent_socket,
+        ));
+        self.vault_password = false;
+        self.credential_save.changed();
+        self.next_id += 1;
+        self.selected = self.clients.len() - 1;
+        self.outgoing.zeroize();
+        self.persist();
+        true
     }
     pub(crate) fn saved_launch_pending(&self) -> bool {
         self.connect_saved_requested
@@ -2434,7 +2873,7 @@ impl Manager {
         let Some(client) = self.clients.get(index) else {
             return;
         };
-        let is_live = client.connected || client.connection.is_some();
+        let is_live = client.connected || client.connection.is_some() || client.is_reconnecting();
         if is_live && self.env_registry.is_prod(&client.profile.environment) {
             self.pending_prod_close = Some(client.id);
         } else {
@@ -2550,6 +2989,122 @@ impl Manager {
         self.draft.group = group.to_owned();
     }
 
+    fn show_fullscreen_tab(&mut self, ui: &mut egui::Ui) {
+        self.poll_clipboard_type_request(ui.ctx());
+        if let Some((
+            client_id,
+            connected,
+            can_disconnect,
+            has_remote_clipboard,
+            has_unread_remote,
+            is_prod,
+        )) = self.clients.get(self.selected).map(|client| {
+            (
+                client.id,
+                client.connected,
+                client.connection.is_some() || client.is_reconnecting(),
+                !client.clipboard.is_empty(),
+                client.has_unread_remote_clipboard(),
+                self.env_registry.is_prod(&client.profile.environment),
+            )
+        }) {
+            let (
+                captures_pointer,
+                mut exit_fs,
+                send_cad,
+                copy_remote,
+                type_text,
+                mut disconnect,
+            ) = self.fullscreen_toolbar(
+                ui,
+                client_id,
+                connected,
+                can_disconnect,
+                has_remote_clipboard,
+                has_unread_remote,
+            );
+            let mut canvas_focused = false;
+            let mut request_clipboard_type = false;
+            if let Some(client) = self.clients.get_mut(self.selected) {
+                if copy_remote {
+                    crate::ui_widgets::copy_text_with_toast(ui.ctx(), client.clipboard.clone());
+                    client.mark_remote_clipboard_copied();
+                }
+                if type_text {
+                    if !self.outgoing.is_empty() {
+                        client.type_text(&self.outgoing);
+                        self.outgoing.zeroize();
+                        self.clipboard_notice = None;
+                    } else {
+                        request_clipboard_type = true;
+                    }
+                }
+                if send_cad {
+                    client.shortcut(&[0xffe3, 0xffe9, 0xffff]);
+                }
+                if disconnect {
+                    client.disconnect("msg.569aae7b3b6e4117");
+                    self.outgoing.zeroize();
+                }
+                let reconnecting = client.is_reconnecting();
+                let disconnected_stopped =
+                    !client.connected && !reconnecting && client.connection.is_none();
+                let overlay_rect = if client.surface.ready() {
+                    client.show_canvas(
+                        ui,
+                        self.fit,
+                        self.view_only,
+                        self.clipboard_sync,
+                        is_prod,
+                        captures_pointer || reconnecting || disconnected_stopped,
+                    )
+                } else {
+                    let size = ui.available_size().max(egui::vec2(320.0, 220.0));
+                    let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+                    if client.connection.is_some() || reconnecting {
+                        crate::connecting_swarm::paint(ui, rect, false);
+                    }
+                    if is_prod {
+                        crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
+                    }
+                    rect
+                };
+                if reconnecting {
+                    let (retry_now, cancel_reconnect, overlay_exit_fs) =
+                        client.show_reconnect_overlay(ui, overlay_rect, true);
+                    if retry_now {
+                        client.retry_reconnect_now();
+                    } else if cancel_reconnect {
+                        client.disconnect("msg.569aae7b3b6e4117");
+                        self.outgoing.zeroize();
+                        disconnect = true;
+                    }
+                    exit_fs |= overlay_exit_fs;
+                } else if disconnected_stopped {
+                    let (retry_manual, overlay_exit_fs) =
+                        client.show_fullscreen_disconnected_overlay(ui, overlay_rect);
+                    if retry_manual {
+                        client.retry_reconnect_now();
+                    }
+                    exit_fs |= overlay_exit_fs;
+                }
+                canvas_focused = client.focused;
+            }
+            if disconnect {
+                self.cancel_clipboard_type_request();
+            } else if request_clipboard_type {
+                self.start_clipboard_type_request(ui.ctx(), client_id);
+            }
+            if exit_fs || disconnect {
+                self.set_fullscreen(ui.ctx(), false);
+            } else {
+                self.handle_fullscreen_keys(ui.ctx(), canvas_focused);
+            }
+            return;
+        }
+        self.set_fullscreen(ui.ctx(), false);
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -2646,96 +3201,24 @@ impl Manager {
                     .filter(|(original, _)| original == &self.error)
                     .map(|(_, kind)| kind.display())
                     .unwrap_or_else(|| self.error.clone());
-                ui.add(egui::Label::new(error).wrap());
-                let (reset, reload) = crate::ui_widgets::snapshot_recovery_actions(ui);
-                if reset {
+                let recovery = crate::ui_widgets::show_workspace_snapshot_recovery(
+                    ui,
+                    "vnc-workspace",
+                    self.workspace_recovery_reason(),
+                    &error,
+                );
+                if recovery.reset {
                     self.persist_mode(true);
                 }
-                if reload {
+                if recovery.reload {
                     self.reload_merge_workspace();
                 }
                 return;
             }
 
             if self.fullscreen {
-                self.poll_clipboard_type_request(ui.ctx());
-                if let Some((client_id, connected, has_remote_clipboard, has_unread_remote, is_prod)) =
-                    self.clients.get(self.selected).map(|client| {
-                        (
-                            client.id,
-                            client.connected,
-                            !client.clipboard.is_empty(),
-                            client.has_unread_remote_clipboard(),
-                            self.env_registry.is_prod(&client.profile.environment),
-                        )
-                    })
-                {
-                    let (captures_pointer, exit_fs, send_cad, copy_remote, type_text, disconnect) =
-                        self.fullscreen_toolbar(
-                            ui,
-                            client_id,
-                            connected,
-                            has_remote_clipboard,
-                            has_unread_remote,
-                        );
-                    let mut canvas_focused = false;
-                    let mut request_clipboard_type = false;
-                    if let Some(client) = self.clients.get_mut(self.selected) {
-                        if copy_remote {
-                            crate::ui_widgets::copy_text_with_toast(
-                                ui.ctx(),
-                                client.clipboard.clone(),
-                            );
-                            client.mark_remote_clipboard_copied();
-                        }
-                        if type_text {
-                            if !self.outgoing.is_empty() {
-                                client.type_text(&self.outgoing);
-                                self.outgoing.zeroize();
-                                self.clipboard_notice = None;
-                            } else {
-                                request_clipboard_type = true;
-                            }
-                        }
-                        if send_cad {
-                            client.shortcut(&[0xffe3, 0xffe9, 0xffff]);
-                        }
-                        if disconnect {
-                            client.disconnect("msg.569aae7b3b6e4117");
-                            self.outgoing.zeroize();
-                        }
-                        if !client.tiles.is_empty() {
-                            client.show_canvas(
-                                ui,
-                                self.fit,
-                                self.view_only,
-                                self.clipboard_sync,
-                                is_prod,
-                                captures_pointer,
-                            );
-                        } else if client.connection.is_some() {
-                            let size = ui.available_size().max(egui::vec2(320.0, 220.0));
-                            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
-                            crate::connecting_swarm::paint(ui, rect, false);
-                            if is_prod {
-                                crate::env_labels::paint_prod_top_stripe(ui.painter(), rect);
-                            }
-                        }
-                        canvas_focused = client.focused;
-                    }
-                    if disconnect {
-                        self.cancel_clipboard_type_request();
-                    } else if request_clipboard_type {
-                        self.start_clipboard_type_request(ui.ctx(), client_id);
-                    }
-                    if exit_fs || disconnect {
-                        self.set_fullscreen(ui.ctx(), false);
-                    } else {
-                        self.handle_fullscreen_keys(ui.ctx(), canvas_focused);
-                    }
-                    return;
-                }
-                self.set_fullscreen(ui.ctx(), false);
+                self.show_fullscreen_tab(ui);
+                return;
             }
 
             ui.small(crate::i18n::text("msg.74f44fc30e99f53a"));
@@ -3082,7 +3565,7 @@ impl Manager {
                         let vnc_allowed = crate::enterprise_policy::current().allow_vnc;
                         if crate::ui_widgets::primary_enabled(
                             ui,
-                            crate::i18n::text("msg.36b4c0b07f08c596"),
+                            self.connect_action_label(),
                             vnc_allowed
                                 && self.draft.validate().is_ok()
                                 && self.clients.len() < TAB_LIMIT,
@@ -3090,36 +3573,8 @@ impl Manager {
                         .clicked()
                             || (self.connect_saved_requested && !self.saved_waiting)
                         {
-                            self.connect_saved_requested = false;
-                            if !vnc_allowed {
-                                self.set_error_detail(anyhow::anyhow!(
-                                    "{}",
-                                    crate::i18n::text("msg.596ebff47c93b467")
-                                ));
-                            } else if let Err(error) = self.save_profile_with_credentials(vault) {
-                                self.set_error_detail(error);
-                            } else if self.clients.len() >= TAB_LIMIT {
-                                let kind = ManagerError::TabLimit;
-                                self.error = kind.display();
-                                self.own_error = Some((self.error.clone(), kind));
-                            } else {
-                                if let Some(client) = self.clients.get_mut(self.selected) {
-                                    client.release();
-                                }
-                                self.connection_form_open = Some(false);
+                            if self.trigger_connect(vault, agent_socket, vnc_allowed) {
                                 ui.ctx().request_repaint();
-                                self.clients.push(Client::new(
-                                    self.next_id,
-                                    &self.draft,
-                                    Zeroizing::new(std::mem::take(&mut self.password)),
-                                    agent_socket,
-                                ));
-                                self.vault_password = false;
-                                self.credential_save.changed();
-                                self.next_id += 1;
-                                self.selected = self.clients.len() - 1;
-                                self.outgoing.zeroize();
-                                self.persist();
                             }
                         }
                     });

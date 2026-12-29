@@ -13,6 +13,9 @@ use std::{
 
 const MAX_TILE_BYTES: usize = 1024 * 1024;
 const MAX_TILE_DIMENSION: u32 = 512;
+const TOPOLOGY_NAME_FONT_SIZE: f32 = 12.0;
+const TOPOLOGY_IP_FONT_SIZE: f32 = 12.0;
+const TOPOLOGY_CLUSTER_ZOOM_THRESHOLD: f32 = 0.75;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum TopologyAction {
@@ -44,12 +47,135 @@ struct ProjectedNode {
     label: String,
     is_subnet: bool,
     ip: Option<String>,
+    subnet: String,
     ports_count: usize,
     port_severity: u8,
     screen: egui::Pos2,
     radius: f32,
     depth: f32,
     scale: f32,
+}
+
+#[derive(Clone, Debug)]
+struct NodeCluster {
+    center: egui::Pos2,
+    radius: f32,
+    count: usize,
+    max_severity: u8,
+    subnet: String,
+    member_ips: Vec<String>,
+}
+
+fn cluster_projected_nodes(
+    projected: &[ProjectedNode],
+    selected_ip: Option<&str>,
+    zoom: f32,
+) -> (Vec<ProjectedNode>, Vec<NodeCluster>) {
+    if zoom >= TOPOLOGY_CLUSTER_ZOOM_THRESHOLD {
+        return (projected.to_vec(), Vec::new());
+    }
+    let cell = ((0.82 - zoom) * 150.0).clamp(36.0, 96.0);
+    let mut unclustered = Vec::with_capacity(projected.len());
+    let mut buckets: BTreeMap<(String, i32, i32), Vec<ProjectedNode>> = BTreeMap::new();
+    for node in projected {
+        let is_selected = node
+            .ip
+            .as_deref()
+            .is_some_and(|ip| selected_ip == Some(ip));
+        if node.is_subnet || is_selected {
+            unclustered.push(node.clone());
+            continue;
+        }
+        let gx = (node.screen.x / cell).floor() as i32;
+        let gy = (node.screen.y / cell).floor() as i32;
+        buckets
+            .entry((node.subnet.clone(), gx, gy))
+            .or_default()
+            .push(node.clone());
+    }
+    let mut clusters = Vec::new();
+    for ((subnet, _, _), members) in buckets {
+        if members.len() < 2 {
+            unclustered.extend(members);
+            continue;
+        }
+        let count = members.len();
+        let sum = members
+            .iter()
+            .fold(egui::Vec2::ZERO, |acc, m| acc + m.screen.to_vec2());
+        let center = (sum / count as f32).to_pos2();
+        let max_severity = members.iter().map(|m| m.port_severity).max().unwrap_or(0);
+        let member_ips = members.iter().filter_map(|m| m.ip.clone()).collect();
+        let radius = (13.0 + (count as f32).sqrt() * 2.5).clamp(15.0, 26.0);
+        clusters.push(NodeCluster {
+            center,
+            radius,
+            count,
+            max_severity,
+            subnet,
+            member_ips,
+        });
+    }
+    unclustered.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+    (unclustered, clusters)
+}
+
+fn place_selected_label_rect(
+    anchor: egui::Pos2,
+    radius: f32,
+    size: egui::Vec2,
+    bounds: egui::Rect,
+    card_rect: Option<egui::Rect>,
+) -> egui::Rect {
+    let mut avail = bounds;
+    if let Some(card) = card_rect {
+        if card.left() - bounds.left() >= size.x + 8.0 {
+            avail.max.x = (card.left() - 6.0).max(avail.min.x);
+        }
+    }
+    let desired_x = anchor.x - size.x * 0.5;
+    let max_x = (avail.right() - size.x).max(avail.left());
+    let x = desired_x.clamp(avail.left(), max_x);
+
+    let below_y = anchor.y + radius + 5.0;
+    let above_y = anchor.y - radius - 5.0 - size.y;
+    let desired_y = if below_y + size.y <= avail.bottom() {
+        below_y
+    } else if above_y >= avail.top() {
+        above_y
+    } else {
+        below_y
+    };
+    let max_y = (avail.bottom() - size.y).max(avail.top());
+    let y = desired_y.clamp(avail.top(), max_y);
+    egui::Rect::from_min_size(egui::pos2(x, y), size)
+}
+
+fn place_secondary_label_rect(
+    anchor: egui::Pos2,
+    radius: f32,
+    size: egui::Vec2,
+    bounds: egui::Rect,
+    card_rect: Option<egui::Rect>,
+    occupied: &[egui::Rect],
+) -> Option<egui::Rect> {
+    let candidate = egui::Rect::from_min_size(
+        egui::pos2(anchor.x - size.x * 0.5, anchor.y + radius + 4.0),
+        size,
+    );
+    if !bounds.contains_rect(candidate) {
+        return None;
+    }
+    if card_rect.is_some_and(|card| card.expand(2.0).intersects(candidate)) {
+        return None;
+    }
+    if occupied
+        .iter()
+        .any(|used| used.intersects(candidate.expand(2.0)))
+    {
+        return None;
+    }
+    Some(candidate)
 }
 
 fn host_port_severity(host: &Host) -> u8 {
@@ -345,13 +471,33 @@ impl NativeTopologyView {
             {
                 actions.push(TopologyAction::StopScan);
             }
-            crate::ui_widgets::pasteable_singleline_with_id(
+            let search_w = (ui.available_width() - 210.0).max(180.0);
+            let search_resp = crate::ui_widgets::pasteable_singleline_with_id(
                 ui,
                 ui.make_persistent_id("topology-search"),
                 egui::TextEdit::singleline(&mut self.search)
-                    .desired_width(180.0)
+                    .desired_width(search_w)
                     .hint_text(crate::i18n::text("msg.f859a812a1fdd863")),
             );
+            if !self.search.trim().is_empty() {
+                let matches: Vec<&Host> = hosts
+                    .iter()
+                    .filter(|h| self.matches_search(h))
+                    .collect();
+                let pressed_enter =
+                    search_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if matches.len() == 1 && (pressed_enter || self.selected_ip.is_none()) {
+                    self.selected_ip = Some(matches[0].ip.clone());
+                } else if pressed_enter && !matches.is_empty() {
+                    let current_matches = self
+                        .selected_ip
+                        .as_deref()
+                        .is_some_and(|sel| matches.iter().any(|h| h.ip == sel));
+                    if !current_matches {
+                        self.selected_ip = Some(matches[0].ip.clone());
+                    }
+                }
+            }
             if ui
                 .add_enabled(
                     !hosts.is_empty() && !export_busy,
@@ -540,9 +686,23 @@ impl NativeTopologyView {
                         ui.end_row();
 
                         for host in filtered {
-                            crate::ui_widgets::copyable_table_cell(ui, &host.ip, &host.ip);
+                            let is_selected = self.selected_ip.as_deref() == Some(host.ip.as_str());
+                            let ip_display = if is_selected {
+                                format!("▸ {}", host.ip)
+                            } else {
+                                host.ip.clone()
+                            };
+                            if crate::ui_widgets::copyable_table_cell(ui, &host.ip, &ip_display)
+                                .clicked()
+                            {
+                                self.selected_ip = Some(host.ip.clone());
+                            }
                             crate::ui_widgets::copyable_table_cell(ui, &host.mac, &host.mac);
-                            crate::ui_widgets::copyable_table_cell(ui, &host.name, &host.name);
+                            if crate::ui_widgets::copyable_table_cell(ui, &host.name, &host.name)
+                                .clicked()
+                            {
+                                self.selected_ip = Some(host.ip.clone());
+                            }
                             crate::ui_widgets::copyable_table_cell(
                                 ui,
                                 &host.interface,
@@ -649,13 +809,26 @@ impl NativeTopologyView {
 
         let center = rect.center();
         let query = self.search.trim().to_lowercase();
+        let matching_subnets: HashSet<&str> = if query.is_empty() {
+            HashSet::new()
+        } else {
+            hosts
+                .iter()
+                .filter(|h| self.matches_search(h))
+                .map(|h| h.subnet.as_str())
+                .collect()
+        };
 
         let mut projected: Vec<ProjectedNode> = self
             .nodes
             .values()
             .filter(|n| {
-                if n.is_subnet || query.is_empty() {
+                if query.is_empty() {
                     return true;
+                }
+                if n.is_subnet {
+                    return matching_subnets.contains(n.subnet.as_str())
+                        || n.label.to_lowercase().contains(&query);
                 }
                 n.ip.as_ref()
                     .and_then(|ip| hosts.iter().find(|h| &h.ip == ip))
@@ -676,6 +849,7 @@ impl NativeTopologyView {
                     label: n.label.clone(),
                     is_subnet: n.is_subnet,
                     ip: n.ip.clone(),
+                    subnet: n.subnet.clone(),
                     ports_count: n.ports_count,
                     port_severity: n.port_severity,
                     screen,
@@ -686,25 +860,53 @@ impl NativeTopologyView {
             })
             .collect();
         projected.sort_by(|a, b| b.depth.total_cmp(&a.depth));
+        let (visible_nodes, clusters) =
+            cluster_projected_nodes(&projected, self.selected_ip.as_deref(), self.zoom);
 
-        let pos_map: HashMap<String, egui::Pos2> = projected
+        let pos_map: HashMap<String, egui::Pos2> = visible_nodes
             .iter()
             .map(|p| (p.key.clone(), p.screen))
             .collect();
 
-        if response.drag_started() {
+        let active_card_rect = if self.selected_ip.is_some() {
+            let card_w = 260.0_f32
+                .min((rect.width() * 0.44).max(160.0))
+                .min((rect.width() - 16.0).max(0.0));
+            let card_left = (rect.right() - card_w - 8.0).max(rect.left() + 8.0);
+            let card_right = (rect.right() - 8.0).max(card_left);
+            let card_top = rect.top() + 8.0;
+            let card_bottom = (rect.bottom() - 8.0).max(card_top);
+            Some(
+                egui::Rect::from_min_max(
+                    egui::pos2(card_left, card_top),
+                    egui::pos2(card_right, card_bottom),
+                )
+                .intersect(rect),
+            )
+        } else {
+            None
+        };
+
+        let drag_origin_inside_card = ui.input(|i| {
+            i.pointer
+                .press_origin()
+                .or_else(|| i.pointer.interact_pos())
+                .is_some_and(|pos| active_card_rect.is_some_and(|r| r.contains(pos)))
+        });
+
+        if response.drag_started() && !drag_origin_inside_card {
             if let Some(pos) = response.interact_pointer_pos() {
-                self.dragged_node = projected
+                self.dragged_node = visible_nodes
                     .iter()
                     .rev()
                     .find(|p| p.screen.distance(pos) <= p.radius + 4.0)
                     .map(|p| p.key.clone());
             }
         }
-        if response.dragged() {
+        if response.dragged() && !drag_origin_inside_card {
             let delta = response.drag_delta();
             if let Some(key) = &self.dragged_node {
-                let scale = projected
+                let scale = visible_nodes
                     .iter()
                     .find(|p| &p.key == key)
                     .map(|p| p.scale.max(0.2))
@@ -727,31 +929,24 @@ impl NativeTopologyView {
         if response.drag_stopped() {
             self.dragged_node = None;
         }
-        let active_card_rect = if self.selected_ip.is_some() {
-            let card_w = 290.0_f32.min((rect.width() - 16.0).max(0.0));
-            let card_left = (rect.right() - card_w - 8.0).max(rect.left() + 8.0);
-            let card_right = (rect.right() - 8.0).max(card_left);
-            let card_top = rect.top() + 8.0;
-            let card_bottom = (rect.bottom() - 8.0).max(card_top);
-            Some(
-                egui::Rect::from_min_max(
-                    egui::pos2(card_left, card_top),
-                    egui::pos2(card_right, card_bottom),
-                )
-                .intersect(rect),
-            )
-        } else {
-            None
-        };
         if response.clicked() {
             if let Some(pos) = response.interact_pointer_pos() {
                 let inside_card = active_card_rect.is_some_and(|r| r.contains(pos));
                 if !inside_card {
-                    let hit = projected
+                    if let Some(hit) = visible_nodes
                         .iter()
                         .rev()
-                        .find(|p| p.screen.distance(pos) <= p.radius + 4.0);
-                    self.selected_ip = hit.and_then(|p| p.ip.clone());
+                        .find(|p| p.screen.distance(pos) <= p.radius + 4.0)
+                    {
+                        self.selected_ip = hit.ip.clone();
+                    } else if clusters
+                        .iter()
+                        .any(|c| c.center.distance(pos) <= c.radius + 4.0)
+                    {
+                        self.zoom = (self.zoom * 1.45).clamp(0.3, 4.0);
+                    } else {
+                        self.selected_ip = None;
+                    }
                 }
             }
         }
@@ -768,34 +963,57 @@ impl NativeTopologyView {
             {
                 painter.line_segment(
                     [a, b],
-                    egui::Stroke::new(1.5_f32, egui::Color32::from_rgba_unmultiplied(245, 190, 90, 90)),
+                    egui::Stroke::new(
+                        1.5_f32,
+                        egui::Color32::from_rgba_unmultiplied(245, 190, 90, 90),
+                    ),
                 );
             }
         }
-        for node in self.nodes.values() {
+        for node in &visible_nodes {
             if node.is_subnet {
                 continue;
             }
             let sub_key = format!("subnet:{}", node.subnet);
-            if let (Some(&a), Some(&b)) = (pos_map.get(&sub_key), pos_map.get(&node.key)) {
+            if let Some(&a) = pos_map.get(&sub_key) {
                 painter.line_segment(
-                    [a, b],
-                    egui::Stroke::new(1.1_f32, egui::Color32::from_rgba_unmultiplied(64, 180, 140, 110)),
+                    [a, node.screen],
+                    egui::Stroke::new(
+                        1.1_f32,
+                        egui::Color32::from_rgba_unmultiplied(64, 180, 140, 110),
+                    ),
+                );
+            }
+        }
+        for cluster in &clusters {
+            let sub_key = format!("subnet:{}", cluster.subnet);
+            if let Some(&a) = pos_map.get(&sub_key) {
+                painter.line_segment(
+                    [a, cluster.center],
+                    egui::Stroke::new(
+                        1.2_f32,
+                        egui::Color32::from_rgba_unmultiplied(64, 180, 140, 120),
+                    ),
                 );
             }
         }
 
         let hovered_key = response.hover_pos().and_then(|pos| {
-            projected
+            visible_nodes
                 .iter()
                 .rev()
                 .find(|p| p.screen.distance(pos) <= p.radius + 4.0)
                 .map(|p| p.key.clone())
         });
+        let hovered_cluster = response.hover_pos().and_then(|pos| {
+            clusters
+                .iter()
+                .position(|c| c.center.distance(pos) <= c.radius + 4.0)
+        });
 
-        let font = egui::FontId::proportional(11.0);
-        let ip_font = egui::FontId::monospace(10.0);
-        for p in &projected {
+        let font = egui::FontId::proportional(TOPOLOGY_NAME_FONT_SIZE);
+        let ip_font = egui::FontId::monospace(TOPOLOGY_IP_FONT_SIZE);
+        for p in &visible_nodes {
             if !rect.expand(40.0).contains(p.screen) {
                 continue;
             }
@@ -828,26 +1046,233 @@ impl NativeTopologyView {
                     ),
                 );
             }
-            if p.scale > 0.55 || p.is_subnet || selected || hovered {
-                let mut lines = p.label.lines();
-                let first_line = lines.next().unwrap_or(&p.label);
-                painter.text(
-                    egui::pos2(p.screen.x, p.screen.y + p.radius + 4.0),
-                    egui::Align2::CENTER_TOP,
-                    first_line,
-                    font.clone(),
-                    egui::Color32::from_rgb(207, 233, 222),
+        }
+
+        for (idx, cluster) in clusters.iter().enumerate() {
+            if !rect.expand(40.0).contains(cluster.center) {
+                continue;
+            }
+            let fill = if cluster.max_severity >= 2 {
+                egui::Color32::from_rgb(176, 46, 46)
+            } else if cluster.max_severity == 1 {
+                egui::Color32::from_rgb(184, 112, 24)
+            } else {
+                egui::Color32::from_rgb(38, 118, 92)
+            };
+            let is_hov = hovered_cluster == Some(idx);
+            painter.circle_filled(cluster.center, cluster.radius, fill);
+            painter.circle_stroke(
+                cluster.center,
+                cluster.radius + 2.0,
+                egui::Stroke::new(
+                    if is_hov { 2.0_f32 } else { 1.4_f32 },
+                    if is_hov {
+                        egui::Color32::WHITE
+                    } else {
+                        egui::Color32::from_rgb(174, 228, 206)
+                    },
+                ),
+            );
+            painter.text(
+                cluster.center,
+                egui::Align2::CENTER_CENTER,
+                format!("+{}", cluster.count),
+                font.clone(),
+                egui::Color32::WHITE,
+            );
+        }
+
+        let label_bounds = rect.shrink(6.0);
+        let mut occupied_labels: Vec<egui::Rect> = Vec::new();
+        for cluster in &clusters {
+            if rect.contains(cluster.center) {
+                occupied_labels.push(
+                    egui::Rect::from_center_size(
+                        cluster.center,
+                        egui::Vec2::splat(cluster.radius * 2.0 + 4.0),
+                    ),
                 );
-                if let Some(second_line) = lines.next() {
-                    painter.text(
-                        egui::pos2(p.screen.x, p.screen.y + p.radius + 17.0),
-                        egui::Align2::CENTER_TOP,
-                        second_line,
-                        ip_font.clone(),
-                        egui::Color32::from_rgb(141, 184, 165),
+            }
+        }
+
+        let layout_node_label = |label: &str, name_color: egui::Color32, ip_color: egui::Color32| {
+            let mut lines = label.lines();
+            let first = lines.next().unwrap_or(label).to_owned();
+            let second = lines.next().map(str::to_owned);
+            let g1 = painter.layout_no_wrap(first, font.clone(), name_color);
+            let g2 = second.map(|s| painter.layout_no_wrap(s, ip_font.clone(), ip_color));
+            let text_w = g1
+                .size()
+                .x
+                .max(g2.as_ref().map_or(0.0, |g| g.size().x));
+            let line_gap = if g2.is_some() { 2.0_f32 } else { 0.0_f32 };
+            let text_h = g1.size().y + line_gap + g2.as_ref().map_or(0.0, |g| g.size().y);
+            (g1, g2, egui::vec2(text_w, text_h), line_gap)
+        };
+
+        // 1. Reserve screen space for the selected node label first (always readable near center and edges).
+        if let Some(selected_node) = visible_nodes.iter().find(|p| {
+            p.ip.as_ref()
+                .is_some_and(|ip| self.selected_ip.as_deref() == Some(ip.as_str()))
+        }) {
+            let (g1, g2, text_size, line_gap) = layout_node_label(
+                &selected_node.label,
+                egui::Color32::WHITE,
+                egui::Color32::from_rgb(255, 214, 158),
+            );
+            let pad = egui::vec2(7.0, 4.0);
+            let pill_size = text_size + pad * 2.0;
+            let pill_rect = place_selected_label_rect(
+                selected_node.screen,
+                selected_node.radius,
+                pill_size,
+                label_bounds,
+                active_card_rect,
+            );
+            if !pill_rect
+                .expand(selected_node.radius + 10.0)
+                .contains(selected_node.screen)
+            {
+                let anchor_clamped = egui::pos2(
+                    selected_node
+                        .screen
+                        .x
+                        .clamp(rect.left() + 2.0, rect.right() - 2.0),
+                    selected_node
+                        .screen
+                        .y
+                        .clamp(rect.top() + 2.0, rect.bottom() - 2.0),
+                );
+                painter.line_segment(
+                    [anchor_clamped, pill_rect.center()],
+                    egui::Stroke::new(
+                        1.2_f32,
+                        egui::Color32::from_rgba_unmultiplied(255, 152, 56, 170),
+                    ),
+                );
+            }
+            painter.rect(
+                pill_rect,
+                5.0,
+                egui::Color32::from_rgba_unmultiplied(10, 26, 34, 242),
+                egui::Stroke::new(1.5_f32, egui::Color32::from_rgb(255, 152, 56)),
+                egui::StrokeKind::Inside,
+            );
+            let y1 = pill_rect.top() + pad.y;
+            let x1 = pill_rect.center().x - g1.size().x * 0.5;
+            let g1_h = g1.size().y;
+            painter.galley(egui::pos2(x1, y1), g1, egui::Color32::WHITE);
+            if let Some(g2) = g2 {
+                let x2 = pill_rect.center().x - g2.size().x * 0.5;
+                painter.galley(
+                    egui::pos2(x2, y1 + g1_h + line_gap),
+                    g2,
+                    egui::Color32::from_rgb(255, 214, 158),
+                );
+            }
+            occupied_labels.push(pill_rect.expand(4.0));
+        }
+
+        // 2. Hovered cluster tooltip label if free.
+        if let Some(c_idx) = hovered_cluster {
+            if let Some(cluster) = clusters.get(c_idx) {
+                let text = crate::tr_format!("msg.744727c7546120f6", count = cluster.count);
+                let g = painter.layout_no_wrap(text, font.clone(), egui::Color32::WHITE);
+                let pad = egui::vec2(6.0, 3.0);
+                let pill_size = g.size() + pad * 2.0;
+                if let Some(pill_rect) = place_secondary_label_rect(
+                    cluster.center,
+                    cluster.radius,
+                    pill_size,
+                    label_bounds,
+                    active_card_rect,
+                    &occupied_labels,
+                ) {
+                    painter.rect(
+                        pill_rect,
+                        4.0,
+                        egui::Color32::from_rgba_unmultiplied(14, 30, 38, 236),
+                        egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(138, 206, 180)),
+                        egui::StrokeKind::Inside,
                     );
+                    painter.galley(pill_rect.min + pad, g, egui::Color32::WHITE);
+                    occupied_labels.push(pill_rect.expand(3.0));
                 }
             }
+        }
+
+        // 3. Secondary labels: hovered node, then subnets, then front-to-back hosts; hide any colliding label.
+        let mut secondary_order: Vec<&ProjectedNode> = Vec::with_capacity(visible_nodes.len());
+        if let Some(hov) = hovered_key.as_deref() {
+            if let Some(n) = visible_nodes.iter().find(|p| {
+                p.key == hov
+                    && !p
+                        .ip
+                        .as_ref()
+                        .is_some_and(|ip| self.selected_ip.as_deref() == Some(ip.as_str()))
+            }) {
+                secondary_order.push(n);
+            }
+        }
+        for p in visible_nodes.iter().rev() {
+            let selected = p
+                .ip
+                .as_ref()
+                .is_some_and(|ip| self.selected_ip.as_deref() == Some(ip.as_str()));
+            let hovered = hovered_key.as_deref() == Some(p.key.as_str());
+            if selected || hovered || !p.is_subnet {
+                continue;
+            }
+            secondary_order.push(p);
+        }
+        for p in visible_nodes.iter().rev() {
+            let selected = p
+                .ip
+                .as_ref()
+                .is_some_and(|ip| self.selected_ip.as_deref() == Some(ip.as_str()));
+            let hovered = hovered_key.as_deref() == Some(p.key.as_str());
+            if selected || hovered || p.is_subnet || p.scale <= 0.55 {
+                continue;
+            }
+            secondary_order.push(p);
+        }
+
+        for p in secondary_order {
+            if !rect.contains(p.screen) {
+                continue;
+            }
+            let (g1, g2, text_size, line_gap) = layout_node_label(
+                &p.label,
+                egui::Color32::from_rgb(207, 233, 222),
+                egui::Color32::from_rgb(141, 184, 165),
+            );
+            let Some(label_rect) = place_secondary_label_rect(
+                p.screen,
+                p.radius,
+                text_size,
+                label_bounds,
+                active_card_rect,
+                &occupied_labels,
+            ) else {
+                continue;
+            };
+            let x1 = label_rect.center().x - g1.size().x * 0.5;
+            let y1 = label_rect.top();
+            let g1_h = g1.size().y;
+            painter.galley(
+                egui::pos2(x1, y1),
+                g1,
+                egui::Color32::from_rgb(207, 233, 222),
+            );
+            if let Some(g2) = g2 {
+                let x2 = label_rect.center().x - g2.size().x * 0.5;
+                painter.galley(
+                    egui::pos2(x2, y1 + g1_h + line_gap),
+                    g2,
+                    egui::Color32::from_rgb(141, 184, 165),
+                );
+            }
+            occupied_labels.push(label_rect.expand(2.0));
         }
 
         if let Some(sel_ip) = self.selected_ip.clone() {

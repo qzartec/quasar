@@ -541,6 +541,339 @@ const PHRASE_OPEN_EXTERNAL_EDITOR: &str = "msg.6b0c922b5f64cbce";
 const PHRASE_CREATE_HARDLINK: &str = "msg.8f30d43c30efc392";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PanelToolbarCommand {
+    Up,
+    Refresh,
+    Search,
+    NewFolder,
+    NewFile,
+    Edit,
+    Transfer,
+    Move,
+    Import,
+    Export,
+    Rename,
+    Delete,
+    Compress,
+    Extract,
+    Permissions,
+    SelectAll,
+    Compare,
+    AuditDisk,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PanelCommandTarget {
+    panel_label: String,
+    path: String,
+}
+
+#[derive(Clone, Debug)]
+struct PanelCommandSpec {
+    command: PanelToolbarCommand,
+    icon: Icon,
+    tooltip: String,
+    enabled: bool,
+}
+
+struct PanelCommandContext<'a> {
+    side: Side,
+    sidebar: bool,
+    connected: bool,
+    has_parent: bool,
+    selected: &'a [Entry],
+    other_panel_available: bool,
+    extended_operations: bool,
+    external_mode: bool,
+    external_target: bool,
+    audit_enabled: bool,
+    destination: Option<PanelCommandTarget>,
+}
+
+impl PanelCommandContext<'_> {
+    fn any_selected(&self) -> bool {
+        !self.selected.is_empty()
+    }
+
+    fn single_selected(&self) -> bool {
+        self.selected.len() == 1
+    }
+
+    fn single_regular(&self) -> bool {
+        self.selected.len() == 1 && self.selected[0].regular
+    }
+
+    fn all_archives(&self) -> bool {
+        !self.selected.is_empty()
+            && self
+                .selected
+                .iter()
+                .all(|entry| entry.regular && archive_file(&entry.name))
+    }
+
+    fn command_enabled(&self, command: PanelToolbarCommand) -> bool {
+        match command {
+            PanelToolbarCommand::Up => self.connected && self.has_parent,
+            PanelToolbarCommand::Refresh => self.connected,
+            PanelToolbarCommand::Search => self.connected,
+            PanelToolbarCommand::NewFolder => self.connected,
+            PanelToolbarCommand::NewFile => self.connected && self.extended_operations,
+            PanelToolbarCommand::Edit => self.connected && self.single_regular(),
+            PanelToolbarCommand::Transfer | PanelToolbarCommand::Move => {
+                !self.sidebar && self.other_panel_available && self.any_selected()
+            }
+            PanelToolbarCommand::Import => self.sidebar && self.connected,
+            PanelToolbarCommand::Export => self.sidebar && self.connected && self.any_selected(),
+            PanelToolbarCommand::Rename => self.connected && self.single_selected(),
+            PanelToolbarCommand::Delete => self.connected && self.any_selected(),
+            PanelToolbarCommand::Compress => {
+                self.connected && self.extended_operations && self.any_selected()
+            }
+            PanelToolbarCommand::Extract => {
+                self.connected && self.extended_operations && self.all_archives()
+            }
+            PanelToolbarCommand::Permissions => {
+                self.connected && self.extended_operations && self.any_selected()
+            }
+            PanelToolbarCommand::SelectAll => !self.sidebar && self.connected,
+            PanelToolbarCommand::Compare => {
+                !self.sidebar && self.external_mode && self.connected && self.external_target
+            }
+            PanelToolbarCommand::AuditDisk => self.audit_enabled,
+        }
+    }
+
+    fn move_icon(&self) -> Icon {
+        if self.external_mode {
+            Icon::Transfer
+        } else if self.side == Side::Local {
+            Icon::ArrowRight
+        } else {
+            Icon::ArrowLeft
+        }
+    }
+
+    fn transfer_tooltip(&self) -> String {
+        if let Some(dest) = &self.destination {
+            crate::tr_format!(
+                "msg.b8855c95e761f017",
+                panel = dest.panel_label.as_str(),
+                path = dest.path.as_str()
+            )
+        } else {
+            crate::i18n::text("msg.67e704f65cbd1e0a").to_owned()
+        }
+    }
+
+    fn move_tooltip(&self) -> String {
+        if let Some(dest) = &self.destination {
+            crate::tr_format!(
+                "msg.f10f0ba6baaafea8",
+                panel = dest.panel_label.as_str(),
+                path = dest.path.as_str()
+            )
+        } else {
+            crate::i18n::text("msg.1ecee06dceb0039d").to_owned()
+        }
+    }
+
+    fn toolbar_specs(&self) -> Vec<PanelCommandSpec> {
+        let mut specs = Vec::with_capacity(16);
+        let mut push = |command: PanelToolbarCommand, icon: Icon, tooltip: String| {
+            specs.push(PanelCommandSpec {
+                command,
+                icon,
+                tooltip,
+                enabled: self.command_enabled(command),
+            });
+        };
+        if self.sidebar {
+            push(
+                PanelToolbarCommand::Up,
+                Icon::Up,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.1a1f22d264470370"),
+                    "Backspace / Alt+Up",
+                ),
+            );
+            push(
+                PanelToolbarCommand::Refresh,
+                Icon::Refresh,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.603e460bf59cac0f"),
+                    "F5",
+                ),
+            );
+            push(
+                PanelToolbarCommand::Search,
+                Icon::Search,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.d665c8fabc160c7f"),
+                    "Ctrl+F",
+                ),
+            );
+            push(
+                PanelToolbarCommand::NewFolder,
+                Icon::NewFolder,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.fcead30f269d035a"),
+                    "Ctrl+Shift+N",
+                ),
+            );
+            push(
+                PanelToolbarCommand::NewFile,
+                Icon::File,
+                crate::i18n::text("msg.590f13962f91d170").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Import,
+                Icon::Upload,
+                crate::i18n::text("msg.9ad00ed07130dbfe").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Export,
+                Icon::Download,
+                crate::i18n::text("msg.5fada1cf782d881c").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Edit,
+                Icon::Edit,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.59792556fd068248"),
+                    "Enter / F4",
+                ),
+            );
+            push(
+                PanelToolbarCommand::Rename,
+                Icon::Rename,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.194306e20807e8a7"),
+                    "F2",
+                ),
+            );
+            push(
+                PanelToolbarCommand::Delete,
+                Icon::Delete,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.be99b13612015a48"),
+                    "Del",
+                ),
+            );
+            push(
+                PanelToolbarCommand::Compress,
+                Icon::Archive,
+                crate::i18n::text("msg.b07d354e8edcb1fc").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Extract,
+                Icon::Extract,
+                crate::i18n::text("msg.fafc7570cb373067").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Permissions,
+                Icon::Permissions,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.94cb2e28c3d22d94"),
+                    "Alt+Enter",
+                ),
+            );
+            push(
+                PanelToolbarCommand::AuditDisk,
+                Icon::DiskAuditor,
+                crate::troy_audit::strings::toolbar_tooltip().to_owned(),
+            );
+        } else {
+            push(
+                PanelToolbarCommand::Up,
+                Icon::Up,
+                crate::i18n::text("msg.10a33903dcebeafa").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Refresh,
+                Icon::Refresh,
+                crate::i18n::text("msg.c6fd868c9d5594cb").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Search,
+                Icon::Search,
+                crate::i18n::text("msg.3d38665994db0412").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Edit,
+                Icon::Edit,
+                crate::i18n::text("msg.21f9283d12c2b222").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Transfer,
+                Icon::Copy,
+                self.transfer_tooltip(),
+            );
+            push(
+                PanelToolbarCommand::Move,
+                self.move_icon(),
+                self.move_tooltip(),
+            );
+            push(
+                PanelToolbarCommand::Rename,
+                Icon::Rename,
+                crate::i18n::text("msg.cdeba1059e6387e5").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Delete,
+                Icon::Delete,
+                crate::i18n::text("msg.9c1904dffc4bc0cd").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Compress,
+                Icon::Archive,
+                crate::i18n::text("msg.b07d354e8edcb1fc").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Extract,
+                Icon::Extract,
+                crate::i18n::text("msg.f4d3777d558b8f8b").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::Permissions,
+                Icon::Permissions,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.94cb2e28c3d22d94"),
+                    "Alt+Enter",
+                ),
+            );
+            push(
+                PanelToolbarCommand::NewFolder,
+                Icon::NewFolder,
+                crate::i18n::text("msg.9d9ff3f6d16ec321").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::NewFile,
+                Icon::File,
+                crate::i18n::text("msg.590f13962f91d170").to_owned(),
+            );
+            push(
+                PanelToolbarCommand::SelectAll,
+                Icon::SelectAll,
+                crate::i18n::text("msg.1879ac90e26cec1d").to_owned(),
+            );
+            if self.external_mode {
+                push(
+                    PanelToolbarCommand::Compare,
+                    Icon::Compare,
+                    crate::i18n::text("msg.6a49439ee3d844dc").to_owned(),
+                );
+            }
+            push(
+                PanelToolbarCommand::AuditDisk,
+                Icon::DiskAuditor,
+                crate::troy_audit::strings::toolbar_tooltip().to_owned(),
+            );
+        }
+        specs
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RowMenuAction {
     Open,
     OpenTerminalHere,
@@ -879,6 +1212,7 @@ enum Event {
     Action(Action),
     Backup(Entry),
     OpenTerminalHere(String),
+    #[allow(dead_code)]
     OpenPanels,
     AuditDisk,
     DropError(String),
@@ -1421,6 +1755,27 @@ pub(in crate::files) fn error_banner(ui: &mut egui::Ui, message: &str) -> bool {
     dismissed
 }
 
+fn format_symbolic_mode(mode: u32) -> String {
+    let mut s = String::with_capacity(9);
+    let specs = [
+        (0o400, 0o200, 0o100, 0o4000, 's', 'S'),
+        (0o040, 0o020, 0o010, 0o2000, 's', 'S'),
+        (0o004, 0o002, 0o001, 0o1000, 't', 'T'),
+    ];
+    for (r, w, x, special, lower, upper) in specs {
+        s.push(if mode & r != 0 { 'r' } else { '-' });
+        s.push(if mode & w != 0 { 'w' } else { '-' });
+        let ch = match (mode & x != 0, mode & special != 0) {
+            (true, true) => lower,
+            (false, true) => upper,
+            (true, false) => 'x',
+            (false, false) => '-',
+        };
+        s.push(ch);
+    }
+    s
+}
+
 fn archive_file(name: &str) -> bool {
     [
         ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2", ".tbz2", ".zip",
@@ -1694,33 +2049,21 @@ fn compare_entries(a: &Entry, b: &Entry, col: SortColumn, desc: bool) -> std::cm
         return dir_ord;
     }
     let name_ord = || {
-        a.name
-            .to_lowercase()
-            .cmp(&b.name.to_lowercase())
-            .then_with(|| a.name.cmp(&b.name))
+        crate::file_picker::natural_cmp(&a.name, &b.name).then_with(|| a.path.cmp(&b.path))
     };
     let primary = match col {
-        SortColumn::Name => name_ord(),
-        SortColumn::Type => file_type_label(a)
-            .to_lowercase()
-            .cmp(&file_type_label(b).to_lowercase())
-            .then_with(name_ord),
-        SortColumn::Size => a
-            .size
-            .unwrap_or(0)
-            .cmp(&b.size.unwrap_or(0))
-            .then_with(name_ord),
-        SortColumn::Modified => a
-            .modified
-            .unwrap_or(0)
-            .cmp(&b.modified.unwrap_or(0))
-            .then_with(name_ord),
+        SortColumn::Name => {
+            let ord = crate::file_picker::natural_cmp(&a.name, &b.name);
+            if desc { ord.reverse() } else { ord }
+        }
+        SortColumn::Type => {
+            let ord = crate::file_picker::natural_cmp(&file_type_label(a), &file_type_label(b));
+            if desc { ord.reverse() } else { ord }
+        }
+        SortColumn::Size => crate::file_picker::cmp_known_first(a.size, b.size, desc),
+        SortColumn::Modified => crate::file_picker::cmp_known_first(a.modified, b.modified, desc),
     };
-    if desc {
-        primary.reverse()
-    } else {
-        primary
-    }
+    primary.then_with(name_ord)
 }
 
 fn flatten(
@@ -1906,11 +2249,28 @@ fn render(
     let mut requests = Vec::new();
     let mut revealed = false;
     let selected = items(view, cache, side);
-    let single = selected.len() == 1;
     let mount_root = if side == Side::Local {
         view.local_mount_root.clone()
     } else {
         None
+    };
+    let up_target = parent_clamped(side, root, mount_root.as_deref());
+    let audit_enabled = connected && {
+        let policy = crate::enterprise_policy::current();
+        policy.allow_ssh || policy.allow_sftp
+    };
+    let sidebar_commands = PanelCommandContext {
+        side,
+        sidebar,
+        connected,
+        has_parent: up_target != root,
+        selected: &selected,
+        other_panel_available: !sidebar && connected && remote_available,
+        extended_operations,
+        external_mode: false,
+        external_target: false,
+        audit_enabled,
+        destination: None,
     };
     if connected && !root.is_empty() {
         view.history.record(root);
@@ -1919,160 +2279,39 @@ fn render(
         view.bind(format!("{endpoint}\0{root}"));
         if sidebar {
             ui.horizontal_wrapped(|ui| {
-                let up_target = parent_clamped(side, root, mount_root.as_deref());
-                let up_tip = crate::ui_widgets::tooltip_with_shortcut(
-                    crate::i18n::text("msg.1a1f22d264470370"),
-                    "Backspace / Alt+Up",
-                );
-                if icon_button(
-                    ui,
-                    Icon::Up,
-                    &up_tip,
-                    false,
-                    connected && up_target != root,
-                )
-                .clicked()
-                {
-                    events.push(Event::Navigate(up_target));
-                }
-                let refresh_tip = crate::ui_widgets::tooltip_with_shortcut(
-                    crate::i18n::text("msg.603e460bf59cac0f"),
-                    "F5",
-                );
-                if icon_button(ui, Icon::Refresh, &refresh_tip, false, connected).clicked() {
-                    events.push(Event::Refresh);
-                }
-                let search_tip = crate::ui_widgets::tooltip_with_shortcut(
-                    crate::i18n::text("msg.d665c8fabc160c7f"),
-                    "Ctrl+F",
-                );
-                if icon_button(ui, Icon::Search, &search_tip, false, connected).clicked() {
-                    events.push(Event::Search);
-                }
-                let mkdir_tip = crate::ui_widgets::tooltip_with_shortcut(
-                    crate::i18n::text("msg.fcead30f269d035a"),
-                    "Ctrl+Shift+N",
-                );
-                if icon_button(ui, Icon::NewFolder, &mkdir_tip, false, connected).clicked() {
-                    start_create(view, side, root, cache);
-                }
-                if icon_button(
-                    ui,
-                    Icon::File,
-                    crate::i18n::text("msg.590f13962f91d170"),
-                    false,
-                    connected && extended_operations,
-                )
-                .clicked()
-                {
-                    start_create_kind(view, side, root, cache, true);
-                }
-                if icon_button(
-                    ui,
-                    Icon::Transfer,
-                    if sidebar {
-                        crate::i18n::text("msg.f4bfba424cabc11e")
-                    } else {
-                        crate::i18n::text("msg.78f3d551f326c32c")
-                    },
-                    false,
-                    sidebar || connected && remote_available && !selected.is_empty(),
-                )
-                .clicked()
-                {
-                    events.push(if sidebar {
-                        Event::OpenPanels
-                    } else {
-                        Event::Action(Action::Transfer)
-                    });
-                }
-                for (icon, tip, action, enabled) in [
-                    (
-                        Icon::Upload,
-                        crate::i18n::text("msg.9ad00ed07130dbfe"),
-                        Action::Import,
-                        connected,
-                    ),
-                    (
-                        Icon::Download,
-                        crate::i18n::text("msg.5fada1cf782d881c"),
-                        Action::Export,
-                        connected && !selected.is_empty(),
-                    ),
-                    (
-                        Icon::Edit,
-                        crate::i18n::text("msg.59792556fd068248"),
-                        Action::Edit,
-                        connected && single && selected[0].regular,
-                    ),
-                    (
-                        Icon::Rename,
-                        crate::i18n::text("msg.194306e20807e8a7"),
-                        Action::Rename,
-                        connected && single,
-                    ),
-                    (
-                        Icon::Delete,
-                        crate::i18n::text("msg.be99b13612015a48"),
-                        Action::Delete,
-                        connected && !selected.is_empty(),
-                    ),
-                    (
-                        Icon::Archive,
-                        crate::i18n::text("msg.b07d354e8edcb1fc"),
-                        Action::Compress,
-                        connected && !selected.is_empty(),
-                    ),
-                    (
-                        Icon::Extract,
-                        crate::i18n::text("msg.fafc7570cb373067"),
-                        Action::Extract,
-                        connected
-                            && !selected.is_empty()
-                            && selected
-                                .iter()
-                                .all(|entry| entry.regular && archive_file(&entry.name)),
-                    ),
-                    (
-                        Icon::Power,
-                        crate::i18n::text("msg.94cb2e28c3d22d94"),
-                        Action::Permissions,
-                        connected && !selected.is_empty(),
-                    ),
-                ] {
-                    let enabled = enabled
-                        && (extended_operations
-                            || !matches!(
-                                action,
-                                Action::Compress | Action::Extract | Action::Permissions
-                            ));
-                    let tip_with_shortcut = match action {
-                        Action::Edit => crate::ui_widgets::tooltip_with_shortcut(tip, "Enter / F4"),
-                        Action::Rename => crate::ui_widgets::tooltip_with_shortcut(tip, "F2"),
-                        Action::Delete => crate::ui_widgets::tooltip_with_shortcut(tip, "Del"),
-                        Action::Permissions => {
-                            crate::ui_widgets::tooltip_with_shortcut(tip, "Alt+Enter")
+                for spec in sidebar_commands.toolbar_specs() {
+                    let response = icon_button(ui, spec.icon, &spec.tooltip, false, spec.enabled);
+                    
+                    if response.clicked() {
+                        match spec.command {
+                            PanelToolbarCommand::Up => events.push(Event::Navigate(up_target.clone())),
+                            PanelToolbarCommand::Refresh => events.push(Event::Refresh),
+                            PanelToolbarCommand::Search => events.push(Event::Search),
+                            PanelToolbarCommand::NewFolder => start_create(view, side, root, cache),
+                            PanelToolbarCommand::NewFile => {
+                                start_create_kind(view, side, root, cache, true)
+                            }
+                            PanelToolbarCommand::Import => events.push(Event::Action(Action::Import)),
+                            PanelToolbarCommand::Export => events.push(Event::Action(Action::Export)),
+                            PanelToolbarCommand::Edit => events.push(Event::Action(Action::Edit)),
+                            PanelToolbarCommand::Rename => events.push(Event::Action(Action::Rename)),
+                            PanelToolbarCommand::Delete => events.push(Event::Action(Action::Delete)),
+                            PanelToolbarCommand::Compress => {
+                                events.push(Event::Action(Action::Compress))
+                            }
+                            PanelToolbarCommand::Extract => {
+                                events.push(Event::Action(Action::Extract))
+                            }
+                            PanelToolbarCommand::Permissions => {
+                                events.push(Event::Action(Action::Permissions))
+                            }
+                            PanelToolbarCommand::AuditDisk => events.push(Event::AuditDisk),
+                            PanelToolbarCommand::Transfer
+                            | PanelToolbarCommand::Move
+                            | PanelToolbarCommand::SelectAll
+                            | PanelToolbarCommand::Compare => {}
                         }
-                        _ => tip.to_owned(),
-                    };
-                    if icon_button(ui, icon, &tip_with_shortcut, false, enabled).clicked() {
-                        events.push(Event::Action(action));
                     }
-                }
-                let audit_enabled = connected && {
-                    let policy = crate::enterprise_policy::current();
-                    policy.allow_ssh || policy.allow_sftp
-                };
-                if icon_button(
-                    ui,
-                    Icon::DiskAuditor,
-                    crate::troy_audit::strings::toolbar_tooltip(),
-                    false,
-                    audit_enabled,
-                )
-                .clicked()
-                {
-                    events.push(Event::AuditDisk);
                 }
             });
         }
@@ -2847,7 +3086,7 @@ fn render(
                         }
                     }
                     if connected && index == 0 && response.clicked() {
-                        let destination = parent(side, root);
+                        let destination = parent_clamped(side, root, mount_root.as_deref());
                         if destination != root {
                             events.push(Event::Navigate(destination));
                         }
@@ -3102,22 +3341,24 @@ fn render(
             && !egui::Popup::is_any_open(ui.ctx())
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
         {
-            let any = !selected.is_empty();
-            let single_file = selected.len() == 1 && selected[0].regular;
-            if any
+            if sidebar_commands.command_enabled(PanelToolbarCommand::Delete)
                 && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Delete)
                     || consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F8))
             {
                 events.push(Event::Action(Action::Delete));
-            } else if selected.len() == 1
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Rename)
                 && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F2)
             {
                 events.push(Event::Action(Action::Rename));
-            } else if single_file
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Edit)
                 && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F3)
                     || consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F4))
             {
                 events.push(Event::Action(Action::Edit));
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Permissions)
+                && consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::Enter)
+            {
+                events.push(Event::Action(Action::Permissions));
             } else if selected.len() == 1
                 && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Enter)
             {
@@ -3132,27 +3373,29 @@ fn render(
                         entries.iter().map(|entry| entry.path.clone()).collect();
                     view.selection.anchor = entries.first().map(|entry| entry.path.clone());
                 }
-            } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F) {
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Search)
+                && consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F)
+            {
                 events.push(Event::Search);
-            } else if consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F5)
-                || consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R)
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Refresh)
+                && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F5)
+                    || consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R))
             {
                 events.push(Event::Refresh);
-            } else if consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
-                || consume_exact_key(
-                    ui,
-                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                    egui::Key::N,
-                )
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::NewFolder)
+                && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
+                    || consume_exact_key(
+                        ui,
+                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                        egui::Key::N,
+                    ))
             {
                 start_create(view, side, root, cache);
-            } else if view.type_ahead.prefix.is_empty()
+            } else if sidebar_commands.command_enabled(PanelToolbarCommand::Up)
+                && view.type_ahead.prefix.is_empty()
                 && consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Backspace)
             {
-                let up = parent_clamped(side, root, mount_root.as_deref());
-                if up != root {
-                    events.push(Event::Navigate(up));
-                }
+                events.push(Event::Navigate(up_target.clone()));
             }
         }
         ui.spacing_mut().item_spacing.y = spacing;
@@ -3522,6 +3765,24 @@ impl Manager {
             );
         }
     }
+    fn commander_destination(&self, side: Side) -> Option<PanelCommandTarget> {
+        if self.external_mode {
+            return None;
+        }
+        if side == Side::Local {
+            (self.connected && !self.explorer_root.is_empty()).then(|| PanelCommandTarget {
+                panel_label: crate::i18n::text("msg.1174187602ab20d1").to_owned(),
+                path: self.explorer_root.clone(),
+            })
+        } else {
+            let path = self.local_cwd.to_string_lossy().into_owned();
+            (!path.is_empty()).then(|| PanelCommandTarget {
+                panel_label: crate::i18n::text("msg.9329c3a242fdaae8").to_owned(),
+                path,
+            })
+        }
+    }
+
     pub(super) fn commander_toolbar(&mut self, ui: &mut egui::Ui) {
         if (!ui.ctx().egui_wants_keyboard_input() || self.has_panel_focus(ui.ctx()))
             && !crate::ui_dialogs::modal_is_open(ui.ctx())
@@ -3542,7 +3803,7 @@ impl Manager {
             self.explorer_root.clone()
         };
         let selected = self.selected_items(side);
-        let single_file = selected.len() == 1 && selected[0].regular;
+        
         
         let mut action = None;
         let mut search = false;
@@ -3558,187 +3819,63 @@ impl Manager {
             None
         };
         let up_target = parent_clamped(side, &root, mount_root.as_deref());
+        let other_panel_available = if self.external_mode {
+            self.external_target && connected
+        } else {
+            self.connected
+        };
+        let cmd_ctx = PanelCommandContext {
+            side,
+            sidebar: false,
+            connected,
+            has_parent: up_target != root,
+            selected: &selected,
+            other_panel_available,
+            extended_operations: !self.ftp_mode || side == Side::Local,
+            external_mode: self.external_mode,
+            external_target: self.external_target,
+            audit_enabled: self.can_audit_active_panel(side),
+            destination: self.commander_destination(side),
+        };
+        let specs = cmd_ctx.toolbar_specs();
+        
+        let mut request_compare = false;
+        let mut request_audit = false;
         ui.horizontal_wrapped(|ui| {
-            let up_button = icon_button(
-                ui,
-                Icon::Up,
-                crate::i18n::text("msg.10a33903dcebeafa"),
-                false,
-                connected && up_target != root,
-            );
-            
-            if up_button.clicked() {
-                up = true;
-            }
-            if icon_button(
-                ui,
-                Icon::Refresh,
-                crate::i18n::text("msg.c6fd868c9d5594cb"),
-                false,
-                connected,
-            )
-            .clicked()
-            {
-                refresh = true;
-            }
-            if icon_button(
-                ui,
-                Icon::Search,
-                crate::i18n::text("msg.3d38665994db0412"),
-                false,
-                connected,
-            )
-            .clicked()
-            {
-                search = true;
-            }
-            let commands = [
-                (
-                    Icon::Edit,
-                    crate::i18n::text("msg.21f9283d12c2b222"),
-                    Action::Edit,
-                    connected && single_file,
-                ),
-                (
-                    Icon::Transfer,
-                    crate::i18n::text("msg.67e704f65cbd1e0a"),
-                    Action::Transfer,
-                    (if self.external_mode {
-                        self.external_target && connected
-                    } else {
-                        self.connected
-                    }) && !selected.is_empty(),
-                ),
-                (
-                    Icon::Cut,
-                    crate::i18n::text("msg.1ecee06dceb0039d"),
-                    Action::Move,
-                    (if self.external_mode {
-                        self.external_target && connected
-                    } else {
-                        self.connected
-                    }) && !selected.is_empty(),
-                ),
-                (
-                    Icon::Rename,
-                    crate::i18n::text("msg.cdeba1059e6387e5"),
-                    Action::Rename,
-                    connected && selected.len() == 1,
-                ),
-                (
-                    Icon::Delete,
-                    crate::i18n::text("msg.9c1904dffc4bc0cd"),
-                    Action::Delete,
-                    connected && !selected.is_empty(),
-                ),
-                (
-                    Icon::Archive,
-                    crate::i18n::text("msg.b07d354e8edcb1fc"),
-                    Action::Compress,
-                    connected && !selected.is_empty(),
-                ),
-                (
-                    Icon::Extract,
-                    crate::i18n::text("msg.f4d3777d558b8f8b"),
-                    Action::Extract,
-                    connected
-                        && !selected.is_empty()
-                        && selected
-                            .iter()
-                            .all(|entry| entry.regular && archive_file(&entry.name)),
-                ),
-                (
-                    Icon::Permissions,
-                    crate::i18n::text("msg.94cb2e28c3d22d94"),
-                    Action::Permissions,
-                    connected && !selected.is_empty(),
-                ),
-            ];
-            
-            for (icon, label, command, enabled) in commands {
-                let enabled = enabled
-                    && (!self.ftp_mode
-                        || side == Side::Local
-                        || !matches!(
-                            command,
-                            Action::Compress | Action::Extract | Action::Permissions
-                        ));
-                let perm_tip = crate::ui_widgets::tooltip_with_shortcut(label, "Alt+Enter");
-                let response = icon_button(
-                    ui,
-                    icon,
-                    if command == Action::Permissions {
-                        &perm_tip
-                    } else {
-                        label
-                    },
-                    false,
-                    enabled,
-                );
+            for spec in &specs {
+                let response = icon_button(ui, spec.icon, &spec.tooltip, false, spec.enabled);
                 
                 if response.clicked() {
-                    action = Some(command);
+                    match spec.command {
+                        PanelToolbarCommand::Up => up = true,
+                        PanelToolbarCommand::Refresh => refresh = true,
+                        PanelToolbarCommand::Search => search = true,
+                        PanelToolbarCommand::Edit => action = Some(Action::Edit),
+                        PanelToolbarCommand::Transfer => action = Some(Action::Transfer),
+                        PanelToolbarCommand::Move => action = Some(Action::Move),
+                        PanelToolbarCommand::Rename => action = Some(Action::Rename),
+                        PanelToolbarCommand::Delete => action = Some(Action::Delete),
+                        PanelToolbarCommand::Compress => action = Some(Action::Compress),
+                        PanelToolbarCommand::Extract => action = Some(Action::Extract),
+                        PanelToolbarCommand::Permissions => action = Some(Action::Permissions),
+                        PanelToolbarCommand::NewFolder => create = true,
+                        PanelToolbarCommand::NewFile => create_file = true,
+                        PanelToolbarCommand::SelectAll => select_all = true,
+                        PanelToolbarCommand::Compare => request_compare = true,
+                        PanelToolbarCommand::AuditDisk => request_audit = true,
+                        PanelToolbarCommand::Import | PanelToolbarCommand::Export => {}
+                    }
                 }
-            }
-            if icon_button(
-                ui,
-                Icon::NewFolder,
-                crate::i18n::text("msg.9d9ff3f6d16ec321"),
-                false,
-                connected,
-            )
-            .clicked()
-            {
-                create = true;
-            }
-            if icon_button(
-                ui,
-                Icon::File,
-                crate::i18n::text("msg.590f13962f91d170"),
-                false,
-                connected && (!self.ftp_mode || side == Side::Local),
-            )
-            .clicked()
-            {
-                create_file = true;
-            }
-            if icon_button(
-                ui,
-                Icon::SelectAll,
-                crate::i18n::text("msg.1879ac90e26cec1d"),
-                false,
-                connected,
-            )
-            .clicked()
-            {
-                select_all = true;
-            }
-            if self.external_mode {
-                let compare = icon_button(
-                    ui,
-                    Icon::Compare,
-                    crate::i18n::text("msg.6a49439ee3d844dc"),
-                    false,
-                    connected && self.external_target,
-                );
-                if compare.clicked() {
-                    ui.ctx()
-                        .data_mut(|d| d.insert_temp(egui::Id::unique("commander-compare-request"), true));
-                }
-            }
-            let audit_enabled = self.can_audit_active_panel(side);
-            let audit_btn = icon_button(
-                ui,
-                Icon::DiskAuditor,
-                crate::troy_audit::strings::toolbar_tooltip(),
-                false,
-                audit_enabled,
-            );
-            
-            if audit_btn.clicked() {
-                self.request_troy_audit_for_side(ui.ctx(), side);
             }
         });
+        if request_compare {
+            ui.ctx().data_mut(|d| {
+                d.insert_temp(egui::Id::unique("commander-compare-request"), true);
+            });
+        }
+        if request_audit {
+            self.request_troy_audit_for_side(ui.ctx(), side);
+        }
         let active_inline = if side == Side::Local {
             self.panels.local.inline.is_some()
         } else {
@@ -3766,37 +3903,37 @@ impl Manager {
                 (
                     egui::Key::F2,
                     Action::Rename,
-                    connected && selected.len() == 1,
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Rename),
                 ),
-                (egui::Key::F3, Action::Edit, connected && single_file),
-                (egui::Key::F4, Action::Edit, connected && single_file),
+                (
+                    egui::Key::F3,
+                    Action::Edit,
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Edit),
+                ),
+                (
+                    egui::Key::F4,
+                    Action::Edit,
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Edit),
+                ),
                 (
                     egui::Key::F5,
                     Action::Transfer,
-                    (if self.external_mode {
-                        self.external_target && connected
-                    } else {
-                        self.connected
-                    }) && !selected.is_empty(),
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Transfer),
                 ),
                 (
                     egui::Key::F6,
                     Action::Move,
-                    (if self.external_mode {
-                        self.external_target && connected
-                    } else {
-                        self.connected
-                    }) && !selected.is_empty(),
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Move),
                 ),
                 (
                     egui::Key::F8,
                     Action::Delete,
-                    connected && !selected.is_empty(),
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Delete),
                 ),
                 (
                     egui::Key::Delete,
                     Action::Delete,
-                    connected && !selected.is_empty(),
+                    cmd_ctx.command_enabled(PanelToolbarCommand::Delete),
                 ),
             ] {
                 if enabled && consume_exact_key(ui, egui::Modifiers::NONE, key) {
@@ -3833,7 +3970,7 @@ impl Manager {
                     view.type_ahead.clear();
                     self.focus_panel(ui.ctx(), side);
                 } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::Enter) {
-                    if !selected.is_empty() && (!self.ftp_mode || side == Side::Local) {
+                    if cmd_ctx.command_enabled(PanelToolbarCommand::Permissions) {
                         action = Some(Action::Permissions);
                     }
                 } else if consume_exact_key(ui, egui::Modifiers::SHIFT, egui::Key::Enter) {
@@ -3890,7 +4027,9 @@ impl Manager {
                     if let Some(next) = view.history.go_forward() {
                         navigate_to = Some(next);
                     }
-                } else if consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowUp) {
+                } else if cmd_ctx.command_enabled(PanelToolbarCommand::Up)
+                    && consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::ArrowUp)
+                {
                     up = true;
                 } else if consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::L)
                     || consume_exact_key(ui, egui::Modifiers::ALT, egui::Key::D)
@@ -3902,18 +4041,22 @@ impl Manager {
                     };
                     view.focus_address = true;
                 }
-                search |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F);
-                create |= consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
-                    || consume_exact_key(
-                        ui,
-                        egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
-                        egui::Key::N,
-                    );
-                if !active_type_ahead {
+                search |= cmd_ctx.command_enabled(PanelToolbarCommand::Search)
+                    && consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::F);
+                create |= cmd_ctx.command_enabled(PanelToolbarCommand::NewFolder)
+                    && (consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::F7)
+                        || consume_exact_key(
+                            ui,
+                            egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                            egui::Key::N,
+                        ));
+                if !active_type_ahead && cmd_ctx.command_enabled(PanelToolbarCommand::Up) {
                     up |= consume_exact_key(ui, egui::Modifiers::NONE, egui::Key::Backspace);
                 }
-                refresh |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R);
-                select_all |= consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::A);
+                refresh |= cmd_ctx.command_enabled(PanelToolbarCommand::Refresh)
+                    && consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::R);
+                select_all |= cmd_ctx.command_enabled(PanelToolbarCommand::SelectAll)
+                    && consume_exact_key(ui, egui::Modifiers::COMMAND, egui::Key::A);
             }
         }
         if search {
@@ -4647,7 +4790,13 @@ impl Manager {
         let snapshot = troy_platform::TaskQueueSnapshot { tasks, aggregate: agg };
         let palette = crate::troy_audit::window::quasar_troy_palette(ctx, false);
         let mut pos_changed = false;
-        let actions = troy_ui::show_task_queue_overlay_positioned_with_strings(
+        let overlay_ctx = troy_ui::TaskOverlayContext {
+            streamer_mode: false,
+            skipped_items: None,
+            hide_pause: true,
+            hide_restore: true,
+        };
+        let actions = troy_ui::show_task_queue_overlay_with_context(
             ctx,
             &snapshot,
             troy_model::SizeUnit::Iec,
@@ -4655,6 +4804,7 @@ impl Manager {
             &mut self.panels.copy_overlay.saved_pos,
             &mut pos_changed,
             &crate::troy_audit::strings::QuasarTroyStrings,
+            &overlay_ctx,
         );
 
         for action in actions {
@@ -5139,6 +5289,10 @@ impl Manager {
                 );
             }
             Action::Move => {
+                if !self.connected {
+                    self.set_file_error_phrase("msg.eb004ffc691a631f");
+                    return;
+                }
                 let directory = if side == Side::Remote {
                     self.local_cwd.to_string_lossy().into_owned()
                 } else {
@@ -5545,11 +5699,18 @@ impl Manager {
 
         match req.protocol {
             AuditProtocol::Local => {
-                let dir = if req.path.is_dir() {
+                let raw = req.path.to_string_lossy();
+                let is_network = raw.starts_with("\\\\")
+                    || raw.starts_with("//")
+                    || raw.contains("/gvfs/")
+                    || raw.starts_with("/mnt/")
+                    || raw.starts_with("/media/");
+                let dir = if !is_network && req.path.is_dir() {
                     req.path.clone()
                 } else {
                     req.path
                         .parent()
+                        .filter(|p| !p.as_os_str().is_empty())
                         .map(Path::to_path_buf)
                         .unwrap_or_else(|| req.path.clone())
                 };
@@ -6067,18 +6228,14 @@ impl Manager {
                         .unwrap_or_else(|| "sftp".to_owned());
                     if target == Side::Remote {
                         if let Some(existing) = self.remote_entry_in_tree(&destination) {
-                            let local_meta = std::fs::symlink_metadata(&entry.path).ok();
                             let prompt = crate::transfer_stage::ConflictPrompt {
                                 id: self.next_conflict_prompt_id(),
                                 batch_id,
                                 source: crate::transfer_stage::ConflictSideMeta {
                                     host: "local".to_owned(),
                                     path: entry.path.clone(),
-                                    size: local_meta.as_ref().map(|m| m.len()).or(entry.size),
-                                    mtime: local_meta
-                                        .as_ref()
-                                        .and_then(|m| system_time_secs(m.modified().ok()))
-                                        .or(entry.modified),
+                                    size: entry.size,
+                                    mtime: entry.modified,
                                 },
                                 target: crate::transfer_stage::ConflictSideMeta {
                                     host: remote_host,
@@ -6115,8 +6272,8 @@ impl Manager {
                             );
                             continue;
                         }
-                    } else if let Ok(existing_meta) = std::fs::symlink_metadata(&destination) {
-                        if existing_meta.is_file() && !sftp::local_link(&existing_meta) {
+                    } else if let Some(existing) = self.local_entry_in_tree(&destination) {
+                        if existing.regular && !existing.directory {
                             let prompt = crate::transfer_stage::ConflictPrompt {
                                 id: self.next_conflict_prompt_id(),
                                 batch_id,
@@ -6129,8 +6286,8 @@ impl Manager {
                                 target: crate::transfer_stage::ConflictSideMeta {
                                     host: "local".to_owned(),
                                     path: destination.clone(),
-                                    size: Some(existing_meta.len()),
-                                    mtime: system_time_secs(existing_meta.modified().ok()),
+                                    size: existing.size,
+                                    mtime: existing.modified,
                                 },
                                 is_prod: false,
                             };
@@ -6449,6 +6606,17 @@ impl Manager {
                 .find(|job| job.id == *id)
                 .is_none_or(|job| job.finished && !job.succeeded)
         });
+        if failed_job && self.error.is_empty() {
+            if let Some(detail) = export.jobs.iter().find_map(|id| {
+                self.jobs
+                    .iter()
+                    .find(|job| job.id == *id && job.finished && !job.succeeded)
+                    .map(|job| job.state.display())
+                    .filter(|text| !text.is_empty())
+            }) {
+                self.error = detail;
+            }
+        }
         let changed_endpoint =
             !export.jobs.is_empty() && (!self.connected || export.endpoint != self.endpoint());
         if failed_job || changed_endpoint || export.completed {
@@ -6989,14 +7157,103 @@ impl Manager {
                     }
                     Dialog::Permissions { mode, readonly, .. } => {
                         if side == Side::Remote {
-                            crate::ui_widgets::field_label(
-                                ui,
-                                crate::i18n::text("msg.ee8810da1a894589"),
-                            );
-                            crate::ui_widgets::pasteable_singleline(
-                                ui,
-                                egui::TextEdit::singleline(mode),
-                            );
+                            let parsed = u32::from_str_radix(mode.trim(), 8)
+                                .ok()
+                                .filter(|&m| m <= 0o7777);
+                            let mut bits = parsed.unwrap_or(0o644);
+                            let enabled = parsed.is_some();
+                            let mut changed = false;
+
+                            egui::Grid::new("remote-permissions-grid")
+                                .num_columns(4)
+                                .spacing([12.0, 6.0])
+                                .show(ui, |ui| {
+                                    ui.label("");
+                                    ui.strong(crate::i18n::text("msg.1919a311997d1242"));
+                                    ui.strong(crate::i18n::text("msg.1d80e1757a7a8273"));
+                                    ui.strong(crate::i18n::text("msg.2a5190c6f8aaa8d3"));
+                                    ui.end_row();
+
+                                    for (row_label, shift) in [
+                                        ("msg.e26fad28538283b7", 6u32),
+                                        ("msg.907efbd4ce48253b", 3u32),
+                                        ("msg.5f075a761f87fcb3", 0u32),
+                                    ] {
+                                        ui.label(crate::i18n::text(row_label));
+                                        for bit in [4u32, 2u32, 1u32] {
+                                            let mask = bit << shift;
+                                            let mut checked = (bits & mask) != 0;
+                                            if ui
+                                                .add_enabled(enabled, egui::Checkbox::new(&mut checked, ""))
+                                                .changed()
+                                            {
+                                                if checked {
+                                                    bits |= mask;
+                                                } else {
+                                                    bits &= !mask;
+                                                }
+                                                changed = true;
+                                            }
+                                        }
+                                        ui.end_row();
+                                    }
+                                });
+
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(crate::i18n::text("msg.a7e58964c1a43077"));
+                                for (label, mask) in [
+                                    ("SetUID", 0o4000u32),
+                                    ("SetGID", 0o2000u32),
+                                    ("Sticky", 0o1000u32),
+                                ] {
+                                    let mut checked = (bits & mask) != 0;
+                                    if ui
+                                        .add_enabled(enabled, egui::Checkbox::new(&mut checked, label))
+                                        .changed()
+                                    {
+                                        if checked {
+                                            bits |= mask;
+                                        } else {
+                                            bits &= !mask;
+                                        }
+                                        changed = true;
+                                    }
+                                }
+                            });
+
+                            if changed {
+                                *mode = if bits > 0o777 {
+                                    format!("{bits:04o}")
+                                } else {
+                                    format!("{bits:03o}")
+                                };
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                crate::ui_widgets::field_label(
+                                    ui,
+                                    crate::i18n::text("msg.ee8810da1a894589"),
+                                );
+                                crate::ui_widgets::pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(mode).desired_width(72.0),
+                                );
+                                if let Some(m) = u32::from_str_radix(mode.trim(), 8)
+                                    .ok()
+                                    .filter(|&m| m <= 0o7777)
+                                {
+                                    ui.add_space(8.0);
+                                    ui.label(crate::i18n::text("msg.2e6bea15019bacfd"));
+                                    ui.monospace(format_symbolic_mode(m));
+                                } else {
+                                    ui.colored_label(
+                                        egui::Color32::from_rgb(248, 113, 113),
+                                        crate::i18n::text("msg.6373ca481714831f"),
+                                    );
+                                }
+                            });
                         } else {
                             ui.checkbox(readonly, crate::i18n::text("msg.50cee3d628b17475"));
                         }

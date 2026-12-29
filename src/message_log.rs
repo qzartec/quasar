@@ -2,6 +2,37 @@ use eframe::egui;
 use std::collections::{BTreeSet, VecDeque};
 
 const WINDOW_TITLE: &str = "msg.0c047ad553357460";
+const MAX_VISIBLE_TOASTS_PER_FRAME: usize = 3;
+
+fn redact_ftp_pass_line(line: &str) -> String {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    while i + 5 <= bytes.len() {
+        let boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric();
+        if boundary
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"PASS")
+            && bytes[i + 4] == b' '
+        {
+            let mut out = String::with_capacity(i + 15);
+            out.push_str(&line[..i]);
+            out.push_str("PASS [REDACTED]");
+            return out;
+        }
+        i += 1;
+    }
+    line.to_owned()
+}
+
+fn scrub_message_text(text: &str) -> String {
+    let mut scrubbed = String::with_capacity(text.len());
+    for (idx, line) in text.split('\n').enumerate() {
+        if idx > 0 {
+            scrubbed.push('\n');
+        }
+        scrubbed.push_str(&redact_ftp_pass_line(line));
+    }
+    crate::ai_security::redact_text(&scrubbed)
+}
 
 #[derive(Default)]
 pub struct MessageLog {
@@ -11,10 +42,12 @@ pub struct MessageLog {
     anchor: Option<u64>,
     visible: bool,
     pending: VecDeque<String>,
+    toast_slot: u64,
 }
 impl MessageLog {
     
     pub fn push(&mut self, text: String) {
+        let text = scrub_message_text(&text);
         if !text.trim().is_empty() {
             self.pending.push_back(text.clone());
             while self.pending.len() > 16 {
@@ -35,8 +68,20 @@ impl MessageLog {
         }
     }
     pub fn notify(&mut self, ctx: &egui::Context) {
+        let mut unique = VecDeque::with_capacity(MAX_VISIBLE_TOASTS_PER_FRAME);
         for message in self.pending.drain(..) {
-            let source = egui::Id::unique("message-log-event");
+            if unique.iter().any(|existing: &String| existing == &message) {
+                continue;
+            }
+            if unique.len() == MAX_VISIBLE_TOASTS_PER_FRAME {
+                unique.pop_front();
+            }
+            unique.push_back(message);
+        }
+        for message in unique {
+            let slot = self.toast_slot % (MAX_VISIBLE_TOASTS_PER_FRAME as u64);
+            self.toast_slot = self.toast_slot.wrapping_add(1);
+            let source = egui::Id::unique(("message-log-event", slot));
             crate::ui_widgets::notify(ctx, source, "");
             crate::ui_widgets::notify(ctx, source, &message);
         }

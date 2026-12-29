@@ -7,6 +7,9 @@ use portable_pty::CommandBuilder;
 const ZMODEM_PENDING_MAX_BYTES: usize = 2 * 1024 * 1024;
 pub const DEC2026_MAX_PAUSE: std::time::Duration = std::time::Duration::from_millis(150);
 const DEC2026_MAX_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const KITTY_APC_MAX_BYTES: usize = 16 * 1024 * 1024;
+const KITTY_APC_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+const PROTOCOL_REPLY_MAX_BYTES: usize = 256 * 1024;
 #[allow(dead_code)]
 const HIDDEN_COMPACT_IDLE: std::time::Duration = std::time::Duration::from_secs(180);
 #[allow(dead_code)]
@@ -563,23 +566,112 @@ fn is_exit_command(line: &[u8]) -> bool {
     }
 }
 
-fn is_reboot_command(line: &[u8]) -> bool {
-    let Ok(line) = std::str::from_utf8(line) else { return false };
-    let mut words = line.split_whitespace().peekable();
-    if words.peek() == Some(&"sudo") {
-        words.next();
-        while matches!(words.peek(), Some(&"-n") | Some(&"-S") | Some(&"-i") | Some(&"-E")) {
-            words.next();
+fn is_env_assignment(token: &str) -> bool {
+    let Some((name, _)) = token.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && name
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| (i == 0 && (b.is_ascii_alphabetic() || b == b'_')) || (i > 0 && (b.is_ascii_alphanumeric() || b == b'_')))
+}
+
+fn segment_is_reboot_command(segment: &[String]) -> bool {
+    let mut idx = 0usize;
+    while idx < segment.len() {
+        let tok = segment[idx].as_str();
+        if is_env_assignment(tok) {
+            idx += 1;
+            continue;
         }
+        let base = tok.rsplit('/').next().unwrap_or(tok);
+        if base == "env" {
+            idx += 1;
+            while idx < segment.len()
+                && (segment[idx].starts_with('-') || is_env_assignment(&segment[idx]))
+            {
+                idx += 1;
+            }
+            continue;
+        }
+        if base == "sudo" {
+            idx += 1;
+            while idx < segment.len() {
+                let flag = segment[idx].as_str();
+                if flag == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(flag, "-u" | "-g" | "-h" | "-p" | "-C" | "-T" | "-r" | "-t") {
+                    idx = (idx + 2).min(segment.len());
+                    continue;
+                }
+                if flag.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        if base == "doas" {
+            idx += 1;
+            while idx < segment.len() {
+                let flag = segment[idx].as_str();
+                if flag == "--" {
+                    idx += 1;
+                    break;
+                }
+                if matches!(flag, "-u" | "-C") {
+                    idx = (idx + 2).min(segment.len());
+                    continue;
+                }
+                if flag.starts_with('-') {
+                    idx += 1;
+                    continue;
+                }
+                break;
+            }
+            continue;
+        }
+        break;
     }
-    let first = words.next().map(|w| w.rsplit('/').next().unwrap_or(w));
-    matches!(
-        (first, words.next(), words.next()),
-        (Some("reboot"), None | Some("-f" | "--force" | "-n" | "-p"), None)
-            | (Some("systemctl"), Some("reboot"), None | Some("--force" | "-i"))
-            | (Some("shutdown"), Some("-r"), _)
-            | (Some("init" | "telinit"), Some("6"), None)
-    )
+    let Some(cmd_raw) = segment.get(idx) else {
+        return false;
+    };
+    let cmd = cmd_raw.rsplit('/').next().unwrap_or(cmd_raw);
+    let args = &segment[idx + 1..];
+    match cmd {
+        "reboot" => args.iter().all(|a| {
+            matches!(
+                a.as_str(),
+                "-f" | "--force" | "-n" | "-p" | "-w" | "-d" | "--reboot" | "--no-wall"
+            )
+        }),
+        "systemctl" => {
+            let mut non_flag_args = args.iter().filter(|a| !a.starts_with('-'));
+            matches!(non_flag_args.next().map(String::as_str), Some("reboot"))
+        }
+        "shutdown" => args.iter().any(|a| {
+            a == "-r"
+                || a == "--reboot"
+                || (a.starts_with('-') && !a.starts_with("--") && a.bytes().skip(1).any(|b| b == b'r'))
+        }),
+        "init" | "telinit" => args.first().map(String::as_str) == Some("6") && args.len() == 1,
+        _ => false,
+    }
+}
+
+fn is_reboot_command(line: &[u8]) -> bool {
+    let Ok(line) = std::str::from_utf8(line) else {
+        return false;
+    };
+    let lexed = quasar_base::shell_lexer::lex_posix_command(line);
+    lexed
+        .segments
+        .iter()
+        .any(|seg| segment_is_reboot_command(seg))
 }
 
 fn output_indicates_reboot(text: &str) -> bool {
@@ -831,6 +923,10 @@ pub struct Terminal {
     kitty_scanner: crate::terminal_inline_images::KittyApcScanner,
     kitty_apc_active: bool,
     kitty_apc_saw_esc: bool,
+    kitty_apc_bytes: usize,
+    kitty_apc_started_at: Option<std::time::Instant>,
+    pending_protocol_replies: std::collections::VecDeque<Vec<u8>>,
+    pending_protocol_reply_bytes: usize,
     pub block_fold: crate::terminal_block_fold::CommandBlockFoldState,
     cached_command_blocks: Vec<crate::terminal_block_fold::CommandBlockSpan>,
     cached_command_blocks_revision: u64,
@@ -842,6 +938,8 @@ pub struct Terminal {
     pub triggers: crate::output_triggers::OutputTriggerEngine,
     pending_trigger_outcomes: Vec<crate::output_triggers::TriggerOutcome>,
     pub reconnect_breaker: crate::ssh_reconnect::ReconnectBreaker,
+    pub desired_port_forwards: Vec<crate::ssh_port_forward::PortForwardRule>,
+    winrm_target: Option<crate::winrm::Target>,
     dec2026_started_at: Option<std::time::Instant>,
     dec2026_buffering: bool,
     dec2026_buffer: String,
@@ -867,13 +965,14 @@ pub(crate) enum Reconnect {
     Ssh(crate::session::Session),
     Port(crate::ports::Profile),
     Launcher(crate::launchers::Profile),
+    WinRm(crate::winrm::Target),
 }
 
 impl Reconnect {
     pub(crate) fn ended_label(&self) -> &'static str {
         match self {
             Self::Local(_) => crate::i18n::text("msg.1802404c7e0209e3"),
-            Self::Ssh(_) => crate::i18n::text("msg.f526b80f507fe7c2"),
+            Self::Ssh(_) | Self::WinRm(_) => crate::i18n::text("msg.f526b80f507fe7c2"),
             Self::Port(profile) => profile.ended_label(),
             Self::Launcher(profile) => profile.ended_label(),
         }
@@ -1020,6 +1119,10 @@ impl Terminal {
             kitty_scanner: crate::terminal_inline_images::KittyApcScanner::new(),
             kitty_apc_active: false,
             kitty_apc_saw_esc: false,
+            kitty_apc_bytes: 0,
+            kitty_apc_started_at: None,
+            pending_protocol_replies: std::collections::VecDeque::new(),
+            pending_protocol_reply_bytes: 0,
             block_fold: crate::terminal_block_fold::CommandBlockFoldState::new(),
             cached_command_blocks: Vec::new(),
             cached_command_blocks_revision: u64::MAX,
@@ -1031,6 +1134,8 @@ impl Terminal {
             triggers: crate::output_triggers::OutputTriggerEngine::new(),
             pending_trigger_outcomes: Vec::new(),
             reconnect_breaker: crate::ssh_reconnect::ReconnectBreaker::new(),
+            desired_port_forwards: Vec::new(),
+            winrm_target: None,
             dec2026_started_at: None,
             dec2026_buffering: false,
             dec2026_buffer: String::new(),
@@ -1338,10 +1443,43 @@ impl Terminal {
             profile
                 .reconnect_copy(self.encoding())
                 .map(Reconnect::Launcher)
+        } else if let Some(target) = &self.winrm_target {
+            Some(Reconnect::WinRm(target.clone()))
         } else {
             self.restorable_local
                 .then(|| Reconnect::Local(self.encoding()))
         }
+    }
+
+    pub(crate) fn set_winrm_target(&mut self, target: crate::winrm::Target) {
+        self.winrm_target = Some(target);
+    }
+
+    pub fn recent_scrollback_lines(&self, max_lines: usize) -> Vec<String> {
+        if max_lines == 0 {
+            return Vec::new();
+        }
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let mut lines = Vec::new();
+        for row in 0..rows.get() {
+            let mut line = String::new();
+            for col in 0..cols.get() {
+                if let Some(cell) = screen.cell(row, col) {
+                    if !cell.is_wide_continuation() {
+                        line.push_str(cell.contents());
+                    }
+                }
+            }
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() {
+                lines.push(trimmed.to_owned());
+            }
+        }
+        if lines.len() > max_lines {
+            lines.drain(..lines.len() - max_lines);
+        }
+        lines
     }
 
     pub(crate) fn banner_reconnect_profile(&self) -> Option<Reconnect> {
@@ -1776,6 +1914,68 @@ impl Terminal {
         )
     }
 
+    fn enqueue_protocol_reply(&mut self, bytes: Vec<u8>) -> Result<()> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.drain_protocol_replies()?;
+        if self.pending_protocol_replies.is_empty() && self.io.try_write(&bytes)? {
+            return Ok(());
+        }
+        while self
+            .pending_protocol_reply_bytes
+            .saturating_add(bytes.len())
+            > PROTOCOL_REPLY_MAX_BYTES
+        {
+            let Some(dropped) = self.pending_protocol_replies.pop_front() else {
+                break;
+            };
+            self.pending_protocol_reply_bytes = self
+                .pending_protocol_reply_bytes
+                .saturating_sub(dropped.len());
+        }
+        if bytes.len() <= PROTOCOL_REPLY_MAX_BYTES {
+            self.pending_protocol_reply_bytes = self
+                .pending_protocol_reply_bytes
+                .saturating_add(bytes.len());
+            self.pending_protocol_replies.push_back(bytes);
+        }
+        Ok(())
+    }
+
+    fn drain_protocol_replies(&mut self) -> Result<()> {
+        if self.ended {
+            self.pending_protocol_replies.clear();
+            self.pending_protocol_reply_bytes = 0;
+            return Ok(());
+        }
+        while let Some(front) = self.pending_protocol_replies.front() {
+            match self.io.try_write(front) {
+                Ok(true) => {
+                    if let Some(sent) = self.pending_protocol_replies.pop_front() {
+                        self.pending_protocol_reply_bytes = self
+                            .pending_protocol_reply_bytes
+                            .saturating_sub(sent.len());
+                    }
+                }
+                Ok(false) => break,
+                Err(err) => {
+                    self.pending_protocol_replies.clear();
+                    self.pending_protocol_reply_bytes = 0;
+                    return Err(err);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn reset_kitty_apc(&mut self) {
+        self.kitty_apc_active = false;
+        self.kitty_apc_saw_esc = false;
+        self.kitty_apc_bytes = 0;
+        self.kitty_apc_started_at = None;
+    }
+
     fn drive_zmodem_receiver(&mut self, bytes: &[u8], initial_fallback: Vec<u8>) {
         let Some(mut receiver) = self.zmodem_receiver.take() else {
             return;
@@ -1794,7 +1994,8 @@ impl Terminal {
             outgoing = initial_fallback;
         }
         if !outgoing.is_empty() {
-            if let Err(err) = self.io.write(&outgoing) {
+            if let Err(err) = self.enqueue_protocol_reply(outgoing) {
+                receiver.disconnect_preserving_part();
                 self.zmodem_ui.mark_failed(err.to_string());
                 self.io.reset_zmodem_filter();
                 return;
@@ -1850,7 +2051,7 @@ impl Terminal {
             outgoing = initial_fallback;
         }
         if !outgoing.is_empty() {
-            if let Err(err) = self.io.write(&outgoing) {
+            if let Err(err) = self.enqueue_protocol_reply(outgoing) {
                 self.zmodem_ui.mark_failed(err.to_string());
                 self.io.reset_zmodem_filter();
                 return;
@@ -1888,9 +2089,17 @@ impl Terminal {
     }
 
     fn fail_active_zmodem_on_close(&mut self) {
-        let had_active = self.zmodem_receiver.take().is_some()
-            || self.zmodem_sender.take().is_some()
-            || self.zmodem_is_awaiting_start();
+        let mut had_active = false;
+        if let Some(mut rx) = self.zmodem_receiver.take() {
+            rx.disconnect_preserving_part();
+            had_active = true;
+        }
+        if self.zmodem_sender.take().is_some() {
+            had_active = true;
+        }
+        if self.zmodem_is_awaiting_start() {
+            had_active = true;
+        }
         self.zmodem_pending_bytes.clear();
         self.zmodem_pending_can_run = 0;
         self.io.reset_zmodem_filter();
@@ -2075,6 +2284,14 @@ impl Terminal {
 
     pub fn poll_with_budget_outcome(&mut self, budget: DrainBudget) -> PollOutcome {
         self.log.poll();
+        let _ = self.drain_protocol_replies();
+        if self.kitty_apc_active
+            && self
+                .kitty_apc_started_at
+                .is_some_and(|started| started.elapsed() >= KITTY_APC_TIMEOUT)
+        {
+            self.reset_kitty_apc();
+        }
         let started = std::time::Instant::now();
         let max_duration = std::time::Duration::from_millis(budget.max_ms.max(1));
         let mut drained_events = 0usize;
@@ -2355,7 +2572,7 @@ impl Terminal {
         });
         if !self.ended {
             for reply in replies {
-                let _ = self.io.write(&reply);
+                let _ = self.enqueue_protocol_reply(reply);
             }
         }
     }
@@ -2384,6 +2601,13 @@ impl Terminal {
                 self.parser.screen_mut().clear_application_cursor();
             }
         }
+        if self.kitty_apc_active
+            && self
+                .kitty_apc_started_at
+                .is_some_and(|started| started.elapsed() >= KITTY_APC_TIMEOUT)
+        {
+            self.reset_kitty_apc();
+        }
         if !self.inline_images.is_enabled()
             || (!self.kitty_apc_active && find_subslice(bytes, b"\x1b_G").is_none())
         {
@@ -2399,6 +2623,8 @@ impl Terminal {
                     }
                     self.kitty_apc_active = true;
                     self.kitty_apc_saw_esc = false;
+                    self.kitty_apc_bytes = 0;
+                    self.kitty_apc_started_at = Some(std::time::Instant::now());
                     slice = &slice[pos..];
                 } else {
                     self.decode_and_process_chunk(slice, log_raw);
@@ -2406,20 +2632,35 @@ impl Terminal {
                 }
             } else {
                 let search_from = if slice.starts_with(b"\x1b_G") { 3 } else { 0 };
+                let abort_pos = slice[search_from..]
+                    .iter()
+                    .position(|&b| b == 0x18 || b == 0x1A)
+                    .map(|rel| search_from + rel);
                 let end_pos = if self.kitty_apc_saw_esc && slice.first() == Some(&b'\\') {
                     Some(1)
                 } else {
                     find_subslice(&slice[search_from..], b"\x1b\\")
                         .map(|rel| search_from + rel + 2)
                 };
+                if let Some(abort) = abort_pos {
+                    if end_pos.is_none_or(|end| abort < end) {
+                        self.reset_kitty_apc();
+                        slice = &slice[abort + 1..];
+                        continue;
+                    }
+                }
                 match end_pos {
                     Some(end) => {
                         self.scan_kitty_apc_slice(&slice[..end]);
-                        self.kitty_apc_active = false;
-                        self.kitty_apc_saw_esc = false;
+                        self.reset_kitty_apc();
                         slice = &slice[end..];
                     }
                     None => {
+                        self.kitty_apc_bytes = self.kitty_apc_bytes.saturating_add(slice.len());
+                        if self.kitty_apc_bytes > KITTY_APC_MAX_BYTES {
+                            self.reset_kitty_apc();
+                            break;
+                        }
                         self.scan_kitty_apc_slice(slice);
                         self.kitty_apc_saw_esc = slice.last() == Some(&0x1b);
                         break;
@@ -2559,6 +2800,9 @@ impl Terminal {
 
     fn flush_dec2026_buffer(&mut self) {
         if !self.dec2026_buffering && self.dec2026_buffer.is_empty() {
+            if self.parser.screen().synchronized_output() {
+                self.parser.process(b"\x1b[?2026l");
+            }
             return;
         }
         self.dec2026_buffering = false;
@@ -2567,6 +2811,9 @@ impl Terminal {
         let log_text = self.dec2026_log_text;
         if !buffered.is_empty() {
             self.process_text_direct(&buffered, log_text);
+        }
+        if self.parser.screen().synchronized_output() {
+            self.parser.process(b"\x1b[?2026l");
         }
     }
 
@@ -2739,7 +2986,7 @@ impl Terminal {
             self.input_pending = None;
         }
         if !self.ended && !reply.is_empty() {
-            if let Err(error) = self.io.write(&reply) {
+            if let Err(error) = self.enqueue_protocol_reply(reply) {
                 self.error = crate::tr_format!("msg.33fcd9f00622b172", error = error);
             }
         }
@@ -2808,6 +3055,7 @@ impl Terminal {
             self.completion_pending_refresh = true;
         }
         self.input_revision = self.input_revision.wrapping_add(1);
+        let _ = self.drain_protocol_replies();
         let encoded = self.codec.encode(bytes)?;
         self.io.write(&encoded)?;
         self.track_exit_input(bytes);
@@ -4062,12 +4310,27 @@ impl Terminal {
         self.completion.popup_open = false;
     }
 
-    pub fn send_forward_command(&self, cmd: crate::ssh_port_forward::ForwardCommand) -> bool {
+    pub fn send_forward_command(&mut self, cmd: crate::ssh_port_forward::ForwardCommand) -> bool {
+        match &cmd {
+            crate::ssh_port_forward::ForwardCommand::Add(rule) => {
+                self.desired_port_forwards.retain(|r| r.id != rule.id);
+                self.desired_port_forwards.push(rule.clone());
+            }
+            crate::ssh_port_forward::ForwardCommand::Remove(id) => {
+                self.desired_port_forwards.retain(|r| &r.id != id);
+            }
+            _ => {}
+        }
         crate::sftp::workspace_send_forward_command(&self.io.stop_token(), cmd)
     }
 
     pub fn active_port_forwards(&self) -> Vec<crate::ssh_port_forward::PortForwardRule> {
-        crate::sftp::workspace_active_port_forwards(&self.io.stop_token())
+        let live = crate::sftp::workspace_active_port_forwards(&self.io.stop_token());
+        if !live.is_empty() {
+            live
+        } else {
+            self.desired_port_forwards.clone()
+        }
     }
 
     pub fn detected_remote_ports(&self) -> Vec<crate::ssh_port_forward::DetectedRemotePort> {

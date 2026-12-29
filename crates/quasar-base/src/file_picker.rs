@@ -65,6 +65,12 @@ struct Pending {
     shutdown: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ExistingFileMeta {
+    size: Option<u64>,
+    modified: Option<std::time::SystemTime>,
+}
+
 enum PoolJob {
     Directory {
         pending: Arc<Mutex<Pending>>,
@@ -74,7 +80,7 @@ enum PoolJob {
     Probe {
         path: PathBuf,
         canceled: Arc<AtomicBool>,
-        send: mpsc::Sender<std::io::Result<bool>>,
+        send: mpsc::Sender<std::io::Result<Option<ExistingFileMeta>>>,
     },
     Places {
         send: mpsc::Sender<Vec<PlaceEntry>>,
@@ -90,7 +96,7 @@ struct Pool {
 static POOL: OnceLock<std::io::Result<Pool>> = OnceLock::new();
 fn pool() -> std::io::Result<&'static Pool> {
     let result = POOL.get_or_init(|| {
-        let (sender, receiver) = mpsc::sync_channel::<PoolJob>(16);
+        let (sender, receiver) = mpsc::sync_channel::<PoolJob>(256);
         let receiver = Arc::new(Mutex::new(receiver));
         for index in 0..2 {
             let receiver = receiver.clone();
@@ -152,20 +158,31 @@ fn pool() -> std::io::Result<&'static Pool> {
                                 continue;
                             }
                             let result = match std::fs::symlink_metadata(&path) {
-                                Ok(metadata)
-                                    if metadata.is_dir()
-                                        || (metadata.file_type().is_symlink()
-                                            && std::fs::metadata(&path)
-                                                .is_ok_and(|target| target.is_dir())) =>
-                                {
-                                    Err(std::io::Error::new(
-                                        std::io::ErrorKind::IsADirectory,
-                                        "destination is a directory",
-                                    ))
+                                Ok(metadata) => {
+                                    let target_meta = if metadata.file_type().is_symlink() {
+                                        std::fs::metadata(&path).ok()
+                                    } else {
+                                        None
+                                    };
+                                    let is_dir = metadata.is_dir()
+                                        || target_meta
+                                            .as_ref()
+                                            .is_some_and(|target| target.is_dir());
+                                    if is_dir {
+                                        Err(std::io::Error::new(
+                                            std::io::ErrorKind::IsADirectory,
+                                            "destination is a directory",
+                                        ))
+                                    } else {
+                                        let effective = target_meta.as_ref().unwrap_or(&metadata);
+                                        Ok(Some(ExistingFileMeta {
+                                            size: Some(effective.len()),
+                                            modified: effective.modified().ok(),
+                                        }))
+                                    }
                                 }
-                                Ok(_) => Ok(true),
                                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                                    Ok(false)
+                                    Ok(None)
                                 }
                                 Err(error) => Err(error),
                             };
@@ -581,6 +598,28 @@ pub fn request_places() -> Option<mpsc::Receiver<Vec<PlaceEntry>>> {
     Some(recv)
 }
 
+/// Compares optional values so known (`Some`) values always precede unknown (`None`) values
+/// in both ascending and descending order.
+pub fn cmp_known_first<T: Ord>(
+    a: Option<T>,
+    b: Option<T>,
+    desc: bool,
+) -> std::cmp::Ordering {
+    match (a, b) {
+        (Some(av), Some(bv)) => {
+            let ord = av.cmp(&bv);
+            if desc {
+                ord.reverse()
+            } else {
+                ord
+            }
+        }
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+}
+
 pub fn natural_cmp(a: &str, b: &str) -> std::cmp::Ordering {
     let mut ai = a.chars().peekable();
     let mut bi = b.chars().peekable();
@@ -671,6 +710,10 @@ fn format_file_size(value: u64) -> String {
     } else {
         crate::tr_format!("msg.42fbc0ec920c07db", value = value)
     }
+}
+
+fn list_column_visibility(inner_w: f32) -> (bool, bool) {
+    (inner_w >= 280.0, inner_w >= 410.0)
 }
 
 fn format_modified_time(time: Option<std::time::SystemTime>) -> String {
@@ -866,10 +909,12 @@ pub struct Picker {
     save_probe: Option<(
         PathBuf,
         Arc<AtomicBool>,
-        mpsc::Receiver<std::io::Result<bool>>,
+        mpsc::Receiver<std::io::Result<Option<ExistingFileMeta>>>,
     )>,
     save_error: Option<std::io::Error>,
     replace_path: Option<PathBuf>,
+    replace_meta: Option<ExistingFileMeta>,
+    focus_filename: bool,
     back_history: Vec<PathBuf>,
     forward_history: Vec<PathBuf>,
     sort_column: SortColumn,
@@ -941,6 +986,8 @@ impl Picker {
             save_probe: None,
             save_error: None,
             replace_path: None,
+            replace_meta: None,
+            focus_filename: false,
             back_history: Vec::new(),
             forward_history: Vec::new(),
             sort_column: SortColumn::Name,
@@ -1010,6 +1057,7 @@ impl Picker {
             self.row_ids.clear();
             self.save_error = None;
             self.replace_path = None;
+            self.replace_meta = None;
             self.error = None;
             self.loading = true;
             self.search.clear();
@@ -1094,6 +1142,14 @@ impl Picker {
     }
 
     fn sort_entries(&mut self) {
+        let selected_paths: std::collections::HashSet<PathBuf> = self
+            .selected
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|e| e.path.clone()))
+            .collect();
+        let anchor_path = self
+            .selection_anchor
+            .and_then(|i| self.entries.get(i).map(|e| e.path.clone()));
         let column = self.sort_column;
         let desc = self.sort_desc;
         self.entries.sort_by(|a, b| {
@@ -1101,14 +1157,34 @@ impl Picker {
             if dir_ord != std::cmp::Ordering::Equal {
                 return dir_ord;
             }
+            let a_name = a.name.to_string_lossy();
+            let b_name = b.name.to_string_lossy();
             let primary = match column {
-                SortColumn::Name => natural_cmp(&a.name.to_string_lossy(), &b.name.to_string_lossy()),
-                SortColumn::Modified => a.modified.cmp(&b.modified),
-                SortColumn::Size => a.size.cmp(&b.size),
+                SortColumn::Name => {
+                    let ord = natural_cmp(&a_name, &b_name);
+                    if desc { ord.reverse() } else { ord }
+                }
+                SortColumn::Modified => cmp_known_first(a.modified, b.modified, desc),
+                SortColumn::Size => {
+                    let ord = a.size.cmp(&b.size);
+                    if desc { ord.reverse() } else { ord }
+                }
             };
-            let ordered = if desc { primary.reverse() } else { primary };
-            ordered.then_with(|| natural_cmp(&a.name.to_string_lossy(), &b.name.to_string_lossy()))
+            primary
+                .then_with(|| natural_cmp(&a_name, &b_name))
+                .then_with(|| a.path.cmp(&b.path))
         });
+        if !selected_paths.is_empty() {
+            self.selected = self
+                .entries
+                .iter()
+                .enumerate()
+                .filter_map(|(i, e)| selected_paths.contains(&e.path).then_some(i))
+                .collect();
+        }
+        if let Some(anchor) = anchor_path {
+            self.selection_anchor = self.entries.iter().position(|e| e.path == anchor);
+        }
     }
 
     fn visible(&self, entry: &Entry) -> bool {
@@ -1143,6 +1219,65 @@ impl Picker {
         })
     }
 
+    fn format_existing_file_metadata(meta: &ExistingFileMeta) -> Option<String> {
+        let size = meta.size.map(format_file_size);
+        let modified = {
+            let text = format_modified_time(meta.modified);
+            (!text.is_empty()).then_some(text)
+        };
+        match (size, modified) {
+            (Some(size), Some(modified)) => Some(crate::tr_format!(
+                "msg.7dc87fa0a8d82b8d",
+                size = size,
+                modified = modified
+            )),
+            (Some(size), None) => Some(crate::tr_format!("msg.481574bc7e57abc8", size = size)),
+            (None, Some(modified)) => Some(crate::tr_format!(
+                "msg.1ba14984a9772bfe",
+                modified = modified
+            )),
+            (None, None) => None,
+        }
+    }
+
+    fn update_save_extension_for_filter(&mut self, previous_filter: Option<usize>) {
+        if self.request.mode != Mode::SaveFile || self.filename.is_empty() {
+            return;
+        }
+        let Some(new_ext) = self
+            .filter
+            .and_then(|i| self.request.filters.get(i))
+            .and_then(|filter| filter.extensions.first())
+            .filter(|ext| !ext.is_empty())
+        else {
+            return;
+        };
+        let path = std::path::Path::new(&self.filename);
+        let Some(current_ext) = path.extension().filter(|ext| !ext.is_empty()) else {
+            return;
+        };
+        let matches_previous = previous_filter
+            .and_then(|i| self.request.filters.get(i))
+            .is_some_and(|filter| {
+                filter.extensions.iter().any(|allowed| {
+                    current_ext
+                        .to_string_lossy()
+                        .eq_ignore_ascii_case(&allowed.to_string_lossy())
+                })
+            });
+        if !matches_previous {
+            return;
+        }
+        let Some(stem) = path.file_stem() else {
+            return;
+        };
+        let mut updated = stem.to_os_string();
+        updated.push(".");
+        updated.push(new_ext);
+        self.filename = updated;
+        self.filename_edit = self.filename.to_string_lossy().into_owned();
+    }
+
     fn save_path(&self) -> Option<PathBuf> {
         use std::path::{Component, Path};
         let mut components = Path::new(&self.filename).components();
@@ -1152,14 +1287,17 @@ impl Picker {
             return None;
         }
         let mut filename = self.filename.clone();
-        if Path::new(&filename).extension().is_none() {
+        let ext = Path::new(&filename).extension();
+        if ext.is_none() || ext.is_some_and(|value| value.is_empty()) {
             if let Some(extension) = self
                 .filter
                 .and_then(|i| self.request.filters.get(i))
                 .and_then(|filter| filter.extensions.first())
                 .filter(|extension| !extension.is_empty())
             {
-                filename.push(".");
+                if ext.is_none() {
+                    filename.push(".");
+                }
                 filename.push(extension);
             }
         }
@@ -1203,11 +1341,14 @@ impl Picker {
             self.save_probe = None;
             if !canceled && self.save_path().as_ref() == Some(&path) {
                 match result {
-                    Ok(true) if self.options.exclusive_save => {
+                    Ok(Some(_)) if self.options.exclusive_save => {
                         self.save_error = Some(std::io::ErrorKind::AlreadyExists.into());
                     }
-                    Ok(true) => self.replace_path = Some(path),
-                    Ok(false) => {
+                    Ok(Some(meta)) => {
+                        self.replace_path = Some(path);
+                        self.replace_meta = Some(meta);
+                    }
+                    Ok(None) => {
                         return PickerResult::Finished(Some(Selection {
                             paths: vec![path],
                             overwrite_confirmed: false,
@@ -1626,6 +1767,7 @@ impl Picker {
                     self.address_invalid = false;
                     self.cancel_probe();
                     self.replace_path = None;
+                    self.replace_meta = None;
                 }
                 let submitted = (response.has_focus() || response.lost_focus())
                     && ui.input(|i| i.key_pressed(egui::Key::Enter));
@@ -1881,6 +2023,7 @@ impl Picker {
                         {
                             self.cancel_probe();
                             self.replace_path = None;
+                            self.replace_meta = None;
                             self.save_error = None;
                             self.filename = self.entries[shown[next]].name.clone();
                             self.filename_edit = self.filename.to_string_lossy().into_owned();
@@ -1903,7 +2046,7 @@ impl Picker {
             let mut footer_reserve = if self.options.compact { 56.0_f32 } else { 78.0_f32 };
             if self.request.mode == Mode::SaveFile {
                 footer_reserve += 36.0;
-                if !self.filename.is_empty() && self.save_path().is_none() {
+                if self.save_path().is_some() || !self.filename.is_empty() {
                     footer_reserve += 22.0;
                 }
             } else if has_filter_row {
@@ -2038,8 +2181,7 @@ impl Picker {
                                 ui.vertical(|ui| {
                         let inner_w = (list_outer_w - 10.0).max(120.0);
                         ui.set_width(inner_w);
-                        let show_size_col = inner_w >= 280.0;
-                        let show_date_col = inner_w >= 410.0;
+                        let (show_size_col, show_date_col) = list_column_visibility(inner_w);
                         let size_col_w = if show_size_col { 78.0 } else { 0.0 };
                         let date_col_w = if show_date_col { 116.0 } else { 0.0 };
                         let name_col_w = (inner_w
@@ -2316,6 +2458,7 @@ impl Picker {
                                         if self.request.mode == Mode::SaveFile && !entry.directory {
                                             self.cancel_probe();
                                             self.replace_path = None;
+                                            self.replace_meta = None;
                                             self.save_error = None;
                                             self.filename = entry.name.clone();
                                             self.filename_edit =
@@ -2590,7 +2733,7 @@ impl Picker {
                         egui::TextEdit::singleline(&mut self.filename_edit)
                             .desired_width(edit_w),
                     );
-                    if !self.initial_focus_done {
+                    if !self.initial_focus_done || std::mem::take(&mut self.focus_filename) {
                         self.initial_focus_done = true;
                         response.request_focus();
                     }
@@ -2602,6 +2745,7 @@ impl Picker {
                         self.cancel_probe();
                         self.filename = OsString::from(self.filename_edit.as_str());
                         self.replace_path = None;
+                        self.replace_meta = None;
                         self.save_error = None;
                     }
                     if has_filter_row && inline_filter {
@@ -2613,7 +2757,19 @@ impl Picker {
                         render_filter_combo(ui, &self.request.filters, &mut self.filter);
                     });
                 }
-                if !self.filename.is_empty() && self.save_path().is_none() {
+                if self.filter != previous_filter {
+                    self.update_save_extension_for_filter(previous_filter);
+                }
+                if let Some(resolved) = self.save_path() {
+                    ui.label(
+                        egui::RichText::new(crate::tr_format!(
+                            "msg.1fb565fd24466330",
+                            path = resolved.to_string_lossy()
+                        ))
+                        .weak()
+                        .small(),
+                    );
+                } else if !self.filename.is_empty() {
                     ui.colored_label(
                         err_color,
                         crate::i18n::text("msg.f6b2c30c44847f60"),
@@ -2630,6 +2786,7 @@ impl Picker {
                 self.selection_anchor = None;
                 self.cancel_probe();
                 self.replace_path = None;
+                self.replace_meta = None;
                 self.save_error = None;
             }
 
@@ -2768,8 +2925,13 @@ impl Picker {
         if let Some(path) = self.replace_path.clone() {
             if self.save_path().as_ref() != Some(&path) {
                 self.replace_path = None;
+                self.replace_meta = None;
                 return PickerResult::Pending;
             }
+            let replace_meta_line = self
+                .replace_meta
+                .as_ref()
+                .and_then(Self::format_existing_file_metadata);
             let mut confirm_open = true;
             let mut confirmed = false;
             let mut rejected = false;
@@ -2783,6 +2945,9 @@ impl Picker {
                 .show(ctx, |ui| {
                     ui.label(crate::i18n::text("msg.79c42590428c25a1"));
                     ui.label(path.to_string_lossy().into_owned());
+                    if let Some(meta_line) = &replace_meta_line {
+                        ui.label(egui::RichText::new(meta_line).weak().small());
+                    }
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         if ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
@@ -2805,10 +2970,13 @@ impl Picker {
                 });
             if !confirm_open || rejected {
                 self.replace_path = None;
+                self.replace_meta = None;
+                self.focus_filename = true;
                 return PickerResult::Pending;
             }
             if confirmed {
                 self.replace_path = None;
+                self.replace_meta = None;
                 return PickerResult::Finished(Some(Selection {
                     paths: vec![path],
                     overwrite_confirmed: true,

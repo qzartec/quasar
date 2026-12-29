@@ -22,10 +22,10 @@ pub struct FileStamp {
 pub enum SyncConflict {
     None,
     RemoteChanged {
-        
-        
-        
-        
+        expected_size: u64,
+        expected_mtime: Option<u32>,
+        actual_size: u64,
+        actual_mtime: Option<u32>,
     },
 }
 
@@ -60,7 +60,7 @@ pub struct ExternalEditTracker {
     last_sha256: [u8; 32],
     pending_sha256: Option<[u8; 32]>,
     pending_since: Option<Instant>,
-    
+    remote_stamp: FileStamp,
 }
 
 pub fn sha256_bytes(data: &[u8]) -> [u8; 32] {
@@ -172,10 +172,10 @@ pub fn launch_remote_temp_file(
 pub fn check_remote_conflict(expected: FileStamp, actual: FileStamp) -> SyncConflict {
     if expected.size != actual.size || expected.mtime != actual.mtime {
         SyncConflict::RemoteChanged {
-            
-            
-            
-            
+            expected_size: expected.size,
+            expected_mtime: expected.mtime,
+            actual_size: actual.size,
+            actual_mtime: actual.mtime,
         }
     } else {
         SyncConflict::None
@@ -227,8 +227,6 @@ impl ExternalEditTracker {
         initial_sha256: [u8; 32],
         remote_stamp: FileStamp,
     ) -> Self {
-        #[cfg(not(test))]
-        let _ = remote_stamp;
         Self {
             remote_path: remote_path.into(),
             local_path,
@@ -236,7 +234,7 @@ impl ExternalEditTracker {
             last_sha256: initial_sha256,
             pending_sha256: None,
             pending_since: None,
-            
+            remote_stamp,
         }
     }
 
@@ -248,7 +246,15 @@ impl ExternalEditTracker {
         &self.remote_path
     }
 
-    
+    #[allow(dead_code)]
+    pub fn remote_stamp(&self) -> FileStamp {
+        self.remote_stamp
+    }
+
+    #[allow(dead_code)]
+    pub fn check_conflict(&self, actual_remote: FileStamp) -> SyncConflict {
+        check_remote_conflict(self.remote_stamp, actual_remote)
+    }
 
     pub fn poll_at(&mut self, now: Instant) -> io::Result<Option<UploadCandidate>> {
         let (current_hash, current_size) = match sha256_file_with_size(&self.local_path) {
@@ -283,9 +289,7 @@ impl ExternalEditTracker {
 
     pub fn mark_uploaded(&mut self, uploaded_sha256: [u8; 32], new_remote_stamp: FileStamp) {
         self.last_sha256 = uploaded_sha256;
-        
-        #[cfg(not(test))]
-        let _ = new_remote_stamp;
+        self.remote_stamp = new_remote_stamp;
         self.pending_sha256 = None;
         self.pending_since = None;
     }

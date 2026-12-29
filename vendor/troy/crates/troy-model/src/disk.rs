@@ -1,10 +1,7 @@
-//! Volume metadata, drive types, gauge thresholds, and hidden space accounting.
-
 use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-/// Origin kind of a scan source on the Overview screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SourceKind {
     #[default]
@@ -13,7 +10,6 @@ pub enum SourceKind {
     CloudRemote,
 }
 
-/// Physical/logical media classification used by the SSD/HDD scan scheduler.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum DriveMediaType {
     Ssd,
@@ -24,21 +20,14 @@ pub enum DriveMediaType {
     Unknown,
 }
 
-/// Semantic health level for a disk capacity gauge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum GaugeLevel {
-    /// At least 50% of the volume is free.
     Green,
-    /// Between 30% and 50% free.
     Yellow,
-    /// Between 15% and 30% free.
     Orange,
-    /// Less than 15% free (action recommended).
     Red,
 }
 
-/// Breakdown of disk space reported as used by the OS but not covered by
-/// uniquely scanned files.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub struct HiddenSpaceBreakdown {
     pub purgeable_bytes: u64,
@@ -47,8 +36,6 @@ pub struct HiddenSpaceBreakdown {
 }
 
 impl HiddenSpaceBreakdown {
-    /// Computes the hidden space breakdown from OS volume usage and the
-    /// uniquely scanned total.
     #[must_use]
     pub fn compute(
         volume_used_bytes: u64,
@@ -57,16 +44,17 @@ impl HiddenSpaceBreakdown {
         other_volumes_bytes: u64,
     ) -> Self {
         let total_hidden = volume_used_bytes.saturating_sub(scanned_unique_bytes);
-        let accounted = purgeable_bytes.saturating_add(other_volumes_bytes);
-        let still_hidden_bytes = total_hidden.saturating_sub(accounted);
+        let clamped_purgeable = purgeable_bytes.min(total_hidden);
+        let remaining_after_purgeable = total_hidden.saturating_sub(clamped_purgeable);
+        let clamped_other = other_volumes_bytes.min(remaining_after_purgeable);
+        let still_hidden_bytes = remaining_after_purgeable.saturating_sub(clamped_other);
         Self {
-            purgeable_bytes,
-            other_volumes_bytes,
+            purgeable_bytes: clamped_purgeable,
+            other_volumes_bytes: clamped_other,
             still_hidden_bytes,
         }
     }
 
-    /// Total bytes across all hidden space categories.
     #[must_use]
     pub fn total(&self) -> u64 {
         self.purgeable_bytes
@@ -74,15 +62,12 @@ impl HiddenSpaceBreakdown {
             .saturating_add(self.still_hidden_bytes)
     }
 
-    /// Returns `true` when there is no hidden space recorded.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.total() == 0
     }
 }
 
-/// Summary information for a volume, starred folder, or cloud remote displayed
-/// on the Overview screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiskInfo {
     pub id: String,
@@ -101,7 +86,11 @@ pub struct DiskInfo {
 }
 
 impl DiskInfo {
-    /// Fraction of the volume currently used in `[0.0, 1.0]`.
+    #[must_use]
+    pub const fn has_known_capacity(&self) -> bool {
+        self.total_bytes > 0
+    }
+
     #[must_use]
     pub fn usage_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
@@ -110,7 +99,6 @@ impl DiskInfo {
         (self.used_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
     }
 
-    /// Fraction of the volume currently available (excluding purgeable) in `[0.0, 1.0]`.
     #[must_use]
     pub fn free_ratio(&self) -> f64 {
         if self.total_bytes == 0 {
@@ -119,8 +107,6 @@ impl DiskInfo {
         (self.available_bytes as f64 / self.total_bytes as f64).clamp(0.0, 1.0)
     }
 
-    /// Potentially available bytes including OS-reported purgeable space,
-    /// capped at `total_bytes`.
     #[must_use]
     pub fn effective_available_bytes(&self) -> u64 {
         let combined = self.available_bytes.saturating_add(self.purgeable_bytes);
@@ -131,14 +117,13 @@ impl DiskInfo {
         }
     }
 
-    /// Capacity gauge color threshold derived from effective available ratio.
     #[must_use]
-    pub fn gauge_level(&self) -> GaugeLevel {
+    pub fn try_gauge_level(&self) -> Option<GaugeLevel> {
         if self.total_bytes == 0 {
-            return GaugeLevel::Green;
+            return None;
         }
         let free_pct = (self.effective_available_bytes() as f64 / self.total_bytes as f64) * 100.0;
-        if free_pct >= 50.0 {
+        let level = if free_pct >= 50.0 {
             GaugeLevel::Green
         } else if free_pct >= 30.0 {
             GaugeLevel::Yellow
@@ -146,7 +131,13 @@ impl DiskInfo {
             GaugeLevel::Orange
         } else {
             GaugeLevel::Red
-        }
+        };
+        Some(level)
+    }
+
+    #[must_use]
+    pub fn gauge_level(&self) -> GaugeLevel {
+        self.try_gauge_level().unwrap_or(GaugeLevel::Green)
     }
 }
 
@@ -181,15 +172,24 @@ mod tests {
         assert_eq!(b.total(), 150);
         assert!(!b.is_empty());
 
-        // Scanned exceeds volume_used: saturates safely at 0 still hidden.
         let over = HiddenSpaceBreakdown::compute(100, 120, 10, 5);
+        assert_eq!(over.purgeable_bytes, 0);
+        assert_eq!(over.other_volumes_bytes, 0);
         assert_eq!(over.still_hidden_bytes, 0);
-        assert_eq!(over.total(), 15);
+        assert_eq!(over.total(), 0);
+        assert!(over.is_empty());
 
-        // Accounted exceeds delta: still_hidden saturates at 0.
         let accounted_over = HiddenSpaceBreakdown::compute(100, 80, 15, 10);
+        assert_eq!(accounted_over.purgeable_bytes, 15);
+        assert_eq!(accounted_over.other_volumes_bytes, 5);
         assert_eq!(accounted_over.still_hidden_bytes, 0);
-        assert_eq!(accounted_over.total(), 25);
+        assert_eq!(accounted_over.total(), 20);
+
+        let purgeable_over = HiddenSpaceBreakdown::compute(100, 90, 25, 10);
+        assert_eq!(purgeable_over.purgeable_bytes, 10);
+        assert_eq!(purgeable_over.other_volumes_bytes, 0);
+        assert_eq!(purgeable_over.still_hidden_bytes, 0);
+        assert_eq!(purgeable_over.total(), 10);
 
         let empty = HiddenSpaceBreakdown::default();
         assert!(empty.is_empty());
@@ -199,23 +199,24 @@ mod tests {
     #[test]
     fn disk_info_ratios_and_effective_available() {
         let d = sample_disk(1000, 600, 400, 100);
+        assert!(d.has_known_capacity());
         assert!((d.usage_ratio() - 0.6).abs() < 1e-9);
         assert!((d.free_ratio() - 0.4).abs() < 1e-9);
         assert_eq!(d.effective_available_bytes(), 500);
+        assert_eq!(d.try_gauge_level(), Some(GaugeLevel::Green));
         assert_eq!(d.gauge_level(), GaugeLevel::Green);
 
-        // Capped at total_bytes.
         let capped = sample_disk(1000, 200, 900, 300);
         assert_eq!(capped.effective_available_bytes(), 1000);
 
-        // Zero total volume edge case.
         let zero = sample_disk(0, 0, 0, 50);
+        assert!(!zero.has_known_capacity());
         assert_eq!(zero.usage_ratio(), 0.0);
         assert_eq!(zero.free_ratio(), 0.0);
         assert_eq!(zero.effective_available_bytes(), 50);
+        assert_eq!(zero.try_gauge_level(), None);
         assert_eq!(zero.gauge_level(), GaugeLevel::Green);
 
-        // Over-reported usage clamps to 1.0.
         let over = sample_disk(100, 150, 0, 0);
         assert_eq!(over.usage_ratio(), 1.0);
     }

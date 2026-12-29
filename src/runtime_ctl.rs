@@ -18,6 +18,7 @@ pub const CTL_TOKEN_FILE: &str = "ctl.token";
 pub const MAX_CTL_MESSAGE_BYTES: usize = 16 * 1024;
 pub const MAX_CLOCK_SKEW_SECS: u64 = 5;
 pub const MAX_CLOCK_SKEW_MS: u64 = 5_000;
+pub const CTL_RESPONSE_TTL: Duration = Duration::from_secs(120);
 pub const EXIT_CODE_POLICY_DISABLED: i32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -702,6 +703,41 @@ pub fn response_file_name(id: &str) -> Result<String> {
     Ok(format!("ctl-resp-{id}.json"))
 }
 
+pub fn cleanup_orphaned_responses_in(dir: &Path, now: SystemTime, ttl: Duration) -> usize {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        let Some(resp_id) = name
+            .strip_prefix("ctl-resp-")
+            .and_then(|rest| rest.strip_suffix(".json"))
+        else {
+            continue;
+        };
+        if !is_valid_request_id(resp_id) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() || is_symlink_or_reparse(&meta) {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age >= ttl) && fs::remove_file(&path).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
 pub struct CtlServer {
     dir: PathBuf,
     token: Zeroizing<[u8; CTL_TOKEN_BYTES]>,
@@ -710,6 +746,7 @@ pub struct CtlServer {
 impl CtlServer {
     pub fn init_in(dir: PathBuf) -> Result<Self> {
         ensure_secure_ctl_dir(&dir)?;
+        let _ = cleanup_orphaned_responses_in(&dir, SystemTime::now(), CTL_RESPONSE_TTL);
         let token = generate_ctl_token();
         write_ctl_token(&dir, &token)?;
         Ok(Self { dir, token })
@@ -757,10 +794,32 @@ impl CtlServer {
         let Ok(entries) = fs::read_dir(&self.dir) else {
             return 0;
         };
+        let sweep_now = SystemTime::now();
         let mut handled = 0usize;
         for entry in entries.flatten() {
             let file_name = entry.file_name();
             let name = file_name.to_string_lossy();
+            if let Some(resp_id) = name
+                .strip_prefix("ctl-resp-")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            {
+                if is_valid_request_id(resp_id) {
+                    let path = entry.path();
+                    if let Ok(meta) = fs::symlink_metadata(&path) {
+                        if meta.is_file()
+                            && !is_symlink_or_reparse(&meta)
+                            && meta
+                                .modified()
+                                .ok()
+                                .and_then(|m| sweep_now.duration_since(m).ok())
+                                .is_some_and(|age| age >= CTL_RESPONSE_TTL)
+                        {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                }
+                continue;
+            }
             let Some(req_id) = name
                 .strip_prefix("ctl-req-")
                 .and_then(|rest| rest.strip_suffix(".json"))

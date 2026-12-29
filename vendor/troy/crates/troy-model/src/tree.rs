@@ -1,48 +1,65 @@
-//! Compact arena-backed scan tree designed for ≤ 120 MB RAM at 1,000,000 nodes.
-
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
+use crate::diagnostics::RichErrorCode;
 use crate::disk::{HiddenSpaceBreakdown, SourceKind};
+use crate::path_norm::{has_windows_drive_prefix, sanitize_path_segment};
 
-/// Typed index into `ScanTree::nodes`.
+static NEXT_TREE_GENERATION_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation_id() -> u64 {
+    NEXT_TREE_GENERATION_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct NodeId(pub u32);
 
 impl NodeId {
-    /// Index of the tree's root node.
     pub const ROOT: Self = Self(0);
 
-    /// Raw index as `usize`.
     #[must_use]
     pub const fn index(self) -> usize {
         self.0 as usize
     }
 }
 
-/// Byte slice reference inside [`StringArena`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct NameSpan {
     pub offset: u32,
     pub len: u16,
 }
 
-/// Flat contiguous UTF-8 buffer storing node names without per-node heap allocations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum RawOsName {
+    UnixBytes(Vec<u8>),
+    WindowsWide(Vec<u16>),
+}
+
+impl RawOsName {
+    #[must_use]
+    pub fn byte_capacity(&self) -> usize {
+        match self {
+            Self::UnixBytes(v) => v.capacity(),
+            Self::WindowsWide(v) => v.capacity() * std::mem::size_of::<u16>(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct StringArena {
     bytes: Vec<u8>,
 }
 
 impl StringArena {
-    /// Creates an empty arena.
     #[must_use]
     pub fn new() -> Self {
         Self { bytes: Vec::new() }
     }
 
-    /// Creates an arena pre-allocated for `capacity` bytes.
     #[must_use]
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
@@ -50,51 +67,56 @@ impl StringArena {
         }
     }
 
-    /// Interns a UTF-8 name and returns its compact [`NameSpan`].
-    ///
-    /// Names longer than `u16::MAX` bytes are safely truncated on a UTF-8
-    /// character boundary.
-    pub fn intern(&mut self, name: &str) -> NameSpan {
+    pub fn try_intern(&mut self, name: &str) -> Result<NameSpan, TreeError> {
         let mut end = name.len().min(u16::MAX as usize);
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
         let slice = &name.as_bytes()[..end];
-        let offset = u32::try_from(self.bytes.len()).expect("StringArena exceeded u32 offset");
+        let offset = u32::try_from(self.bytes.len()).map_err(|_| TreeError::ArenaCapacityExceeded)?;
+        let new_len = self
+            .bytes
+            .len()
+            .checked_add(slice.len())
+            .ok_or(TreeError::ArenaCapacityExceeded)?;
+        if u32::try_from(new_len).is_err() {
+            return Err(TreeError::ArenaCapacityExceeded);
+        }
         let len = slice.len() as u16;
         self.bytes.extend_from_slice(slice);
-        NameSpan { offset, len }
+        Ok(NameSpan { offset, len })
     }
 
-    /// Resolves a [`NameSpan`] back to a `&str`.
+    pub fn intern(&mut self, name: &str) -> NameSpan {
+        self.try_intern(name).unwrap_or_default()
+    }
+
     #[must_use]
     pub fn get(&self, span: NameSpan) -> &str {
         let start = span.offset as usize;
-        let end = start + span.len as usize;
+        let Some(end) = start.checked_add(span.len as usize) else {
+            return "";
+        };
         let slice = self.bytes.get(start..end).unwrap_or(&[]);
         std::str::from_utf8(slice).unwrap_or("")
     }
 
-    /// Total used bytes in the arena.
     #[must_use]
     pub fn len(&self) -> usize {
         self.bytes.len()
     }
 
-    /// Returns `true` if no bytes are stored.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.bytes.is_empty()
     }
 
-    /// Allocated heap capacity of the backing buffer in bytes.
     #[must_use]
     pub fn byte_capacity(&self) -> usize {
         self.bytes.capacity()
     }
 }
 
-/// Compact bitflags describing a tree node's filesystem kind and metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub struct NodeFlags(pub u16);
 
@@ -112,39 +134,34 @@ impl NodeFlags {
     pub const PROTECTED: Self = Self(1 << 9);
     pub const PURGEABLE: Self = Self(1 << 10);
     pub const REMOVED: Self = Self(1 << 11);
-    /// Synthetic leaf node folding many tiny files after the soft node cap is reached.
     pub const AGGREGATED_TAIL: Self = Self(1 << 12);
+    pub const IO_ERROR: Self = Self(1 << 13);
+    pub const NON_UTF8_NAME: Self = Self(1 << 14);
 
-    /// Empty flag set.
     #[must_use]
     pub const fn empty() -> Self {
         Self::NONE
     }
 
-    /// Raw bit representation.
     #[must_use]
     pub const fn bits(self) -> u16 {
         self.0
     }
 
-    /// Constructs flags from raw bits.
     #[must_use]
     pub const fn from_bits_truncate(bits: u16) -> Self {
         Self(bits)
     }
 
-    /// Returns `true` if all bits in `other` are set in `self`.
     #[must_use]
     pub const fn contains(self, other: Self) -> bool {
         (self.0 & other.0) == other.0
     }
 
-    /// Sets all bits in `other`.
     pub fn insert(&mut self, other: Self) {
         self.0 |= other.0;
     }
 
-    /// Clears all bits in `other`.
     pub fn remove(&mut self, other: Self) {
         self.0 &= !other.0;
     }
@@ -213,9 +230,18 @@ impl NodeFlags {
     pub const fn is_aggregated_tail(self) -> bool {
         self.contains(Self::AGGREGATED_TAIL)
     }
+
+    #[must_use]
+    pub const fn is_io_error(self) -> bool {
+        self.contains(Self::IO_ERROR)
+    }
+
+    #[must_use]
+    pub const fn is_non_utf8_name(self) -> bool {
+        self.contains(Self::NON_UTF8_NAME)
+    }
 }
 
-/// Compact arena node (guaranteed `<= 64` bytes).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct Node {
     pub allocated_bytes: u64,
@@ -230,7 +256,6 @@ pub struct Node {
     pub flags: NodeFlags,
 }
 
-/// Specification for inserting replacement children via [`ScanTree::replace_children`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NewNodeSpec {
     pub name: String,
@@ -239,7 +264,6 @@ pub struct NewNodeSpec {
     pub logical_bytes: u64,
 }
 
-/// Errors returned by [`ScanTree`] structural operations.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum TreeError {
     #[error("parent node {0:?} does not exist")]
@@ -248,12 +272,26 @@ pub enum TreeError {
     InvalidNode(NodeId),
     #[error("cannot remove root node")]
     CannotRemoveRoot,
+    #[error("scan tree arena capacity exceeded")]
+    ArenaCapacityExceeded,
+    #[error("scan tree cannot be empty")]
+    EmptyTree,
+    #[error("node {node:?} references invalid target {target:?}")]
+    InvalidGraphReference { node: NodeId, target: NodeId },
+    #[error("cycle detected at node {0:?}")]
+    CycleDetected(NodeId),
+    #[error("topological order violated: parent {parent:?} >= child {child:?}")]
+    InvalidTopologicalOrder { parent: NodeId, child: NodeId },
+    #[error("owner table length {0} exceeds u16 limit")]
+    OwnerTableOverflow(usize),
+    #[error("node {node:?} has out-of-bounds name span ({offset}..+{len})")]
+    InvalidNameSpan { node: NodeId, offset: u32, len: u16 },
 }
 
-/// Zero-allocation iterator over a node's direct non-removed children.
 pub struct ChildIter<'a> {
     nodes: &'a [Node],
     current: Option<NodeId>,
+    remaining: usize,
 }
 
 impl<'a> Iterator for ChildIter<'a> {
@@ -261,6 +299,11 @@ impl<'a> Iterator for ChildIter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         while let Some(id) = self.current {
+            if self.remaining == 0 {
+                self.current = None;
+                return None;
+            }
+            self.remaining -= 1;
             let node = self.nodes.get(id.index())?;
             self.current = node.next_sibling;
             if !node.flags.is_removed() {
@@ -271,8 +314,15 @@ impl<'a> Iterator for ChildIter<'a> {
     }
 }
 
-/// Arena-backed filesystem scan tree.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default)]
+struct ScanTreeSideTables {
+    remote_ids: BTreeMap<NodeId, String>,
+    raw_os_names: BTreeMap<NodeId, RawOsName>,
+    hardlink_groups: BTreeMap<u64, Vec<NodeId>>,
+    folded_owner_bytes: BTreeMap<u16, u64>,
+}
+
+#[derive(Debug, Clone)]
 pub struct ScanTree {
     pub root_path: PathBuf,
     pub source_kind: SourceKind,
@@ -283,33 +333,161 @@ pub struct ScanTree {
     pub volume_total_bytes: u64,
     nodes: Vec<Node>,
     names: StringArena,
+    owners: Vec<String>,
+    node_owners: Vec<u16>,
+    pub is_partial: bool,
+    pub protocol_badge: Option<String>,
+    pub node_cap_reached: bool,
+    pub aggregated_tail_files: u64,
+    pub aggregated_tail_bytes: u64,
+    pub generation_id: u64,
+    pub degraded_reason: Option<RichErrorCode>,
+    side: Box<ScanTreeSideTables>,
+}
+
+#[derive(Serialize)]
+struct RawScanTreeRef<'a> {
+    root_path: &'a PathBuf,
+    source_kind: SourceKind,
+    is_admin: bool,
+    hidden_space: HiddenSpaceBreakdown,
+    scanned_unique_bytes: u64,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    nodes: &'a [Node],
+    names: &'a StringArena,
+    owners: &'a [String],
+    node_owners: &'a [u16],
+    is_partial: bool,
+    protocol_badge: &'a Option<String>,
+    node_cap_reached: bool,
+    aggregated_tail_files: u64,
+    aggregated_tail_bytes: u64,
+    generation_id: u64,
+    degraded_reason: Option<RichErrorCode>,
+    remote_ids: &'a BTreeMap<NodeId, String>,
+    raw_os_names: &'a BTreeMap<NodeId, RawOsName>,
+    hardlink_groups: &'a BTreeMap<u64, Vec<NodeId>>,
+    folded_owner_bytes: &'a BTreeMap<u16, u64>,
+}
+
+impl Serialize for ScanTree {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        let raw = RawScanTreeRef {
+            root_path: &self.root_path,
+            source_kind: self.source_kind,
+            is_admin: self.is_admin,
+            hidden_space: self.hidden_space,
+            scanned_unique_bytes: self.scanned_unique_bytes,
+            volume_used_bytes: self.volume_used_bytes,
+            volume_total_bytes: self.volume_total_bytes,
+            nodes: &self.nodes,
+            names: &self.names,
+            owners: &self.owners,
+            node_owners: &self.node_owners,
+            is_partial: self.is_partial,
+            protocol_badge: &self.protocol_badge,
+            node_cap_reached: self.node_cap_reached,
+            aggregated_tail_files: self.aggregated_tail_files,
+            aggregated_tail_bytes: self.aggregated_tail_bytes,
+            generation_id: self.generation_id,
+            degraded_reason: self.degraded_reason,
+            remote_ids: &self.side.remote_ids,
+            raw_os_names: &self.side.raw_os_names,
+            hardlink_groups: &self.side.hardlink_groups,
+            folded_owner_bytes: &self.side.folded_owner_bytes,
+        };
+        raw.serialize(serializer)
+    }
+}
+
+#[derive(Deserialize)]
+struct RawScanTree {
+    root_path: PathBuf,
+    source_kind: SourceKind,
+    is_admin: bool,
+    hidden_space: HiddenSpaceBreakdown,
+    scanned_unique_bytes: u64,
+    volume_used_bytes: u64,
+    volume_total_bytes: u64,
+    nodes: Vec<Node>,
+    names: StringArena,
     #[serde(default)]
     owners: Vec<String>,
     #[serde(default)]
     node_owners: Vec<u16>,
-    /// `true` when the scan was stopped early via "Stop & Show Collected".
     #[serde(default)]
-    pub is_partial: bool,
-    /// Optional human-readable protocol mode badge (e.g. `"SSH-exec"`, `"SFTP"`, `"S3-parallel"`).
+    is_partial: bool,
     #[serde(default)]
-    pub protocol_badge: Option<String>,
-    /// `true` when the soft node memory cap was reached and trailing small files were folded.
+    protocol_badge: Option<String>,
     #[serde(default)]
-    pub node_cap_reached: bool,
-    /// Number of individual files folded into [`NodeFlags::AGGREGATED_TAIL`] nodes.
+    node_cap_reached: bool,
     #[serde(default)]
-    pub aggregated_tail_files: u64,
-    /// Total allocated bytes accounted via [`NodeFlags::AGGREGATED_TAIL`] nodes.
+    aggregated_tail_files: u64,
     #[serde(default)]
-    pub aggregated_tail_bytes: u64,
+    aggregated_tail_bytes: u64,
+    #[serde(default)]
+    generation_id: u64,
+    #[serde(default)]
+    degraded_reason: Option<RichErrorCode>,
+    #[serde(default)]
+    remote_ids: BTreeMap<NodeId, String>,
+    #[serde(default)]
+    raw_os_names: BTreeMap<NodeId, RawOsName>,
+    #[serde(default)]
+    hardlink_groups: BTreeMap<u64, Vec<NodeId>>,
+    #[serde(default)]
+    folded_owner_bytes: BTreeMap<u16, u64>,
 }
 
-/// Sentinel value in `node_owners` indicating an unassigned/unknown owner.
+impl<'de> Deserialize<'de> for ScanTree {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawScanTree::deserialize(deserializer)?;
+        let generation_id = if raw.generation_id == 0 {
+            next_generation_id()
+        } else {
+            raw.generation_id
+        };
+        let tree = Self {
+            root_path: raw.root_path,
+            source_kind: raw.source_kind,
+            is_admin: raw.is_admin,
+            hidden_space: raw.hidden_space,
+            scanned_unique_bytes: raw.scanned_unique_bytes,
+            volume_used_bytes: raw.volume_used_bytes,
+            volume_total_bytes: raw.volume_total_bytes,
+            nodes: raw.nodes,
+            names: raw.names,
+            owners: raw.owners,
+            node_owners: raw.node_owners,
+            is_partial: raw.is_partial,
+            protocol_badge: raw.protocol_badge,
+            node_cap_reached: raw.node_cap_reached,
+            aggregated_tail_files: raw.aggregated_tail_files,
+            aggregated_tail_bytes: raw.aggregated_tail_bytes,
+            generation_id,
+            degraded_reason: raw.degraded_reason,
+            side: Box::new(ScanTreeSideTables {
+                remote_ids: raw.remote_ids,
+                raw_os_names: raw.raw_os_names,
+                hardlink_groups: raw.hardlink_groups,
+                folded_owner_bytes: raw.folded_owner_bytes,
+            }),
+        };
+        tree.validate_invariants()
+            .map_err(serde::de::Error::custom)?;
+        Ok(tree)
+    }
+}
+
 pub const OWNER_UNKNOWN: u16 = u16::MAX;
 
-/// Returns `true` when `raw` uses POSIX or URI forward-slash path semantics
-/// (`/home/user`, `/`, `~/dir`, `s3://bucket/prefix`, or `SourceKind::CloudRemote`
-/// without a Windows drive letter or UNC prefix) and therefore must always join with `/`.
 #[must_use]
 pub fn is_posix_path_str(raw: &str, source_kind: SourceKind) -> bool {
     let bytes = raw.as_bytes();
@@ -330,8 +508,6 @@ pub fn is_posix_path_str(raw: &str, source_kind: SourceKind) -> bool {
     raw.contains('/') && !raw.contains('\\')
 }
 
-/// Joins path `segments` onto `base`, preserving POSIX `/` separators for POSIX/URI/remote
-/// paths even on Windows while keeping native separators for Windows local and UNC paths.
 #[must_use]
 pub fn join_path_segments_preserving_style<'a>(
     base: &Path,
@@ -340,31 +516,39 @@ pub fn join_path_segments_preserving_style<'a>(
 ) -> PathBuf {
     if let Some(raw) = base.to_str() {
         if is_posix_path_str(raw, source_kind) {
-            let mut out = raw.replace('\\', "/");
+            let mut out = if source_kind == SourceKind::CloudRemote && raw.contains("://") {
+                raw.replace('\\', "/")
+            } else {
+                raw.to_string()
+            };
             for seg in segments {
-                let clean = seg.trim_matches('/');
-                if clean.is_empty() {
+                let Some(clean) = sanitize_path_segment(seg, true) else {
                     continue;
-                }
+                };
                 if !out.is_empty() && !out.ends_with('/') {
                     out.push('/');
                 }
-                out.push_str(clean);
+                out.push_str(&clean);
             }
             return PathBuf::from(out);
         }
     }
     let mut path = base.to_path_buf();
     for seg in segments {
-        if !seg.is_empty() {
-            path.push(seg);
+        if seg.is_empty() || seg == "." || seg == ".." {
+            continue;
         }
+        if seg.starts_with('/') || seg.starts_with('\\') || has_windows_drive_prefix(seg) {
+            continue;
+        }
+        let Some(clean) = sanitize_path_segment(seg, false) else {
+            continue;
+        };
+        path.push(clean);
     }
     path
 }
 
-/// Joins a single `segment` onto `base`, preserving POSIX `/` separators for POSIX/URI/remote
-/// paths even on Windows while keeping native separators for Windows local and UNC paths.
 #[must_use]
 pub fn join_path_preserving_style(
     base: &Path,
@@ -375,12 +559,15 @@ pub fn join_path_preserving_style(
 }
 
 impl ScanTree {
-    /// Creates a new tree with a single root directory node at [`NodeId::ROOT`].
     #[must_use]
     pub fn new(root_path: impl Into<PathBuf>, source_kind: SourceKind) -> Self {
         let raw_root = root_path.into();
         let root_path = match raw_root.to_str() {
-            Some(s) if is_posix_path_str(s, source_kind) && s.contains('\\') => {
+            Some(s)
+                if source_kind == SourceKind::CloudRemote
+                    && s.contains("://")
+                    && s.contains('\\') =>
+            {
                 PathBuf::from(s.replace('\\', "/"))
             }
             _ => raw_root,
@@ -421,34 +608,128 @@ impl ScanTree {
             node_cap_reached: false,
             aggregated_tail_files: 0,
             aggregated_tail_bytes: 0,
+            generation_id: next_generation_id(),
+            degraded_reason: None,
+            side: Box::new(ScanTreeSideTables::default()),
         }
     }
 
-    /// Total number of allocated node slots in the arena (including removed tombstones).
+    #[must_use]
+    pub const fn generation_id(&self) -> u64 {
+        self.generation_id
+    }
+
+    pub fn bump_generation(&mut self) -> u64 {
+        self.generation_id = next_generation_id();
+        self.generation_id
+    }
+
+    pub fn validate_invariants(&self) -> Result<(), TreeError> {
+        let len = self.nodes.len();
+        if len == 0 {
+            return Err(TreeError::EmptyTree);
+        }
+        if self.owners.len() > usize::from(OWNER_UNKNOWN) {
+            return Err(TreeError::OwnerTableOverflow(self.owners.len()));
+        }
+        if let Some(root_parent) = self.nodes[0].parent {
+            return Err(TreeError::InvalidGraphReference {
+                node: NodeId::ROOT,
+                target: root_parent,
+            });
+        }
+
+        let arena_len = self.names.len();
+        for (i, node) in self.nodes.iter().enumerate() {
+            let cur_id = NodeId(i as u32);
+            let span_end = (node.name.offset as usize).checked_add(node.name.len as usize);
+            if span_end.is_none_or(|end| end > arena_len) {
+                return Err(TreeError::InvalidNameSpan {
+                    node: cur_id,
+                    offset: node.name.offset,
+                    len: node.name.len,
+                });
+            }
+            if i > 0 {
+                if let Some(parent) = node.parent {
+                    if parent.index() >= len {
+                        return Err(TreeError::InvalidGraphReference {
+                            node: cur_id,
+                            target: parent,
+                        });
+                    }
+                    if parent.index() >= i {
+                        return Err(TreeError::InvalidTopologicalOrder {
+                            parent,
+                            child: cur_id,
+                        });
+                    }
+                }
+            }
+            if let Some(child) = node.first_child {
+                if child.index() >= len {
+                    return Err(TreeError::InvalidGraphReference {
+                        node: cur_id,
+                        target: child,
+                    });
+                }
+                if child.index() <= i {
+                    return Err(TreeError::InvalidTopologicalOrder {
+                        parent: cur_id,
+                        child,
+                    });
+                }
+            }
+            if let Some(sib) = node.next_sibling {
+                if sib.index() >= len {
+                    return Err(TreeError::InvalidGraphReference {
+                        node: cur_id,
+                        target: sib,
+                    });
+                }
+                if sib.index() == i {
+                    return Err(TreeError::CycleDetected(cur_id));
+                }
+            }
+        }
+
+        let mut visited_in_sibling_chain = vec![false; len];
+        for node in &self.nodes {
+            let mut cur = node.first_child;
+            let mut steps = 0usize;
+            while let Some(cid) = cur {
+                if steps >= len || visited_in_sibling_chain[cid.index()] {
+                    return Err(TreeError::CycleDetected(cid));
+                }
+                visited_in_sibling_chain[cid.index()] = true;
+                steps += 1;
+                cur = self.nodes[cid.index()].next_sibling;
+            }
+        }
+
+        Ok(())
+    }
+
     #[must_use]
     pub fn len(&self) -> usize {
         self.nodes.len()
     }
 
-    /// Returns `true` if the tree contains no nodes.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.nodes.is_empty()
     }
 
-    /// Returns a shared reference to a node by ID.
     #[must_use]
     pub fn node(&self, id: NodeId) -> Option<&Node> {
         self.nodes.get(id.index())
     }
 
-    /// Returns a mutable reference to a node by ID.
     #[must_use]
     pub fn node_mut(&mut self, id: NodeId) -> Option<&mut Node> {
         self.nodes.get_mut(id.index())
     }
 
-    /// Returns the interned UTF-8 name of `id`, or `""` if invalid.
     #[must_use]
     pub fn name(&self, id: NodeId) -> &str {
         self.nodes
@@ -456,7 +737,62 @@ impl ScanTree {
             .map_or("", |n| self.names.get(n.name))
     }
 
-    /// Adds a child node under `parent` and returns its [`NodeId`].
+    pub fn set_remote_id(&mut self, id: NodeId, remote_id: impl Into<String>) {
+        if id.index() < self.nodes.len() {
+            self.side.remote_ids.insert(id, remote_id.into());
+        }
+    }
+
+    #[must_use]
+    pub fn remote_id(&self, id: NodeId) -> Option<&str> {
+        self.side.remote_ids.get(&id).map(String::as_str)
+    }
+
+    #[must_use]
+    pub fn remote_ids(&self) -> &BTreeMap<NodeId, String> {
+        &self.side.remote_ids
+    }
+
+    pub fn set_raw_os_name(&mut self, id: NodeId, raw: RawOsName) {
+        if id.index() < self.nodes.len() {
+            self.side.raw_os_names.insert(id, raw);
+        }
+    }
+
+    #[must_use]
+    pub fn raw_os_name(&self, id: NodeId) -> Option<&RawOsName> {
+        self.side.raw_os_names.get(&id)
+    }
+
+    #[must_use]
+    pub fn raw_os_names(&self) -> &BTreeMap<NodeId, RawOsName> {
+        &self.side.raw_os_names
+    }
+
+    pub fn register_hardlink(&mut self, group_id: u64, node_id: NodeId) {
+        if node_id.index() >= self.nodes.len() {
+            return;
+        }
+        let members = self.side.hardlink_groups.entry(group_id).or_default();
+        if !members.contains(&node_id) {
+            members.push(node_id);
+        }
+    }
+
+    #[must_use]
+    pub fn hardlink_groups(&self) -> &BTreeMap<u64, Vec<NodeId>> {
+        &self.side.hardlink_groups
+    }
+
+    #[must_use]
+    pub fn hardlink_group_for_node(&self, node_id: NodeId) -> Option<(u64, &[NodeId])> {
+        self.side
+            .hardlink_groups
+            .iter()
+            .find(|(_, members)| members.contains(&node_id))
+            .map(|(&gid, members)| (gid, members.as_slice()))
+    }
+
     pub fn add_child(
         &mut self,
         parent: NodeId,
@@ -468,8 +804,10 @@ impl ScanTree {
         if parent.index() >= self.nodes.len() {
             return Err(TreeError::InvalidParent(parent));
         }
-        let id = NodeId(u32::try_from(self.nodes.len()).expect("ScanTree exceeded u32 nodes"));
-        let name_span = self.names.intern(name);
+        let id = NodeId(
+            u32::try_from(self.nodes.len()).map_err(|_| TreeError::ArenaCapacityExceeded)?,
+        );
+        let name_span = self.names.try_intern(name)?;
         let old_first = self.nodes[parent.index()].first_child;
         let file_count = if flags.is_file() { 1 } else { 0 };
         let dir_count = if flags.is_dir() { 1 } else { 0 };
@@ -494,14 +832,29 @@ impl ScanTree {
         Ok(id)
     }
 
-    /// Accumulates an additional file's bytes and count into an existing
-    /// [`NodeFlags::AGGREGATED_TAIL`] leaf node while keeping total tree accounting exact.
     pub fn fold_into_tail_node(
         &mut self,
         tail_id: NodeId,
         allocated_bytes: u64,
         logical_bytes: u64,
         file_count_delta: u32,
+    ) -> Result<(), TreeError> {
+        self.fold_into_tail_node_with_owner(
+            tail_id,
+            allocated_bytes,
+            logical_bytes,
+            file_count_delta,
+            None,
+        )
+    }
+
+    pub fn fold_into_tail_node_with_owner(
+        &mut self,
+        tail_id: NodeId,
+        allocated_bytes: u64,
+        logical_bytes: u64,
+        file_count_delta: u32,
+        owner: Option<&str>,
     ) -> Result<(), TreeError> {
         let node = self
             .nodes
@@ -516,11 +869,15 @@ impl ScanTree {
             .aggregated_tail_files
             .saturating_add(u64::from(file_count_delta));
         self.aggregated_tail_bytes = self.aggregated_tail_bytes.saturating_add(allocated_bytes);
+        if let Some(owner_name) = owner {
+            if let Some(owner_idx) = self.intern_owner(owner_name) {
+                let slot = self.side.folded_owner_bytes.entry(owner_idx).or_insert(0);
+                *slot = slot.saturating_add(allocated_bytes);
+            }
+        }
         Ok(())
     }
 
-    /// Returns `true` when this tree uses POSIX `/` path separators (e.g. SSH/SFTP/FTP/S3
-    /// or Unix root paths) regardless of host OS.
     #[must_use]
     pub fn uses_posix_separators(&self) -> bool {
         self.root_path
@@ -528,10 +885,6 @@ impl ScanTree {
             .is_some_and(|s| is_posix_path_str(s, self.source_kind))
     }
 
-    /// Reconstructs the full filesystem path for `id` by walking parent links.
-    ///
-    /// Uses `/` separators for POSIX, URI (`s3://...`), and [`SourceKind::CloudRemote`]
-    /// trees even on Windows, while keeping native separators for Windows local/UNC paths.
     #[must_use]
     pub fn full_path(&self, id: NodeId) -> PathBuf {
         if id == NodeId::ROOT || id.index() >= self.nodes.len() {
@@ -543,13 +896,17 @@ impl ScanTree {
         }
         let mut segments = Vec::new();
         let mut cursor = Some(id);
+        let mut steps = 0usize;
         while let Some(cur) = cursor {
-            if cur == NodeId::ROOT {
+            if cur == NodeId::ROOT || steps >= self.nodes.len() {
                 break;
             }
-            let node = &self.nodes[cur.index()];
+            let Some(node) = self.nodes.get(cur.index()) else {
+                break;
+            };
             segments.push(self.names.get(node.name));
             cursor = node.parent;
+            steps += 1;
         }
         join_path_segments_preserving_style(
             &self.root_path,
@@ -558,24 +915,26 @@ impl ScanTree {
         )
     }
 
-    /// Iterates over the direct non-removed children of `parent`.
     #[must_use]
     pub fn children(&self, parent: NodeId) -> ChildIter<'_> {
         let first = self.nodes.get(parent.index()).and_then(|n| n.first_child);
         ChildIter {
             nodes: &self.nodes,
             current: first,
+            remaining: self.nodes.len(),
         }
     }
 
-    /// Returns direct non-removed children sorted descending by `allocated_bytes`,
-    /// breaking ties ascending by UTF-8 name.
     #[must_use]
     pub fn sorted_children(&self, parent: NodeId) -> Vec<NodeId> {
         let mut out: Vec<NodeId> = self.children(parent).collect();
         out.sort_by(|&a, &b| {
-            let na = &self.nodes[a.index()];
-            let nb = &self.nodes[b.index()];
+            let Some(na) = self.nodes.get(a.index()) else {
+                return std::cmp::Ordering::Equal;
+            };
+            let Some(nb) = self.nodes.get(b.index()) else {
+                return std::cmp::Ordering::Equal;
+            };
             nb.allocated_bytes
                 .cmp(&na.allocated_bytes)
                 .then_with(|| self.names.get(na.name).cmp(self.names.get(nb.name)))
@@ -583,19 +942,16 @@ impl ScanTree {
         out
     }
 
-    /// Iteratively recomputes `allocated_bytes`, `logical_bytes`, `file_count`,
-    /// and `dir_count` bottom-up from leaves to [`NodeId::ROOT`].
-    ///
-    /// Nodes are appended after their parent, including during subtree
-    /// replacement. Reverse arena order is therefore bottom-up without a
-    /// second traversal or a temporary stack proportional to the scan size.
     pub fn recompute_aggregates(&mut self) {
         if self.nodes.is_empty() {
             return;
         }
-        for idx in (0..self.nodes.len()).rev() {
+        let len = self.nodes.len();
+        let mut hidden_root_children: Vec<NodeId> = Vec::new();
+
+        for idx in (0..len).rev() {
             let flags = self.nodes[idx].flags;
-            if flags.is_removed() {
+            if flags.is_removed() || flags.is_hidden_space() {
                 continue;
             }
             if !flags.is_dir() {
@@ -613,15 +969,28 @@ impl ScanTree {
             let mut files = 0u32;
             let mut dirs = 0u32;
             let mut child = self.nodes[idx].first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                let cn = &self.nodes[cid.index()];
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
                 if !cn.flags.is_removed() {
-                    alloc = alloc.saturating_add(cn.allocated_bytes);
-                    logical = logical.saturating_add(cn.logical_bytes);
-                    files = files.saturating_add(cn.file_count);
-                    dirs = dirs
-                        .saturating_add(cn.dir_count)
-                        .saturating_add(u32::from(cn.flags.is_dir()));
+                    if cn.flags.is_hidden_space() {
+                        if idx == NodeId::ROOT.index() {
+                            hidden_root_children.push(cid);
+                        }
+                    } else {
+                        alloc = alloc.saturating_add(cn.allocated_bytes);
+                        logical = logical.saturating_add(cn.logical_bytes);
+                        files = files.saturating_add(cn.file_count);
+                        dirs = dirs
+                            .saturating_add(cn.dir_count)
+                            .saturating_add(u32::from(cn.flags.is_dir()));
+                    }
                 }
                 child = cn.next_sibling;
             }
@@ -632,10 +1001,50 @@ impl ScanTree {
             node.dir_count = dirs;
         }
 
-        self.scanned_unique_bytes = self.nodes[NodeId::ROOT.index()].allocated_bytes;
+        let real_scanned = self.nodes[NodeId::ROOT.index()].allocated_bytes;
+        self.scanned_unique_bytes = real_scanned;
+
+        if !hidden_root_children.is_empty() {
+            let mut hidden_alloc_sum = 0u64;
+            let mut hidden_logical_sum = 0u64;
+            if self.volume_used_bytes > 0 {
+                let updated = HiddenSpaceBreakdown::compute(
+                    self.volume_used_bytes,
+                    real_scanned,
+                    self.hidden_space.purgeable_bytes,
+                    self.hidden_space.other_volumes_bytes,
+                );
+                self.hidden_space = updated;
+                let total_hidden = updated.total();
+                for (i, &hid) in hidden_root_children.iter().enumerate() {
+                    if let Some(hnode) = self.nodes.get_mut(hid.index()) {
+                        if i == 0 && total_hidden > 0 {
+                            hnode.allocated_bytes = total_hidden;
+                            hnode.logical_bytes = total_hidden;
+                            hidden_alloc_sum = total_hidden;
+                            hidden_logical_sum = total_hidden;
+                        } else {
+                            hnode.allocated_bytes = 0;
+                            hnode.logical_bytes = 0;
+                            hnode.flags.insert(NodeFlags::REMOVED);
+                        }
+                    }
+                }
+            } else {
+                for &hid in &hidden_root_children {
+                    if let Some(hnode) = self.nodes.get(hid.index()) {
+                        hidden_alloc_sum = hidden_alloc_sum.saturating_add(hnode.allocated_bytes);
+                        hidden_logical_sum =
+                            hidden_logical_sum.saturating_add(hnode.logical_bytes);
+                    }
+                }
+            }
+            let root = &mut self.nodes[NodeId::ROOT.index()];
+            root.allocated_bytes = root.allocated_bytes.saturating_add(hidden_alloc_sum);
+            root.logical_bytes = root.logical_bytes.saturating_add(hidden_logical_sum);
+        }
     }
 
-    /// Marks `id` as removed without adjusting ancestor totals.
     pub fn mark_removed(&mut self, id: NodeId) -> Result<(), TreeError> {
         if id == NodeId::ROOT {
             return Err(TreeError::CannotRemoveRoot);
@@ -648,11 +1057,6 @@ impl ScanTree {
         Ok(())
     }
 
-    /// Marks `id` (and its subtree) as removed, unlinks it from its parent's
-    /// sibling list, subtracts its totals up the ancestor chain, and updates
-    /// `scanned_unique_bytes`.
-    ///
-    /// Returns the removed subtree's `allocated_bytes`.
     pub fn subtract_removed_subtree(&mut self, id: NodeId) -> Result<u64, TreeError> {
         if id == NodeId::ROOT {
             return Err(TreeError::CannotRemoveRoot);
@@ -665,6 +1069,7 @@ impl ScanTree {
             return Ok(0);
         }
 
+        let len = self.nodes.len();
         let removed_alloc = target.allocated_bytes;
         let removed_logical = target.logical_bytes;
         let removed_files = target.file_count;
@@ -672,41 +1077,76 @@ impl ScanTree {
             .dir_count
             .saturating_add(u32::from(target.flags.is_dir()));
 
-        // Mark entire subtree removed iteratively.
+        let mut removed_primaries: Vec<(NodeId, u64, u64)> = Vec::new();
         let mut stack = vec![id];
+        let mut visited = 0usize;
         while let Some(cur) = stack.pop() {
-            let n = &mut self.nodes[cur.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(n) = self.nodes.get_mut(cur.index()) else {
+                continue;
+            };
+            if n.flags.is_removed() {
+                continue;
+            }
+            if n.flags.is_hardlink_primary() {
+                removed_primaries.push((cur, n.allocated_bytes, n.logical_bytes));
+            }
             n.flags.insert(NodeFlags::REMOVED);
             let mut child = n.first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                if !self.nodes[cid.index()].flags.is_removed() {
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
-                child = self.nodes[cid.index()].next_sibling;
+                child = cn.next_sibling;
             }
         }
 
-        // Unlink from parent's singly-linked child list.
         if let Some(parent_id) = target.parent {
-            if self.nodes[parent_id.index()].first_child == Some(id) {
-                self.nodes[parent_id.index()].first_child = target.next_sibling;
-            } else {
-                let mut cursor = self.nodes[parent_id.index()].first_child;
-                while let Some(cid) = cursor {
-                    let next = self.nodes[cid.index()].next_sibling;
-                    if next == Some(id) {
-                        self.nodes[cid.index()].next_sibling = target.next_sibling;
-                        break;
+            if let Some(pnode) = self.nodes.get_mut(parent_id.index()) {
+                if pnode.first_child == Some(id) {
+                    pnode.first_child = target.next_sibling;
+                } else {
+                    let mut cursor = pnode.first_child;
+                    let mut steps = 0usize;
+                    while let Some(cid) = cursor {
+                        if steps >= len {
+                            break;
+                        }
+                        steps += 1;
+                        let next = self.nodes.get(cid.index()).and_then(|n| n.next_sibling);
+                        if next == Some(id) {
+                            if let Some(cnode) = self.nodes.get_mut(cid.index()) {
+                                cnode.next_sibling = target.next_sibling;
+                            }
+                            break;
+                        }
+                        cursor = next;
                     }
-                    cursor = next;
                 }
             }
         }
 
-        // Subtract aggregates up the ancestor chain.
         let mut cursor = target.parent;
+        let mut steps = 0usize;
         while let Some(pid) = cursor {
-            let p = &mut self.nodes[pid.index()];
+            if steps >= len {
+                break;
+            }
+            steps += 1;
+            let Some(p) = self.nodes.get_mut(pid.index()) else {
+                break;
+            };
             p.allocated_bytes = p.allocated_bytes.saturating_sub(removed_alloc);
             p.logical_bytes = p.logical_bytes.saturating_sub(removed_logical);
             p.file_count = p.file_count.saturating_sub(removed_files);
@@ -714,12 +1154,186 @@ impl ScanTree {
             cursor = p.parent;
         }
 
-        self.scanned_unique_bytes = self.scanned_unique_bytes.saturating_sub(removed_alloc);
-        Ok(removed_alloc)
+        if !target.flags.is_hidden_space() {
+            self.scanned_unique_bytes = self.scanned_unique_bytes.saturating_sub(removed_alloc);
+        }
+
+        let mut transferred_alloc_total = 0u64;
+        if !removed_primaries.is_empty() && !self.side.hardlink_groups.is_empty() {
+            let mut promotions: Vec<(NodeId, u64, u64)> = Vec::new();
+            let nodes_ref = &self.nodes;
+            self.side.hardlink_groups.retain(|_, members| {
+                let removed_prim = removed_primaries
+                    .iter()
+                    .find(|(pid, _, _)| members.contains(pid))
+                    .copied();
+                members.retain(|mid| {
+                    nodes_ref
+                        .get(mid.index())
+                        .is_some_and(|n| !n.flags.is_removed())
+                });
+                if let Some((_, prim_alloc, prim_logical)) = removed_prim {
+                    if let Some(&survivor) = members.first() {
+                        promotions.push((survivor, prim_alloc, prim_logical));
+                    }
+                }
+                !members.is_empty()
+            });
+
+            for (survivor, prim_alloc, prim_logical) in promotions {
+                if let Some(snode) = self.nodes.get_mut(survivor.index()) {
+                    snode.flags.remove(NodeFlags::HARDLINK_SECONDARY);
+                    snode.flags.insert(NodeFlags::HARDLINK_PRIMARY);
+                    snode.allocated_bytes = snode.allocated_bytes.saturating_add(prim_alloc);
+                    snode.logical_bytes = snode.logical_bytes.saturating_add(prim_logical);
+                    let mut anc = snode.parent;
+                    let mut anc_steps = 0usize;
+                    while let Some(pid) = anc {
+                        if anc_steps >= len {
+                            break;
+                        }
+                        anc_steps += 1;
+                        let Some(p) = self.nodes.get_mut(pid.index()) else {
+                            break;
+                        };
+                        p.allocated_bytes = p.allocated_bytes.saturating_add(prim_alloc);
+                        p.logical_bytes = p.logical_bytes.saturating_add(prim_logical);
+                        anc = p.parent;
+                    }
+                    transferred_alloc_total = transferred_alloc_total.saturating_add(prim_alloc);
+                    self.scanned_unique_bytes =
+                        self.scanned_unique_bytes.saturating_add(prim_alloc);
+                }
+            }
+        }
+
+        Ok(removed_alloc.saturating_sub(transferred_alloc_total))
     }
 
-    /// Replaces the direct children of `parent` by marking existing children
-    /// removed and inserting `new_children`. Returns the newly created IDs.
+    pub fn compact(&mut self) -> BTreeMap<NodeId, NodeId> {
+        let mut id_map = BTreeMap::new();
+        if self.nodes.is_empty() {
+            return id_map;
+        }
+        let len = self.nodes.len();
+        let mut new_nodes: Vec<Node> = Vec::new();
+        let mut new_names = StringArena::new();
+        let has_owners = !self.node_owners.is_empty();
+        let mut new_node_owners: Vec<u16> = Vec::new();
+
+        let mut queue = std::collections::VecDeque::new();
+        let root_old = self.nodes[0];
+        let root_span = new_names.intern(self.names.get(root_old.name));
+        new_nodes.push(Node {
+            parent: None,
+            first_child: None,
+            next_sibling: None,
+            name: root_span,
+            ..root_old
+        });
+        if has_owners {
+            new_node_owners.push(
+                self.node_owners
+                    .first()
+                    .copied()
+                    .unwrap_or(OWNER_UNKNOWN),
+            );
+        }
+        id_map.insert(NodeId::ROOT, NodeId::ROOT);
+        queue.push_back(NodeId::ROOT);
+
+        let mut processed = 0usize;
+        while let Some(old_parent) = queue.pop_front() {
+            if processed >= len {
+                break;
+            }
+            processed += 1;
+            let Some(&new_parent) = id_map.get(&old_parent) else {
+                continue;
+            };
+            let mut direct_children = Vec::new();
+            let mut cur = self.nodes.get(old_parent.index()).and_then(|n| n.first_child);
+            let mut steps = 0usize;
+            while let Some(cid) = cur {
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
+                    direct_children.push(cid);
+                }
+                cur = cn.next_sibling;
+            }
+            direct_children.reverse();
+            for old_child in direct_children {
+                if id_map.contains_key(&old_child) {
+                    continue;
+                }
+                let old_node = self.nodes[old_child.index()];
+                let new_id = NodeId(new_nodes.len() as u32);
+                let span = new_names.intern(self.names.get(old_node.name));
+                let prev_first = new_nodes[new_parent.index()].first_child;
+                new_nodes.push(Node {
+                    parent: Some(new_parent),
+                    first_child: None,
+                    next_sibling: prev_first,
+                    name: span,
+                    ..old_node
+                });
+                new_nodes[new_parent.index()].first_child = Some(new_id);
+                if has_owners {
+                    new_node_owners.push(
+                        self.node_owners
+                            .get(old_child.index())
+                            .copied()
+                            .unwrap_or(OWNER_UNKNOWN),
+                    );
+                }
+                id_map.insert(old_child, new_id);
+                queue.push_back(old_child);
+            }
+        }
+
+        let mut new_remote_ids = BTreeMap::new();
+        for (old_id, rid) in std::mem::take(&mut self.side.remote_ids) {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                new_remote_ids.insert(new_id, rid);
+            }
+        }
+
+        let mut new_raw_os_names = BTreeMap::new();
+        for (old_id, raw) in std::mem::take(&mut self.side.raw_os_names) {
+            if let Some(&new_id) = id_map.get(&old_id) {
+                new_raw_os_names.insert(new_id, raw);
+            }
+        }
+
+        let mut new_hardlink_groups = BTreeMap::new();
+        for (gid, members) in std::mem::take(&mut self.side.hardlink_groups) {
+            let remapped: Vec<NodeId> = members
+                .into_iter()
+                .filter_map(|mid| id_map.get(&mid).copied())
+                .collect();
+            if !remapped.is_empty() {
+                new_hardlink_groups.insert(gid, remapped);
+            }
+        }
+
+        new_nodes.shrink_to_fit();
+        new_node_owners.shrink_to_fit();
+        self.nodes = new_nodes;
+        self.names = new_names;
+        self.node_owners = new_node_owners;
+        self.side.remote_ids = new_remote_ids;
+        self.side.raw_os_names = new_raw_os_names;
+        self.side.hardlink_groups = new_hardlink_groups;
+        self.bump_generation();
+        id_map
+    }
+
     pub fn replace_children(
         &mut self,
         parent: NodeId,
@@ -729,23 +1343,43 @@ impl ScanTree {
             return Err(TreeError::InvalidParent(parent));
         }
 
-        // Detach and mark old children (and their subtrees) as removed.
+        let len = self.nodes.len();
         let old_first = self.nodes[parent.index()].first_child.take();
         let mut stack = Vec::new();
         let mut cur = old_first;
+        let mut steps = 0usize;
         while let Some(cid) = cur {
+            if steps >= len {
+                break;
+            }
+            steps += 1;
             stack.push(cid);
-            cur = self.nodes[cid.index()].next_sibling;
+            cur = self.nodes.get(cid.index()).and_then(|n| n.next_sibling);
         }
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let n = &mut self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(n) = self.nodes.get_mut(id.index()) else {
+                continue;
+            };
             n.flags.insert(NodeFlags::REMOVED);
             let mut child = n.first_child;
+            let mut csteps = 0usize;
             while let Some(cid) = child {
-                if !self.nodes[cid.index()].flags.is_removed() {
+                if csteps >= len {
+                    break;
+                }
+                csteps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
+                if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
-                child = self.nodes[cid.index()].next_sibling;
+                child = cn.next_sibling;
             }
         }
 
@@ -763,13 +1397,11 @@ impl ScanTree {
         Ok(inserted)
     }
 
-    /// Returns the list of distinct owner display names recorded in this tree.
     #[must_use]
     pub fn owners(&self) -> &[String] {
         &self.owners
     }
 
-    /// Returns the owner index for `id`, if assigned.
     #[must_use]
     pub fn node_owner_index(&self, id: NodeId) -> Option<u16> {
         let &idx = self.node_owners.get(id.index())?;
@@ -780,14 +1412,24 @@ impl ScanTree {
         }
     }
 
-    /// Returns the owner display name for `id`, if assigned.
     #[must_use]
     pub fn node_owner(&self, id: NodeId) -> Option<&str> {
         let idx = self.node_owner_index(id)?;
         self.owners.get(usize::from(idx)).map(String::as_str)
     }
 
-    /// Assigns an owner name to `id`, interning it in the tree's owner table.
+    fn intern_owner(&mut self, owner: &str) -> Option<u16> {
+        if let Some(pos) = self.owners.iter().position(|o| o == owner) {
+            u16::try_from(pos).ok().filter(|&p| p != OWNER_UNKNOWN)
+        } else if self.owners.len() < usize::from(OWNER_UNKNOWN) {
+            let pos = self.owners.len() as u16;
+            self.owners.push(owner.to_string());
+            Some(pos)
+        } else {
+            None
+        }
+    }
+
     pub fn set_node_owner(&mut self, id: NodeId, owner: &str) {
         if id.index() >= self.nodes.len() {
             return;
@@ -795,44 +1437,53 @@ impl ScanTree {
         if self.node_owners.len() < self.nodes.len() {
             self.node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
         }
-        let owner_idx = if let Some(pos) = self.owners.iter().position(|o| o == owner) {
-            pos as u16
-        } else if self.owners.len() < usize::from(OWNER_UNKNOWN) {
-            let pos = self.owners.len() as u16;
-            self.owners.push(owner.to_string());
-            pos
-        } else {
+        let Some(owner_idx) = self.intern_owner(owner) else {
             return;
         };
         self.node_owners[id.index()] = owner_idx;
     }
 
-    /// Bulk-installs a precomputed owner table and per-node owner index array.
-    pub fn set_owner_table(&mut self, owners: Vec<String>, mut node_owners: Vec<u16>) {
+    pub fn set_owner_table(&mut self, mut owners: Vec<String>, mut node_owners: Vec<u16>) {
+        if owners.len() > usize::from(OWNER_UNKNOWN) {
+            owners.truncate(usize::from(OWNER_UNKNOWN));
+        }
         node_owners.resize(self.nodes.len(), OWNER_UNKNOWN);
         self.owners = owners;
         self.node_owners = node_owners;
     }
 
-    /// Computes per-node filtered `allocated_bytes` bottom-up, retaining only leaf items
-    /// whose owner index is in `selected_owners`.
     #[must_use]
-    pub fn compute_filtered_bytes(&self, selected_owners: &std::collections::BTreeSet<u16>) -> Vec<u64> {
-        let mut filtered = vec![0u64; self.nodes.len()];
-        if self.nodes.is_empty() || selected_owners.is_empty() {
+    pub fn compute_filtered_bytes(&self, selected_owners: &BTreeSet<u16>) -> Vec<u64> {
+        let len = self.nodes.len();
+        let mut filtered = vec![0u64; len];
+        if len == 0 || selected_owners.is_empty() {
             return filtered;
         }
-        let mut order = Vec::with_capacity(self.nodes.len());
+        let mut order = Vec::with_capacity(len);
         let mut stack = vec![NodeId::ROOT];
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let node = &self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if node.flags.is_removed() {
                 continue;
             }
             order.push(id);
             let mut child = node.first_child;
+            let mut steps = 0usize;
             while let Some(cid) = child {
-                let cn = &self.nodes[cid.index()];
+                if steps >= len {
+                    break;
+                }
+                steps += 1;
+                let Some(cn) = self.nodes.get(cid.index()) else {
+                    break;
+                };
                 if !cn.flags.is_removed() {
                     stack.push(cid);
                 }
@@ -841,7 +1492,9 @@ impl ScanTree {
         }
 
         for id in order.into_iter().rev() {
-            let node = &self.nodes[id.index()];
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if !node.flags.is_dir() {
                 let owner_ok = self
                     .node_owner_index(id)
@@ -853,8 +1506,15 @@ impl ScanTree {
                 let mut sum = 0u64;
                 let mut has_children = false;
                 let mut child = node.first_child;
+                let mut steps = 0usize;
                 while let Some(cid) = child {
-                    let cn = &self.nodes[cid.index()];
+                    if steps >= len {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(cn) = self.nodes.get(cid.index()) else {
+                        break;
+                    };
                     if !cn.flags.is_removed() {
                         has_children = true;
                         sum = sum.saturating_add(filtered[cid.index()]);
@@ -875,18 +1535,24 @@ impl ScanTree {
         filtered
     }
 
-    /// Computes total allocated bytes owned by each owner index across all reachable
-    /// non-removed leaf nodes (matching [`ScanTree::compute_filtered_bytes`] identically).
     #[must_use]
     pub fn owner_byte_totals(&self) -> Vec<(u16, String, u64)> {
-        if self.owners.is_empty() || self.nodes.is_empty() {
+        let len = self.nodes.len();
+        if self.owners.is_empty() || len == 0 {
             return Vec::new();
         }
         let mut totals = vec![0u64; self.owners.len()];
         let mut owned_counts = vec![0u64; self.owners.len()];
         let mut stack = vec![NodeId::ROOT];
+        let mut visited = 0usize;
         while let Some(id) = stack.pop() {
-            let node = &self.nodes[id.index()];
+            if visited >= len {
+                break;
+            }
+            visited += 1;
+            let Some(node) = self.nodes.get(id.index()) else {
+                continue;
+            };
             if node.flags.is_removed() || node.flags.is_hidden_space() {
                 continue;
             }
@@ -901,8 +1567,15 @@ impl ScanTree {
             } else {
                 let mut has_children = false;
                 let mut child = node.first_child;
+                let mut steps = 0usize;
                 while let Some(cid) = child {
-                    let cn = &self.nodes[cid.index()];
+                    if steps >= len {
+                        break;
+                    }
+                    steps += 1;
+                    let Some(cn) = self.nodes.get(cid.index()) else {
+                        break;
+                    };
                     if !cn.flags.is_removed() {
                         has_children = true;
                         stack.push(cid);
@@ -920,13 +1593,24 @@ impl ScanTree {
                 }
             }
         }
+
+        for (&owner_idx, &bytes) in &self.side.folded_owner_bytes {
+            let i = usize::from(owner_idx);
+            if let Some(slot) = totals.get_mut(i) {
+                *slot = slot.saturating_add(bytes);
+                owned_counts[i] = owned_counts[i].saturating_add(1);
+            }
+        }
+
         let any_nonzero = totals.iter().any(|&b| b > 0);
         let mut out: Vec<(u16, String, u64)> = self
             .owners
             .iter()
             .enumerate()
             .filter(|(i, _)| {
-                owned_counts[*i] > 0 && (!any_nonzero || totals[*i] > 0)
+                *i < usize::from(OWNER_UNKNOWN)
+                    && owned_counts[*i] > 0
+                    && (!any_nonzero || totals[*i] > 0)
             })
             .map(|(i, name)| (i as u16, name.clone(), totals[i]))
             .collect();
@@ -934,12 +1618,40 @@ impl ScanTree {
         out
     }
 
-    /// Estimated heap memory footprint of this tree in bytes.
     #[must_use]
     pub fn memory_usage_bytes(&self) -> usize {
+        let owners_bytes = self.owners.capacity() * std::mem::size_of::<String>()
+            + self.owners.iter().map(String::capacity).sum::<usize>();
+        let remote_ids_bytes = self
+            .side
+            .remote_ids
+            .values()
+            .map(|s| s.capacity() + std::mem::size_of::<(NodeId, String)>())
+            .sum::<usize>();
+        let raw_names_bytes = self
+            .side
+            .raw_os_names
+            .values()
+            .map(|r| r.byte_capacity() + std::mem::size_of::<(NodeId, RawOsName)>())
+            .sum::<usize>();
+        let hardlinks_bytes = self
+            .side
+            .hardlink_groups
+            .values()
+            .map(|v| v.capacity() * std::mem::size_of::<NodeId>() + std::mem::size_of::<(u64, Vec<NodeId>)>())
+            .sum::<usize>();
+        let folded_bytes =
+            self.side.folded_owner_bytes.len() * std::mem::size_of::<(u16, u64)>();
+
         self.nodes.capacity() * std::mem::size_of::<Node>()
             + self.names.byte_capacity()
             + self.node_owners.capacity() * std::mem::size_of::<u16>()
+            + owners_bytes
+            + remote_ids_bytes
+            + raw_names_bytes
+            + hardlinks_bytes
+            + folded_bytes
+            + std::mem::size_of::<ScanTreeSideTables>()
             + std::mem::size_of::<Self>()
     }
 }
@@ -970,14 +1682,13 @@ mod tests {
         let mut arena = StringArena::with_capacity(32);
         assert!(arena.is_empty());
         let s1 = arena.intern("Downloads");
-        let s2 = arena.intern("Документы");
+        let s2 = arena.try_intern("Документы").unwrap();
         assert_eq!(arena.get(s1), "Downloads");
         assert_eq!(arena.get(s2), "Документы");
         assert!(!arena.is_empty());
         assert!(arena.len() > 9);
         assert!(arena.byte_capacity() >= 32);
 
-        // Out-of-bounds span returns empty string cleanly.
         assert_eq!(
             arena.get(NameSpan {
                 offset: 9999,
@@ -986,7 +1697,6 @@ mod tests {
             ""
         );
 
-        // Multi-byte UTF-8 name exceeding u16::MAX truncates on char boundary.
         let huge = "é".repeat(40_000);
         let span = arena.intern(&huge);
         assert!((span.len as usize) <= u16::MAX as usize);
@@ -1001,11 +1711,15 @@ mod tests {
         f.insert(NodeFlags::RESTRICTED);
         f.insert(NodeFlags::PROTECTED);
         f.insert(NodeFlags::PURGEABLE);
+        f.insert(NodeFlags::IO_ERROR);
+        f.insert(NodeFlags::NON_UTF8_NAME);
         assert!(f.is_dir());
         assert!(!f.is_file());
         assert!(f.is_restricted());
         assert!(f.is_protected());
         assert!(f.is_purgeable());
+        assert!(f.is_io_error());
+        assert!(f.is_non_utf8_name());
         f.remove(NodeFlags::RESTRICTED);
         assert!(!f.is_restricted());
 
@@ -1032,6 +1746,9 @@ mod tests {
     #[test]
     fn scan_tree_build_sort_and_full_path() {
         let mut tree = ScanTree::new("C:\\Users", SourceKind::Folder);
+        let gen1 = tree.generation_id();
+        assert!(gen1 > 0);
+        assert!(tree.bump_generation() > gen1);
         assert_eq!(tree.len(), 1);
         assert!(!tree.is_empty());
         assert_eq!(tree.full_path(NodeId::ROOT), PathBuf::from("C:\\Users"));
@@ -1049,7 +1766,19 @@ mod tests {
             .add_child(NodeId::ROOT, "movie.mkv", NodeFlags::FILE, 2000, 2000)
             .unwrap();
 
+        tree.set_remote_id(a, "gdrive-file-123");
+        assert_eq!(tree.remote_id(a), Some("gdrive-file-123"));
+        assert_eq!(tree.remote_ids().len(), 1);
+
+        tree.set_raw_os_name(b, RawOsName::UnixBytes(vec![0xFF, 0xFE, b'b']));
+        assert_eq!(
+            tree.raw_os_name(b),
+            Some(&RawOsName::UnixBytes(vec![0xFF, 0xFE, b'b']))
+        );
+        assert_eq!(tree.raw_os_names().len(), 1);
+
         tree.recompute_aggregates();
+        assert!(tree.validate_invariants().is_ok());
         assert_eq!(tree.node(docs).unwrap().allocated_bytes, 1000);
         assert_eq!(tree.node(docs).unwrap().logical_bytes, 950);
         assert_eq!(tree.node(docs).unwrap().file_count, 2);
@@ -1058,7 +1787,6 @@ mod tests {
         assert_eq!(tree.node(NodeId::ROOT).unwrap().dir_count, 1);
         assert_eq!(tree.scanned_unique_bytes, 3000);
 
-        // Sorting: descending allocated_bytes, then ascending name.
         assert_eq!(tree.sorted_children(NodeId::ROOT), vec![big, docs]);
         assert_eq!(tree.sorted_children(docs), vec![a, b]);
 
@@ -1071,6 +1799,317 @@ mod tests {
         assert!(tree.node(NodeId(999)).is_none());
         assert!(tree.node_mut(NodeId::ROOT).is_some());
         assert!(tree.memory_usage_bytes() > 0);
+    }
+
+    #[test]
+    fn recompute_aggregates_excludes_hidden_space_from_scanned_unique_bytes() {
+        let mut tree = ScanTree::new("C:\\", SourceKind::LocalVolume);
+        tree.volume_used_bytes = 5_000;
+        tree.volume_total_bytes = 10_000;
+        tree.hidden_space = HiddenSpaceBreakdown::compute(5_000, 1_000, 200, 100);
+
+        let f = tree
+            .add_child(NodeId::ROOT, "data.bin", NodeFlags::FILE, 1_000, 1_000)
+            .unwrap();
+        let hidden = tree
+            .add_child(
+                NodeId::ROOT,
+                "Hidden Space",
+                NodeFlags::HIDDEN_SPACE,
+                4_000,
+                4_000,
+            )
+            .unwrap();
+
+        tree.recompute_aggregates();
+        assert_eq!(tree.scanned_unique_bytes, 1_000);
+        assert_eq!(tree.node(hidden).unwrap().allocated_bytes, 4_000);
+        assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 5_000);
+
+        tree.node_mut(f).unwrap().allocated_bytes = 3_000;
+        tree.recompute_aggregates();
+        assert_eq!(tree.scanned_unique_bytes, 3_000);
+        assert_eq!(tree.hidden_space.total(), 2_000);
+        assert_eq!(tree.node(hidden).unwrap().allocated_bytes, 2_000);
+        assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 5_000);
+
+        tree.node_mut(f).unwrap().allocated_bytes = 6_000;
+        tree.recompute_aggregates();
+        assert_eq!(tree.scanned_unique_bytes, 6_000);
+        assert_eq!(tree.hidden_space.total(), 0);
+        assert!(tree.node(hidden).unwrap().flags.is_removed());
+    }
+
+    #[test]
+    fn hardlink_primary_transfers_to_survivor_on_subtract_removed_subtree() {
+        let mut tree = ScanTree::new("D:\\", SourceKind::LocalVolume);
+        let dir_a = tree
+            .add_child(NodeId::ROOT, "A", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let dir_b = tree
+            .add_child(NodeId::ROOT, "B", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let primary = tree
+            .add_child(
+                dir_a,
+                "shared.iso",
+                NodeFlags::from_bits_truncate(
+                    NodeFlags::FILE.bits() | NodeFlags::HARDLINK_PRIMARY.bits(),
+                ),
+                4_096,
+                4_096,
+            )
+            .unwrap();
+        let secondary = tree
+            .add_child(
+                dir_b,
+                "shared_link.iso",
+                NodeFlags::from_bits_truncate(
+                    NodeFlags::FILE.bits() | NodeFlags::HARDLINK_SECONDARY.bits(),
+                ),
+                0,
+                0,
+            )
+            .unwrap();
+        tree.register_hardlink(77, primary);
+        tree.register_hardlink(77, secondary);
+        assert_eq!(tree.hardlink_group_for_node(primary).unwrap().0, 77);
+        assert_eq!(tree.hardlink_groups().len(), 1);
+        tree.recompute_aggregates();
+        assert_eq!(tree.scanned_unique_bytes, 4_096);
+
+        let freed = tree.subtract_removed_subtree(dir_a).unwrap();
+        assert_eq!(freed, 0);
+        assert_eq!(tree.scanned_unique_bytes, 4_096);
+        let sec_node = tree.node(secondary).unwrap();
+        assert!(sec_node.flags.is_hardlink_primary());
+        assert!(!sec_node.flags.is_hardlink_secondary());
+        assert_eq!(sec_node.allocated_bytes, 4_096);
+        assert_eq!(tree.node(dir_b).unwrap().allocated_bytes, 4_096);
+        assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 4_096);
+
+        let freed_final = tree.subtract_removed_subtree(dir_b).unwrap();
+        assert_eq!(freed_final, 4_096);
+        assert_eq!(tree.scanned_unique_bytes, 0);
+        assert!(tree.hardlink_groups().is_empty());
+    }
+
+    #[test]
+    fn compact_removes_tombstones_and_remaps_side_tables() {
+        let mut tree = ScanTree::new("/data", SourceKind::Folder);
+        let dead = tree
+            .add_child(NodeId::ROOT, "dead", NodeFlags::FILE, 100, 100)
+            .unwrap();
+        let alive_dir = tree
+            .add_child(NodeId::ROOT, "keep", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let alive_file = tree
+            .add_child(alive_dir, "doc.txt", NodeFlags::FILE, 250, 250)
+            .unwrap();
+        tree.set_node_owner(alive_file, "Alice");
+        tree.set_remote_id(alive_file, "rem-1");
+        tree.set_raw_os_name(alive_file, RawOsName::WindowsWide(vec![0x0064, 0x006F]));
+        tree.register_hardlink(5, alive_file);
+        tree.recompute_aggregates();
+
+        tree.subtract_removed_subtree(dead).unwrap();
+        let prev_gen = tree.generation_id();
+        let map = tree.compact();
+        assert!(tree.generation_id() > prev_gen);
+        assert_eq!(tree.len(), 3);
+        assert!(!map.contains_key(&dead));
+
+        let new_file = map[&alive_file];
+        assert_eq!(tree.name(new_file), "doc.txt");
+        assert_eq!(tree.node_owner(new_file), Some("Alice"));
+        assert_eq!(tree.remote_id(new_file), Some("rem-1"));
+        assert!(tree.raw_os_name(new_file).is_some());
+        assert_eq!(tree.hardlink_group_for_node(new_file).unwrap().0, 5);
+        assert!(tree.validate_invariants().is_ok());
+    }
+
+    #[test]
+    fn validate_invariants_catches_corrupt_graphs() {
+        let mut tree = ScanTree::new("/ok", SourceKind::Folder);
+        let child = tree
+            .add_child(NodeId::ROOT, "a", NodeFlags::FILE, 10, 10)
+            .unwrap();
+        assert!(tree.validate_invariants().is_ok());
+
+        let mut bad_cycle = tree.clone();
+        bad_cycle.nodes[child.index()].next_sibling = Some(child);
+        assert_eq!(
+            bad_cycle.validate_invariants(),
+            Err(TreeError::CycleDetected(child))
+        );
+
+        let mut bad_ref = tree.clone();
+        bad_ref.nodes[child.index()].parent = Some(NodeId(99));
+        assert_eq!(
+            bad_ref.validate_invariants(),
+            Err(TreeError::InvalidGraphReference {
+                node: child,
+                target: NodeId(99),
+            })
+        );
+
+        let mut bad_topo = tree.clone();
+        bad_topo.nodes[child.index()].parent = Some(child);
+        assert_eq!(
+            bad_topo.validate_invariants(),
+            Err(TreeError::InvalidTopologicalOrder {
+                parent: child,
+                child,
+            })
+        );
+
+        let mut bad_span = tree.clone();
+        bad_span.nodes[child.index()].name = NameSpan {
+            offset: 9999,
+            len: 10,
+        };
+        assert_eq!(
+            bad_span.validate_invariants(),
+            Err(TreeError::InvalidNameSpan {
+                node: child,
+                offset: 9999,
+                len: 10,
+            })
+        );
+
+        let mut empty = tree.clone();
+        empty.nodes.clear();
+        assert_eq!(empty.validate_invariants(), Err(TreeError::EmptyTree));
+
+        let mut bad_root_parent = tree.clone();
+        bad_root_parent.nodes[0].parent = Some(child);
+        assert_eq!(
+            bad_root_parent.validate_invariants(),
+            Err(TreeError::InvalidGraphReference {
+                node: NodeId::ROOT,
+                target: child,
+            })
+        );
+
+        let mut bad_first_child_oob = tree.clone();
+        bad_first_child_oob.nodes[0].first_child = Some(NodeId(99));
+        assert_eq!(
+            bad_first_child_oob.validate_invariants(),
+            Err(TreeError::InvalidGraphReference {
+                node: NodeId::ROOT,
+                target: NodeId(99),
+            })
+        );
+
+        let mut bad_first_child_topo = tree.clone();
+        bad_first_child_topo.nodes[child.index()].first_child = Some(NodeId::ROOT);
+        assert_eq!(
+            bad_first_child_topo.validate_invariants(),
+            Err(TreeError::InvalidTopologicalOrder {
+                parent: child,
+                child: NodeId::ROOT,
+            })
+        );
+
+        let mut bad_sib_oob = tree.clone();
+        bad_sib_oob.nodes[child.index()].next_sibling = Some(NodeId(99));
+        assert_eq!(
+            bad_sib_oob.validate_invariants(),
+            Err(TreeError::InvalidGraphReference {
+                node: child,
+                target: NodeId(99),
+            })
+        );
+
+        let mut tree_two = ScanTree::new("/two", SourceKind::Folder);
+        let c1 = tree_two
+            .add_child(NodeId::ROOT, "c1", NodeFlags::FILE, 1, 1)
+            .unwrap();
+        let c2 = tree_two
+            .add_child(NodeId::ROOT, "c2", NodeFlags::FILE, 1, 1)
+            .unwrap();
+        tree_two.nodes[c1.index()].next_sibling = Some(c2);
+        tree_two.nodes[c2.index()].next_sibling = Some(c1);
+        assert!(matches!(
+            tree_two.validate_invariants(),
+            Err(TreeError::CycleDetected(_))
+        ));
+
+        let mut owner_tree = ScanTree::new("/owners", SourceKind::Folder);
+        let f = owner_tree
+            .add_child(NodeId::ROOT, "f", NodeFlags::FILE, 100, 100)
+            .unwrap();
+        owner_tree.set_owner_table(vec!["Root".to_string()], vec![OWNER_UNKNOWN, 0]);
+        assert_eq!(owner_tree.owners(), &["Root".to_string()]);
+        assert_eq!(owner_tree.node_owner(f), Some("Root"));
+        assert_eq!(
+            join_path_preserving_style(Path::new("/a"), "b", SourceKind::Folder),
+            PathBuf::from("/a/b")
+        );
+        assert!(owner_tree.memory_usage_bytes() > 0);
+    }
+
+    #[test]
+    fn scan_tree_serde_roundtrip_and_corrupt_deserialize_rejection() {
+        let mut tree = ScanTree::new("/data", SourceKind::Folder);
+        let f = tree
+            .add_child(NodeId::ROOT, "file.bin", NodeFlags::FILE, 512, 512)
+            .unwrap();
+        tree.set_remote_id(f, "obj-1");
+        tree.set_raw_os_name(f, RawOsName::UnixBytes(vec![0x80, 0x81]));
+        tree.recompute_aggregates();
+
+        let json = serde_json::to_string(&tree).unwrap();
+        let restored: ScanTree = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.len(), 2);
+        assert_eq!(restored.generation_id(), tree.generation_id());
+        assert_eq!(restored.remote_id(f), Some("obj-1"));
+
+        let mut zero_gen: serde_json::Value = serde_json::from_str(&json).unwrap();
+        zero_gen["generation_id"] = serde_json::json!(0);
+        let restored_gen: ScanTree = serde_json::from_value(zero_gen).unwrap();
+        assert!(restored_gen.generation_id() > 0);
+
+        let mut corrupt: serde_json::Value = serde_json::from_str(&json).unwrap();
+        corrupt["nodes"] = serde_json::json!([]);
+        assert!(serde_json::from_value::<ScanTree>(corrupt).is_err());
+
+        let mut cycle: serde_json::Value = serde_json::from_str(&json).unwrap();
+        cycle["nodes"][1]["next_sibling"] = serde_json::json!(1);
+        assert!(serde_json::from_value::<ScanTree>(cycle).is_err());
+    }
+
+    #[test]
+    fn full_path_blocks_traversal_and_preserves_posix_backslash() {
+        let mut posix_tree = ScanTree::new(r"/home/alice/backup\2026", SourceKind::Folder);
+        assert!(posix_tree.uses_posix_separators());
+        let sub = posix_tree
+            .add_child(NodeId::ROOT, r"sub\dir", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let trav = posix_tree
+            .add_child(sub, "..", NodeFlags::FILE, 10, 10)
+            .unwrap();
+        let file = posix_tree
+            .add_child(sub, "ok.txt", NodeFlags::FILE, 10, 10)
+            .unwrap();
+        assert_eq!(
+            posix_tree.full_path(file).to_string_lossy(),
+            r"/home/alice/backup\2026/sub\dir/ok.txt"
+        );
+        assert_eq!(
+            posix_tree.full_path(trav).to_string_lossy(),
+            r"/home/alice/backup\2026/sub\dir"
+        );
+
+        let mut win_tree = ScanTree::new(r"C:\Users\Alice", SourceKind::Folder);
+        let evil_drive = win_tree
+            .add_child(NodeId::ROOT, "D:evil.exe", NodeFlags::FILE, 10, 10)
+            .unwrap();
+        let evil_up = win_tree
+            .add_child(NodeId::ROOT, "..", NodeFlags::FILE, 10, 10)
+            .unwrap();
+        assert_eq!(win_tree.full_path(evil_drive), PathBuf::from(r"C:\Users\Alice"));
+        assert_eq!(win_tree.full_path(evil_up), PathBuf::from(r"C:\Users\Alice"));
     }
 
     #[test]
@@ -1110,25 +2149,21 @@ mod tests {
             .unwrap();
         tree.recompute_aggregates();
 
-        // Removing f2 updates sub and ROOT cleanly.
         assert_eq!(tree.subtract_removed_subtree(f2).unwrap(), 200);
-        assert_eq!(tree.subtract_removed_subtree(f2).unwrap(), 0); // idempotent
+        assert_eq!(tree.subtract_removed_subtree(f2).unwrap(), 0);
         assert_eq!(tree.node(sub).unwrap().allocated_bytes, 100);
         assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 150);
         assert_eq!(tree.scanned_unique_bytes, 150);
 
-        // Removing remaining directory subtree updates ROOT.
         assert_eq!(tree.subtract_removed_subtree(sub).unwrap(), 100);
         assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 50);
         assert_eq!(tree.node(NodeId::ROOT).unwrap().dir_count, 0);
         assert!(tree.node(f1).unwrap().flags.is_removed());
 
-        // mark_removed on non-root.
         tree.mark_removed(other).unwrap();
         assert!(tree.node(other).unwrap().flags.is_removed());
         assert_eq!(tree.sorted_children(NodeId::ROOT), vec![]);
 
-        // replace_children attaches fresh entries.
         let inserted = tree
             .replace_children(
                 NodeId::ROOT,
@@ -1152,7 +2187,6 @@ mod tests {
         tree.recompute_aggregates();
         assert_eq!(tree.node(NodeId::ROOT).unwrap().allocated_bytes, 300);
 
-        // Error branches.
         assert_eq!(
             tree.add_child(NodeId(999), "x", NodeFlags::FILE, 0, 0),
             Err(TreeError::InvalidParent(NodeId(999)))
@@ -1180,7 +2214,7 @@ mod tests {
     }
 
     #[test]
-    fn owner_byte_totals_matches_compute_filtered_bytes_across_leaf_dirs_and_deletions() {
+    fn owner_byte_totals_matches_compute_filtered_bytes_and_folded_tail_owners() {
         let mut tree = ScanTree::new("E:\\", SourceKind::Folder);
         let dir_a = tree
             .add_child(NodeId::ROOT, "DirA", NodeFlags::DIR, 0, 0)
@@ -1201,15 +2235,24 @@ mod tests {
         let totals = tree.owner_byte_totals();
         assert_eq!(totals.len(), 2);
         for (owner_idx, _, total_bytes) in &totals {
-            let set = std::collections::BTreeSet::from([*owner_idx]);
+            let set = BTreeSet::from([*owner_idx]);
             let fb = tree.compute_filtered_bytes(&set);
             assert_eq!(fb[NodeId::ROOT.index()], *total_bytes);
         }
 
-        // Removing DirA removes Alice from reachable owner_byte_totals so no phantom total remains.
+        let tail = tree
+            .add_child(dir_b, "(tail)", NodeFlags::AGGREGATED_TAIL, 0, 0)
+            .unwrap();
+        tree.fold_into_tail_node_with_owner(tail, 500, 500, 2, Some("Charlie"))
+            .unwrap();
+        let totals_with_tail = tree.owner_byte_totals();
+        assert!(totals_with_tail
+            .iter()
+            .any(|(_, name, bytes)| name == "Charlie" && *bytes == 500));
+
         tree.subtract_removed_subtree(dir_a).unwrap();
         let after = tree.owner_byte_totals();
-        assert_eq!(after.len(), 1);
+        assert_eq!(after.len(), 2);
         assert_eq!(after[0].1, "Bob");
         assert_eq!(after[0].2, 4_000);
     }
@@ -1254,7 +2297,6 @@ mod tests {
 
     #[test]
     fn full_path_preserves_posix_and_windows_separators() {
-        // SSH / POSIX home path must never contain '\' on Windows.
         let mut ssh_tree = ScanTree::new("/home/bandit0", SourceKind::CloudRemote);
         assert!(ssh_tree.uses_posix_separators());
         let readme = ssh_tree
@@ -1271,7 +2313,6 @@ mod tests {
         assert_eq!(ssh_tree.full_path(nested).to_string_lossy(), "/home/bandit0/logs/app.log");
         assert!(!ssh_tree.full_path(readme).to_string_lossy().contains('\\'));
 
-        // Root "/" must produce "/etc/hosts", never "//etc/hosts" or "/\etc\hosts".
         let mut root_tree = ScanTree::new("/", SourceKind::Folder);
         let etc = root_tree
             .add_child(NodeId::ROOT, "etc", NodeFlags::DIR, 0, 0)
@@ -1284,7 +2325,6 @@ mod tests {
         assert_eq!(root_tree.full_path(hosts).to_string_lossy(), "/etc/hosts");
         assert!(!root_tree.full_path(hosts).to_string_lossy().contains('\\'));
 
-        // Trailing slash & URI roots (S3/FTP/cloud) must stay pure '/'.
         let mut s3_tree = ScanTree::new("s3://archive-bucket/", SourceKind::CloudRemote);
         let daily = s3_tree
             .add_child(NodeId::ROOT, "daily", NodeFlags::DIR, 0, 0)
@@ -1298,7 +2338,6 @@ mod tests {
         );
         assert!(!s3_tree.full_path(obj).to_string_lossy().contains('\\'));
 
-        // Windows local and UNC paths keep native separators.
         let mut win_tree = ScanTree::new(r"C:\Users", SourceKind::Folder);
         assert!(!win_tree.uses_posix_separators());
         let alice = win_tree

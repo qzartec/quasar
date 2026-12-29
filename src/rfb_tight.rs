@@ -83,7 +83,7 @@ impl Decoder {
     ) -> Result<()> {
         frame.validate(rect)?;
         ensure!(
-            rect.width > 0 && rect.height > 0 && rect.width <= 2048,
+            rect.width > 0 && rect.height > 0,
             super::RfbText("msg.45708557cc4c030a")
         );
         let control = byte(input)?;
@@ -101,6 +101,10 @@ impl Decoder {
             return jpeg(input, frame, rect);
         }
         ensure!(method <= 7, super::RfbFailure::TightMethod(method));
+        ensure!(
+            rect.width <= 2048,
+            super::RfbText("msg.45708557cc4c030a")
+        );
         let stream_id = (method & 3) as usize;
         let filter = if method & 4 != 0 { byte(input)? } else { 0 };
         ensure!(filter <= 2, super::RfbFailure::TightFilter(filter));
@@ -186,7 +190,7 @@ impl Decoder {
                     std::mem::swap(&mut current, &mut previous);
                 }
             }
-            _ => unreachable!(),
+            _ => anyhow::bail!(super::RfbFailure::TightFilter(filter)),
         }
         Ok(())
     }

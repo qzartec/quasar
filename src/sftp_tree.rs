@@ -415,35 +415,27 @@ impl Transfer<'_> {
     where
         F: FnMut() -> Result<u64>,
     {
-        let mut attempt = 0usize;
-        loop {
-            check_cancel(self.stop, &self.request.cancel)?;
-            attempt += 1;
-            match op() {
-                Ok(bytes) => {
-                    report.succeeded.push(path_label.to_owned());
-                    report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
-                    return Ok(());
+        check_cancel(self.stop, &self.request.cancel)?;
+        match op() {
+            Ok(bytes) => {
+                report.succeeded.push(path_label.to_owned());
+                report.bytes_transferred = report.bytes_transferred.saturating_add(bytes);
+                Ok(())
+            }
+            Err(error) => {
+                let class = classify_transfer_error(&error);
+                if class == TransferErrorClass::Cancelled || super::transient(&error) {
+                    return Err(error);
                 }
-                Err(error) => {
-                    let class = classify_transfer_error(&error);
-                    if class == TransferErrorClass::Cancelled {
-                        return Err(error);
-                    }
-                    if class == TransferErrorClass::Transient && attempt <= MAX_TRANSIENT_RETRIES {
-                        check_cancel(self.stop, &self.request.cancel)?;
-                        continue;
-                    }
-                    let message = format!("{error:#}");
-                    let _ = self.send.send(Event::Notice(message.clone()));
-                    report.failed.push(BatchFailure {
-                        path: path_label.to_owned(),
-                        class,
-                        attempts: attempt,
-                        message,
-                    });
-                    return Ok(());
-                }
+                let message = format!("{error:#}");
+                let _ = self.send.send(Event::Notice(message.clone()));
+                report.failed.push(BatchFailure {
+                    path: path_label.to_owned(),
+                    class,
+                    attempts: 1,
+                    message,
+                });
+                Ok(())
             }
         }
     }
@@ -628,7 +620,7 @@ impl Transfer<'_> {
                             report,
                         ) {
                             let class = classify_transfer_error(&error);
-                            if class == TransferErrorClass::Cancelled {
+                            if class == TransferErrorClass::Cancelled || super::transient(&error) {
                                 return Err(error);
                             }
                             let message = format!(
@@ -772,7 +764,7 @@ impl Transfer<'_> {
                         }
                         Err(error) => {
                             let class = classify_transfer_error(&error);
-                            if class == TransferErrorClass::Cancelled {
+                            if class == TransferErrorClass::Cancelled || super::transient(&error) {
                                 return Err(error);
                             }
                             report.failed.push(BatchFailure {
@@ -818,7 +810,7 @@ impl Transfer<'_> {
                             report,
                         ) {
                             let class = classify_transfer_error(&error);
-                            if class == TransferErrorClass::Cancelled {
+                            if class == TransferErrorClass::Cancelled || super::transient(&error) {
                                 return Err(error);
                             }
                             let message = format!(

@@ -1,6 +1,5 @@
 use anyhow::{bail, ensure, Context, Result};
 use eframe::egui;
-use rand_core::{OsRng, RngCore};
 use sha2::{Digest, Sha256};
 use std::{
     collections::VecDeque,
@@ -914,16 +913,19 @@ pub fn parse_zfile_info(payload: &[u8]) -> Result<ZFileInfo> {
     })
 }
 
-fn generate_part_token() -> Result<String> {
-    let mut random = [0u8; 16];
-    OsRng
-        .try_fill_bytes(&mut random)
-        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.4da8584ec29c5c33")))?;
-    let mut token = String::with_capacity(32);
-    for byte in random {
-        token.push_str(&format!("{byte:02x}"));
+fn wrapping_zmodem_offset(offset: u64) -> u32 {
+    (offset & 0xFFFF_FFFF) as u32
+}
+
+fn resume_part_token(file_name: &str, expected_size: Option<u64>) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(file_name.as_bytes());
+    hasher.update(b"\0");
+    if let Some(size) = expected_size {
+        hasher.update(size.to_le_bytes());
     }
-    Ok(token)
+    let hex = sha256_hex(&hasher.finalize());
+    hex.chars().take(32).collect()
 }
 
 fn sha256_hex(digest: &[u8]) -> String {
@@ -1018,6 +1020,7 @@ enum RxDiskOp {
         sha256_hex: String,
     },
     Cleanup,
+    PreserveAndShutdown,
     Shutdown,
 }
 
@@ -1025,6 +1028,8 @@ enum RxDiskEvent {
     Opened {
         file_name: String,
         expected_size: Option<u64>,
+        resume_offset: u64,
+        resume_hasher: Sha256,
         worker_thread: thread::ThreadId,
     },
     Rejected {
@@ -1033,6 +1038,50 @@ enum RxDiskEvent {
     },
     Finalized(CompletedFile),
     Error(String),
+}
+
+fn open_existing_part_for_resume(
+    part_path: &Path,
+    expected_size: Option<u64>,
+) -> Option<(File, u64, Sha256)> {
+    let meta = std::fs::symlink_metadata(part_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let existing_len = meta.len();
+    if existing_len == 0 {
+        return None;
+    }
+    if let Some(expected) = expected_size {
+        if existing_len > expected {
+            return None;
+        }
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let mut file = opts.open(part_path).ok()?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                total = total.saturating_add(n as u64);
+            }
+            Err(_) => return None,
+        }
+    }
+    if file.seek(SeekFrom::End(0)).is_err() {
+        return None;
+    }
+    Some((file, total, hasher))
 }
 
 fn spawn_rx_disk_worker(target_dir: PathBuf) -> Result<(mpsc::Sender<RxDiskOp>, mpsc::Receiver<RxDiskEvent>)> {
@@ -1059,10 +1108,17 @@ fn spawn_rx_disk_worker(target_dir: PathBuf) -> Result<(mpsc::Sender<RxDiskOp>, 
                 }
             };
             let mut active: Option<WorkerRxFile> = None;
+            let mut preserve_on_exit = false;
             let cleanup_active = |active: &mut Option<WorkerRxFile>| {
                 if let Some(current) = active.take() {
                     drop(current.file);
                     let _ = crate::transfer_stage::remove_local(&current.part_path);
+                }
+            };
+            let preserve_active = |active: &mut Option<WorkerRxFile>| {
+                if let Some(mut current) = active.take() {
+                    let _ = current.file.flush();
+                    drop(current.file);
                 }
             };
             while let Ok(op) = op_rx.recv() {
@@ -1088,6 +1144,26 @@ fn spawn_rx_disk_worker(target_dir: PathBuf) -> Result<(mpsc::Sender<RxDiskOp>, 
                             continue;
                         }
                         let part_path = dir.join(format!(".codebase-{token}.part"));
+                        if let Some((file, resume_offset, resume_hasher)) =
+                            open_existing_part_for_resume(&part_path, expected_size)
+                        {
+                            active = Some(WorkerRxFile {
+                                file_name: file_name.clone(),
+                                dest_path,
+                                part_path,
+                                file,
+                            });
+                            let _ = ev_tx.send(RxDiskEvent::Opened {
+                                file_name,
+                                expected_size,
+                                resume_offset,
+                                resume_hasher,
+                                worker_thread: thread::current().id(),
+                            });
+                            crate::ui_widgets::wake_ui();
+                            continue;
+                        }
+                        let _ = crate::transfer_stage::remove_local(&part_path);
                         match crate::transfer_stage::open_local(&part_path, true) {
                             Ok(file) => {
                                 active = Some(WorkerRxFile {
@@ -1099,6 +1175,8 @@ fn spawn_rx_disk_worker(target_dir: PathBuf) -> Result<(mpsc::Sender<RxDiskOp>, 
                                 let _ = ev_tx.send(RxDiskEvent::Opened {
                                     file_name,
                                     expected_size,
+                                    resume_offset: 0,
+                                    resume_hasher: Sha256::new(),
                                     worker_thread: thread::current().id(),
                                 });
                                 crate::ui_widgets::wake_ui();
@@ -1168,13 +1246,20 @@ fn spawn_rx_disk_worker(target_dir: PathBuf) -> Result<(mpsc::Sender<RxDiskOp>, 
                     RxDiskOp::Cleanup => {
                         cleanup_active(&mut active);
                     }
+                    RxDiskOp::PreserveAndShutdown => {
+                        preserve_active(&mut active);
+                        preserve_on_exit = true;
+                        break;
+                    }
                     RxDiskOp::Shutdown => {
                         cleanup_active(&mut active);
                         break;
                     }
                 }
             }
-            cleanup_active(&mut active);
+            if !preserve_on_exit {
+                cleanup_active(&mut active);
+            }
         })?;
     Ok((op_tx, ev_rx))
 }
@@ -1256,6 +1341,8 @@ impl ZmodemReceiver {
             RxDiskEvent::Opened {
                 file_name,
                 expected_size,
+                resume_offset,
+                resume_hasher,
                 worker_thread,
             } => {
                 
@@ -1265,15 +1352,15 @@ impl ZmodemReceiver {
                     && matches!(self.phase, ReceivePhase::OpeningFile)
                 {
                     self.progress.current_file = file_name;
-                    self.progress.file_bytes = 0;
+                    self.progress.file_bytes = resume_offset;
                     self.progress.file_total = expected_size;
                     self.active = Some(ActiveReceiveMeta {
-                        offset: 0,
+                        offset: resume_offset,
                         expected_size,
-                        hasher: Sha256::new(),
+                        hasher: resume_hasher,
                     });
                     self.phase = ReceivePhase::WaitDataHeader;
-                    self.emit_zrpos(0);
+                    self.emit_zrpos(resume_offset);
                 }
             }
             RxDiskEvent::Rejected { raw_name, reason } => {
@@ -1318,6 +1405,15 @@ impl ZmodemReceiver {
         self.outgoing.extend_from_slice(&CANCEL_SEQUENCE);
     }
 
+    pub fn disconnect_preserving_part(&mut self) {
+        if matches!(self.state, TransferState::Active) {
+            self.active = None;
+            let _ = self.disk_tx.send(RxDiskOp::PreserveAndShutdown);
+            self.phase = ReceivePhase::Done;
+            self.state = TransferState::Failed("connection closed".into());
+        }
+    }
+
     
 
     pub fn feed_returning_remainder<'a>(&mut self, bytes: &'a [u8]) -> &'a [u8] {
@@ -1347,13 +1443,13 @@ impl ZmodemReceiver {
     }
 
     fn emit_zrpos(&mut self, offset: u64) {
-        let pos = u32::try_from(offset).unwrap_or(u32::MAX);
+        let pos = wrapping_zmodem_offset(offset);
         let header = Header::with_position(HeaderFormat::Hex, FrameType::Zrpos, pos);
         self.outgoing.extend_from_slice(&header.encode(self.escape));
     }
 
     fn emit_zack(&mut self, offset: u64) {
-        let pos = u32::try_from(offset).unwrap_or(u32::MAX);
+        let pos = wrapping_zmodem_offset(offset);
         let header = Header::with_position(HeaderFormat::Hex, FrameType::Zack, pos);
         self.outgoing.extend_from_slice(&header.encode(self.escape));
     }
@@ -1448,7 +1544,7 @@ impl ZmodemReceiver {
                     self.phase = ReceivePhase::WaitFile;
                     return;
                 };
-                if u64::from(header.position()) != active.offset {
+                if header.position() != wrapping_zmodem_offset(active.offset) {
                     let offset = active.offset;
                     self.phase = ReceivePhase::WaitDataHeader;
                     self.emit_zrpos(offset);
@@ -1464,7 +1560,7 @@ impl ZmodemReceiver {
                     self.phase = ReceivePhase::WaitFile;
                     return;
                 };
-                if u64::from(header.position()) != active.offset {
+                if header.position() != wrapping_zmodem_offset(active.offset) {
                     let offset = active.offset;
                     self.phase = ReceivePhase::WaitDataHeader;
                     self.emit_zrpos(offset);
@@ -1528,13 +1624,7 @@ impl ZmodemReceiver {
                         return;
                     }
                 };
-                let token = match generate_part_token() {
-                    Ok(token) => token,
-                    Err(error) => {
-                        self.fail(format!("{error:#}"));
-                        return;
-                    }
-                };
+                let token = resume_part_token(&safe_name, info.size);
                 if self.progress.files_total.is_none() {
                     self.progress.files_total = info.files_remaining;
                 }
@@ -1593,8 +1683,14 @@ impl ZmodemReceiver {
 
 impl Drop for ZmodemReceiver {
     fn drop(&mut self) {
+        let preserve = matches!(self.state, TransferState::Active) && self.active.is_some();
         self.active = None;
-        let _ = self.disk_tx.send(RxDiskOp::Shutdown);
+        let op = if preserve {
+            RxDiskOp::PreserveAndShutdown
+        } else {
+            RxDiskOp::Shutdown
+        };
+        let _ = self.disk_tx.send(op);
     }
 }
 
@@ -1945,7 +2041,7 @@ impl ZmodemSender {
                         active.chunks.clear();
                         active.eof_reached = false;
                         active.read_in_flight = false;
-                        let pos = u32::try_from(offset).unwrap_or(u32::MAX);
+                        let pos = wrapping_zmodem_offset(offset);
                         let data_hdr =
                             Header::with_position(self.bin_format(), FrameType::Zdata, pos);
                         self.outgoing
@@ -2036,7 +2132,7 @@ impl ZmodemSender {
             };
             let remaining = active.size.saturating_sub(active.offset);
             if remaining == 0 {
-                let eof_pos = u32::try_from(active.offset).unwrap_or(u32::MAX);
+                let eof_pos = wrapping_zmodem_offset(active.offset);
                 let header = Header::with_position(bin_format, FrameType::Zeof, eof_pos);
                 self.outgoing.extend_from_slice(&header.encode(self.escape));
                 self.phase = SendPhase::WaitEofAck;
@@ -2044,7 +2140,7 @@ impl ZmodemSender {
             }
             let Some(chunk) = active.chunks.pop_front() else {
                 if active.eof_reached {
-                    let eof_pos = u32::try_from(active.offset).unwrap_or(u32::MAX);
+                    let eof_pos = wrapping_zmodem_offset(active.offset);
                     let header = Header::with_position(bin_format, FrameType::Zeof, eof_pos);
                     self.outgoing.extend_from_slice(&header.encode(self.escape));
                     self.phase = SendPhase::WaitEofAck;
@@ -2059,7 +2155,7 @@ impl ZmodemSender {
             };
             let take = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
             if take == 0 {
-                let eof_pos = u32::try_from(active.offset).unwrap_or(u32::MAX);
+                let eof_pos = wrapping_zmodem_offset(active.offset);
                 let header = Header::with_position(bin_format, FrameType::Zeof, eof_pos);
                 self.outgoing.extend_from_slice(&header.encode(self.escape));
                 self.phase = SendPhase::WaitEofAck;

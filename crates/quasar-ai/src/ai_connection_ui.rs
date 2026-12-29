@@ -555,6 +555,10 @@ impl Manager {
         let embedded = inline.is_some();
         let mut content = |ui: &mut egui::Ui| {
             owner = ui.ctx().viewport_id();
+            if self.loading.is_some() || self.saving.is_some() {
+                ui.ctx()
+                    .request_repaint_after(std::time::Duration::from_millis(60));
+            }
             if self.loading.is_some() {
                 ui.spinner();
                 ui.label(crate::i18n::text("msg.3c2bc06e7f39824a"));
@@ -562,6 +566,15 @@ impl Manager {
             crate::ui_widgets::error_notification(ui, self.error.display());
             if !self.message.is_empty() {
                 ui.label(crate::i18n::text(self.message));
+            }
+            if self.loaded.is_none() && self.loading.is_none() && !self.error.is_empty() {
+                if ui
+                    .button(crate::i18n::text("msg.5189135a6110bd31"))
+                    .clicked()
+                {
+                    self.refresh();
+                }
+                return;
             }
             let Some(loaded) = &mut self.loaded else {
                 return;

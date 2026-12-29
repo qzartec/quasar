@@ -1459,6 +1459,20 @@ impl BroadcastGroups {
     }
 }
 
+fn is_io_not_json_error(error: &anyhow::Error) -> bool {
+    let mut has_io = false;
+    let mut has_json = false;
+    for cause in error.chain() {
+        if cause.downcast_ref::<serde_json::Error>().is_some() {
+            has_json = true;
+        }
+        if cause.downcast_ref::<std::io::Error>().is_some() {
+            has_io = true;
+        }
+    }
+    has_io && !has_json
+}
+
 fn save_pinned_preserving_corrupt_at(
     path: &std::path::Path,
     snapshot: &Snapshot,
@@ -1466,7 +1480,13 @@ fn save_pinned_preserving_corrupt_at(
     let normalized = normalize(snapshot.clone());
     if let Some(name) = path.to_str() {
         let (mut existing, loaded) = crate::storage::JsonSnapshot::load::<Snapshot>(name);
-        if loaded.is_err() || existing.is_blocked() {
+        if let Err(error) = loaded {
+            if is_io_not_json_error(&error) {
+                return Err(error);
+            }
+            existing.replace_with_backup(name, &normalized)?;
+            Ok(())
+        } else if existing.is_blocked() {
             existing.replace_with_backup(name, &normalized)?;
             Ok(())
         } else {
@@ -2147,6 +2167,30 @@ impl WorkspaceSetsAsyncWorker {
         })
     }
 
+    pub fn start_force_replace(
+        &mut self,
+        ctx: Option<egui::Context>,
+        set: WorkspaceSet,
+    ) -> Result<()> {
+        let path = crate::storage::path(WORKSPACE_SETS_FILE)?;
+        self.spawn_job(ctx, move || match load_workspace_sets_checked_at(&path) {
+            WorkspaceSetsLoadOutcome::Loaded { stamp, .. }
+            | WorkspaceSetsLoadOutcome::NotFound { stamp } => {
+                WorkspaceSetsAsyncReply::Upserted(upsert_workspace_set_checked_at(
+                    &path,
+                    set,
+                    &stamp,
+                    CollisionPolicy::ReplaceExisting,
+                ))
+            }
+            WorkspaceSetsLoadOutcome::CorruptOrReadError { error } => {
+                WorkspaceSetsAsyncReply::Loaded(WorkspaceSetsLoadOutcome::CorruptOrReadError {
+                    error,
+                })
+            }
+        })
+    }
+
     pub fn start_delete(
         &mut self,
         ctx: Option<egui::Context>,
@@ -2477,11 +2521,14 @@ impl SnapshotWriter {
             return None;
         }
         let result = if wait {
-            match self.receive.recv() {
+            match self.receive.recv_timeout(Duration::from_secs(3)) {
                 Ok(value) => Ok(value),
-                Err(error) => {
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Some(Err("workspace snapshot flush timed out".into()));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     self.dead = true;
-                    Err(error.to_string())
+                    Err("workspace snapshot writer disconnected".into())
                 }
             }
         } else {
@@ -2714,7 +2761,9 @@ impl Manager {
             }
             bail!("{message}");
         }
-        let review = self.shutdown_review.as_mut().unwrap();
+        let Some(review) = self.shutdown_review.as_mut() else {
+            bail!("{}", crate::i18n::text("msg.44195b4306ff327f"));
+        };
         self.unsaved_shutdown = Some(UnsavedShutdown {
             snapshot: review.snapshot.clone(),
             generation,
@@ -2850,12 +2899,14 @@ impl Manager {
                 path.parent()
                     .context(crate::i18n::text("msg.1ec41c5840057756"))?,
             )?;
-            let lock = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(path)?;
+            let lock = crate::storage::retry_fs_sharing(|| {
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .create(true)
+                    .truncate(false)
+                    .open(&path)
+            })?;
             match fs2::FileExt::try_lock_exclusive(&lock) {
                 Ok(()) => {}
                 Err(error)
@@ -2977,7 +3028,9 @@ impl Manager {
             }
         }
         let mut writer_dead = false;
-        let writer = self.writer.as_mut().unwrap();
+        let Some(writer) = self.writer.as_mut() else {
+            return;
+        };
         if let Some(result) = writer.poll(flush) {
             match result {
                 Ok(saved) => {
@@ -3125,13 +3178,25 @@ impl Manager {
                 if self.observed_open_tabs {
                     self.previous = None;
                 } else {
-                    match crate::storage::save(FILE_NAME, &Snapshot::default()) {
-                        Ok(()) => {
-                            self.previous = None;
-                            self.saved = Some(Snapshot::default());
+                    self.previous = None;
+                    let empty = Snapshot::default();
+                    self.staged = None;
+                    if self.writer.is_none() {
+                        match SnapshotWriter::start() {
+                            Ok(writer) => self.writer = Some(writer),
+                            Err(error) => {
+                                self.error =
+                                    crate::tr_format!("msg.33fb02f02234e2d0", error = error);
+                                return None;
+                            }
                         }
-                        Err(error) => {
-                            self.error = crate::tr_format!("msg.33fb02f02234e2d0", error = error)
+                    }
+                    if let Some(writer) = self.writer.as_mut() {
+                        if writer.send.send(empty).is_ok() {
+                            writer.pending = true;
+                        } else {
+                            self.writer = None;
+                            self.error = crate::i18n::text("msg.789f940e8946b422").into();
                         }
                     }
                 }

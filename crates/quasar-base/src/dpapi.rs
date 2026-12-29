@@ -217,6 +217,30 @@ fn open_with_key(
     Ok(zeroize::Zeroizing::new(decrypted))
 }
 
+#[cfg(all(not(windows), target_os = "linux"))]
+const KEYRING_OP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+
+#[cfg(any(all(not(windows), target_os = "linux"), test))]
+fn run_keyring_with_timeout<T: Send + 'static>(
+    timeout: std::time::Duration,
+    op: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
+) -> anyhow::Result<T> {
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    std::thread::Builder::new()
+        .name("quasar-dpapi-keyring".into())
+        .spawn(move || {
+            let _ = tx.send(op());
+        })
+        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.ea198ea8c24edb99")))?;
+    match rx.recv_timeout(timeout) {
+        Ok(result) => result,
+        Err(_) => {
+            let base = crate::i18n::text("msg.ea198ea8c24edb99");
+            Err(anyhow::anyhow!("{base} (keyring timeout)"))
+        }
+    }
+}
+
 #[cfg(not(windows))]
 mod imp {
     use super::{open_with_key, seal_with_key};
@@ -277,7 +301,9 @@ mod imp {
                 return Ok(zeroize::Zeroizing::new(key));
             }
         }
-        let account = accounts.into_iter().next().unwrap();
+        let Some(account) = accounts.into_iter().next() else {
+            bail!(crate::i18n::text("msg.ea198ea8c24edb99"));
+        };
         let key = guard.entry(account).or_insert_with(|| {
             use rand_core::RngCore;
             let mut buf = [0u8; 32];
@@ -328,7 +354,7 @@ mod imp {
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
-    fn candidate_keys_for_account(account: &str) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>> {
+    fn candidate_keys_for_account_sync(account: &str) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>> {
         let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(map_keyring_error)?;
         match entry.get_password() {
             Ok(raw) => Ok(vec![decode_master_key(raw)?]),
@@ -346,6 +372,50 @@ mod imp {
             }
             Err(error) => Err(map_keyring_error(error)),
         }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn candidate_keys_for_account(account: &str) -> Result<Vec<zeroize::Zeroizing<[u8; 32]>>> {
+        #[cfg(target_os = "linux")]
+        {
+            let account = account.to_owned();
+            return super::run_keyring_with_timeout(super::KEYRING_OP_TIMEOUT, move || {
+                candidate_keys_for_account_sync(&account)
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        candidate_keys_for_account_sync(account)
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn save_master_key_for_account_sync(account: &str, encoded: &str) -> Result<()> {
+        let entry = keyring::Entry::new(KEYRING_SERVICE, account).map_err(map_keyring_error)?;
+        match entry.set_password(encoded) {
+            Ok(()) => Ok(()),
+            #[cfg(target_os = "linux")]
+            Err(keyring::Error::Ambiguous(_)) => {
+                clear_ambiguous_entry(&entry)?;
+                entry.set_password(encoded).map_err(map_keyring_error)?;
+                Ok(())
+            }
+            Err(error) => Err(map_keyring_error(error)),
+        }
+    }
+
+    #[cfg(not(any(test, feature = "test-support")))]
+    fn save_master_key_for_account(
+        account: &str,
+        encoded: zeroize::Zeroizing<String>,
+    ) -> Result<()> {
+        #[cfg(target_os = "linux")]
+        {
+            let account = account.to_owned();
+            return super::run_keyring_with_timeout(super::KEYRING_OP_TIMEOUT, move || {
+                save_master_key_for_account_sync(&account, &encoded)
+            });
+        }
+        #[cfg(not(target_os = "linux"))]
+        save_master_key_for_account_sync(account, &encoded)
     }
 
     #[cfg(not(any(test, feature = "test-support")))]
@@ -395,22 +465,13 @@ mod imp {
             return Err(map_keyring_error(keyring::Error::NoEntry));
         }
         let account = profile_account()?;
-        let entry = keyring::Entry::new(KEYRING_SERVICE, &account).map_err(map_keyring_error)?;
         use rand_core::RngCore;
         let mut key = zeroize::Zeroizing::new([0u8; 32]);
         rand_core::OsRng.fill_bytes(&mut *key);
         let encoded =
             zeroize::Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&*key));
-        match entry.set_password(&encoded) {
-            Ok(()) => Ok(key),
-            #[cfg(target_os = "linux")]
-            Err(keyring::Error::Ambiguous(_)) => {
-                clear_ambiguous_entry(&entry)?;
-                entry.set_password(&encoded).map_err(map_keyring_error)?;
-                Ok(key)
-            }
-            Err(error) => Err(map_keyring_error(error)),
-        }
+        save_master_key_for_account(&account, encoded)?;
+        Ok(key)
     }
 
     pub fn migrate_profile_key(old_dir: &Path, new_dir: &Path) {
@@ -436,10 +497,10 @@ mod imp {
         #[cfg(not(any(test, feature = "test-support")))]
         {
             use base64::Engine;
-            let Ok(new_entry) = keyring::Entry::new(KEYRING_SERVICE, &new_account) else {
+            let Ok(existing_new) = candidate_keys_for_account(&new_account) else {
                 return;
             };
-            if !matches!(new_entry.get_password(), Err(keyring::Error::NoEntry)) {
+            if !existing_new.is_empty() {
                 return;
             }
             for old_account in &old_accounts {
@@ -452,16 +513,7 @@ mod imp {
                 let encoded = zeroize::Zeroizing::new(
                     base64::engine::general_purpose::STANDARD.encode(&*key),
                 );
-                match new_entry.set_password(&encoded) {
-                    Ok(()) => {}
-                    #[cfg(target_os = "linux")]
-                    Err(keyring::Error::Ambiguous(_)) => {
-                        if clear_ambiguous_entry(&new_entry).is_ok() {
-                            let _ = new_entry.set_password(&encoded);
-                        }
-                    }
-                    Err(_) => {}
-                }
+                let _ = save_master_key_for_account(&new_account, encoded);
                 break;
             }
         }

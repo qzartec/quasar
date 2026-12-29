@@ -696,7 +696,15 @@ impl DestinationPickerProvider for QuasarDestinationPicker {
             match guard.get(&cache_key) {
                 Some(BrowseCacheEntry::Loading) => return RemoteBrowseOutcome::Loading,
                 Some(BrowseCacheEntry::Ready(outcome)) => {
-                    return self.mask_outcome(outcome.clone());
+                    let is_ephemeral = matches!(
+                        outcome,
+                        RemoteBrowseOutcome::Error(_) | RemoteBrowseOutcome::AuthRequired(_)
+                    );
+                    let cloned = outcome.clone();
+                    if is_ephemeral {
+                        guard.remove(&cache_key);
+                    }
+                    return self.mask_outcome(cloned);
                 }
                 None => {
                     guard.insert(cache_key.clone(), BrowseCacheEntry::Loading);
@@ -1093,7 +1101,12 @@ fn browse_local_or_smb_dir(path: &str) -> RemoteBrowseOutcome {
             is_dir: true,
         });
     }
-    dirs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    dirs.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| crate::file_picker::natural_cmp(&a.name, &b.name))
+            .then_with(|| a.full_path.cmp(&b.full_path))
+    });
     RemoteBrowseOutcome::Entries(dirs)
 }
 

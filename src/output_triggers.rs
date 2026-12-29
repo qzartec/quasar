@@ -961,21 +961,45 @@ pub fn strip_ansi_escapes(input: &str) -> String {
                     }
                 }
                 b'(' | b')' | b'*' | b'+' | b'-' | b'.' | b'/' | b'#' => {
-                    i = (i + 2).min(bytes.len());
+                    i += 1;
+                    if i < bytes.len() {
+                        if let Some(next_ch) = input.get(i..).and_then(|s| s.chars().next()) {
+                            i += next_ch.len_utf8();
+                        } else {
+                            while i < bytes.len() && !input.is_char_boundary(i) {
+                                i += 1;
+                            }
+                        }
+                    }
                 }
                 _ => {
-                    i += 1;
+                    if let Some(next_ch) = input.get(i..).and_then(|s| s.chars().next()) {
+                        i += next_ch.len_utf8();
+                    } else {
+                        i += 1;
+                        while i < bytes.len() && !input.is_char_boundary(i) {
+                            i += 1;
+                        }
+                    }
                 }
+            }
+            while i < bytes.len() && !input.is_char_boundary(i) {
+                i += 1;
             }
             continue;
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input.get(i..).and_then(|s| s.chars().next()) else {
+            break;
+        };
         if ch == '\u{009b}' {
             i += ch.len_utf8();
             while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
                 i += 1;
             }
             if i < bytes.len() {
+                i += 1;
+            }
+            while i < bytes.len() && !input.is_char_boundary(i) {
                 i += 1;
             }
             continue;

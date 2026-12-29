@@ -2,13 +2,16 @@ use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::mpsc;
+use std::sync::{mpsc, Arc, Condvar, Mutex};
+use std::time::{Duration, Instant};
 
 const FILE: &str = "connection-error-log.json";
 const LIMIT: usize = 512;
 const DETAILS_LIMIT: usize = 4096;
 const UPDATE_DETAILS_LIMIT: usize = 65_536;
 const DETAILS_ZOOM_KEY: &str = "connection-error-log-details";
+const OBSERVE_DEDUP_TTL: Duration = Duration::from_secs(5);
+const OBSERVE_EVICT_AGE: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, Debug, Hash, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Protocol {
@@ -23,10 +26,17 @@ pub enum Protocol {
     Telnet,
     Serial,
     Update,
+    WinRm,
+    PortForward,
+    Tunnel,
+    LocalServer,
+    RunOnHosts,
+    AiProvider,
+    Pty,
 }
 
 impl Protocol {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 18] = [
         Self::Ssh,
         Self::Rdp,
         Self::Vnc,
@@ -38,9 +48,16 @@ impl Protocol {
         Self::Telnet,
         Self::Serial,
         Self::Update,
+        Self::WinRm,
+        Self::PortForward,
+        Self::Tunnel,
+        Self::LocalServer,
+        Self::RunOnHosts,
+        Self::AiProvider,
+        Self::Pty,
     ];
 
-    fn label(self) -> &'static str {
+    pub fn label(self) -> &'static str {
         match self {
             Self::Ssh => "SSH",
             Self::Rdp => "RDP",
@@ -53,6 +70,39 @@ impl Protocol {
             Self::Telnet => "Telnet",
             Self::Serial => "Serial",
             Self::Update => "UPDATE",
+            Self::WinRm => "WinRM",
+            Self::PortForward => "Port Forward",
+            Self::Tunnel => "Tunnel",
+            Self::LocalServer => "Local Server",
+            Self::RunOnHosts => "Run on Hosts",
+            Self::AiProvider => "AI",
+            Self::Pty => "PTY",
+        }
+    }
+
+    pub fn from_kind(kind: crate::connection_errors::ProtocolKind) -> Self {
+        use crate::connection_errors::ProtocolKind;
+        match kind {
+            ProtocolKind::Ssh | ProtocolKind::X11 => Self::Ssh,
+            ProtocolKind::Sftp | ProtocolKind::Scp => Self::Sftp,
+            ProtocolKind::Rdp => Self::Rdp,
+            ProtocolKind::Vnc => Self::Vnc,
+            ProtocolKind::Ftp | ProtocolKind::Ftps => Self::Ftp,
+            ProtocolKind::Smb => Self::Smb,
+            ProtocolKind::Nfs => Self::Nfs,
+            ProtocolKind::S3 => Self::S3,
+            ProtocolKind::Telnet | ProtocolKind::RawTcp => Self::Telnet,
+            ProtocolKind::Serial | ProtocolKind::NamedPipe => Self::Serial,
+            ProtocolKind::WinRm => Self::WinRm,
+            ProtocolKind::LocalPty => Self::Pty,
+            ProtocolKind::PortForward => Self::PortForward,
+            ProtocolKind::SshTunnel => Self::Tunnel,
+            ProtocolKind::RunOnHosts => Self::RunOnHosts,
+            ProtocolKind::LocalServer | ProtocolKind::AgentIpc | ProtocolKind::StorageVault => {
+                Self::LocalServer
+            }
+            ProtocolKind::AiProvider => Self::AiProvider,
+            ProtocolKind::Updater => Self::Update,
         }
     }
 }
@@ -415,15 +465,78 @@ impl SortColumn {
     }
 }
 
+struct CoalescingWriterState {
+    latest_entries: Option<Vec<Entry>>,
+    changes: Vec<(u64, Change)>,
+    shutdown: Option<mpsc::Sender<bool>>,
+    closed: bool,
+}
+
+impl CoalescingWriterState {
+    fn new() -> Self {
+        Self {
+            latest_entries: None,
+            changes: Vec::new(),
+            shutdown: None,
+            closed: false,
+        }
+    }
+
+    fn enqueue(&mut self, seq: u64, change: Change, snapshot: Option<Vec<Entry>>) -> bool {
+        if self.closed {
+            return false;
+        }
+        if snapshot.is_some() {
+            self.latest_entries = snapshot;
+        }
+        match change {
+            Change::Refresh => {
+                if let Some((existing_seq, _)) = self
+                    .changes
+                    .iter_mut()
+                    .find(|(_, item)| matches!(item, Change::Refresh))
+                {
+                    *existing_seq = (*existing_seq).max(seq);
+                } else {
+                    self.changes.push((seq, Change::Refresh));
+                }
+            }
+            Change::ActiveRdp(entries) => {
+                self.changes
+                    .retain(|(_, item)| !matches!(item, Change::ActiveRdp(_)));
+                self.changes.push((seq, Change::ActiveRdp(entries)));
+            }
+            other => {
+                self.changes.push((seq, other));
+                let push_count = self
+                    .changes
+                    .iter()
+                    .filter(|(_, item)| matches!(item, Change::Push(_)))
+                    .count();
+                if push_count > LIMIT {
+                    let mut to_drop = push_count - LIMIT;
+                    self.changes.retain(|(_, item)| {
+                        if to_drop > 0 && matches!(item, Change::Push(_)) {
+                            to_drop -= 1;
+                            false
+                        } else {
+                            true
+                        }
+                    });
+                }
+            }
+        }
+        true
+    }
+}
+
 pub struct Journal {
     pub visible: bool,
-    observed: HashMap<(Protocol, u64), (u64, u64)>,
-    frame: u64,
+    observed: HashMap<(Protocol, u64), (u64, Instant)>,
     history: History,
     in_flight_pushes: VecDeque<(u64, Entry)>,
     next_seq: u64,
-    send: Option<mpsc::SyncSender<(u64, Change)>>,
-    exit: mpsc::Sender<mpsc::Sender<bool>>,
+    writer: Arc<(Mutex<CoalescingWriterState>, Condvar)>,
     replies: mpsc::Receiver<(u64, History, Option<String>)>,
     disk_error: Option<String>,
     search: String,
@@ -457,96 +570,125 @@ impl Journal {
     }
 
     pub fn new(ctx: &egui::Context) -> Self {
-        let (send, queue) = mpsc::sync_channel::<(u64, Change)>(512);
+        let writer = Arc::new((Mutex::new(CoalescingWriterState::new()), Condvar::new()));
+        let worker_writer = Arc::clone(&writer);
         let (reply, replies) = mpsc::channel();
-        let (exit, exit_request) = mpsc::channel::<mpsc::Sender<bool>>();
         let repaint = ctx.clone();
         let worker = std::thread::Builder::new()
             .name("connection-error-log".into())
             .spawn(move || {
                 let mut memory = History::default();
                 let mut pending = Vec::new();
-                while let Ok((first_seq, first)) = queue.recv() {
-                    let mut changes = std::mem::take(&mut pending);
-                    let waiting = changes.len();
-                    let mut acked_seq = first_seq;
-                    changes.push(first);
-                    for (seq, change) in queue.try_iter() {
-                        acked_seq = acked_seq.max(seq);
-                        changes.push(change);
+                loop {
+                    let (drained, shutdown_ack) = {
+                        let (lock, cvar) = &*worker_writer;
+                        let mut guard = lock
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard = cvar
+                            .wait_while(guard, |state| {
+                                state.changes.is_empty()
+                                    && state.shutdown.is_none()
+                                    && !state.closed
+                            })
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let drained = std::mem::take(&mut guard.changes);
+                        let _ = guard.latest_entries.take();
+                        let shutdown_ack = guard.shutdown.take();
+                        if drained.is_empty() && shutdown_ack.is_none() && guard.closed {
+                            break;
+                        }
+                        (drained, shutdown_ack)
+                    };
+                    if !drained.is_empty() {
+                        let mut changes = std::mem::take(&mut pending);
+                        let waiting = changes.len();
+                        let mut acked_seq = 0u64;
+                        for (seq, change) in drained {
+                            acked_seq = acked_seq.max(seq);
+                            changes.push(change);
+                        }
+                        let failed = match stored(&changes) {
+                            Ok((history, notice)) => {
+                                for change in &changes {
+                                    if let Change::PushAndRemove { cleanup, .. } = change {
+                                        let _ = std::fs::remove_file(cleanup);
+                                    }
+                                }
+                                memory = history;
+                                notice
+                            }
+                            Err(error) => {
+                                changes[waiting..]
+                                    .iter()
+                                    .filter_map(|change| match change {
+                                        Change::Push(entry)
+                                        | Change::PushAndRemove { entry, .. } => {
+                                            Some(Change::Push(entry.clone()))
+                                        }
+                                        Change::Clear { from, through } => Some(Change::Clear {
+                                            from: *from,
+                                            through: *through,
+                                        }),
+                                        _ => None,
+                                    })
+                                    .for_each(|change| memory.apply(&[change]));
+                                let checkpoint = changes
+                                    .iter()
+                                    .rposition(|change| matches!(change, Change::ActiveRdp(_)));
+                                let mut index = 0;
+                                changes.retain(|change| {
+                                    let keep = matches!(
+                                        change,
+                                        Change::Push(_)
+                                            | Change::PushAndRemove { .. }
+                                            | Change::Clear { .. }
+                                    ) || checkpoint == Some(index);
+                                    index += 1;
+                                    keep
+                                });
+                                let keep = changes.len().saturating_sub(LIMIT);
+                                pending = changes.split_off(keep);
+                                Some(format!("{error:#}"))
+                            }
+                        };
+                        if reply.send((acked_seq, memory.clone(), failed)).is_err() {
+                            break;
+                        }
+                        repaint.request_repaint();
                     }
-                    let failed = match stored(&changes) {
-                        Ok((history, notice)) => {
-                            for change in &changes {
+                    if let Some(ack) = shutdown_ack {
+                        pending.push(Change::ExitRdp);
+                        let saved = stored(&pending).is_ok();
+                        if saved {
+                            for change in &pending {
                                 if let Change::PushAndRemove { cleanup, .. } = change {
                                     let _ = std::fs::remove_file(cleanup);
                                 }
                             }
-                            memory = history;
-                            notice
                         }
-                        Err(error) => {
-                            changes[waiting..]
-                                .iter()
-                                .filter_map(|change| match change {
-                                    Change::Push(entry) | Change::PushAndRemove { entry, .. } => {
-                                        Some(Change::Push(entry.clone()))
-                                    }
-                                    Change::Clear { from, through } => Some(Change::Clear {
-                                        from: *from,
-                                        through: *through,
-                                    }),
-                                    _ => None,
-                                })
-                                .for_each(|change| memory.apply(&[change]));
-                            let checkpoint = changes
-                                .iter()
-                                .rposition(|change| matches!(change, Change::ActiveRdp(_)));
-                            let mut index = 0;
-                            changes.retain(|change| {
-                                let keep = matches!(
-                                    change,
-                                    Change::Push(_)
-                                        | Change::PushAndRemove { .. }
-                                        | Change::Clear { .. }
-                                ) || checkpoint == Some(index);
-                                index += 1;
-                                keep
-                            });
-                            let keep = changes.len().saturating_sub(LIMIT);
-                            pending = changes.split_off(keep);
-                            Some(format!("{error:#}"))
-                        }
-                    };
-                    if reply.send((acked_seq, memory.clone(), failed)).is_err() {
+                        let _ = ack.send(saved);
                         break;
                     }
-                    repaint.request_repaint();
-                }
-                if let Ok(ack) = exit_request.try_recv() {
-                    pending.push(Change::ExitRdp);
-                    let saved = stored(&pending).is_ok();
-                    if saved {
-                        for change in &pending {
-                            if let Change::PushAndRemove { cleanup, .. } = change {
-                                let _ = std::fs::remove_file(cleanup);
-                            }
-                        }
-                    }
-                    let _ = ack.send(saved);
                 }
             });
+        let worker_err = worker.err().map(|error| format!("{error:#}"));
+        if worker_err.is_some() {
+            let (lock, _) = &*writer;
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.closed = true;
+        }
         let mut journal = Self {
             visible: false,
             observed: HashMap::new(),
-            frame: 0,
             history: History::default(),
             in_flight_pushes: VecDeque::new(),
             next_seq: 0,
-            send: Some(send),
-            exit,
+            writer,
             replies,
-            disk_error: worker.err().map(|error| format!("{error:#}")),
+            disk_error: worker_err,
             search: String::new(),
             protocol: None,
             filter: Period::All,
@@ -588,13 +730,14 @@ impl Journal {
         self.drain_replies();
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
-        match &change {
+        let snapshot = match &change {
             Change::Push(entry) | Change::PushAndRemove { entry, .. } => {
                 self.history.append(entry.clone());
                 self.in_flight_pushes.push_back((seq, entry.clone()));
                 while self.in_flight_pushes.len() > LIMIT {
                     self.in_flight_pushes.pop_front();
                 }
+                Some(self.history.entries.iter().cloned().collect())
             }
             Change::Clear { from, through } => {
                 self.history
@@ -602,18 +745,21 @@ impl Journal {
                     .retain(|entry| entry.at < *from || entry.at > *through);
                 self.in_flight_pushes
                     .retain(|(_, entry)| entry.at < *from || entry.at > *through);
+                Some(self.history.entries.iter().cloned().collect())
             }
-            Change::Refresh | Change::ActiveRdp(_) | Change::ExitRdp => {}
-        }
-        match self.send.as_ref() {
-            Some(send) => {
-                if let Err(error) = send.try_send((seq, change)) {
-                    self.disk_error = Some(error.to_string());
-                }
-            }
-            None => {
-                self.disk_error = Some("connection error log worker stopped".into());
-            }
+            Change::Refresh | Change::ActiveRdp(_) | Change::ExitRdp => None,
+        };
+        let (lock, cvar) = &*self.writer;
+        let enqueued = {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.enqueue(seq, change, snapshot)
+        };
+        if enqueued {
+            cvar.notify_one();
+        } else {
+            self.disk_error = Some("connection error log worker stopped".into());
         }
     }
 
@@ -627,22 +773,40 @@ impl Journal {
             .collect();
         self.next_seq = self.next_seq.wrapping_add(1);
         let seq = self.next_seq;
-        match self.send.as_ref() {
-            Some(send) => match send.try_send((seq, Change::ActiveRdp(entries))) {
-                Ok(()) => self.last_rdp = checkpoints,
-                Err(error) => self.disk_error = Some(error.to_string()),
-            },
-            None => {
-                self.disk_error = Some("connection error log worker stopped".into());
-            }
+        let (lock, cvar) = &*self.writer;
+        let enqueued = {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.enqueue(seq, Change::ActiveRdp(entries), None)
+        };
+        if enqueued {
+            cvar.notify_one();
+            self.last_rdp = checkpoints;
+        } else {
+            self.disk_error = Some("connection error log worker stopped".into());
         }
     }
 
     pub fn finish_rdp(&mut self) -> bool {
         let (ack, reply) = mpsc::channel();
-        let requested = self.exit.send(ack).is_ok();
-        self.send.take();
-        requested && reply.recv_timeout(std::time::Duration::from_secs(3)) == Ok(true)
+        let (lock, cvar) = &*self.writer;
+        let requested = {
+            let mut guard = lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.closed {
+                false
+            } else {
+                guard.shutdown = Some(ack);
+                guard.closed = true;
+                true
+            }
+        };
+        if requested {
+            cvar.notify_one();
+        }
+        requested && reply.recv_timeout(Duration::from_secs(3)) == Ok(true)
     }
 
     pub fn observe(
@@ -669,19 +833,34 @@ impl Journal {
             self.observed.remove(&(protocol, id));
             return;
         }
+        let now = Instant::now();
         let mut hash = DefaultHasher::new();
         (profile, endpoint, details, classified).hash(&mut hash);
         let fingerprint = hash.finish();
-        let old = self
+        let is_duplicate = self
             .observed
-            .insert((protocol, id), (fingerprint, self.frame));
-        if old.is_none_or(|(previous, _)| previous != fingerprint) {
+            .get(&(protocol, id))
+            .is_some_and(|&(previous, seen_at)| {
+                previous == fingerprint && now.saturating_duration_since(seen_at) < OBSERVE_DEDUP_TTL
+            });
+        self.observed.insert((protocol, id), (fingerprint, now));
+        if !is_duplicate {
             if classified {
                 self.submit(Change::Push(Entry::new(protocol, profile, endpoint, details)));
             } else {
                 self.record(protocol, profile, endpoint, details);
             }
         }
+    }
+
+    pub fn record_envelope(&mut self, envelope: &crate::connection_errors::DiagnosticEnvelope) {
+        let protocol = Protocol::from_kind(envelope.protocol);
+        let body = if envelope.auto_recovered {
+            envelope.format_recovery_summary()
+        } else {
+            envelope.format_structured()
+        };
+        self.record_raw(protocol, &envelope.profile_name, &envelope.endpoint, &body);
     }
 
     pub fn record(
@@ -751,8 +930,10 @@ impl Journal {
     }
 
     pub fn show(&mut self, ctx: &egui::Context) {
-        self.observed.retain(|_, (_, frame)| *frame == self.frame);
-        self.frame = self.frame.wrapping_add(1);
+        let now_instant = Instant::now();
+        self.observed.retain(|_, &mut (_, seen_at)| {
+            now_instant.saturating_duration_since(seen_at) < OBSERVE_EVICT_AGE
+        });
         self.drain_replies();
         if self.visible && !self.was_visible {
             self.submit(Change::Refresh);
@@ -833,6 +1014,7 @@ impl Journal {
     fn render_contents(&mut self, ui: &mut egui::Ui, from: i64, search: &str) {
         let mut copy_clicked = false;
         let has_entries = !self.history.entries.is_empty();
+        let has_filtered_rows = !self.sorted_rows(from, search).is_empty();
         ui.horizontal_wrapped(|ui| {
             egui::ComboBox::from_id_salt("error-log-protocol")
                 .selected_text(
@@ -865,7 +1047,7 @@ impl Journal {
                 crate::ui_widgets::Icon::Copy,
                 crate::i18n::text("msg.1ecddf40bfeb28ab"),
                 false,
-                has_entries,
+                has_filtered_rows,
             )
             .clicked()
             {

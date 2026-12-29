@@ -196,32 +196,32 @@ impl Manager {
                 .is_ok_and(|family| family == crate::ai_protocols::ImageFamily::NvidiaKontext)
         }) {
             self.reset();
-            let catalog = crate::ai_registry::Catalog::bundled().unwrap();
-            let (model, route_index) = catalog
-                .models
-                .iter()
-                .find_map(|model| {
-                    model
-                        .api_routes
-                        .iter()
-                        .position(|route| {
-                            crate::ai_integrations::image_family(&model.provider_id, route)
-                                .is_ok_and(|family| {
-                                    family == crate::ai_protocols::ImageFamily::NvidiaKontext
-                                })
-                        })
-                        .map(|index| (model, index))
-                })
-                .expect("bundled NVIDIA Kontext example route");
+            let Ok(catalog) = crate::ai_registry::Catalog::bundled() else {
+                return;
+            };
+            let Some((model, route_index)) = catalog.models.iter().find_map(|model| {
+                model
+                    .api_routes
+                    .iter()
+                    .position(|route| {
+                        crate::ai_integrations::image_family(&model.provider_id, route).is_ok_and(
+                            |family| family == crate::ai_protocols::ImageFamily::NvidiaKontext,
+                        )
+                    })
+                    .map(|index| (model, index))
+            }) else {
+                return;
+            };
             let route = &model.api_routes[route_index];
-            let profile = crate::ai_connections::ConnectionProfile::new(
+            let Ok(profile) = crate::ai_connections::ConnectionProfile::new(
                 model.provider_id.clone(),
                 "QA · пример провайдера".into(),
                 route.base_url.clone(),
                 route.protocol.clone(),
                 crate::ai_registry::AuthMethod::ApiKey,
-            )
-            .unwrap();
+            ) else {
+                return;
+            };
             let binding = crate::ai_connections::ModelBinding {
                 connection_id: profile.id.clone(),
                 model: crate::ai_registry::ModelRef {
@@ -242,9 +242,12 @@ impl Manager {
                     attachments: Vec::new(),
                     native_example: None,
                 });
-            self.install_selection(
-                ai_runtime::resolve_operation(&catalog, &store, &binding, operation, 1024).unwrap(),
-            );
+            let Ok(resolved) =
+                ai_runtime::resolve_operation(&catalog, &store, &binding, operation, 1024)
+            else {
+                return;
+            };
+            self.install_selection(resolved);
             self.prompt = "Изменить фон предустановленного примера. HTTP не выполняется.".into();
         }
         self.visible = true;
@@ -261,35 +264,40 @@ impl Manager {
         self.visible = true;
         self.poll_accepted = false;
         if consent {
-            self.poll_preview = Some(
-                ai_runtime::prepare_image_poll(&self.pending_jobs[0])
-                    .expect("pure synthetic gallery poll preview"),
-            );
-            self.poll_consent = Some(0);
+            if let Some(first_job) = self.pending_jobs.first() {
+                if let Ok(preview) = ai_runtime::prepare_image_poll(first_job) {
+                    self.poll_preview = Some(preview);
+                    self.poll_consent = Some(0);
+                }
+            }
         }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn qa_image_result(&mut self, download_consent: bool) {
         self.qa_scene(true, false);
+        let Ok(fixture_url) =
+            url::Url::parse("https://artifacts.example.invalid/fixture.svg?signature=ui-fixture")
+        else {
+            return;
+        };
         if self.images.is_empty() && self.job.is_none() {
             let (send, receive) = mpsc::sync_channel(1);
             self.job = Some(receive);
+            let remote_url = fixture_url.clone();
             std::thread::spawn(move || {
                 let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360"><rect width="640" height="360" fill="#152c24"/><text x="40" y="160" font-size="36" fill="#8ee6ae">Qzartec SVG preview</text><path d="M40 220h560" stroke="#8ee6ae" stroke-width="4"/></svg>"##.to_vec();
-                let result = crate::ai_protocols::render_svg(svg).and_then(|image|
-                    render_response(crate::ai_protocols::DecodedResponse::Images(vec![image,
-                        crate::ai_protocols::GeneratedImage::Remote {url:url::Url::parse("https://artifacts.example.invalid/fixture.svg?signature=ui-fixture").unwrap()}])));
+                let result = crate::ai_protocols::render_svg(svg).and_then(|image| {
+                    render_response(crate::ai_protocols::DecodedResponse::Images(vec![
+                        image,
+                        crate::ai_protocols::GeneratedImage::Remote { url: remote_url },
+                    ]))
+                });
                 let _ =
                     send.send(result.map_err(|error| OperationError::External(error.to_string())));
             });
         }
         if download_consent {
-            self.download_pending = Some(
-                url::Url::parse(
-                    "https://artifacts.example.invalid/fixture.svg?signature=ui-fixture",
-                )
-                .unwrap(),
-            );
+            self.download_pending = Some(fixture_url);
             self.download_accepted = false;
         }
     }
@@ -306,36 +314,36 @@ impl Manager {
             .is_none_or(|selection| selection.operation != kind)
         {
             self.reset();
-            let catalog = crate::ai_registry::Catalog::bundled().unwrap();
-            let model = catalog
-                .models
-                .iter()
-                .find(|model| {
-                    model.provider_id == "openai"
-                        && if image {
-                            model.model_type == "image"
-                        } else {
-                            model.api_routes.iter().any(|route| {
-                                route.protocol == crate::ai_registry::Protocol::Decisions
-                            })
-                        }
-                })
-                .unwrap();
-            let route_index = model
-                .api_routes
-                .iter()
-                .position(|route| {
-                    image || route.protocol == crate::ai_registry::Protocol::Decisions
-                })
-                .unwrap();
-            let profile = crate::ai_connections::ConnectionProfile::new(
+            let Ok(catalog) = crate::ai_registry::Catalog::bundled() else {
+                return;
+            };
+            let Some(model) = catalog.models.iter().find(|model| {
+                model.provider_id == "openai"
+                    && if image {
+                        model.model_type == "image"
+                    } else {
+                        model
+                            .api_routes
+                            .iter()
+                            .any(|route| route.protocol == crate::ai_registry::Protocol::Decisions)
+                    }
+            }) else {
+                return;
+            };
+            let Some(route_index) = model.api_routes.iter().position(|route| {
+                image || route.protocol == crate::ai_registry::Protocol::Decisions
+            }) else {
+                return;
+            };
+            let Ok(profile) = crate::ai_connections::ConnectionProfile::new(
                 "openai".into(),
                 "QA · операции без SSH".into(),
                 "https://api.openai.com/v1".into(),
                 model.api_routes[route_index].protocol.clone(),
                 crate::ai_registry::AuthMethod::ApiKey,
-            )
-            .unwrap();
+            ) else {
+                return;
+            };
             let binding = crate::ai_connections::ModelBinding {
                 connection_id: profile.id.clone(),
                 model: crate::ai_registry::ModelRef {
@@ -346,15 +354,17 @@ impl Manager {
                 wire_model_id: model.wire_model_id.clone(),
             };
             let operation = if image {
+                let Ok(family) = crate::ai_integrations::image_family(
+                    &profile.provider_id,
+                    &model.api_routes[route_index],
+                ) else {
+                    return;
+                };
                 crate::ai_protocols::Operation::Image(crate::ai_protocols::ImageRequest {
                     prompt: String::new(),
                     count: 1,
                     size: None,
-                    family: crate::ai_integrations::image_family(
-                        &profile.provider_id,
-                        &model.api_routes[route_index],
-                    )
-                    .unwrap(),
+                    family,
                     attachments: Vec::new(),
                     native_example: None,
                 })
@@ -365,9 +375,12 @@ impl Manager {
             };
             let mut store = crate::ai_connections::ConnectionStore::default();
             store.profiles.push(profile);
-            self.install_selection(
-                ai_runtime::resolve_operation(&catalog, &store, &binding, operation, 1024).unwrap(),
-            );
+            let Ok(resolved) =
+                ai_runtime::resolve_operation(&catalog, &store, &binding, operation, 1024)
+            else {
+                return;
+            };
+            self.install_selection(resolved);
             self.prompt = "Проверочный текст интерфейса. Ничего не отправляется.".into();
             self.question = "Соответствует ли текст условию?".into();
             if !image {
@@ -379,16 +392,18 @@ impl Manager {
         self.pending_consent = consent;
         self.accepted = false;
         if consent && self.approval.is_none() {
-            let selection = self.selection.clone().unwrap();
-            let input = self.input().unwrap();
-            if let Ok(prepared) = ai_runtime::prepare_operation(&selection, &input) {
-                let binding = ai_runtime::operation_binding(&selection, &input).unwrap();
-                self.approval = Some(OperationPreview {
-                    selection,
-                    input,
-                    url: prepared.url,
-                    binding,
-                });
+            if let (Some(selection), Ok(input)) = (self.selection.clone(), self.input()) {
+                if let (Ok(prepared), Ok(binding)) = (
+                    ai_runtime::prepare_operation(&selection, &input),
+                    ai_runtime::operation_binding(&selection, &input),
+                ) {
+                    self.approval = Some(OperationPreview {
+                        selection,
+                        input,
+                        url: prepared.url,
+                        binding,
+                    });
+                }
             }
         }
         self.download_pending = None;
@@ -1106,7 +1121,7 @@ impl Manager {
                     if crate::ui_widgets::save_button(
                         ui,
                         crate::i18n::text("msg.7e2459122ab69adc"),
-                        self.save.is_none(),
+                        !busy && self.save.is_none(),
                     ) {
                         saving = Some(index);
                     }
@@ -1217,9 +1232,13 @@ impl Manager {
             self.attachment_load = None;
             self.save = None;
         }
-        if let Some(pending) = &self.picker {
-            if let Some(reply) = pending.ticket.try_take() {
-                let pending = self.picker.take().expect("picker exists");
+        let taken = self
+            .picker
+            .as_ref()
+            .and_then(|pending| pending.ticket.try_take())
+            .and_then(|reply| self.picker.take().map(|pending| (pending, reply)));
+        if let Some((pending, reply)) = taken {
+            {
                 let current = self
                     .selection
                     .as_ref()
@@ -1402,12 +1421,19 @@ impl Manager {
             }
         }
         if let Some(receiver) = &self.save {
-            if let Ok(result) = receiver.try_recv() {
-                self.save = None;
-                self.error = result
-                    .err()
-                    .map(OperationError::External)
-                    .unwrap_or_default();
+            match receiver.try_recv() {
+                Ok(result) => {
+                    self.save = None;
+                    self.error = result
+                        .err()
+                        .map(OperationError::External)
+                        .unwrap_or_default();
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.save = None;
+                    self.error = OperationError::Localized("msg.ac6138440bedda41");
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
             }
         }
         if !self.visible {

@@ -1814,6 +1814,8 @@ impl Commander {
                 manager.editor_ui(ctx);
                 manager.local_editor.show(ctx);
                 manager.panel_dialogs(ctx);
+                manager.show_external_edit_conflict_dialog(ctx);
+                manager.smartcard_touch_windows(ctx);
             }
         }
     }
@@ -2116,19 +2118,23 @@ impl Commander {
                     });
                     if zoom_reset || zoom_steps != 0.0 {
                         let default_size = egui::TextStyle::Body.resolve(&ctx.global_style()).size;
-                        let next = if zoom_reset {
-                            default_size
+                        if zoom_reset {
+                            let _ = quasar_base::panel_zoom::reset_file_panel_zoom(
+                                &zoom_key,
+                                default_size,
+                            );
                         } else {
-                            crate::ssh_view_zoom::file_panel_zoom(&zoom_key)
+                            let next = crate::ssh_view_zoom::file_panel_zoom(&zoom_key)
                                 .unwrap_or(default_size)
-                                + zoom_steps
-                        };
-                        crate::ssh_view_zoom::record_file_panel_zoom(&zoom_key, next);
+                                + zoom_steps;
+                            crate::ssh_view_zoom::record_file_panel_zoom(&zoom_key, next);
+                        }
                     }
                     let panel_zoom = crate::ssh_view_zoom::file_panel_zoom(&zoom_key);
                     manager.external_target = target_ready;
                     manager.external_mode = true;
                     if side == Side::Remote {
+                        manager.show_unsynced_external_edits_bar(ui);
                         if manager.active_terminal.is_none() {
                             manager.poll_authentication_vault(&ctx, vault);
                             manager.trust_ui(ui);
@@ -2624,7 +2630,9 @@ impl Commander {
                     && target_side == Side::Local
                     && entry.directory
                     && !options.overwrite
-                    && Path::new(&destination).exists();
+                    && self.panes[target]
+                        .manager(parent)
+                        .local_path_exists_in_tree(&destination);
                 let direct_download = !force_staged
                     && source_side == Side::Remote
                     && target_side == Side::Local
@@ -3001,10 +3009,12 @@ impl Commander {
                             bail!(crate::file_ops::LocalizedFileError("msg.545c6de56b891d13"));
                         }
                         Ok(Some(decision)) => {
+                            let manager = self.panes[transfer.target].manager(parent);
                             let resolution = if target_side == Side::Local {
-                                prompt.evaluate(decision, |candidate| Path::new(candidate).exists())?
+                                prompt.evaluate(decision, |candidate| {
+                                    manager.local_path_exists_in_tree(candidate)
+                                })?
                             } else {
-                                let manager = self.panes[transfer.target].manager(parent);
                                 prompt.evaluate(decision, |candidate| {
                                     manager.remote_path_exists_in_tree(candidate)
                                 })?
@@ -3236,8 +3246,11 @@ impl Commander {
                         && !transfer.entry.directory
                         && !transfer.conflict_resolved
                     {
-                        if let Ok(dst_meta) = std::fs::symlink_metadata(&transfer.destination) {
-                            if dst_meta.is_file() && !sftp::local_link(&dst_meta) {
+                        let existing_local = self.panes[transfer.target]
+                            .manager(parent)
+                            .local_entry_in_tree(&transfer.destination);
+                        if let Some(existing) = existing_local {
+                            if existing.regular && !existing.directory {
                                 let source_host = self.panes[transfer.source]
                                     .manager(parent)
                                     .active_profile
@@ -3256,8 +3269,8 @@ impl Commander {
                                     target: crate::transfer_stage::ConflictSideMeta {
                                         host: "local".to_owned(),
                                         path: transfer.destination.clone(),
-                                        size: Some(dst_meta.len()),
-                                        mtime: system_time_secs(dst_meta.modified().ok()),
+                                        size: existing.size,
+                                        mtime: existing.modified,
                                     },
                                     is_prod: false,
                                 };
@@ -3398,13 +3411,10 @@ impl Commander {
                         if let Some((existing, target_host, is_prod)) = conflict_info {
                             let (src_host, src_size, src_mtime) = if transfer.source_side == Side::Local
                             {
-                                let meta = std::fs::symlink_metadata(&transfer.entry.path).ok();
                                 (
                                     "local".to_owned(),
-                                    meta.as_ref().map(|m| m.len()).or(transfer.entry.size),
-                                    meta.as_ref()
-                                        .and_then(|m| system_time_secs(m.modified().ok()))
-                                        .or(transfer.entry.modified),
+                                    transfer.entry.size,
+                                    transfer.entry.modified,
                                 )
                             } else {
                                 let host = self.panes[transfer.source]
@@ -3566,14 +3576,10 @@ impl Commander {
                                 };
                                 let (src_host, src_size, src_mtime) =
                                     if transfer.source_side == Side::Local {
-                                        let meta =
-                                            std::fs::symlink_metadata(&transfer.entry.path).ok();
                                         (
                                             "local".to_owned(),
-                                            meta.as_ref().map(|m| m.len()).or(transfer.entry.size),
-                                            meta.as_ref()
-                                                .and_then(|m| system_time_secs(m.modified().ok()))
-                                                .or(transfer.entry.modified),
+                                            transfer.entry.size,
+                                            transfer.entry.modified,
                                         )
                                     } else {
                                         let host = self.panes[transfer.source]

@@ -690,7 +690,15 @@ try {
         try {
             if ($proc.Id -eq $PID) { continue }
             $procPath = $null
-            try { $procPath = $proc.Path } catch {}
+            $accessDenied = $false
+            try {
+                $procPath = $proc.Path
+            } catch [ComponentModel.Win32Exception], [UnauthorizedAccessException] {
+                $accessDenied = $true
+            } catch {}
+            if ($accessDenied) {
+                throw "Another elevated QUASAR instance (PID $($proc.Id)) is running and cannot be inspected. Close it before updating."
+            }
             if ($procPath -and $procPath -ieq $plan.exe) {
                 Wait-ProcessExitResponsive $proc $deadline "Another QUASAR instance (PID $($proc.Id)) did not exit within 60 seconds"
             }

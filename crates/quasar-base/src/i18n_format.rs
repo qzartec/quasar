@@ -67,6 +67,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("浏览器清理在 {} 失败：{}（操作系统 {:?}）；私有缓存可能被保留" $(, $($args)*)?),
         }
     };
+    ("F5 · Копировать в панель «{panel}»: {path}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.b8855c95e761f017" $(, $($args)*)?)
+    };
+    ("msg.b8855c95e761f017" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("F5 · Copy to pane \"{panel}\": {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("F5 · Копировать в панель «{panel}»: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("F5 · In Dateifenster „{panel}“ kopieren: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("F5 · Copiar al panel «{panel}»: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("F5 · Copier vers le panneau « {panel} » : {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("F5 · 复制到面板“{panel}”：{path}" $(, $($args)*)?),
+        }
+    };
+    ("F6 · Переместить в панель «{panel}»: {path}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.f10f0ba6baaafea8" $(, $($args)*)?)
+    };
+    ("msg.f10f0ba6baaafea8" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("F6 · Move to pane \"{panel}\": {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("F6 · Переместить в панель «{panel}»: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("F6 · In Dateifenster „{panel}“ verschieben: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("F6 · Mover al panel «{panel}»: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("F6 · Déplacer vers le panneau « {panel} » : {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("F6 · 移动到面板“{panel}”：{path}" $(, $($args)*)?),
+        }
+    };
     ("FTP-сервер перенаправил путь к каталогу {expected}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.4ace8364817ed005" $(, $($args)*)?)
     };
@@ -676,6 +702,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("{address} · conexiones: {count}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("{address} · connexions : {count}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("{address} · 连接数：{count}" $(, $($args)*)?),
+        }
+    };
+    ("{base} · Ошибок: {failed}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.00bdde524aea68c2" $(, $($args)*)?)
+    };
+    ("msg.00bdde524aea68c2" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("{base} · Errors: {failed}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("{base} · Ошибок: {failed}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("{base} · Fehler: {failed}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("{base} · Errores: {failed}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("{base} · Erreurs : {failed}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("{base} · 错误：{failed}" $(, $($args)*)?),
+        }
+    };
+    ("{base} · Ошибок: {failed} ({items})" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.cee6b45c485a8dda" $(, $($args)*)?)
+    };
+    ("msg.cee6b45c485a8dda" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("{base} · Errors: {failed} ({items})" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("{base} · Ошибок: {failed} ({items})" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("{base} · Fehler: {failed} ({items})" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("{base} · Errores: {failed} ({items})" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("{base} · Erreurs : {failed} ({items})" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("{base} · 错误：{failed} ({items})" $(, $($args)*)?),
         }
     };
     ("{bytes} из {total} Б" $(, $($args:tt)*)?) => {
@@ -2511,6 +2563,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("已完成 · 已达到 {} 跳上限，目标未响应" $(, $($args)*)?),
         }
     };
+    ("Группа узлов: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.744727c7546120f6" $(, $($args)*)?)
+    };
+    ("msg.744727c7546120f6" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Node group: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Группа узлов: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Knotengruppe: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Grupo de nodos: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Groupe de nœuds : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("节点组：{count}" $(, $($args)*)?),
+        }
+    };
     ("Группы ответов ({count})" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.2a613e669fd7e8be" $(, $($args)*)?)
     };
@@ -2836,6 +2901,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("已被组织策略锁定：{reason}" $(, $($args)*)?),
         }
     };
+    ("Завершить процесс «{name}» (PID {pid})?" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.e86806be11d5ec02" $(, $($args)*)?)
+    };
+    ("msg.e86806be11d5ec02" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Terminate process “{name}” (PID {pid})?" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Завершить процесс «{name}» (PID {pid})?" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Prozess „{name}“ (PID {pid}) beenden?" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("¿Terminar el proceso «{name}» (PID {pid})?" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Terminer le processus « {name} » (PID {pid}) ?" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("确定终止进程“{name}”(PID {pid})？" $(, $($args)*)?),
+        }
+    };
     ("Загружено {bytes} Б" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.1b2ee9c3e1b2a66e" $(, $($args)*)?)
     };
@@ -2951,6 +3029,45 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Tareas: {} · En ejecución: {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Tâches : {} · Lancées : {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("任务：{} · 已启动：{}" $(, $($args)*)?),
+        }
+    };
+    ("Задача #{line} остановлена" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.ce1f74c4c56c4c6e" $(, $($args)*)?)
+    };
+    ("msg.ce1f74c4c56c4c6e" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Task #{line} stopped" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Задача #{line} остановлена" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Aufgabe #{line} gestoppt" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tarea #{line} detenida" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Tâche #{line} arrêtée" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("任务 #{line} 已停止" $(, $($args)*)?),
+        }
+    };
+    ("Задача #{line} остановлена вручную" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.c3790f59b4bd63dd" $(, $($args)*)?)
+    };
+    ("msg.c3790f59b4bd63dd" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Task #{line} stopped manually" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Задача #{line} остановлена вручную" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Aufgabe #{line} manuell gestoppt" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tarea #{line} detenida manualmente" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Tâche #{line} arrêtée manuellement" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("任务 #{line} 已手动停止" $(, $($args)*)?),
+        }
+    };
+    ("Задача #{line} остановлена по таймауту ({secs} с)" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.76a597656ed672f5" $(, $($args)*)?)
+    };
+    ("msg.76a597656ed672f5" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Task #{line} stopped due to timeout ({secs} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Задача #{line} остановлена по таймауту ({secs} с)" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Aufgabe #{line} wegen Zeitüberschreitung gestoppt ({secs} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tarea #{line} detenida por tiempo agotado ({secs} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Tâche #{line} arrêtée après dépassement du délai ({secs} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("任务 #{line} 因超时已停止（{secs} 秒）" $(, $($args)*)?),
         }
     };
     ("Задача изображения · {} · {}" $(, $($args:tt)*)?) => {
@@ -3317,6 +3434,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("已更改提供商：{}" $(, $($args)*)?),
         }
     };
+    ("Изменён: {modified}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.1ba14984a9772bfe" $(, $($args)*)?)
+    };
+    ("msg.1ba14984a9772bfe" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Modified: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Изменён: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Geändert: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Modificado: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Modifié : {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("修改时间：{modified}" $(, $($args)*)?),
+        }
+    };
     ("Изображение {ext}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.b1006c40932dd0a3" $(, $($args)*)?)
     };
@@ -3549,6 +3679,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Presupuesto de tokens de la tarea agotado ({committed}/{budget})." $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Budget de jetons de la tâche épuisé ({committed}/{budget})." $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("任务令牌预算已用尽（{committed}/{budget}）。" $(, $($args)*)?),
+        }
+    };
+    ("Итоговый путь: {path}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.1fb565fd24466330" $(, $($args)*)?)
+    };
+    ("msg.1fb565fd24466330" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Final path: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Итоговый путь: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Endgültiger Pfad: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Ruta final: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Chemin final : {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("最终路径：{path}" $(, $($args)*)?),
         }
     };
     ("Каждый монитор {}×{}; общий рабочий стол {}×{}. Автоматическое изменение размера отключено." $(, $($args:tt)*)?) => {
@@ -4279,6 +4422,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("PIV 智能卡登录失败（{code}）。" $(, $($args)*)?),
         }
     };
+    ("Не удалось выполнить откат обновления. Резервные копии сохранены в: {path}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.532d1087d63bb6a7" $(, $($args)*)?)
+    };
+    ("msg.532d1087d63bb6a7" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Failed to roll back update. Backups are preserved in: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось выполнить откат обновления. Резервные копии сохранены в: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Rollback des Updates fehlgeschlagen. Sicherungen wurden gespeichert unter: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("No se pudo revertir la actualización. Las copias de seguridad se conservan en: {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Impossible d'annuler la mise à jour. Les sauvegardes sont conservées dans : {path}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("无法回滚更新。备份已保留在：{path}" $(, $($args)*)?),
+        }
+    };
     ("Не удалось добавить операцию: {e}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.5f75c3cb12863641" $(, $($args)*)?)
     };
@@ -4368,6 +4524,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("No se pudo cargar la fuente: {error}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Échec de chargement de police : {error}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("无法加载字体：{error}" $(, $($args)*)?),
+        }
+    };
+    ("Не удалось заменить «{remote}» через RNFR/RNTO; новая версия сохранена в «{part}», исходный файл не изменён." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.2ef7f650297ab577" $(, $($args)*)?)
+    };
+    ("msg.2ef7f650297ab577" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Failed to replace \"{remote}\" via RNFR/RNTO; the new version was saved to \"{part}\", original file unchanged." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Не удалось заменить «{remote}» через RNFR/RNTO; новая версия сохранена в «{part}», исходный файл не изменён." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("„{remote}“ konnte nicht per RNFR/RNTO ersetzt werden; die neue Version wurde unter „{part}“ gespeichert, die Originaldatei blieb unverändert." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("No se pudo reemplazar «{remote}» mediante RNFR/RNTO; la nueva versión se guardó en «{part}» y el archivo original no se modificó." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Impossible de remplacer « {remote} » via RNFR/RNTO ; la nouvelle version a été enregistrée dans « {part} », le fichier d'origine n'a pas été modifié." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("无法通过 RNFR/RNTO 替换“{remote}”；新版本已保存至“{part}”，原文件未更改。" $(, $($args)*)?),
         }
     };
     ("Не удалось занять {address}" $(, $($args:tt)*)?) => {
@@ -6060,6 +6229,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("更新到版本 {version}" $(, $($args)*)?),
         }
     };
+    ("Обновление общего каталога превысило время ожидания ({seconds} с)" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.cf3df93b6b076a47" $(, $($args)*)?)
+    };
+    ("msg.cf3df93b6b076a47" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Shared catalog refresh timed out ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Обновление общего каталога превысило время ожидания ({seconds} с)" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Aktualisierung des geteilten Katalogs hat das Zeitlimit überschritten ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La actualización del catálogo compartido agotó el tiempo de espera ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("L'actualisation du catalogue partagé a dépassé le délai ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("刷新共享目录超时（{seconds} 秒）" $(, $($args)*)?),
+        }
+    };
+    ("Обновление токена авторизации... ({seconds} с)" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.3accf421fd8fcd0b" $(, $($args)*)?)
+    };
+    ("msg.3accf421fd8fcd0b" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Refreshing authorization token... ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Обновление токена авторизации... ({seconds} с)" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Autorisierungstoken wird aktualisiert... ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Actualizando token de autorización... ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Actualisation du jeton d'autorisation... ({seconds} s)" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在刷新授权令牌...（{seconds} 秒）" $(, $($args)*)?),
+        }
+    };
     ("Обновлено: {} профилей" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.7ad493a252937d2e" $(, $($args)*)?)
     };
@@ -6749,6 +6944,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("X11 转发：{state}" $(, $($args)*)?),
         }
     };
+    ("Переоткрытие последовательного порта (попытка {attempt})…" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.9a994d306268daee" $(, $($args)*)?)
+    };
+    ("msg.9a994d306268daee" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Reopening serial port (attempt {attempt})…" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Переоткрытие последовательного порта (попытка {attempt})…" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Serieller Port wird neu geöffnet (Versuch {attempt})…" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Reabriendo puerto serie (intento {attempt})…" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Réouverture du port série (tentative {attempt})…" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在重新打开串口（第 {attempt} 次尝试）…" $(, $($args)*)?),
+        }
+    };
+    ("Переподключение {protocol} · {host}:{port} ({attempt}/{max_attempts})…" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.6663840889a6701e" $(, $($args)*)?)
+    };
+    ("msg.6663840889a6701e" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Reconnecting {protocol} · {host}:{port} ({attempt}/{max_attempts})…" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Переподключение {protocol} · {host}:{port} ({attempt}/{max_attempts})…" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Verbindung zu {protocol} · {host}:{port} wird wiederhergestellt ({attempt}/{max_attempts})…" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Reconectando {protocol} · {host}:{port} ({attempt}/{max_attempts})…" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Reconnexion {protocol} · {host}:{port} ({attempt}/{max_attempts})…" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在重新连接 {protocol} · {host}:{port}（{attempt}/{max_attempts}）…" $(, $($args)*)?),
+        }
+    };
     ("Переподключение через {seconds} с · попытка {attempt} из 2" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.c76eaad5ef45a962" $(, $($args)*)?)
     };
@@ -6890,6 +7111,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Conexión bloqueada por la política de seguridad empresarial ({protocol})." $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Connexion bloquée par la politique de sécurité d'entreprise ({protocol})." $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("企业安全策略已阻止此连接（{protocol}）。" $(, $($args)*)?),
+        }
+    };
+    ("Подключение к {name} ({endpoint})…" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.b4b17bd30ef4cfdb" $(, $($args)*)?)
+    };
+    ("msg.b4b17bd30ef4cfdb" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Connecting to {name} ({endpoint})…" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Подключение к {name} ({endpoint})…" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Verbindung zu {name} ({endpoint})…" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Conectando a {name} ({endpoint})…" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Connexion à {name} ({endpoint})…" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("正在连接到 {name} ({endpoint})…" $(, $($args)*)?),
         }
     };
     ("Подключение к {}:{}…" $(, $($args:tt)*)?) => {
@@ -7087,6 +7321,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("显示全部（{chars} 字符）" $(, $($args)*)?),
         }
     };
+    ("Получателей: {count}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.0cc6ef2bb05aaec0" $(, $($args)*)?)
+    };
+    ("msg.0cc6ef2bb05aaec0" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Recipients: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Получателей: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Empfänger: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Destinatarios: {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Destinataires : {count}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("接收方：{count}" $(, $($args)*)?),
+        }
+    };
     ("Получение · {}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.a3601a485efc96cd" $(, $($args)*)?)
     };
@@ -7098,6 +7345,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Descargando · {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Téléchargement · {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("正在下载 · {}" $(, $($args)*)?),
+        }
+    };
+    ("Попытка {attempt} из {max_attempts}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.658b62290bea99ea" $(, $($args)*)?)
+    };
+    ("msg.658b62290bea99ea" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Attempt {attempt} of {max_attempts}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Попытка {attempt} из {max_attempts}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Versuch {attempt} von {max_attempts}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Intento {attempt} de {max_attempts}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Tentative {attempt} sur {max_attempts}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("第 {attempt} 次尝试，共 {max_attempts} 次" $(, $($args)*)?),
         }
     };
     ("Порт доступен: {address}. Доступ к самой сетевой папке проверяется при подключении." $(, $($args:tt)*)?) => {
@@ -7581,6 +7841,32 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("终端大小：{error}" $(, $($args)*)?),
         }
     };
+    ("Размер: {size}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.481574bc7e57abc8" $(, $($args)*)?)
+    };
+    ("msg.481574bc7e57abc8" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Size: {size}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Размер: {size}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Größe: {size}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tamaño: {size}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Taille : {size}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("大小：{size}" $(, $($args)*)?),
+        }
+    };
+    ("Размер: {size} · Изменён: {modified}" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.7dc87fa0a8d82b8d" $(, $($args)*)?)
+    };
+    ("msg.7dc87fa0a8d82b8d" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Size: {size} · Modified: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Размер: {size} · Изменён: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Größe: {size} · Geändert: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Tamaño: {size} · Modificado: {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Taille : {size} · Modifié : {modified}" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("大小：{size} · 修改时间：{modified}" $(, $($args)*)?),
+        }
+    };
     ("Разрешение не сохранено: {error}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.e17ab9e2d27ac1c7" $(, $($args)*)?)
     };
@@ -8049,6 +8335,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("下次请求：输入约 ≈{estimate} 个令牌" $(, $($args)*)?),
         }
     };
+    ("Следующая попытка через {secs} с" $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.e981dbf66d04cd99" $(, $($args)*)?)
+    };
+    ("msg.e981dbf66d04cd99" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Next attempt in {secs} s" $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Следующая попытка через {secs} с" $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Nächster Versuch in {secs} s" $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Siguiente intento en {secs} s" $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Prochaine tentative dans {secs} s" $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("将在 {secs} 秒后重试" $(, $($args)*)?),
+        }
+    };
     ("Служба ИИ ограничила частоту запросов. Повторная отправка доступна через {seconds} с." $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.9ad75095a1742b68" $(, $($args)*)?)
     };
@@ -8114,6 +8413,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Zh => format!("夏令时偏移 UTC{offset}" $(, $($args)*)?),
         }
     };
+    ("Сниппеты — это сохранённые шаблоны команд для быстрой вставки в выбранную вкладку терминала. Поддерживаются параметры {{name}}, значения по умолчанию {{name|default}}, секреты {{secret:name}} и переменные {{host}}, {{user}}, {{env}}. Для [PROD]-вкладок перевод строки удаляется, чтобы команда не запускалась автоматически." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.2353d45d1a0b031b" $(, $($args)*)?)
+    };
+    ("msg.2353d45d1a0b031b" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Snippets are saved command templates for quick insertion into the selected terminal tab. Supported placeholders: {{name}}, defaults {{name|default}}, secrets {{secret:name}}, and variables {{host}}, {{user}}, {{env}}. For [PROD] tabs, trailing newlines are stripped so commands do not run automatically." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Сниппеты — это сохранённые шаблоны команд для быстрой вставки в выбранную вкладку терминала. Поддерживаются параметры {{name}}, значения по умолчанию {{name|default}}, секреты {{secret:name}} и переменные {{host}}, {{user}}, {{env}}. Для [PROD]-вкладок перевод строки удаляется, чтобы команда не запускалась автоматически." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Snippets sind gespeicherte Befehlsvorlagen zum schnellen Einfügen in den ausgewählten Terminal-Tab. Unterstützte Platzhalter: {{name}}, Standardwerte {{name|default}}, Geheimnisse {{secret:name}} sowie Variablen {{host}}, {{user}}, {{env}}. Bei [PROD]-Tabs wird der Zeilenumbruch entfernt." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("Los snippets son plantillas de comandos guardadas para insertarlas rápidamente en la pestaña seleccionada. Marcadores admitidos: {{name}}, valores predeterminados {{name|default}}, secretos {{secret:name}} y variables {{host}}, {{user}}, {{env}}. En pestañas [PROD] se elimina el salto de línea final." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Les extraits sont des modèles de commandes enregistrés pour une insertion rapide dans l’onglet sélectionné. Paramètres pris en charge : {{name}}, valeurs par défaut {{name|default}}, secrets {{secret:name}} et variables {{host}}, {{user}}, {{env}}. Pour les onglets [PROD], le retour à la ligne final est supprimé." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("代码片段是保存的命令模板，可快速插入当前终端标签页。支持占位符 {{name}}、默认值 {{name|default}}、密钥 {{secret:name}} 以及变量 {{host}}、{{user}}、{{env}}。对于 [PROD] 标签页，会自动移除末尾换行符。" $(, $($args)*)?),
+        }
+    };
     ("Совпадений: {}" $(, $($args:tt)*)?) => {
         $crate::tr_format!("msg.f7fac1269082a21e" $(, $($args)*)?)
     };
@@ -8125,6 +8437,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("Coincidencias: {}" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Occurrences : {}" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("匹配项：{}" $(, $($args)*)?),
+        }
+    };
+    ("Соединение автоматически восстановлено после {attempts} попыток за {elapsed_ms} мс." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.a8b7ed49a6ac025e" $(, $($args)*)?)
+    };
+    ("msg.a8b7ed49a6ac025e" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Connection was automatically restored after {attempts} attempts in {elapsed_ms} ms." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Соединение автоматически восстановлено после {attempts} попыток за {elapsed_ms} мс." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Die Verbindung wurde nach {attempts} Versuchen in {elapsed_ms} ms automatisch wiederhergestellt." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("La conexión se restauró automáticamente tras {attempts} intentos en {elapsed_ms} ms." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("La connexion a été rétablie automatiquement après {attempts} tentatives en {elapsed_ms} ms." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("连接已在 {attempts} 次尝试后自动恢复（耗时 {elapsed_ms} 毫秒）。" $(, $($args)*)?),
         }
     };
     ("Соединение: {}" $(, $($args:tt)*)?) => {
@@ -8645,6 +8970,19 @@ macro_rules! tr_format {
             $crate::i18n::Language::Es => format!("¿Eliminar la etiqueta de entorno personalizada «{name}»?" $(, $($args)*)?),
             $crate::i18n::Language::Fr => format!("Supprimer l’étiquette d’environnement personnalisée « {name} » ?" $(, $($args)*)?),
             $crate::i18n::Language::Zh => format!("删除自定义环境标签“{name}”？" $(, $($args)*)?),
+        }
+    };
+    ("Удалить сохранённые данные входа для подключения «{name}»? Сам профиль подключения, его настройки и модели останутся. Внешний аккаунт не выходит из сеанса автоматически." $(, $($args:tt)*)?) => {
+        $crate::tr_format!("msg.d3b9b88f785e65e8" $(, $($args)*)?)
+    };
+    ("msg.d3b9b88f785e65e8" $(, $($args:tt)*)?) => {
+        match $crate::i18n::language() {
+            $crate::i18n::Language::En => format!("Delete saved sign-in credentials for connection \"{name}\"? The connection profile, its settings, and models will remain. The external account is not signed out automatically." $(, $($args)*)?),
+            $crate::i18n::Language::Ru => format!("Удалить сохранённые данные входа для подключения «{name}»? Сам профиль подключения, его настройки и модели останутся. Внешний аккаунт не выходит из сеанса автоматически." $(, $($args)*)?),
+            $crate::i18n::Language::De => format!("Gespeicherte Anmeldedaten für die Verbindung „{name}“ löschen? Das Verbindungsprofil, seine Einstellungen und Modelle bleiben erhalten. Das externe Konto wird nicht automatisch abgemeldet." $(, $($args)*)?),
+            $crate::i18n::Language::Es => format!("¿Eliminar los datos de acceso guardados de la conexión «{name}»? El perfil de conexión, su configuración y los modelos permanecerán. La cuenta externa no cerrará sesión automáticamente." $(, $($args)*)?),
+            $crate::i18n::Language::Fr => format!("Supprimer les identifiants de connexion enregistrés pour « {name} » ? Le profil de connexion, ses paramètres et ses modèles seront conservés. Le compte externe n'est pas déconnecté automatiquement." $(, $($args)*)?),
+            $crate::i18n::Language::Zh => format!("删除连接“{name}”已保存的登录凭据？连接配置、设置和模型将保留。外部账号不会自动退出登录。" $(, $($args)*)?),
         }
     };
     ("Удалить сохранённый набор вкладок «{name}»?" $(, $($args:tt)*)?) => {

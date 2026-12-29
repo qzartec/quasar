@@ -21,7 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -660,46 +660,41 @@ pub struct AuditFtpsSessionStore {
 
 impl ClientSessionStore for AuditFtpsSessionStore {
     fn set_kx_hint(&self, server_name: ServerName<'static>, group: NamedGroup) {
-        if let Ok(mut state) = self.state.lock() {
-            state.kx_hint = Some((server_name, group));
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.kx_hint = Some((server_name, group));
     }
 
     fn kx_hint(&self, server_name: &ServerName<'_>) -> Option<NamedGroup> {
-        self.state.lock().ok().and_then(|state| {
-            state
-                .kx_hint
-                .as_ref()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, group)| *group)
-        })
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .kx_hint
+            .as_ref()
+            .filter(|(name, _)| name == server_name)
+            .map(|(_, group)| *group)
     }
 
     fn set_tls12_session(&self, server_name: ServerName<'static>, value: Tls12ClientSessionValue) {
-        if let Ok(mut state) = self.state.lock() {
-            state.tls12 = Some((server_name, value));
-        }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.tls12 = Some((server_name, value));
     }
 
     fn tls12_session(&self, server_name: &ServerName<'_>) -> Option<Tls12ClientSessionValue> {
-        self.state.lock().ok().and_then(|state| {
-            state
-                .tls12
-                .as_ref()
-                .filter(|(name, _)| name == server_name)
-                .map(|(_, value)| value.clone())
-        })
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        state
+            .tls12
+            .as_ref()
+            .filter(|(name, _)| name == server_name)
+            .map(|(_, value)| value.clone())
     }
 
     fn remove_tls12_session(&self, server_name: &ServerName<'static>) {
-        if let Ok(mut state) = self.state.lock() {
-            if state
-                .tls12
-                .as_ref()
-                .is_some_and(|(name, _)| name == server_name)
-            {
-                state.tls12 = None;
-            }
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state
+            .tls12
+            .as_ref()
+            .is_some_and(|(name, _)| name == server_name)
+        {
+            state.tls12 = None;
         }
     }
 
@@ -708,16 +703,15 @@ impl ClientSessionStore for AuditFtpsSessionStore {
         server_name: ServerName<'static>,
         value: Tls13ClientSessionValue,
     ) {
-        if let Ok(mut state) = self.state.lock() {
-            while state.tls13.len() >= MAX_FTPS_TLS13_TICKETS {
-                state.tls13.pop_front();
-            }
-            state.tls13.push_back((server_name, value));
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        while state.tls13.len() >= MAX_FTPS_TLS13_TICKETS {
+            state.tls13.pop_front();
         }
+        state.tls13.push_back((server_name, value));
     }
 
     fn take_tls13_ticket(&self, server_name: &ServerName<'_>) -> Option<Tls13ClientSessionValue> {
-        let mut state = self.state.lock().ok()?;
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let index = state
             .tls13
             .iter()
@@ -1095,12 +1089,54 @@ impl From<io::Error> for FtpSessionError {
     }
 }
 
+fn classify_ftp_io_message(msg: &str) -> io::ErrorKind {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("timed out") || lower.contains("timeout") {
+        io::ErrorKind::TimedOut
+    } else if lower.contains("connection reset") || lower.contains("forcibly closed") {
+        io::ErrorKind::ConnectionReset
+    } else if lower.contains("broken pipe") {
+        io::ErrorKind::BrokenPipe
+    } else if lower.contains("connection refused") {
+        io::ErrorKind::ConnectionRefused
+    } else if lower.contains("connection aborted") {
+        io::ErrorKind::ConnectionAborted
+    } else if lower.contains("unexpected eof") || lower.contains("closed by peer") {
+        io::ErrorKind::UnexpectedEof
+    } else if lower.contains("permission denied") || lower.contains("access denied") {
+        io::ErrorKind::PermissionDenied
+    } else if lower.contains("not found") || lower.contains("no such file") {
+        io::ErrorKind::NotFound
+    } else {
+        io::ErrorKind::Other
+    }
+}
+
+fn ftp_protocol_io_error(code: u16, msg: String) -> io::Error {
+    let kind = match code {
+        421 | 425 | 426 | 450 | 451 => io::ErrorKind::ConnectionReset,
+        530 | 532 => io::ErrorKind::PermissionDenied,
+        550 | 553 => {
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("denied") || lower.contains("permission") || lower.contains("forbidden") {
+                io::ErrorKind::PermissionDenied
+            } else if lower.contains("not found") || lower.contains("no such") {
+                io::ErrorKind::NotFound
+            } else {
+                io::ErrorKind::Other
+            }
+        }
+        _ => classify_ftp_io_message(&msg),
+    };
+    io::Error::new(kind, format!("FTP error {code}: {msg}"))
+}
+
 impl FtpSessionError {
     fn into_io_error(self) -> io::Error {
         match self {
             Self::ConnectionLimit(msg) => io::Error::new(io::ErrorKind::ConnectionRefused, msg),
             Self::Io(e) => e,
-            Self::Protocol(code, msg) => io::Error::other(format!("FTP error {code}: {msg}")),
+            Self::Protocol(code, msg) => ftp_protocol_io_error(code, msg),
         }
     }
 }
@@ -1116,7 +1152,14 @@ fn connect_control_tcp(
     let host_trimmed = host.trim_start_matches('[').trim_end_matches(']');
     let (uses_proxy, proxy_route, stream_res) =
         crate::network_proxy::connect_snapshot_route(host_trimmed, port, connect_timeout);
-    let sock = stream_res.map_err(|e| io::Error::other(format!("{e:#}")))?;
+    let sock = stream_res.map_err(|e| {
+        if let Some(io_err) = e.downcast_ref::<io::Error>() {
+            io::Error::new(io_err.kind(), format!("{e:#}"))
+        } else {
+            let text = format!("{e:#}");
+            io::Error::new(classify_ftp_io_message(&text), text)
+        }
+    })?;
     let _ = sock.set_nodelay(true);
     let _ = sock.set_read_timeout(Some(io_timeout));
     let _ = sock.set_write_timeout(Some(io_timeout));
@@ -1716,8 +1759,15 @@ impl RawFtpSession {
         })
     }
 
-    fn open_stor(mut self, path: &str) -> io::Result<FtpWriteStream> {
-        validate_arg(path)
+    fn open_stor(
+        mut self,
+        final_path: &str,
+        pool: Option<Arc<FtpConnectionPool>>,
+    ) -> io::Result<FtpWriteStream> {
+        validate_arg(final_path)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
+        let temp_path = make_ftp_part_path(final_path);
+        validate_arg(&temp_path)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e.to_string()))?;
         if !self.binary_mode {
             if let Ok(reply) = self.command("TYPE I") {
@@ -1727,23 +1777,38 @@ impl RawFtpSession {
             }
         }
         let data_tcp = self.open_passive_data_tcp()?;
-        self.send_raw_line(&format!("STOR {path}"))?;
+        self.send_raw_line(&format!("STOR {temp_path}"))?;
         let pre = self.read_reply()?;
         if !matches!(pre.code, 125 | 150) {
             drop(data_tcp);
-            return Err(io::Error::other(format!(
-                "STOR {path} rejected: {}",
-                pre.summary()
-            )));
+            return Err(ftp_protocol_io_error(
+                pre.code,
+                format!("STOR {temp_path} rejected: {}", pre.summary()),
+            ));
         }
         let data = self.upgrade_data_stream(data_tcp)?;
         Ok(FtpWriteStream {
             control: Some(self),
             data: Some(data),
-            remote_path: path.to_string(),
+            pool,
+            temp_remote_path: temp_path,
+            final_remote_path: final_path.to_string(),
             finalized: false,
         })
     }
+}
+
+static FTP_PART_NONCE: AtomicU64 = AtomicU64::new(1);
+
+fn make_ftp_part_path(final_remote: &str) -> String {
+    let seq = FTP_PART_NONCE.fetch_add(1, Ordering::Relaxed);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let nonce = nanos
+        ^ (u64::from(std::process::id()) << 32)
+        ^ seq.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    format!("{final_remote}.troy.{nonce:016x}.part")
 }
 
 fn read_bounded_line<R: BufRead>(
@@ -1831,8 +1896,33 @@ impl Drop for FtpReadStream {
 pub struct FtpWriteStream {
     control: Option<RawFtpSession>,
     data: Option<FtpTransportStream>,
-    remote_path: String,
+    pool: Option<Arc<FtpConnectionPool>>,
+    temp_remote_path: String,
+    final_remote_path: String,
     finalized: bool,
+}
+
+impl FtpWriteStream {
+    fn cleanup_temp_via_fresh_pool(&self) {
+        if let Some(ref pool) = self.pool {
+            if let Ok(mut fresh) = pool.checkout_dedicated() {
+                let _ = fresh.delete_file(&self.temp_remote_path);
+            }
+        }
+    }
+
+    fn cleanup_temp(&mut self) {
+        drop(self.data.take());
+        let deleted = if let Some(mut ctrl) = self.control.take() {
+            let _ = ctrl.read_reply();
+            ctrl.delete_file(&self.temp_remote_path).is_ok()
+        } else {
+            false
+        };
+        if !deleted {
+            self.cleanup_temp_via_fresh_pool();
+        }
+    }
 }
 
 impl Write for FtpWriteStream {
@@ -1856,34 +1946,67 @@ impl StorageWriteStream for FtpWriteStream {
     fn commit(mut self: Box<Self>) -> io::Result<()> {
         self.finalized = true;
         if let Some(mut data) = self.data.take() {
-            data.flush()?;
-            data.shutdown_transfer(true)?;
+            if let Err(err) = data.flush() {
+                drop(data);
+                self.cleanup_temp();
+                return Err(err);
+            }
+            if let Err(err) = data.shutdown_transfer(true) {
+                drop(data);
+                self.cleanup_temp();
+                return Err(err);
+            }
         }
         let mut ctrl = self
             .control
             .take()
             .ok_or_else(|| io::Error::other("FTP control channel missing on commit"))?;
-        let reply = ctrl.read_reply()?;
-        if matches!(reply.code, 226 | 250) {
-            Ok(())
-        } else {
-            let _ = ctrl.delete_file(&self.remote_path);
-            Err(io::Error::other(format!(
-                "STOR {} failed on commit: {}",
-                self.remote_path,
-                reply.summary()
-            )))
+        let reply = match ctrl.read_reply() {
+            Ok(r) => r,
+            Err(err) => {
+                drop(ctrl);
+                self.cleanup_temp_via_fresh_pool();
+                return Err(err);
+            }
+        };
+        if !matches!(reply.code, 226 | 250) {
+            if ctrl.delete_file(&self.temp_remote_path).is_err() {
+                self.cleanup_temp_via_fresh_pool();
+            }
+            return Err(ftp_protocol_io_error(
+                reply.code,
+                format!("STOR {} failed on commit: {}", self.final_remote_path, reply.summary()),
+            ));
+        }
+
+        let mut renamed = ctrl.rename(&self.temp_remote_path, &self.final_remote_path);
+        if matches!(renamed, Ok(false)) {
+            let _ = ctrl.delete_file(&self.final_remote_path);
+            renamed = ctrl.rename(&self.temp_remote_path, &self.final_remote_path);
+        }
+        match renamed {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                if ctrl.delete_file(&self.temp_remote_path).is_err() {
+                    self.cleanup_temp_via_fresh_pool();
+                }
+                Err(io::Error::other(format!(
+                    "FTP atomic rename {} -> {} rejected by server",
+                    self.temp_remote_path, self.final_remote_path
+                )))
+            }
+            Err(err) => {
+                if ctrl.delete_file(&self.temp_remote_path).is_err() {
+                    self.cleanup_temp_via_fresh_pool();
+                }
+                Err(err)
+            }
         }
     }
 
     fn abort(mut self: Box<Self>) -> io::Result<()> {
         self.finalized = true;
-        drop(self.data.take());
-        if let Some(mut ctrl) = self.control.take() {
-            // Drain transfer-aborted reply if available, then best-effort delete partial file.
-            let _ = ctrl.read_reply();
-            let _ = ctrl.delete_file(&self.remote_path);
-        }
+        self.cleanup_temp();
         Ok(())
     }
 }
@@ -1892,11 +2015,7 @@ impl Drop for FtpWriteStream {
     fn drop(&mut self) {
         if !self.finalized {
             self.finalized = true;
-            drop(self.data.take());
-            if let Some(mut ctrl) = self.control.take() {
-                let _ = ctrl.read_reply();
-                let _ = ctrl.delete_file(&self.remote_path);
-            }
+            self.cleanup_temp();
         }
     }
 }
@@ -2249,6 +2368,7 @@ impl ScanDriver for FtpScanDriver {
                     let mut session_released = false;
                     let mut session_reused = worker_idx == 0 && primary_reused;
                     let mut worker0_limit_retries: u32 = 0;
+                    let mut worker_net_retries: u32 = 0;
                     let mut try_recursive = true;
                     loop {
                         if stop.load(Ordering::Acquire) {
@@ -2481,7 +2601,7 @@ impl ScanDriver for FtpScanDriver {
                                 session_healthy = false;
                                 break;
                             }
-                            Err(FtpSessionError::Protocol(code, msg)) if matches!(code, 550 | 450) => {
+                            Err(FtpSessionError::Protocol(code, msg)) if matches!(code, 550 | 450 | 530) => {
                                 if depth == 0 {
                                     let (lock, cv) = &*shared_q;
                                     if let Ok(mut q) = lock.lock() {
@@ -2507,53 +2627,59 @@ impl ScanDriver for FtpScanDriver {
                                 )));
                             }
                             Err(err) => {
-                                if (bulk_failed || session_reused) && !stop.load(Ordering::Acquire) {
-                                    let io_err = err.into_io_error();
-                                    if bulk_failed || is_stale_ftp_io_error(&io_err) {
-                                        session_reused = false;
-                                        {
-                                            let (lock, cv) = &*shared_q;
-                                            if let Ok(mut q) = lock.lock() {
-                                                q.pending.push_front((dir_abs, rel_prefix, depth));
-                                                q.in_flight = q.in_flight.saturating_sub(1);
-                                                cv.notify_all();
-                                            }
-                                        }
-                                        if bulk_failed {
-                                            let _ = session.reader.get_mut().shutdown_transfer(false);
-                                        }
-                                        pool.release_failed();
-                                        session_released = true;
-                                        match pool.acquire() {
-                                            Ok(fresh) => {
-                                                session = fresh;
-                                                session_released = false;
-                                                continue;
-                                            }
-                                            Err(reconn_err) => {
-                                                let (lock, cv) = &*shared_q;
-                                                if let Ok(mut q) = lock.lock() {
-                                                    q.stopping = true;
-                                                    cv.notify_all();
-                                                }
-                                                session_healthy = false;
-                                                let _ = tx_w.send(FtpWorkerMessage::Fatal(
-                                                    reconn_err.into_io_error().to_string(),
-                                                ));
-                                                break;
-                                            }
-                                        }
-                                    }
+                                let io_err = err.into_io_error();
+                                let transient = bulk_failed
+                                    || session_reused
+                                    || is_stale_ftp_io_error(&io_err)
+                                    || troy_platform::backup::is_transient_network_io_error(&io_err);
+                                if transient && worker_net_retries < 3 && !stop.load(Ordering::Acquire) {
+                                    worker_net_retries += 1;
+                                    session_reused = false;
                                     {
                                         let (lock, cv) = &*shared_q;
                                         if let Ok(mut q) = lock.lock() {
+                                            q.pending.push_front((dir_abs, rel_prefix, depth));
                                             q.in_flight = q.in_flight.saturating_sub(1);
-                                            q.stopping = true;
                                             cv.notify_all();
                                         }
                                     }
+                                    if bulk_failed {
+                                        let _ = session.reader.get_mut().shutdown_transfer(false);
+                                    }
+                                    pool.release_failed();
+                                    session_released = true;
+                                    match pool.acquire() {
+                                        Ok(fresh) => {
+                                            session = fresh;
+                                            session_released = false;
+                                            continue;
+                                        }
+                                        Err(reconn_err) => {
+                                            if worker_idx > 0 {
+                                                session_healthy = false;
+                                                break;
+                                            }
+                                            let (lock, cv) = &*shared_q;
+                                            if let Ok(mut q) = lock.lock() {
+                                                q.stopping = true;
+                                                cv.notify_all();
+                                            }
+                                            session_healthy = false;
+                                            let _ = tx_w.send(FtpWorkerMessage::Fatal(
+                                                reconn_err.into_io_error().to_string(),
+                                            ));
+                                            break;
+                                        }
+                                    }
+                                }
+                                if worker_idx > 0 {
+                                    let (lock, cv) = &*shared_q;
+                                    if let Ok(mut q) = lock.lock() {
+                                        q.pending.push_front((dir_abs, rel_prefix, depth));
+                                        q.in_flight = q.in_flight.saturating_sub(1);
+                                        cv.notify_all();
+                                    }
                                     session_healthy = false;
-                                    let _ = tx_w.send(FtpWorkerMessage::Fatal(io_err.to_string()));
                                     break;
                                 }
                                 {
@@ -2565,9 +2691,7 @@ impl ScanDriver for FtpScanDriver {
                                     }
                                 }
                                 session_healthy = false;
-                                let _ = tx_w.send(FtpWorkerMessage::Fatal(
-                                    err.into_io_error().to_string(),
-                                ));
+                                let _ = tx_w.send(FtpWorkerMessage::Fatal(io_err.to_string()));
                                 break;
                             }
                         }
@@ -2889,7 +3013,7 @@ impl StorageOpsBackend for FtpStorageOpsBackend {
                     }
                 }
             }
-            match session.open_stor(&remote) {
+            match session.open_stor(&remote, Some(Arc::clone(&self.pool))) {
                 Ok(stream) => return Ok(Box::new(stream)),
                 Err(err) if reused && attempt == 0 && is_stale_ftp_io_error(&err) => continue,
                 Err(err) => return Err(err),
@@ -3050,9 +3174,15 @@ impl StorageOpsBackend for FtpStorageOpsBackend {
                 VecDeque::from([(root_abs.clone(), base_rel.clone(), 0usize)]);
             let mut visited: HashSet<String> = HashSet::from([root_abs.clone()]);
             while let Some((dir_abs, rel_dir, depth)) = queue.pop_front() {
-                let (entries, _) = s
-                    .list_directory(&dir_abs)
-                    .map_err(FtpSessionError::into_io_error)?;
+                let entries = match s.list_directory(&dir_abs) {
+                    Ok((entries, _)) => entries,
+                    Err(FtpSessionError::Protocol(code, _))
+                        if depth > 0 && matches!(code, 450 | 530 | 550) =>
+                    {
+                        continue;
+                    }
+                    Err(err) => return Err(err.into_io_error()),
+                };
                 for entry in entries {
                     if entry.is_symlink {
                         continue;

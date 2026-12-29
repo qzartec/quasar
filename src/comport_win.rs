@@ -48,6 +48,33 @@ pub enum ReadOutcome {
 }
 
 #[cfg_attr(not(windows), allow(dead_code))]
+pub fn format_comm_error_flags(flags: u32) -> Option<String> {
+    const CE_RXOVER: u32 = 0x0001;
+    const CE_OVERRUN: u32 = 0x0002;
+    const CE_RXPARITY: u32 = 0x0004;
+    const CE_FRAME: u32 = 0x0008;
+    const CE_BREAK: u32 = 0x0010;
+    let mut parts = Vec::new();
+    if (flags & CE_FRAME) != 0 {
+        parts.push("CE_FRAME (baud/framing mismatch)");
+    }
+    if (flags & (CE_OVERRUN | CE_RXOVER)) != 0 {
+        parts.push("CE_OVERRUN/CE_RXOVER (UART buffer overflow)");
+    }
+    if (flags & CE_RXPARITY) != 0 {
+        parts.push("CE_RXPARITY (parity error)");
+    }
+    if (flags & CE_BREAK) != 0 {
+        parts.push("CE_BREAK (line break)");
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
 pub fn normalize_windows_com_path(device: &str) -> String {
     let trimmed = device.trim();
     if trimmed.len() >= 4
@@ -113,6 +140,14 @@ mod imp {
     const DCB_RTS_CONTROL_HANDSHAKE: u32 = 0x0000_2000;
     const COM_IDLE_READ_TIMEOUT_MS: u32 = 60_000;
     const WRITE_STOP_POLL_MS: u32 = 25;
+    const CANCEL_WAIT_TIMEOUT_MS: u32 = 600;
+
+    #[repr(C)]
+    struct CommStat {
+        flags: u32,
+        cb_in_que: u32,
+        cb_out_que: u32,
+    }
 
     #[repr(C)]
     struct Overlapped {
@@ -182,12 +217,14 @@ mod imp {
         ) -> Handle;
         fn SetEvent(h_event: Handle) -> i32;
         fn ResetEvent(h_event: Handle) -> i32;
+        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
         fn WaitForMultipleObjects(
             count: u32,
             handles: *const Handle,
             wait_all: i32,
             milliseconds: u32,
         ) -> u32;
+        fn ClearCommError(file: Handle, errors: *mut u32, stat: *mut CommStat) -> i32;
         fn ReadFile(
             file: Handle,
             buffer: *mut u8,
@@ -347,7 +384,47 @@ mod imp {
         read_event: OwnedEvent,
     }
 
+    fn cancel_overlapped_bounded(
+        handle: Handle,
+        event: Handle,
+        overlapped: Box<Overlapped>,
+    ) -> (bool, u32) {
+        let mut transferred = 0u32;
+        // SAFETY: `overlapped` is heap-boxed and pinned in memory until either the kernel signals `event` or we intentionally leak it on timeout.
+        let wait = unsafe {
+            let _ = CancelIoEx(handle, &*overlapped);
+            WaitForSingleObject(event, CANCEL_WAIT_TIMEOUT_MS)
+        };
+        if wait == WAIT_OBJECT_0 {
+            // SAFETY: `event` is signaled so the IRP has completed; non-blocking `bWait = 0` reads the result without hanging.
+            let completed = unsafe { GetOverlappedResult(handle, &*overlapped, &mut transferred, 0) };
+            drop(overlapped);
+            (completed != 0, transferred)
+        } else {
+            let _leaked = Box::into_raw(overlapped);
+            (false, 0)
+        }
+    }
+
+    fn query_clear_comm_error(handle: Handle) -> io::Result<Option<String>> {
+        let mut errors = 0u32;
+        let mut stat = CommStat {
+            flags: 0,
+            cb_in_que: 0,
+            cb_out_que: 0,
+        };
+        // SAFETY: `handle` is an open COM handle; `errors` and `stat` are valid writable out-parameters.
+        if unsafe { ClearCommError(handle, &mut errors, &mut stat) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(format_comm_error_flags(errors))
+    }
+
     impl OverlappedReader {
+        pub fn clear_comm_error(&self) -> io::Result<Option<String>> {
+            query_clear_comm_error(self.shared.raw)
+        }
+
         pub fn read_chunk(&mut self, buf: &mut [u8], timeout_ms: u32) -> io::Result<ReadOutcome> {
             if buf.is_empty() {
                 return Ok(ReadOutcome::Bytes(0));
@@ -355,27 +432,30 @@ mod imp {
             if self.shared.is_closed() {
                 return Ok(ReadOutcome::Closed);
             }
+            // SAFETY: `read_event` is a valid manual-reset event owned by `self`.
             unsafe {
                 if ResetEvent(self.read_event.raw()) == 0 {
                     return Err(io::Error::last_os_error());
                 }
             }
-            let mut overlapped = Overlapped::with_event(self.read_event.raw());
+            let mut overlapped = Box::new(Overlapped::with_event(self.read_event.raw()));
             let mut immediate = 0u32;
             let req_len = u32::try_from(buf.len()).unwrap_or(u32::MAX);
+            // SAFETY: `self.shared.raw` is a valid overlapped handle, `buf` is writable for `req_len` bytes, and `overlapped` is heap-boxed.
             let ok = unsafe {
                 ReadFile(
                     self.shared.raw,
                     buf.as_mut_ptr(),
                     req_len,
                     &mut immediate,
-                    &mut overlapped,
+                    &mut *overlapped,
                 )
             };
             if ok != 0 {
                 let mut transferred = immediate;
+                // SAFETY: `ReadFile` completed synchronously; `GetOverlappedResult` retrieves the final byte count.
                 let res = unsafe {
-                    GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
+                    GetOverlappedResult(self.shared.raw, &*overlapped, &mut transferred, 0)
                 };
                 if res == 0 {
                     return Self::classify_read_error(&self.shared, unsafe { GetLastError() });
@@ -395,12 +475,14 @@ mod imp {
                 return Self::classify_read_error(&self.shared, err);
             }
             let handles = [self.read_event.raw(), self.shared.close_event];
+            // SAFETY: Both handles in `handles` are valid live Win32 event handles.
             let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, timeout_ms) };
             match wait {
                 WAIT_OBJECT_0 => {
                     let mut transferred = 0u32;
+                    // SAFETY: `read_event` is signaled, so `overlapped` has completed.
                     let res = unsafe {
-                        GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
+                        GetOverlappedResult(self.shared.raw, &*overlapped, &mut transferred, 0)
                     };
                     if res == 0 {
                         return Self::classify_read_error(&self.shared, unsafe { GetLastError() });
@@ -416,21 +498,20 @@ mod imp {
                     })
                 }
                 w if w == WAIT_OBJECT_0 + 1 => {
-                    let mut transferred = 0u32;
-                    unsafe {
-                        let _ = CancelIoEx(self.shared.raw, &overlapped);
-                        let _ =
-                            GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1);
-                    }
+                    let _ = cancel_overlapped_bounded(
+                        self.shared.raw,
+                        self.read_event.raw(),
+                        overlapped,
+                    );
                     Ok(ReadOutcome::Closed)
                 }
                 WAIT_TIMEOUT => {
-                    let mut transferred = 0u32;
-                    let completed = unsafe {
-                        let _ = CancelIoEx(self.shared.raw, &overlapped);
-                        GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
-                    };
-                    if completed != 0 && transferred > 0 {
+                    let (completed, transferred) = cancel_overlapped_bounded(
+                        self.shared.raw,
+                        self.read_event.raw(),
+                        overlapped,
+                    );
+                    if completed && transferred > 0 {
                         Ok(ReadOutcome::Bytes(transferred as usize))
                     } else if self.shared.is_closed() {
                         Ok(ReadOutcome::Closed)
@@ -440,12 +521,11 @@ mod imp {
                 }
                 _ => {
                     let wait_err = io::Error::last_os_error();
-                    let mut transferred = 0u32;
-                    unsafe {
-                        let _ = CancelIoEx(self.shared.raw, &overlapped);
-                        let _ =
-                            GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1);
-                    }
+                    let _ = cancel_overlapped_bounded(
+                        self.shared.raw,
+                        self.read_event.raw(),
+                        overlapped,
+                    );
                     Err(wait_err)
                 }
             }
@@ -495,22 +575,24 @@ mod imp {
                     return Err(io::Error::last_os_error());
                 }
             }
-            let mut overlapped = Overlapped::with_event(self.write_event.raw());
+            let mut overlapped = Box::new(Overlapped::with_event(self.write_event.raw()));
             let mut immediate = 0u32;
             let req_len = u32::try_from(data.len()).unwrap_or(u32::MAX);
+            // SAFETY: `self.shared.raw` is a valid overlapped handle, `data` is readable for `req_len` bytes, and `overlapped` is heap-boxed.
             let ok = unsafe {
                 WriteFile(
                     self.shared.raw,
                     data.as_ptr(),
                     req_len,
                     &mut immediate,
-                    &mut overlapped,
+                    &mut *overlapped,
                 )
             };
             if ok != 0 {
                 let mut transferred = immediate;
+                // SAFETY: `WriteFile` completed synchronously.
                 let res = unsafe {
-                    GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
+                    GetOverlappedResult(self.shared.raw, &*overlapped, &mut transferred, 0)
                 };
                 if res == 0 {
                     return Err(io::Error::last_os_error());
@@ -528,12 +610,11 @@ mod imp {
             loop {
                 if stop.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
                     self.shared.close();
-                    let mut transferred = 0u32;
-                    unsafe {
-                        let _ = CancelIoEx(self.shared.raw, &overlapped);
-                        let _ =
-                            GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1);
-                    }
+                    let _ = cancel_overlapped_bounded(
+                        self.shared.raw,
+                        self.write_event.raw(),
+                        overlapped,
+                    );
                     return Err(io::Error::new(
                         io::ErrorKind::BrokenPipe,
                         "overlapped write cancelled on stop",
@@ -543,17 +624,12 @@ mod imp {
                     if let Some(total) = deadline {
                         let elapsed = started.elapsed();
                         if elapsed >= total {
-                            let mut transferred = 0u32;
-                            let completed = unsafe {
-                                let _ = CancelIoEx(self.shared.raw, &overlapped);
-                                GetOverlappedResult(
-                                    self.shared.raw,
-                                    &overlapped,
-                                    &mut transferred,
-                                    1,
-                                )
-                            };
-                            return if completed != 0 && transferred > 0 {
+                            let (completed, transferred) = cancel_overlapped_bounded(
+                                self.shared.raw,
+                                self.write_event.raw(),
+                                overlapped,
+                            );
+                            return if completed && transferred > 0 {
                                 Ok(transferred as usize)
                             } else {
                                 Err(io::Error::new(
@@ -574,12 +650,14 @@ mod imp {
                 } else {
                     timeout_ms
                 };
+                // SAFETY: Both handles in `handles` are valid live Win32 event handles.
                 let wait = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), 0, slice_ms) };
                 match wait {
                     WAIT_OBJECT_0 => {
                         let mut transferred = 0u32;
+                        // SAFETY: `write_event` is signaled so `overlapped` has completed.
                         let res = unsafe {
-                            GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
+                            GetOverlappedResult(self.shared.raw, &*overlapped, &mut transferred, 0)
                         };
                         if res == 0 {
                             return Err(io::Error::last_os_error());
@@ -587,16 +665,11 @@ mod imp {
                         return Ok(transferred as usize);
                     }
                     w if w == WAIT_OBJECT_0 + 1 => {
-                        let mut transferred = 0u32;
-                        unsafe {
-                            let _ = CancelIoEx(self.shared.raw, &overlapped);
-                            let _ = GetOverlappedResult(
-                                self.shared.raw,
-                                &overlapped,
-                                &mut transferred,
-                                1,
-                            );
-                        }
+                        let _ = cancel_overlapped_bounded(
+                            self.shared.raw,
+                            self.write_event.raw(),
+                            overlapped,
+                        );
                         return Err(io::Error::new(
                             io::ErrorKind::BrokenPipe,
                             "overlapped write cancelled on close",
@@ -606,12 +679,12 @@ mod imp {
                         if stop.is_some() {
                             continue;
                         }
-                        let mut transferred = 0u32;
-                        let completed = unsafe {
-                            let _ = CancelIoEx(self.shared.raw, &overlapped);
-                            GetOverlappedResult(self.shared.raw, &overlapped, &mut transferred, 1)
-                        };
-                        return if completed != 0 && transferred > 0 {
+                        let (completed, transferred) = cancel_overlapped_bounded(
+                            self.shared.raw,
+                            self.write_event.raw(),
+                            overlapped,
+                        );
+                        return if completed && transferred > 0 {
                             Ok(transferred as usize)
                         } else {
                             Err(io::Error::new(
@@ -622,16 +695,11 @@ mod imp {
                     }
                     _ => {
                         let wait_err = io::Error::last_os_error();
-                        let mut transferred = 0u32;
-                        unsafe {
-                            let _ = CancelIoEx(self.shared.raw, &overlapped);
-                            let _ = GetOverlappedResult(
-                                self.shared.raw,
-                                &overlapped,
-                                &mut transferred,
-                                1,
-                            );
-                        }
+                        let _ = cancel_overlapped_bounded(
+                            self.shared.raw,
+                            self.write_event.raw(),
+                            overlapped,
+                        );
                         return Err(wait_err);
                     }
                 }
@@ -948,7 +1016,7 @@ mod imp {
     }
 }
 
-#[cfg_attr(not(windows), allow(unused_imports))]
+#[allow(unused_imports)]
 pub use imp::{
     is_fatal_os_error, OverlappedCloseHandle, OverlappedComPort, OverlappedReader,
     OverlappedWriter,

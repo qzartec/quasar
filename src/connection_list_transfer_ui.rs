@@ -566,15 +566,16 @@ const GROUP_LIST_MAX_HEIGHT: f32 = 200.0;
 
 fn clamp_dialog_content_width(ctx: &egui::Context, ui: &mut egui::Ui, default_width: f32) {
     let target = (default_width - 24.0).max(200.0);
-    let max_width = if ctx.embed_viewports() {
-        target.min((ctx.content_rect().width() - 32.0).max(180.0))
-    } else {
-        target.min(ui.available_width())
-    };
     if ctx.embed_viewports() {
+        let max_width = target.min((ctx.content_rect().width() - 32.0).max(180.0));
         ui.set_min_width(max_width);
+        ui.set_max_width(max_width);
+    } else {
+        let avail = ui.available_width();
+        if avail > 0.0 {
+            ui.set_min_width(target.min(avail));
+        }
     }
-    ui.set_max_width(max_width);
 }
 
 fn show_password(
@@ -755,7 +756,7 @@ fn show_groups(
         .id(egui::Id::unique("saved-list-export-groups"))
         .open(&mut open)
         .owner_modal(true)
-        .resizable(false)
+        .resizable(true)
         .body_scroll(false)
         .default_width(540.)
         .collapsible(false)
@@ -958,7 +959,7 @@ fn show_import_source(
         .id(egui::Id::unique("saved-list-import-source"))
         .open(&mut open)
         .owner_modal(true)
-        .resizable(false)
+        .resizable(true)
         .body_scroll(false)
         .default_width(500.)
         .collapsible(false)
@@ -1052,7 +1053,7 @@ fn show_import_preview(
         .id(egui::Id::unique("saved-list-import-preview"))
         .open(&mut open)
         .owner_modal(true)
-        .resizable(false)
+        .resizable(true)
         .body_scroll(false)
         .default_width(520.)
         .collapsible(false)

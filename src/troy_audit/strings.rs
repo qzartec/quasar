@@ -257,6 +257,28 @@ impl TroyStrings for QuasarTroyStrings {
         }
     }
 
+    fn legend_file_types(&self) -> Cow<'static, str> {
+        tr("msg.e14aed71c3e022d5")
+    }
+
+    fn legend_category_label(&self, category: FileCategory) -> Cow<'static, str> {
+        match category {
+            FileCategory::Video => tr("msg.f92fafb4c00a9f5c"),
+            FileCategory::Image => tr("msg.0a6258a5f30f27c8"),
+            FileCategory::Audio => tr("msg.1718e90d59c50436"),
+            FileCategory::Archive => tr("msg.37141b7680c896ff"),
+            FileCategory::Document => tr("msg.dc9694fc6c531900"),
+            FileCategory::Code => tr("msg.606c83fc6554f062"),
+            FileCategory::Application => tr("msg.fa7ee38ccefbb0fc"),
+            FileCategory::Other => tr("msg.237c9642a3c8e5e7"),
+        }
+    }
+
+    fn sb_legend_group_count(&self, is_folder: bool, count: u64) -> String {
+        troy_ui::LocalizedStrings::from_code(crate::i18n::language().code())
+            .sb_legend_group_count(is_folder, count)
+    }
+
     fn legend_folders(&self) -> Cow<'static, str> {
         tr("msg.3005c1bc505f2ead")
     }

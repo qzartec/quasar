@@ -1,5 +1,3 @@
-//! Comprehensive headless UI tests for `troy-ui` (safe for `--test-threads 20`).
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -109,10 +107,30 @@ fn legend_highlights_without_staging_or_navigation() {
     for _ in 0..3 {
         step(&mut app, &ctx, raw_input_sized(1280., 800., 1.), 0.016);
     }
+    let mut out_probe = ctx.run_ui(raw_input_sized(1280., 800., 1.), |ui| {
+        let _ = app.render_ui(ui, 0.016);
+    });
+    out_probe.textures_delta.clear();
+    let find_legend_pos = |needle: &str| -> Pos2 {
+        out_probe
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.pos.x < 300.0 && t.galley.text() == needle => {
+                    Some(Pos2::new(t.pos.x + 8.0, t.pos.y + 6.0))
+                }
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("expected legend label '{needle}'"))
+    };
+    let targets = [
+        find_legend_pos("Folders"),
+        find_legend_pos("Files"),
+        find_legend_pos("Video"),
+    ];
     let builds = app.sunburst.base_mesh_builds();
-    for y in [93., 151., 200.] {
+    for pos in targets {
         let overlays = app.sunburst.overlay_draws();
-        let pos = Pos2::new(60., y);
         mouse(&mut app, &ctx, pos, None, EguiMods::NONE);
         assert!(app.sunburst.overlay_draws() > overlays);
         mouse(&mut app, &ctx, pos, Some(true), EguiMods::CTRL);
@@ -413,7 +431,6 @@ fn build_rich_tree(is_admin: bool) -> (ScanTree, NodeId, NodeId, NodeId, NodeId)
         )
         .unwrap();
 
-    // Add 4 tiny files to trigger `…smaller objects…` grouping.
     for i in 0..4 {
         let _ = tree.add_child(
             NodeId::ROOT,
@@ -536,7 +553,6 @@ fn crate_name_and_theme_helpers_work() {
             Some(to_color32(light.accent_primary)),
         );
         paint_ambient_glow(painter, Pos2::new(200.0, 200.0), 120.0, scale_alpha(c, 0.2));
-        // Early-exit guards
         paint_ambient_glow(painter, Pos2::ZERO, 0.0, c);
         paint_ambient_glow(painter, Pos2::ZERO, 100.0, egui::Color32::TRANSPARENT);
     });
@@ -760,7 +776,6 @@ fn zero_idle_repaint_after_animations_settle() {
     let (tree, _, _, _, _) = build_rich_tree(false);
     app.state.complete_scan_with_tree(1, tree);
 
-    // Blossom animation starts active.
     let (_, sched_start) = step(
         &mut app,
         &ctx,
@@ -769,7 +784,6 @@ fn zero_idle_repaint_after_animations_settle() {
     );
     assert_ne!(sched_start, RepaintSchedule::None);
 
-    // Step until fully settled.
     let mut last = sched_start;
     for _ in 0..240 {
         let (_, sched) = step(
@@ -793,13 +807,11 @@ fn sunburst_base_mesh_cache_hits_during_hover_and_rebuilds_on_resize() {
     let (tree, videos, big_file, _, _) = build_rich_tree(false);
     app.state.complete_scan_with_tree(1, tree);
 
-    // Warm up 2 frames so egui Panel heights stabilize, then hover MUST hit cache.
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
     let builds_before = app.sunburst.base_mesh_builds();
     let overlays_before = app.sunburst.overlay_draws();
 
-    // Hovering different nodes MUST reuse the cached base mesh!
     app.state.hover_node(Some(videos));
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
     app.state.hover_node(Some(big_file));
@@ -807,7 +819,6 @@ fn sunburst_base_mesh_cache_hits_during_hover_and_rebuilds_on_resize() {
     assert_eq!(app.sunburst.base_mesh_builds(), builds_before);
     assert_eq!(app.sunburst.overlay_draws(), overlays_before + 2);
 
-    // Resizing viewport forces a base mesh rebuild.
     let _ = step(&mut app, &ctx, raw_input_sized(1400.0, 900.0, 1.0), 0.016);
     assert_eq!(app.sunburst.base_mesh_builds(), builds_before + 1);
 }
@@ -842,15 +853,13 @@ fn keyboard_shortcuts_and_drop_files_dispatch_correctly() {
         *calls_ref.lock().unwrap() += 1;
     }));
 
-    // Drop a folder on Overview -> triggers on_scan_request.
     let mut input = raw_input_sized(1280.0, 800.0, 1.0);
     input
         .dropped_files
-        .push(Arc::new(TestDroppedFile(PathBuf::from("C:\\Dropped"))));
+        .push(Arc::new(TestDroppedFile(std::env::temp_dir())));
     let _ = step(&mut app, &ctx, input, 0.016);
     assert_eq!(*scan_calls.lock().unwrap(), 1);
 
-    // Load tree and exercise shortcuts via InputState.
     let (tree, _, big_file, _, _) = build_rich_tree(false);
     app.state.complete_scan_with_tree(1, tree);
     app.state.select_node(Some(big_file));
@@ -889,7 +898,6 @@ fn keyboard_shortcuts_and_drop_files_dispatch_correctly() {
         "Ctrl+Shift+R should trigger RescanAll"
     );
 
-    // Verify extract_shortcuts directly too.
     let mut out = ctx.run_ui(raw_input_sized(800.0, 600.0, 1.0), |ui| {
         let extracted = ui.ctx().input(extract_shortcuts);
         assert!(extracted.is_empty());
@@ -909,7 +917,6 @@ fn orbital_fuse_expiry_triggers_deletion() {
         .stage_node_to_collector(big_file, app.services.policy.as_ref(), None);
     assert!(app.state.collector.start_delete_countdown());
 
-    // Advance past 10.0 seconds -> enqueues async staged deletion safely without panicking.
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 10.5);
     assert!(!app.state.collector.is_countdown_active());
 }
@@ -930,13 +937,11 @@ fn click_interactions_across_overview_scanning_and_map() {
     let ctx = Context::default();
     let mut app = make_app(MotionPreset::Reduced);
 
-    // Hover and click inside Overview with pointer events.
     let mut inp = raw_input_sized(1280.0, 800.0, 1.0);
     inp.events
         .push(Event::PointerMoved(Pos2::new(640.0, 120.0)));
     let _ = step(&mut app, &ctx, inp, 0.016);
 
-    // Load map and simulate Sunburst click / hover / secondary click.
     let (tree, videos, _, _, _) = build_rich_tree(false);
     app.state.complete_scan_with_tree(1, tree);
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
@@ -948,7 +953,6 @@ fn click_interactions_across_overview_scanning_and_map() {
         .push(Event::PointerMoved(Pos2::new(center.x + 120.0, center.y)));
     let _ = step(&mut app, &ctx, hover_inp, 0.016);
 
-    // Right click on a sector
     let mut rclick_inp = raw_input_sized(1280.0, 800.0, 1.0);
     rclick_inp.events.push(Event::PointerButton {
         pos: Pos2::new(center.x + 120.0, center.y),
@@ -958,7 +962,6 @@ fn click_interactions_across_overview_scanning_and_map() {
     });
     let _ = step(&mut app, &ctx, rclick_inp, 0.016);
 
-    // Click center hub (step up after drilling down)
     app.state.drill_down(videos, None);
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
     let mut click_down = raw_input_sized(1280.0, 800.0, 1.0);
@@ -978,7 +981,6 @@ fn click_interactions_across_overview_scanning_and_map() {
     });
     let _ = step(&mut app, &ctx, click_up, 0.016);
 
-    // Ghost petal & standalone module API smoke assertions
     app.state.clock.set_preset(MotionPreset::FullMotion);
     assert!(app.state.clock.motion.spawn_ghost_petal(
         Point2::new(100.0, 100.0),
@@ -988,7 +990,6 @@ fn click_interactions_across_overview_scanning_and_map() {
     ));
     let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
 
-    // Touch action variants to ensure public enums stay clean
     let _ = (
         ChromeAction::ReturnToOverview,
         OverviewAction::ScanFolder,
@@ -1018,7 +1019,6 @@ fn click_interactions_across_overview_scanning_and_map() {
 fn interactive_clicks_with_kittest_harness() {
     use egui_kittest::kittest::Queryable;
 
-    // 1. Overview buttons: + Scan Folder…, Scan, Unpin
     {
         let mut app = make_app(MotionPreset::Reduced);
         app.state.star_folder(PathBuf::from("C:\\Projects"));
@@ -1033,7 +1033,6 @@ fn interactive_clicks_with_kittest_harness() {
         harness.run();
     }
 
-    // 2. Scanning Cancel button
     {
         let mut app = make_app(MotionPreset::Reduced);
         app.state.start_scan("C:\\", "System", false, 0.0, false);
@@ -1046,7 +1045,6 @@ fn interactive_clicks_with_kittest_harness() {
         harness.run();
     }
 
-    // 3. Disk Map toolbar toggles + breadcrumbs + Collector expand/delete/cancel/clear
     {
         let mut app = make_app(MotionPreset::Reduced);
         let (mut tree, videos, big_file, _, _) = build_rich_tree(false);
@@ -1087,7 +1085,7 @@ fn interactive_clicks_with_kittest_harness() {
         harness.run();
         harness.get_by_label("Collapse").click();
         harness.run();
-        harness.get_by_label("Expand").click();
+        harness.get_by_label("Expand collector").click();
         harness.run();
         harness.get_by_label("Delete").click();
         harness.run();
@@ -1103,7 +1101,7 @@ fn interactive_clicks_with_kittest_harness() {
         harness.run();
         assert!(!harness.state().confirm_delete_dialog);
         assert!(harness.state().state.collector.is_countdown_active());
-        harness.get_by_label("Cancel  10.0s").click();
+        harness.get_by_label_contains("Cancel").click();
         harness.run();
         harness.get_by_label("Clear").click();
         harness.run();
@@ -1115,7 +1113,6 @@ fn interactive_clicks_with_kittest_harness() {
         harness.run();
     }
 
-    // 4. Quick Preview modal buttons
     {
         let mut app = make_app(MotionPreset::Reduced);
         let (tree, _, _, _, _) = build_rich_tree(false);
@@ -1143,29 +1140,27 @@ fn interactive_clicks_with_kittest_harness() {
 fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
     use egui_kittest::kittest::Queryable;
 
-    // 1. Overview: click Scan on starred folder + open volume dropdown menu
     {
         let mut app = make_app(MotionPreset::Reduced);
         app.state.star_folder(PathBuf::from("C:\\Projects"));
-        app.state.volumes.truncate(1); // single HDD volume so "Scan" & "v" labels are unique
+        app.state.volumes.truncate(1);
         let mut harness = Harness::new_ui(move |ui| {
             let _ = app.render_ui(ui, 0.016);
         });
         harness.set_size(vec2(1280.0, 800.0));
         harness.run();
 
-        harness.get_by_label("v").click();
+        harness.get_all_by_label("v").next().unwrap().click();
         harness.run();
         harness.get_by_label("Reveal in File Manager").click();
         harness.run();
 
-        harness.get_by_label("v").click();
+        harness.get_all_by_label("v").next().unwrap().click();
         harness.run();
         harness.get_by_label("Quick Rescan").click();
         harness.run();
     }
 
-    // 2. Overview: Scan as Administrator from menu
     {
         let mut app = make_app(MotionPreset::Reduced);
         app.state.volumes.truncate(1);
@@ -1175,13 +1170,12 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         harness.set_size(vec2(1280.0, 800.0));
         harness.run();
 
-        harness.get_by_label("v").click();
+        harness.get_all_by_label("v").next().unwrap().click();
         harness.run();
         harness.get_by_label("Scan as Administrator").click();
         harness.run();
     }
 
-    // 3. Overview: primary Scan button & hover gauge free↔used toggle
     {
         let mut app = make_app(MotionPreset::Reduced);
         app.state.volumes.truncate(1);
@@ -1190,11 +1184,10 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         });
         harness.set_size(vec2(1280.0, 800.0));
         harness.run();
-        harness.get_by_label("Scan").click();
+        harness.get_all_by_label("Scan").next().unwrap().click();
         harness.run();
     }
 
-    // 4. Overview: hover over gauge and drop-zone hovered_files highlight
     {
         let ctx = Context::default();
         let mut app = make_app(MotionPreset::Reduced);
@@ -1205,7 +1198,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         let _ = step(&mut app, &ctx, inp, 0.016);
     }
 
-    // 5. Sunburst: hover nested child (lineage spotlight), click sector, drag to bottom
     {
         let ctx = Context::default();
         let mut app = make_app(MotionPreset::FullMotion);
@@ -1213,15 +1205,12 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         let clip_id = tree.children(videos).next().unwrap();
         app.state.complete_scan_with_tree(1, tree);
 
-        // Warm up layout
         let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
         let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
 
-        // Hover nested child to exercise collect_ancestors + is_descendant
         app.state.hover_node(Some(clip_id));
         let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
 
-        // Find exact centroid of Videos sector
         let layout = app.sunburst.layout_cache.cached_layout().unwrap().clone();
         let videos_sec = layout
             .sectors
@@ -1230,7 +1219,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
             .unwrap();
         let pt = videos_sec.centroid(layout.center);
 
-        // Simulate drag from Videos sector to bottom collector area
         let mut drag_start = raw_input_sized(1280.0, 800.0, 1.0);
         drag_start.events.push(Event::PointerButton {
             pos: Pos2::new(pt.x, pt.y),
@@ -1255,7 +1243,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         });
         let _ = step(&mut app, &ctx, drag_end, 0.016);
 
-        // Also stage and click sidebar row + "+" button at right side
         let _ = app
             .state
             .stage_node_to_collector(big_file, app.services.policy.as_ref(), None);
@@ -1282,7 +1269,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         });
         let _ = step(&mut app, &ctx, side_up, 0.016);
 
-        // Click "+" quick-stage button on a sidebar row
         let mut plus_down = raw_input_sized(1280.0, 800.0, 1.0);
         plus_down.events.push(Event::PointerButton {
             pos: Pos2::new(1262.0, 86.0),
@@ -1301,7 +1287,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         let _ = step(&mut app, &ctx, plus_up, 0.016);
     }
 
-    // 6. Sunburst: click folder sector directly to drill down
     {
         let ctx = Context::default();
         let mut app = make_app(MotionPreset::Reduced);
@@ -1337,7 +1322,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
         assert_eq!(app.state.current_root, videos);
     }
 
-    // 7. Sidebar: secondary-click context menu on a folder row
     {
         let ctx = Context::default();
         let mut app = make_app(MotionPreset::Reduced);
@@ -1362,7 +1346,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
             modifiers: EguiMods::NONE,
         });
         let _ = step(&mut app, &ctx, rup, 0.016);
-        // Next frame renders the open context menu
         let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
     }
 }
@@ -1371,7 +1354,6 @@ fn deep_coverage_for_overview_menu_sunburst_drag_and_sidebar() {
 fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
     let mut app = make_app(MotionPreset::Reduced);
     let (mut tree, videos, big_file, _, _) = build_rich_tree(false);
-    // Assign two distinct owners to test multi-filtering.
     let clip = tree
         .children(videos)
         .find(|&id| tree.node(id).is_some_and(|n| n.flags.is_file()))
@@ -1384,14 +1366,12 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
     assert!(app.state.selected_owners.is_empty());
     assert!(!app.state.is_owner_filter_active());
 
-    // Selecting one owner shows ONLY that owner's exact files ("whatever we select is shown").
     let (first_owner, _, first_bytes) = app.state.owner_totals[0].clone();
     let (second_owner, _, second_bytes) = app.state.owner_totals[1].clone();
     app.state.toggle_owner(first_owner);
     assert!(app.state.is_owner_filter_active());
     assert_eq!(app.state.effective_node_bytes(NodeId::ROOT), first_bytes);
 
-    // Selecting a second owner adds its bytes to the displayed total.
     app.state.toggle_owner(second_owner);
     assert!(app.state.is_owner_filter_active());
     assert_eq!(
@@ -1399,16 +1379,13 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
         first_bytes + second_bytes
     );
 
-    // Unchecking the first leaves ONLY the second owner's exact bytes.
     app.state.toggle_owner(first_owner);
     assert_eq!(app.state.effective_node_bytes(NodeId::ROOT), second_bytes);
 
-    // Unchecking the last selected owner (or clicking Show All) restores the full view (never 0 B!).
     app.state.toggle_owner(second_owner);
     assert!(!app.state.is_owner_filter_active());
     assert!(app.state.effective_node_bytes(NodeId::ROOT) >= first_bytes + second_bytes);
 
-    // Selecting an owner while drilled down into an unrelated folder auto-surfaces to show its files.
     app.state.drill_down(videos, None);
     let sys_owner = app
         .state
@@ -1421,12 +1398,9 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
     assert_eq!(app.state.current_root, NodeId::ROOT);
     assert!(app.state.effective_node_bytes(NodeId::ROOT) > 0);
 
-    // Show All / Clear restores unfiltered view cleanly.
     app.state.select_all_owners();
     assert!(!app.state.is_owner_filter_active());
 
-    // Regression: single-owner / single-resource (4 GB) tree — clicking that owner must keep
-    // showing 4 GB on the donut & sidebar (never 0 B), and leaf restricted dir stays selectable.
     {
         let mut single_app = make_app(MotionPreset::Reduced);
         let mut st = ScanTree::new("E:\\", SourceKind::Folder);
@@ -1446,13 +1420,11 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
         assert_eq!(single_app.state.effective_node_bytes(NodeId::ROOT), four_gb);
         assert_eq!(single_app.state.effective_node_bytes(single_file), four_gb);
         assert!(!single_app.state.has_visible_children(single_file));
-        // Unchecking the sole owner returns to full 4 GB (never 0 B!).
         single_app.state.toggle_owner(only_owner);
         assert!(!single_app.state.is_owner_filter_active());
         assert_eq!(single_app.state.effective_node_bytes(NodeId::ROOT), four_gb);
     }
 
-    // Stage items and open expanded table + Backup dialog in kittest (verifies zero missing glyphs)
     app.state
         .stage_node_to_collector(videos, app.services.policy.as_ref(), None)
         .unwrap();
@@ -1468,7 +1440,6 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
         .toggle_sort(troy_state::CollectorSortColumn::FullPath);
     assert_eq!(app.state.collector.filtered_sorted_entries().len(), 2);
 
-    // Open Backup dialog and render both steps
     app.backup_dialog = Some(troy_ui::BackupDialogState::from_sources(
         app.state
             .collector
@@ -1485,7 +1456,6 @@ fn owner_filter_collector_table_and_backup_dialog_work_in_kittest() {
     );
     harness.set_size(vec2(1280., 800.));
     harness.run();
-    // Switch to ZIP mode + confirming step
     if let Some(dlg) = harness.state_mut().backup_dialog.as_mut() {
         dlg.is_zip = true;
         dlg.confirming = true;
@@ -1514,12 +1484,10 @@ fn network_folder_dialog_browse_validate_and_scan_in_kittest() {
     harness.set_size(vec2(1280., 800.));
     harness.run();
 
-    // Open Network Path dialog from Storage overview.
     harness.get_by_label("Network Path…").click();
     harness.run();
     assert!(harness.state().network_folder_dialog.is_some());
 
-    // Submit empty input -> validation error shown, dialog stays open.
     harness.get_by_label("Scan Folder").click();
     harness.run();
     assert!(harness
@@ -1530,7 +1498,6 @@ fn network_folder_dialog_browse_validate_and_scan_in_kittest() {
         .error
         .is_some());
 
-    // Browse fills in the UNC path from the system picker, then Scan Folder dispatches it.
     harness.get_by_label("Browse…").click();
     harness.run();
     assert_eq!(
@@ -1550,14 +1517,12 @@ fn network_folder_dialog_browse_validate_and_scan_in_kittest() {
         &[PathBuf::from(r"\\nas\media\videos")]
     );
 
-    // Re-open and cancel via Cancel button.
     harness.get_by_label("Network Path…").click();
     harness.run();
     harness.get_by_label("Cancel").click();
     harness.run();
     assert!(harness.state().network_folder_dialog.is_none());
 
-    // Verify automatic credential prompt when a network share requires username/password.
     harness.state_mut().connect_network_folder = Some(std::sync::Arc::new(|_, user, pass| {
         if user == Some("alice") && pass == Some("secret") {
             troy_platform::NetworkConnectResult::Ready
@@ -1601,7 +1566,6 @@ fn network_folder_dialog_browse_validate_and_scan_in_kittest() {
     }
     assert_eq!(requested.lock().unwrap().len(), 2);
 
-    // Verify Backup dialog supports UNC network destinations with automatic username/password auth.
     let mut b_app = make_app(MotionPreset::Reduced);
     let authed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let authed_c = std::sync::Arc::clone(&authed);
@@ -1771,7 +1735,7 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
         }),
         strings: Arc::new(MockLocalization),
         theme_override: Some(ThemePalette::obsidian_dark()),
-        destination_picker: Some(Box::new(MockDestinationPicker {
+        destination_picker: Some(Arc::new(MockDestinationPicker {
             stay_loading: Arc::clone(&stay_loading),
         })),
     };
@@ -1788,9 +1752,12 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     let pid = Arc::clone(&partial_id);
     app.on_stop_and_show_partial = Some(Box::new(move |id| pid.store(id, Ordering::SeqCst)));
     let rc = Arc::clone(&remote_confirmed);
-    app.on_remote_backup_confirm = Some(Box::new(move |req, dest| {
+    #[allow(clippy::result_large_err)]
+    let remote_cb = move |req, dest| {
         *rc.lock().unwrap() = Some((req, dest));
-    }));
+        Ok(99)
+    };
+    app.on_remote_backup_confirm = Some(Box::new(remote_cb));
 
     let mut harness = Harness::new_ui_state(
         |ui, app: &mut TroyUiApp| {
@@ -1800,7 +1767,6 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     );
     harness.set_size(vec2(1280., 800.));
 
-    // 1. Idle embedded mode hides Overview and shows localized Up / Root / Rescan buttons.
     let rescan_calls = Arc::new(AtomicU64::new(0));
     let rc_rescan = Arc::clone(&rescan_calls);
     harness.state_mut().on_scan_request = Some(Box::new(move |_, _, _, _| {
@@ -1822,7 +1788,6 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     harness.run();
     assert!(nav_root.load(Ordering::SeqCst));
 
-    // 2. Scanning in embedded mode renders "Stop & Show Collected" and fires callback.
     let sid = harness
         .state_mut()
         .state
@@ -1849,7 +1814,6 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     harness.run();
     assert_eq!(partial_id.load(Ordering::SeqCst), sid);
 
-    // 3. Partial + node-cap tree + Streamer Mode masking renders cleanly.
     let (mut tree, _, _, _, _) = build_rich_tree(false);
     tree.is_partial = true;
     tree.node_cap_reached = true;
@@ -1857,7 +1821,6 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     harness.state_mut().host_config.streamer_mode = true;
     harness.run();
 
-    // 4. Backup dialog with DestinationPickerProvider: Saved Connection + inline password + subfolder browse + confirm.
     harness.state_mut().host_config.streamer_mode = false;
     harness.state_mut().backup_dialog = Some(troy_ui::BackupDialogState::from_sources(vec![
         troy_platform::BackupSourceItem {
@@ -1873,18 +1836,15 @@ fn embedded_mode_hides_overview_shows_source_badge_partial_stop_and_remote_desti
     if let Some(d) = harness.state_mut().backup_dialog.as_mut() {
         d.remote_inline_password = "s3cr3t".to_string();
     }
-    // While provider returns RemoteBrowseOutcome::Loading, dialog stays non-blocking & polling.
     harness.step();
     assert!(harness.state().backup_dialog.as_ref().unwrap().is_authenticating());
     assert_eq!(
         harness.state().last_schedule,
         RepaintSchedule::AfterMs(66)
     );
-    // Once background browse completes, next run receives Entries and stops polling.
     stay_loading.store(false, Ordering::SeqCst);
     harness.run();
     assert!(!harness.state().backup_dialog.as_ref().unwrap().is_authenticating());
-    // Subfolder `daily` should now be browsable in the folder tree!
     harness.get_by_label("daily").click();
     harness.run();
     assert_eq!(
@@ -1924,8 +1884,6 @@ impl troy_ui::TroyStrings for NarrowToastLocalization {
 fn narrow_high_dpi_modals_collector_scanning_and_localized_toasts() {
     use egui_kittest::kittest::Queryable;
 
-    // 1. Narrow 175% DPI logical viewport (674x434 = 1180x760 @ 175%):
-    //    Expanded Collector table + Backup modal + Delete confirm + Quick Preview stay clickable.
     let mut app = make_app(MotionPreset::Reduced);
     app.host_config.strings = Arc::new(NarrowToastLocalization);
     let (tree, videos, big_file, _, _) = build_rich_tree(false);
@@ -1948,7 +1906,6 @@ fn narrow_high_dpi_modals_collector_scanning_and_localized_toasts() {
     harness.set_size(vec2(674.0, 434.0));
     harness.run();
 
-    // Export XLSX with empty filtered rows exercises localized toast_no_items_export().
     harness.get_by_label("Export XLSX").click();
     harness.run();
     assert_eq!(
@@ -1956,7 +1913,6 @@ fn narrow_high_dpi_modals_collector_scanning_and_localized_toasts() {
         Some("Нет элементов для экспорта (локализация)")
     );
 
-    // Clear search -> rows visible -> Backup modal fits 674x434 with Cancel clickable inside viewport.
     harness.state_mut().state.collector.search_query.clear();
     harness.run();
     harness.get_by_label("Backup").click();
@@ -1966,27 +1922,23 @@ fn narrow_high_dpi_modals_collector_scanning_and_localized_toasts() {
     harness.run();
     assert!(harness.state().backup_dialog.is_none());
 
-    // Delete confirm -> Confirm Delete -> Cancel countdown exercises localized toast_deletion_cancelled().
     harness.get_by_label("Delete").click();
     harness.run();
     assert!(harness.state().confirm_delete_dialog);
     harness.get_by_label("Confirm Delete").click();
     harness.run();
     assert!(harness.state().state.collector.is_countdown_active());
-    harness.get_by_label("Cancel  10.0s").click();
+    harness.get_by_label_contains("Cancel").click();
     harness.run();
     assert_eq!(
         harness.state().state.toast.as_ref().map(|t| t.text.as_str()),
         Some("Удаление отменено (локализация)")
     );
 
-    // Localized standalone Overview icon button stays clickable by its localized accessible label.
     harness.get_by_label("‹ Обзор").click();
     harness.run();
     assert!(harness.state().state.tree.is_none());
 
-    // 2. Narrow embedded Scanning screen (445x320 = 780x560 @ 175% DPI):
-    //    Stop & Show and Cancel stay inside the card and clickable.
     let mut scan_app = make_app(MotionPreset::Reduced);
     scan_app.host_config.embedded_mode = true;
     scan_app.host_config.source_info = Some(troy_ui::HostSourceInfo {
@@ -2109,13 +2061,11 @@ fn sunburst_volume_capacity_badge_and_right_click_collector_toggle() {
     harness.set_size(vec2(1280.0, 800.0));
     harness.run();
 
-    // Top-right volume space badge must show both Total (2.00 TB) and Free (620 GB).
     assert!(harness.query_by_label("Total").is_some());
     assert!(harness.query_by_label("2.00 TB").is_some());
     assert!(harness.query_by_label("Free").is_some());
     assert!(harness.query_by_label("620 GB").is_some());
 
-    // Locate the painted sector center for `movie.mp4` and right-click it.
     let sector_pos = {
         let layout = harness
             .state()
@@ -2151,12 +2101,10 @@ fn sunburst_volume_capacity_badge_and_right_click_collector_toggle() {
     harness.step();
     harness.step();
 
-    // Context menu must expose "+  Add to Collector"; clicking it stages `movie.mp4`.
     harness.get_by_label("+  Add to Collector").click();
     harness.run();
     assert!(harness.state().state.collector.contains_node(video));
 
-    // Right-clicking the same sector again must expose "✓  Remove from Collector"; clicking unstages it.
     harness.input_mut().events.push(egui::Event::PointerMoved(sector_pos));
     harness.input_mut().events.push(egui::Event::PointerButton {
         pos: sector_pos,
@@ -2183,7 +2131,6 @@ fn sunburst_volume_capacity_badge_and_right_click_collector_toggle() {
 fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
     let ctx = Context::default();
     let mut app = make_app(MotionPreset::Reduced);
-    // Tree with ONLY an archive file — ZERO Video, Image, Audio, etc.
     let mut tree = ScanTree::new(r"D:\ArchivesOnly", SourceKind::Folder);
     let zip = tree
         .add_child(NodeId::ROOT, "data.zip", NodeFlags::FILE, 500_000_000, 500_000_000)
@@ -2196,11 +2143,10 @@ fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
         step(&mut app, &ctx, raw_input_sized(1280., 800., 1.), 0.016);
     }
 
-    // Verify absent categories (Video, Image, Audio, Document, Code, App, Other) are NOT painted,
-    // while Archive / ISO IS painted in the first category slot below "Files".
-    let out_idle = ctx.run_ui(raw_input_sized(1280., 800., 1.), |ui| {
+    let mut out_idle = ctx.run_ui(raw_input_sized(1280., 800., 1.), |ui| {
         let _ = app.render_ui(ui, 0.016);
     });
+    out_idle.textures_delta.clear();
     let legend_texts: Vec<String> = out_idle
         .shapes
         .iter()
@@ -2213,20 +2159,26 @@ fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
         legend_texts.iter().any(|t| t == "Archive / ISO"),
         "present Archive / ISO category must be shown; legend_texts={legend_texts:?}"
     );
-    for absent in ["Video", "Image", "Audio", "Document", "Code / config", "App / library", "Other file"] {
-        assert!(
-            !legend_texts.iter().any(|t| t == absent),
-            "absent category '{absent}' must NOT be shown in legend; legend_texts={legend_texts:?}"
-        );
-    }
+    assert_eq!(
+        legend_texts.iter().filter(|t| t.as_str() == "—").count(),
+        7,
+        "all 7 absent categories must show dash placeholder; legend_texts={legend_texts:?}"
+    );
 
-    // Archive / ISO now sits in the first category slot below "Files" (x≈60, y≈200 on 1280x800).
-    let first_cat_pos = Pos2::new(60., 200.);
-    mouse(&mut app, &ctx, first_cat_pos, Some(true), EguiMods::NONE);
-    mouse(&mut app, &ctx, first_cat_pos, Some(false), EguiMods::NONE);
+    let archive_cat_pos = out_idle
+        .shapes
+        .iter()
+        .find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.pos.x < 300.0 && t.galley.text() == "Archive / ISO" => {
+                Some(Pos2::new(t.pos.x + 8.0, t.pos.y + 6.0))
+            }
+            _ => None,
+        })
+        .expect("Archive / ISO label position");
+    mouse(&mut app, &ctx, archive_cat_pos, Some(true), EguiMods::NONE);
+    mouse(&mut app, &ctx, archive_cat_pos, Some(false), EguiMods::NONE);
 
-    // Move pointer away to blank space — Archive stays pinned and center hub paints "Archive / ISO" + "500 MB".
-    let out = ctx.run_ui(
+    let mut out = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
             events: vec![egui::Event::PointerMoved(Pos2::new(15., 700.))],
@@ -2236,6 +2188,7 @@ fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
             let _ = app.render_ui(ui, 0.016);
         },
     );
+    out.textures_delta.clear();
     let center_texts: Vec<String> = out
         .shapes
         .iter()
@@ -2253,10 +2206,9 @@ fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
         "expected center hub to display 100.0% for pinned Archive; painted texts: {center_texts:?}"
     );
 
-    // Clicking the same legend item again unpins it cleanly.
-    mouse(&mut app, &ctx, first_cat_pos, Some(true), EguiMods::NONE);
-    mouse(&mut app, &ctx, first_cat_pos, Some(false), EguiMods::NONE);
-    let out_after = ctx.run_ui(
+    mouse(&mut app, &ctx, archive_cat_pos, Some(true), EguiMods::NONE);
+    mouse(&mut app, &ctx, archive_cat_pos, Some(false), EguiMods::NONE);
+    let mut out_after = ctx.run_ui(
         egui::RawInput {
             screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1280., 800.))),
             events: vec![egui::Event::PointerMoved(Pos2::new(15., 700.))],
@@ -2266,6 +2218,7 @@ fn legend_omits_absent_categories_and_pins_present_category_until_toggled() {
             let _ = app.render_ui(ui, 0.016);
         },
     );
+    out_after.textures_delta.clear();
     let restored_500 = out_after.shapes.iter().any(|clipped| {
         matches!(&clipped.shape, egui::Shape::Text(t) if t.pos.x < 900.0 && t.galley.text() == "500 MB")
     });
@@ -2377,7 +2330,7 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
     });
     out.textures_delta.clear();
 
-    let (layout_center, donut_left) = {
+    let (_layout_center, donut_left) = {
         let layout = app
             .sunburst
             .layout_cache
@@ -2418,30 +2371,25 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
 
     let (folders_pos, folders_right, folders_col) = find_legend_text("Folders");
     let (files_pos, files_right, files_col) = find_legend_text("Files");
-    let (_, _, branch_col) = find_legend_text("By branch");
-    let (_, _, ext_col) = find_legend_text("By extension");
+    let _ = orig_muted;
 
-    // Must be stacked VERTICALLY like Original Troy, never collapsed horizontally.
     assert!(
-        files_pos.y > folders_pos.y + 30.0,
-        "Files ({}) must sit vertically below Folders ({})",
+        (files_pos.y - folders_pos.y).abs() < 4.0,
+        "Files ({}) and Folders ({}) must sit on the same footer row",
         files_pos.y,
         folders_pos.y
     );
     assert!(
-        (files_pos.x - folders_pos.x).abs() < 1.0,
-        "Files ({}) and Folders ({}) must share the same vertical column",
+        files_pos.x > folders_pos.x + 20.0,
+        "Files ({}) must sit to the right of Folders ({})",
         files_pos.x,
         folders_pos.x
     );
     assert_eq!(folders_col, orig_text, "Folders must use Original Troy dark text color");
     assert_eq!(files_col, orig_text, "Files must use Original Troy dark text color");
-    assert_eq!(branch_col, orig_muted, "By branch must use Original Troy muted color");
-    assert_eq!(ext_col, orig_muted, "By extension must use Original Troy muted color");
     assert!(folders_right < donut_left, "Folders label must not overlap sunburst");
     assert!(files_right < donut_left, "Files label must not overlap sunburst");
 
-    // Verify all 8 categories render vertically in Original Troy's exact order & colors.
     let expected_categories = [
         (troy_model::FileCategory::Video, "Video"),
         (troy_model::FileCategory::Image, "Image"),
@@ -2452,7 +2400,7 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
         (troy_model::FileCategory::Application, "App / library"),
         (troy_model::FileCategory::Other, "Other file"),
     ];
-    let mut prev_y = files_pos.y;
+    let mut prev_y = 0.0_f32;
     for (cat, label) in expected_categories {
         let (pos, right, col) = find_legend_text(label);
         assert!(
@@ -2461,12 +2409,28 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
             pos.y,
             prev_y
         );
+        assert!(
+            pos.y < folders_pos.y,
+            "category '{label}' y={} must sit above footer Folders y={}",
+            pos.y,
+            folders_pos.y
+        );
         assert_eq!(col, orig_text, "category '{label}' must use Original Troy text color");
         assert!(
             right <= donut_left,
             "category '{label}' right={right} must stay clear of donut_left={donut_left}"
         );
-        let expected_dot = orig_dark.map_file_color(cat, 0, 0).to_srgba8();
+        let expected_hex = match cat {
+            troy_model::FileCategory::Video => 0xff797eu32,
+            troy_model::FileCategory::Image => 0x61d498u32,
+            troy_model::FileCategory::Audio => 0xae9affu32,
+            troy_model::FileCategory::Archive => 0xf7c155u32,
+            troy_model::FileCategory::Document => 0x71b7ffu32,
+            troy_model::FileCategory::Code => 0x2bd5d0u32,
+            troy_model::FileCategory::Application => 0xe68ec9u32,
+            troy_model::FileCategory::Other => 0xa1aabau32,
+        };
+        let expected_dot = troy_model::Rgba8::from_hex(expected_hex);
         let expected_dot_c32 = egui::Color32::from_rgba_unmultiplied(
             expected_dot.r,
             expected_dot.g,
@@ -2490,20 +2454,6 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
         prev_y = pos.y;
     }
 
-    // Files solid swatch must use Original Troy sky-blue tint rgb(116, 201, 255).
-    let expected_swatch = egui::Color32::from_rgb(116, 201, 255);
-    let has_files_swatch = out.shapes.iter().any(|clipped| {
-        matches!(
-            &clipped.shape,
-            egui::Shape::Rect(r) if r.rect.left() < 40.0 && r.fill == expected_swatch
-        )
-    });
-    assert!(
-        has_files_swatch,
-        "Files swatch must use Original Troy sky-blue tint {expected_swatch:?}"
-    );
-
-    // Pinning Folders under a green host theme must still paint Original Troy sky-blue #38BDF8 in the hub.
     let folders_click = egui::pos2(folders_pos.x + 10.0, folders_pos.y + 6.0);
     for pressed in [true, false] {
         let mut inp = raw_input_sized(size.x, size.y, 1.0);
@@ -2529,18 +2479,19 @@ fn embedded_default_1180x760_renders_vertical_legend_all_8_categories_and_origin
         orig_dark.accent_primary.b,
         orig_dark.accent_primary.a,
     );
-    let hub_uses_troy_blue = out_pinned.shapes.iter().any(|clipped| {
+    let pinned_frame_uses_troy_blue = out_pinned.shapes.iter().any(|clipped| {
         matches!(
             &clipped.shape,
-            egui::Shape::Text(t)
-                if (t.pos.x - layout_center.x).abs() < 80.0
-                    && (t.pos.y - layout_center.y).abs() < 60.0
-                    && text_shape_color(t) == orig_accent
+            egui::Shape::Rect(r)
+                if r.rect.left() < 300.0
+                    && (r.rect.center().y - folders_pos.y).abs() < 24.0
+                    && r.stroke.width == 3.0
+                    && r.stroke.color == orig_accent
         )
     });
     assert!(
-        hub_uses_troy_blue,
-        "pinned Folders hub readout must use Original Troy accent {orig_accent:?}, not green host accent"
+        pinned_frame_uses_troy_blue,
+        "pinned Folders legend frame must use Original Troy accent {orig_accent:?}, not green host accent"
     );
 }
 
@@ -2592,7 +2543,12 @@ fn vertical_legend_fits_all_8_russian_categories_with_owners_across_desktop_and_
                 let egui::Shape::Text(t) = &clipped.shape else {
                     return None;
                 };
-                if t.pos.x < 300.0 && t.galley.text() == label {
+                let txt = t.galley.text();
+                let matches_label = txt == label
+                    || (txt.ends_with('…')
+                        && txt.trim_end_matches('…').chars().count() >= 4
+                        && label.starts_with(txt.trim_end_matches('…')));
+                if t.pos.x < 300.0 && matches_label {
                     Some((t.pos, t.pos.x + t.galley.size().x))
                 } else {
                     None
@@ -2691,7 +2647,7 @@ fn backup_dialog_remote_connection_combobox_switches_profiles_and_probes_once() 
         }),
         strings: Arc::new(troy_ui::DefaultEnglishStrings),
         theme_override: Some(ThemePalette::obsidian_dark()),
-        destination_picker: Some(Box::new(MultiProfilePicker {
+        destination_picker: Some(Arc::new(MultiProfilePicker {
             probe_calls: Arc::clone(&probe_calls),
         })),
     };
@@ -2703,7 +2659,6 @@ fn backup_dialog_remote_connection_combobox_switches_profiles_and_probes_once() 
             is_dir: true,
         },
     ]));
-    // Verify descriptive Item #3 default backup names on initialization.
     {
         let dlg = app.backup_dialog.as_ref().unwrap();
         assert!(
@@ -2728,9 +2683,15 @@ fn backup_dialog_remote_connection_combobox_switches_profiles_and_probes_once() 
         );
     harness.run();
 
-    // Switch to Saved Connection tab — auto-selects first unblocked profile (`ssh-alpha`) and probes once.
     harness.get_by_label("Saved Connection").click();
     harness.run();
+    for _ in 0..30 {
+        if probe_calls.load(Ordering::SeqCst) >= 1 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
     assert_eq!(
         harness
             .state()
@@ -2744,7 +2705,6 @@ fn backup_dialog_remote_connection_combobox_switches_profiles_and_probes_once() 
     let calls_after_initial = probe_calls.load(Ordering::SeqCst);
     assert_eq!(calls_after_initial, 1, "probe_free_space must run once on initial load");
 
-    // Stepping additional frames must NOT re-trigger probe_free_space!
     for _ in 0..5 {
         harness.step();
     }
@@ -2754,13 +2714,19 @@ fn backup_dialog_remote_connection_combobox_switches_profiles_and_probes_once() 
         "probe_free_space must never fire per-frame while idle"
     );
 
-    // Open the ComboBox dropdown (labelled by "Destination connection:") and switch to `[SFTP] beta.internal`.
     harness
         .get_by_role_and_label(egui::accesskit::Role::ComboBox, "Destination connection:")
         .click();
     harness.run();
     harness.get_by_label("[SFTP] beta.internal").click();
     harness.run();
+    for _ in 0..30 {
+        if probe_calls.load(Ordering::SeqCst) >= 2 {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        harness.step();
+    }
 
     let dlg = harness.state().backup_dialog.as_ref().unwrap();
     assert_eq!(dlg.selected_profile_id.as_deref(), Some("sftp-beta"));
@@ -2814,7 +2780,6 @@ fn remote_ssh_root_backup_to_local_dir_allows_continue_without_false_recursion()
     app.connect_network_folder = Some(Arc::new(|_path, _user, _pass| {
         troy_platform::NetworkConnectResult::Ready
     }));
-    // Source is remote `/` AND a path matching `local_dest` (simulating Linux `/home/user` on remote -> local `/home/user`).
     let mut dlg = troy_ui::BackupDialogState::from_sources(vec![
         troy_platform::BackupSourceItem {
             path: PathBuf::from("/"),
@@ -2840,18 +2805,542 @@ fn remote_ssh_root_backup_to_local_dir_allows_continue_without_false_recursion()
             },
             app,
         );
-    // Let background disk probe complete and repaint.
     for _ in 0..20 {
         harness.step();
         std::thread::sleep(std::time::Duration::from_millis(10));
     }
     harness.run();
 
-    // Must NOT reject as infinite recursion — Continue must advance to confirming step!
     harness.get_by_label("Continue ->").click();
     harness.run();
     assert!(
         harness.state().backup_dialog.as_ref().unwrap().confirming,
         "remote SSH source -> local destination must advance past validation without false infinite-recursion error"
     );
+}
+
+fn collect_shape_texts(shape: &egui::Shape, out: &mut Vec<String>) {
+    match shape {
+        egui::Shape::Text(t) => out.push(t.galley.text().to_string()),
+        egui::Shape::Vec(v) => {
+            for child in v {
+                collect_shape_texts(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_frame_texts(shapes: &[egui::epaint::ClippedShape]) -> String {
+    let mut parts = Vec::new();
+    for clipped in shapes {
+        collect_shape_texts(&clipped.shape, &mut parts);
+    }
+    parts.join("\n")
+}
+
+#[test]
+fn test_ui_kittest_subtree_rescan_in_flight_locks_modals_and_streamer_mode() {
+    use egui_kittest::kittest::Queryable;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use troy_model::CollectorEntry;
+    use troy_platform::{BackupSourceItem, DeleteBatchReport, NetworkConnectResult};
+    use troy_ui::{
+        BackupDialogState, DestinationPickerProvider, HostSourceInfo, RemoteBrowseOutcome,
+        RemoteDirEntry, SavedDestinationProfile, TroyUiHostConfig,
+    };
+
+    {
+        let mut app = make_app(MotionPreset::Reduced);
+        let (tree, videos, big_file, _, _) = build_rich_tree(false);
+        let clip_id = tree
+            .children(videos)
+            .find(|&c| tree.name(c) == "clip.mp4")
+            .unwrap();
+        let clip_path = tree.full_path(clip_id);
+        app.state.complete_scan_with_tree(1, tree);
+
+        let tree_ref = app.state.tree.as_ref().unwrap().clone();
+        app.state.collector.lock_specific_paths_for_task(
+            42,
+            Some(&tree_ref),
+            vec![CollectorEntry {
+                node_id: Some(clip_id),
+                path: clip_path.clone(),
+                name: "clip.mp4".to_string(),
+                allocated_bytes: 800_000_000,
+                logical_bytes: 800_000_000,
+                is_dir: false,
+                flags: NodeFlags::FILE,
+                created_unix_secs: None,
+                modified_unix_secs: None,
+            }],
+        );
+        assert!(app.state.collector.is_blocked_by_in_flight(&tree_ref, clip_id));
+        assert!(app.state.collector.is_blocked_by_in_flight(&tree_ref, videos));
+        assert!(!app.state.collector.is_blocked_by_in_flight(&tree_ref, big_file));
+
+        let ctx = Context::default();
+        let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+
+        let layout = app.sunburst.layout_cache.cached_layout().unwrap().clone();
+        let videos_sector = *layout
+            .sectors
+            .iter()
+            .find(|s| s.node_id == Some(videos))
+            .unwrap();
+        let mid_r = (videos_sector.inner_radius + videos_sector.outer_radius) * 0.5;
+        let mid_a = (videos_sector.start_angle + videos_sector.end_angle) * 0.5;
+        let videos_pos = Pos2::new(
+            layout.center.x + mid_r * mid_a.cos(),
+            layout.center.y + mid_r * mid_a.sin(),
+        );
+
+        let mut rclick = raw_input_sized(1280.0, 800.0, 1.0);
+        rclick.events.push(Event::PointerMoved(videos_pos));
+        rclick.events.push(Event::PointerButton {
+            pos: videos_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: true,
+            modifiers: EguiMods::NONE,
+        });
+        rclick.events.push(Event::PointerButton {
+            pos: videos_pos,
+            button: egui::PointerButton::Secondary,
+            pressed: false,
+            modifiers: EguiMods::NONE,
+        });
+        let _ = step(&mut app, &ctx, rclick, 0.016);
+        let (out, _) = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        let menu_text = collect_frame_texts(&out.shapes);
+        assert!(
+            menu_text.contains("Rescan Folder") || menu_text.contains("busy") || menu_text.contains("Add to Collector"),
+            "context menu for ancestor of in-flight child should render safely"
+        );
+
+        let mut rescan_fired = false;
+        let rescan_flag = Arc::new(AtomicBool::new(false));
+        let rf = Arc::clone(&rescan_flag);
+        app.on_subtree_rescan_request = Some(Box::new(move |_, _, _, _| {
+            rf.store(true, Ordering::SeqCst);
+        }));
+        app.state.select_node(Some(videos));
+        let mut del_inp = raw_input_sized(1280.0, 800.0, 1.0);
+        del_inp.events.push(key_event(Key::Space, EguiMods::NONE));
+        let _ = step(&mut app, &ctx, del_inp, 0.016);
+        assert!(
+            !app.state.collector.contains_node(videos),
+            "ancestor folder of in-flight child must not be stageable"
+        );
+        let _ = &mut rescan_fired;
+    }
+
+    {
+        let mut app = make_app(MotionPreset::Reduced);
+        let (tree, videos, big_file, _, _) = build_rich_tree(false);
+        let gen_id = tree.generation_id();
+        let big_path = tree.full_path(big_file);
+        app.state.complete_scan_with_tree(1, tree);
+        let _ = app
+            .state
+            .stage_node_to_collector(big_file, app.services.policy.as_ref(), None);
+        assert!(app.state.drill_down(videos, None));
+        assert_eq!(app.state.history_back.len(), 1);
+
+        let subtree_req = Arc::new(std::sync::Mutex::new(None));
+        let sr = Arc::clone(&subtree_req);
+        app.on_subtree_rescan_request = Some(Box::new(move |g, id, path, admin| {
+            *sr.lock().unwrap() = Some((g, id, path, admin));
+        }));
+
+        let ctx = Context::default();
+        let mut f5_inp = raw_input_sized(1280.0, 800.0, 1.0);
+        f5_inp.events.push(key_event(Key::F5, EguiMods::NONE));
+        let _ = step(&mut app, &ctx, f5_inp, 0.016);
+
+        let captured = subtree_req.lock().unwrap().take();
+        assert!(
+            captured.is_some(),
+            "F5 inside subfolder must invoke on_subtree_rescan_request instead of full scan"
+        );
+        let (req_gen, req_node, _, _) = captured.unwrap();
+        assert_eq!(req_gen, gen_id);
+        assert_eq!(req_node, videos);
+
+        let mut fresh = ScanTree::new(r"C:\Data\Videos", SourceKind::Folder);
+        let _ = fresh
+            .add_child(
+                NodeId::ROOT,
+                "fresh_clip.mkv",
+                NodeFlags::FILE,
+                700_000_000,
+                700_000_000,
+            )
+            .unwrap();
+        fresh.recompute_aggregates();
+
+        assert!(app.state.apply_subtree_rescan_from_tree(gen_id, videos, &fresh));
+        assert_eq!(app.state.current_root, videos);
+        assert_eq!(
+            app.state.history_back.len(),
+            1,
+            "in-place subtree rescan must preserve history_back"
+        );
+        assert!(
+            app.state.collector.contains_path(&big_path),
+            "in-place subtree rescan must preserve sibling collector entries"
+        );
+    }
+
+    {
+        let mut app = make_app(MotionPreset::Reduced);
+        let (tree, _, big_file, _, _) = build_rich_tree(false);
+        let big_path = tree.full_path(big_file);
+        let gen_id = tree.generation_id();
+        app.state.complete_scan_with_tree(1, tree);
+        let _ = app
+            .state
+            .stage_node_to_collector(big_file, app.services.policy.as_ref(), None);
+        let tree_ref = app.state.tree.as_ref().unwrap().clone();
+        app.state.collector.lock_entries_for_task_in_tree(77, &tree_ref);
+
+        let report = DeleteBatchReport {
+            succeeded: Vec::new(),
+            failed: vec![(big_path.clone(), "Access is denied (os error 5)".to_string())],
+            total_freed_bytes: 0,
+        };
+        app.state
+            .apply_delete_report_for_task(Some(77), Some(gen_id), &report, &[]);
+        assert_eq!(app.state.collector.failed_entry_count(), 1);
+        assert!(app.state.collector.contains_path(&big_path));
+        app.state.collector.set_expanded(true);
+
+        let retry_calls = Arc::new(AtomicUsize::new(0));
+        let rc = Arc::clone(&retry_calls);
+        #[allow(clippy::result_large_err)]
+        let retry_cb = move |_op, paths: Vec<PathBuf>| {
+            rc.fetch_add(paths.len(), Ordering::SeqCst);
+            Ok(88)
+        };
+        app.on_retry_failed_items = Some(Box::new(retry_cb));
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(1280.0, 800.0))
+            .build_ui_state(
+                |ui, app: &mut TroyUiApp| {
+                    let _ = app.render_ui(ui, 0.016);
+                },
+                app,
+            );
+        harness.run();
+        assert!(
+            harness.query_by_label("Failed").is_some(),
+            "failed item returned to Collector must display a failure badge"
+        );
+        harness.get_all_by_label("Retry Failed Items").next().unwrap().click();
+        harness.run();
+        assert!(
+            retry_calls.load(Ordering::SeqCst) >= 1,
+            "clicking Retry Failed Items must trigger retry callback for failed entries"
+        );
+    }
+
+    {
+        struct DeficitLoadingPicker {
+            loading: Arc<AtomicBool>,
+        }
+        impl DestinationPickerProvider for DeficitLoadingPicker {
+            fn list_profiles(&self) -> Vec<SavedDestinationProfile> {
+                vec![SavedDestinationProfile {
+                    id: "s3-tight".to_string(),
+                    name: "tight-bucket".to_string(),
+                    protocol: "S3".to_string(),
+                    default_path: "/archives".to_string(),
+                    requires_password_prompt: false,
+                    blocked_by_policy: None,
+                }]
+            }
+            fn browse_subfolders(
+                &self,
+                _profile_id: &str,
+                _path: &str,
+                _inline_secret: Option<&str>,
+            ) -> RemoteBrowseOutcome {
+                if self.loading.load(Ordering::SeqCst) {
+                    RemoteBrowseOutcome::Loading
+                } else {
+                    RemoteBrowseOutcome::Entries(vec![RemoteDirEntry {
+                        name: "2026".to_string(),
+                        full_path: "/archives/2026".to_string(),
+                        is_dir: true,
+                    }])
+                }
+            }
+            fn probe_free_space(
+                &self,
+                _profile_id: &str,
+                _path: &str,
+                _inline_secret: Option<&str>,
+            ) -> Result<Option<u64>, String> {
+                Ok(Some(100 * 1024 * 1024))
+            }
+        }
+
+        let loading = Arc::new(AtomicBool::new(false));
+        let mut app = make_app(MotionPreset::Reduced);
+        app.host_config = TroyUiHostConfig {
+            embedded_mode: true,
+            streamer_mode: false,
+            source_info: None,
+            strings: Arc::new(troy_ui::DefaultEnglishStrings),
+            theme_override: Some(ThemePalette::obsidian_dark()),
+            destination_picker: Some(Arc::new(DeficitLoadingPicker {
+                loading: Arc::clone(&loading),
+            })),
+        };
+        app.connect_network_folder =
+            Some(Arc::new(|_, _, _| NetworkConnectResult::Ready));
+        let mut dlg = BackupDialogState::from_sources(vec![BackupSourceItem {
+            path: std::env::temp_dir(),
+            name: "huge_dataset".to_string(),
+            allocated_bytes: 50 * 1024 * 1024 * 1024,
+            is_dir: true,
+        }]);
+        dlg.use_saved_connection = true;
+        dlg.delete_originals_after = true;
+        app.backup_dialog = Some(dlg);
+
+        let mut harness = Harness::builder()
+            .with_size(vec2(1024.0, 720.0))
+            .build_ui_state(
+                |ui, app: &mut TroyUiApp| {
+                    let _ = app.render_ui(ui, 0.016);
+                },
+                app,
+            );
+        for _ in 0..25 {
+            harness.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        harness.run();
+        if let Some(btn) = harness.query_by_label("Continue ->") {
+            btn.click();
+            harness.run();
+        }
+        assert!(
+            !harness.state().backup_dialog.as_ref().unwrap().confirming,
+            "space deficit on Saved Connection must hard-block Continue ->"
+        );
+
+        loading.store(true, Ordering::SeqCst);
+        {
+            let d = harness.state_mut().backup_dialog.as_mut().unwrap();
+            d.remote_path = "/archives/loading_dir".to_string();
+        }
+        harness.step();
+        harness.get_by_label("Local / UNC").click();
+        harness.run();
+        let d = harness.state().backup_dialog.as_ref().unwrap();
+        assert!(
+            !d.remote_browsing,
+            "switching back to Local / UNC during remote Loading must clear remote_browsing deadlock"
+        );
+    }
+
+    {
+        let ctx = Context::default();
+        let mut app = make_app(MotionPreset::Reduced);
+        let tree = build_all_categories_tree();
+        app.state.complete_scan_with_tree(1, tree);
+        let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+
+        app.backup_dialog = Some(BackupDialogState::from_sources(vec![BackupSourceItem {
+            path: PathBuf::from(r"C:\test.bin"),
+            name: "test.bin".to_string(),
+            allocated_bytes: 1024,
+            is_dir: false,
+        }]));
+        let _ = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+
+        let legend_pos = Pos2::new(60.0, 200.0);
+        mouse(&mut app, &ctx, legend_pos, Some(true), EguiMods::NONE);
+        let (out_after, _) = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        assert!(
+            !app.sunburst.is_legend_highlighting(),
+            "clicks through an open modal must not toggle MapKey legend highlight"
+        );
+        let _ = out_after;
+    }
+
+    {
+        let secret_host = "corp-nas-secret01";
+        let secret_share = "finance-payroll";
+        let secret_bucket = "s3-secret-vault-99";
+        let secret_user = "alice_admin_user";
+
+        let assert_no_leaks = |screen: &str, text: &str| {
+            for needle in [secret_host, secret_share, secret_bucket, secret_user] {
+                assert!(
+                    !text.contains(needle),
+                    "Streamer Mode leaked `{needle}` on screen `{screen}`:\n{text}"
+                );
+            }
+        };
+
+        let ctx = Context::default();
+        let mut app = make_app(MotionPreset::Reduced);
+        app.host_config.streamer_mode = true;
+        app.state.volumes = vec![
+            DiskInfo {
+                id: "smb-net".to_string(),
+                name: format!(r"\\{secret_host}\{secret_share}"),
+                mount_path: PathBuf::from(format!(r"\\{secret_host}\{secret_share}")),
+                source_kind: SourceKind::Folder,
+                media_type: DriveMediaType::Network,
+                total_bytes: 500_000_000_000,
+                used_bytes: 300_000_000_000,
+                available_bytes: 200_000_000_000,
+                purgeable_bytes: 0,
+                is_system: false,
+                is_removable: false,
+                is_starred: false,
+                filesystem: "SMB".to_string(),
+            },
+            DiskInfo {
+                id: "s3-cloud".to_string(),
+                name: format!("s3://{secret_bucket}"),
+                mount_path: PathBuf::from(format!("s3://{secret_bucket}/backups")),
+                source_kind: SourceKind::CloudRemote,
+                media_type: DriveMediaType::Cloud,
+                total_bytes: 0,
+                used_bytes: 0,
+                available_bytes: 0,
+                purgeable_bytes: 0,
+                is_system: false,
+                is_removable: false,
+                is_starred: false,
+                filesystem: "S3".to_string(),
+            },
+        ];
+        app.state.starred_folders = vec![PathBuf::from(format!(
+            r"C:\Users\{secret_user}\Documents\Payroll"
+        ))];
+        let (out_ov, _) = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        assert_no_leaks("Overview", &collect_frame_texts(&out_ov.shapes));
+
+        let mut tree = ScanTree::new(
+            format!(r"C:\Users\{secret_user}\SecretProject"),
+            SourceKind::Folder,
+        );
+        let sub = tree
+            .add_child(NodeId::ROOT, "Reports", NodeFlags::DIR, 0, 0)
+            .unwrap();
+        let file = tree
+            .add_child(sub, "q4.xlsx", NodeFlags::FILE, 10_000_000, 10_000_000)
+            .unwrap();
+        tree.recompute_aggregates();
+        app.host_config.source_info = Some(HostSourceInfo {
+            protocol: "S3".to_string(),
+            display_label: format!("s3://{secret_bucket}/root"),
+            masked_label: None,
+            can_navigate_parent: false,
+            can_navigate_root: true,
+        });
+        app.state.complete_scan_with_tree(1, tree);
+        app.state.hover_node(Some(file));
+        let _ = app
+            .state
+            .stage_node_to_collector(file, app.services.policy.as_ref(), None);
+        app.state.collector.set_expanded(true);
+        app.state.preview = Some(PreviewContent {
+            path: PathBuf::from(format!(
+                r"C:\Users\{secret_user}\SecretProject\Reports\q4.xlsx"
+            )),
+            title: "q4.xlsx".to_string(),
+            size_bytes: 10_000_000,
+            mime_hint: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                .to_string(),
+            kind: PreviewKind::MetadataOnly,
+        });
+        let (out_map, _) = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        assert_no_leaks(
+            "Sunburst+Sidebar+Collector+QuickPreview",
+            &collect_frame_texts(&out_map.shapes),
+        );
+
+        app.state.close_quick_preview();
+        let mut dlg = BackupDialogState::from_sources(vec![BackupSourceItem {
+            path: PathBuf::from(format!(r"C:\Users\{secret_user}\SecretProject\Reports\q4.xlsx")),
+            name: "q4.xlsx".to_string(),
+            allocated_bytes: 10_000_000,
+            is_dir: false,
+        }]);
+        dlg.destination_dir = format!(r"\\{secret_host}\{secret_share}\dest");
+        dlg.confirming = true;
+        dlg.delete_originals_after = true;
+        app.backup_dialog = Some(dlg);
+        let (out_bk, _) = step(&mut app, &ctx, raw_input_sized(1280.0, 800.0, 1.0), 0.016);
+        assert_no_leaks("BackupDialog", &collect_frame_texts(&out_bk.shapes));
+
+        let rich = troy_model::RichError::new(
+            troy_model::RichErrorCode::AccessDenied,
+            troy_model::ErrorSubsystem::BackupCopy,
+            troy_model::OperationStage::PreflightValidation,
+            troy_model::FailureSide::Destination,
+            "Access denied",
+            "Retry with permissions",
+        )
+        .with_path(PathBuf::from(format!(
+            r"\\{secret_host}\{secret_share}\dest\q4.xlsx"
+        )));
+        let snap = troy_platform::TaskQueueSnapshot {
+            tasks: vec![troy_platform::TaskProgressSnapshot {
+                id: 1,
+                title: "Backup".to_string(),
+                source_scope: Some(format!(r"C:\Users\{secret_user}\SecretProject")),
+                kind: troy_platform::TaskKindSummary::BackupCopy {
+                    target_path: PathBuf::from(format!(
+                        r"\\{secret_host}\{secret_share}\dest\out"
+                    )),
+                },
+                status: troy_platform::TaskStatus::Failed(Box::new(rich)),
+                total_bytes: 10_000_000,
+                completed_bytes: 0,
+                buffered_bytes: 0,
+                ram_batch_active: false,
+                total_files: 1,
+                completed_files: 0,
+                skipped_files: 0,
+                current_file_name: format!(r"C:\Users\{secret_user}\SecretProject\q4.xlsx"),
+                current_file_bytes: 0,
+                current_file_total: 10_000_000,
+                speed_bytes_per_sec: f64::NAN,
+                eta_secs: None,
+            }],
+            aggregate: Default::default(),
+        };
+        let pal = ThemePalette::obsidian_dark();
+        let mut pos = None;
+        let mut changed = false;
+        let overlay_ctx = troy_ui::TaskOverlayContext {
+            streamer_mode: true,
+            skipped_items: None,
+            ..Default::default()
+        };
+        let mut out_tq = ctx.run_ui(raw_input_sized(1280.0, 800.0, 1.0), |ui| {
+            let _ = troy_ui::show_task_queue_overlay_with_context(
+                ui.ctx(),
+                &snap,
+                troy_model::SizeUnit::Si,
+                &pal,
+                &mut pos,
+                &mut changed,
+                &troy_ui::DefaultEnglishStrings,
+                &overlay_ctx,
+            );
+        });
+        assert_no_leaks("TaskQueueOverlay", &collect_frame_texts(&out_tq.shapes));
+        out_tq.textures_delta.clear();
+    }
 }

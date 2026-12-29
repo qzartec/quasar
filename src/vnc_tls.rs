@@ -279,9 +279,10 @@ impl ServerCertVerifier for Verifier {
         now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
         let fingerprint = fingerprint(end_entity);
-        if let Ok(mut seen) = self.seen.lock() {
-            *seen = Some(fingerprint.clone());
-        }
+        *self
+            .seen
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(fingerprint.clone());
         if self.previous.as_deref() == Some(fingerprint.as_str())
             && certificate_within_validity(end_entity.as_ref(), now)
         {
@@ -398,6 +399,10 @@ where
         .with_context(|| TlsFailure::ServerName(setup.server_name.clone()))?;
     let mut connection = rustls::ClientConnection::new(Arc::new(config), name)
         .context(crate::rfb::RfbText("msg.589ced318fd5a0ab"))?;
+    let _ = quasar_base::net_keepalive::configure_persistent_socket(
+        &socket,
+        quasar_base::net_keepalive::DEFAULT_KEEPALIVE_SECS,
+    );
     socket.set_read_timeout(Some(Duration::from_secs(20)))?;
     socket.set_write_timeout(Some(Duration::from_secs(20)))?;
     while connection.is_handshaking() {
@@ -414,6 +419,8 @@ where
     socket.set_write_timeout(None)?;
     socket.set_nonblocking(true)?;
     let (client, relay) = crate::sftp::jump::socket_pair()?;
+    let _ = client.set_nodelay(true);
+    let _ = relay.set_nodelay(true);
     thread::Builder::new()
         .name("vnc-tls".into())
         .spawn(move || {
@@ -449,6 +456,137 @@ fn drain_tls_reader(
     }
 }
 
+#[cfg(windows)]
+fn wait_for_io(
+    socket: &TcpStream,
+    socket_read: bool,
+    socket_write: bool,
+    relay: &TcpStream,
+    relay_read: bool,
+    relay_write: bool,
+    timeout_ms: i32,
+) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAPoll, POLLRDNORM, POLLWRNORM, SOCKET, WSAPOLLFD,
+    };
+
+    let mut fds = [
+        WSAPOLLFD {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        },
+        WSAPOLLFD {
+            fd: 0,
+            events: 0,
+            revents: 0,
+        },
+    ];
+    let mut count = 0u32;
+    let sock_events = (if socket_read { POLLRDNORM } else { 0 })
+        | (if socket_write { POLLWRNORM } else { 0 });
+    if sock_events != 0 {
+        fds[count as usize] = WSAPOLLFD {
+            fd: socket.as_raw_socket() as SOCKET,
+            events: sock_events,
+            revents: 0,
+        };
+        count += 1;
+    }
+    let relay_events = (if relay_read { POLLRDNORM } else { 0 })
+        | (if relay_write { POLLWRNORM } else { 0 });
+    if relay_events != 0 {
+        fds[count as usize] = WSAPOLLFD {
+            fd: relay.as_raw_socket() as SOCKET,
+            events: relay_events,
+            revents: 0,
+        };
+        count += 1;
+    }
+    if count == 0 {
+        thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        return;
+    }
+    // SAFETY: `fds` contains `count` (1 or 2) initialized `WSAPOLLFD` entries referencing live sockets owned by `socket` and `relay`.
+    let rc = unsafe { WSAPoll(fds.as_mut_ptr(), count, timeout_ms) };
+    if rc < 0 {
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_io(
+    socket: &TcpStream,
+    socket_read: bool,
+    socket_write: bool,
+    relay: &TcpStream,
+    relay_read: bool,
+    relay_write: bool,
+    timeout_ms: i32,
+) {
+    use std::os::unix::io::AsRawFd;
+
+    let mut fds = [
+        libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        },
+        libc::pollfd {
+            fd: -1,
+            events: 0,
+            revents: 0,
+        },
+    ];
+    let mut count: libc::nfds_t = 0;
+    let sock_events = (if socket_read { libc::POLLIN } else { 0 })
+        | (if socket_write { libc::POLLOUT } else { 0 });
+    if sock_events != 0 {
+        fds[count as usize] = libc::pollfd {
+            fd: socket.as_raw_fd(),
+            events: sock_events,
+            revents: 0,
+        };
+        count += 1;
+    }
+    let relay_events = (if relay_read { libc::POLLIN } else { 0 })
+        | (if relay_write { libc::POLLOUT } else { 0 });
+    if relay_events != 0 {
+        fds[count as usize] = libc::pollfd {
+            fd: relay.as_raw_fd(),
+            events: relay_events,
+            revents: 0,
+        };
+        count += 1;
+    }
+    if count == 0 {
+        thread::sleep(Duration::from_millis(timeout_ms.max(1) as u64));
+        return;
+    }
+    // SAFETY: `fds` contains `count` (1 or 2) initialized `libc::pollfd` entries referencing live file descriptors owned by `socket` and `relay`.
+    let rc = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) };
+    if rc < 0 {
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::Interrupted {
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+#[cfg(not(any(windows, unix)))]
+fn wait_for_io(
+    _socket: &TcpStream,
+    _socket_read: bool,
+    _socket_write: bool,
+    _relay: &TcpStream,
+    _relay_read: bool,
+    _relay_write: bool,
+    timeout_ms: i32,
+) {
+    thread::sleep(Duration::from_millis(timeout_ms.clamp(1, 20) as u64));
+}
+
 fn pump<F: Fn(String)>(
     mut connection: rustls::ClientConnection,
     mut socket: TcpStream,
@@ -461,7 +599,6 @@ fn pump<F: Fn(String)>(
     let mut incoming = Zeroizing::new(Vec::<u8>::new());
     let mut tls_closed = false;
     let mut relay_closed = false;
-    let mut idle_spins = 0u32;
     while !stop.load(Ordering::Relaxed) && !tls_closed && !relay_closed {
         let mut progress = false;
         if outgoing.is_empty() {
@@ -556,15 +693,16 @@ fn pump<F: Fn(String)>(
                 }
             }
         }
-        if !progress {
-            idle_spins = idle_spins.saturating_add(1);
-            if idle_spins <= 8 {
-                thread::yield_now();
-            } else {
-                thread::sleep(Duration::from_millis(1));
-            }
-        } else {
-            idle_spins = 0;
+        if !progress && !tls_closed && !relay_closed {
+            wait_for_io(
+                &socket,
+                outgoing.is_empty(),
+                connection.wants_write(),
+                &relay,
+                incoming.is_empty(),
+                outgoing_position < outgoing.len(),
+                100,
+            );
         }
     }
     let drain_deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -576,7 +714,9 @@ fn pump<F: Fn(String)>(
         match relay.write(&outgoing[outgoing_position..]) {
             Ok(0) => break,
             Ok(count) => outgoing_position += count,
-            Err(error) if pending(&error) => thread::sleep(Duration::from_millis(1)),
+            Err(error) if pending(&error) => {
+                wait_for_io(&socket, false, false, &relay, false, true, 50);
+            }
             Err(_) => break,
         }
     }

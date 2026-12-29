@@ -17,6 +17,7 @@ pub mod phrases {
     pub const FILTER_HTML_LABEL: &str = "msg.e6d5a68a949f33db";
 }
 
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ExportKind {
     FullTxt,

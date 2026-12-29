@@ -363,6 +363,8 @@ struct Client {
     id: u64,
     profile: Profile,
     credentials: vault::Credentials,
+    session_password: Zeroizing<String>,
+    session_gateway_password: Zeroizing<String>,
     smartcard_pin: Zeroizing<String>,
     gateway_smartcard_pin: Zeroizing<String>,
     vault_credentials: bool,
@@ -381,6 +383,7 @@ struct Client {
     details_open: bool,
     frame_dimensions: (u16, u16),
     cursor: Cursor,
+    cursor_texture: Option<TextureHandle>,
     connected: bool,
     worker_reported_end: bool,
     close_requested: bool,
@@ -627,6 +630,8 @@ impl Client {
             id,
             profile: profile.clone(),
             credentials: vault::Credentials::default(),
+            session_password: Zeroizing::default(),
+            session_gateway_password: Zeroizing::default(),
             smartcard_pin: Zeroizing::default(),
             gateway_smartcard_pin: Zeroizing::default(),
             vault_credentials: false,
@@ -645,6 +650,7 @@ impl Client {
             details_open: false,
             frame_dimensions: (0, 0),
             cursor: Cursor::Default,
+            cursor_texture: None,
             connected: false,
             worker_reported_end: false,
             close_requested: false,
@@ -752,12 +758,27 @@ impl Client {
         #[cfg(windows)]
         let webauthn = self.webauthn_grant;
         let usb = self.usb_grant;
+        if !self.credentials.password.is_empty() {
+            self.session_password = Zeroizing::new(self.credentials.password.clone());
+        }
+        if self.profile.uses_gateway_smartcard() {
+            self.credentials.gateway_password.zeroize();
+            self.session_gateway_password.zeroize();
+        } else if !self.credentials.gateway_password.is_empty() {
+            self.session_gateway_password =
+                Zeroizing::new(self.credentials.gateway_password.clone());
+        }
         let connection = crate::rdp_transport::guard_engine(|| {
-            let password = Zeroizing::new(self.credentials.password.clone());
-            if self.profile.uses_gateway_smartcard() {
-                self.credentials.gateway_password.zeroize();
-            }
-            let gateway_password = Zeroizing::new(self.credentials.gateway_password.clone());
+            let password = if !self.credentials.password.is_empty() {
+                Zeroizing::new(self.credentials.password.clone())
+            } else {
+                self.session_password.clone()
+            };
+            let gateway_password = if !self.credentials.gateway_password.is_empty() {
+                Zeroizing::new(self.credentials.gateway_password.clone())
+            } else {
+                self.session_gateway_password.clone()
+            };
             let pin = if self.profile.smartcard_login {
                 std::mem::take(&mut self.smartcard_pin)
             } else {
@@ -1038,6 +1059,7 @@ impl Client {
             }
             let (dimensions, frame) =
                 connection.poll_frame(present || self.profile.remote_app.is_some());
+            let partials = connection.poll_partials(present && self.profile.remote_app.is_none());
             if dimensions != self.frame_dimensions && self.relative_request.is_some() {
                 self.release_relative_capture();
             }
@@ -1077,6 +1099,44 @@ impl Client {
                         pending_logs.push(format!(
                             "Desktop surface ready ({}x{}), switching to remote desktop.",
                             frame.width, frame.height
+                        ));
+                    }
+                }
+            }
+            if !closed && !self.close_requested && !partials.is_empty() {
+                for partial in partials {
+                    let result = crate::rdp_transport::guard_engine(|| {
+                        self.surface.update_rgba_region_with_fill(
+                            ctx,
+                            (partial.width, partial.height),
+                            partial.region,
+                            &partial.rgba,
+                            egui::Color32::BLACK,
+                        )
+                    })
+                    .map_err(anyhow::Error::from)
+                    .and_then(|result| result);
+                    if let Err(error) = result {
+                        self.error = crate::tr_format!(
+                            "msg.936a4c7e2ca99e1e",
+                            width = partial.width,
+                            height = partial.height,
+                            error = format!("{error:#}")
+                        );
+                        for line in self.error.lines() {
+                            let trimmed = line.trim();
+                            if !trimmed.is_empty() {
+                                pending_logs.push(format!("ERROR: {trimmed}"));
+                            }
+                        }
+                        self.detail_error = None;
+                        closed = true;
+                        break;
+                    } else if self.surface.ready() && !self.connect_log_surface_ready {
+                        self.connect_log_surface_ready = true;
+                        pending_logs.push(format!(
+                            "Desktop surface ready ({}x{}), switching to remote desktop.",
+                            partial.width, partial.height
                         ));
                     }
                 }
@@ -1214,6 +1274,8 @@ impl Client {
                     );
                     self.failure_kind = Some(classified);
                     if classified == crate::rdp_transport::RdpFailureKind::AuthOrDomainFormat {
+                        self.session_password.zeroize();
+                        self.session_gateway_password.zeroize();
                         if let Some(cred_id) = self.used_named_credential_id.take().or_else(|| {
                             self.vault_credentials
                                 .then(|| self.profile.named_credential_id().map(str::to_owned))
@@ -1236,7 +1298,19 @@ impl Client {
                     {
                         let stage = self.connection_failure_key(&error);
                         let detail = error.report().to_string();
+                        let detailed_hint =
+                            crate::rdp_session_failure::classify_detailed_code(&detail)
+                                .map(crate::rdp_session_failure::RdpDetailedCode::russian_hint);
                         self.set_connection_error(stage, detail);
+                        if let Some(hint) = detailed_hint {
+                            self.push_connect_log(format!("DETAIL: {hint}"));
+                            if !self.error.contains(hint) {
+                                if !self.error.is_empty() {
+                                    self.error.push('\n');
+                                }
+                                self.error.push_str(hint);
+                            }
+                        }
                     }
                     self.connected = false;
                     if !matches!(self.status, RdpStatus::Phrase("msg.988c679d3178eb28")) {
@@ -1368,6 +1442,8 @@ impl Client {
                     self.error = crate::tr_format!("msg.402ab1bbbae70c2b", info = info);
                     self.push_connect_log_lines("ERROR", &self.error.clone());
                     self.logon_error = Some((self.error.clone(), info));
+                    self.session_password.zeroize();
+                    self.session_gateway_password.zeroize();
                     if let Some(cred_id) = self.used_named_credential_id.take().or_else(|| {
                         self.vault_credentials
                             .then(|| self.profile.named_credential_id().map(str::to_owned))
@@ -1391,16 +1467,33 @@ impl Client {
                     let (w, h) = (pointer.width as usize, pointer.height as usize);
                     if w == 0 || h == 0 {
                         self.cursor = Cursor::Hidden;
-                    } else if w <= side && h <= side && pointer.bitmap_data.len() == w * h * 4 {
+                    } else if w <= side
+                        && h <= side
+                        && w.checked_mul(h)
+                            .and_then(|n| n.checked_mul(4))
+                            == Some(pointer.bitmap_data.len())
+                    {
+                        let image = egui::ColorImage::from_rgba_unmultiplied(
+                            [w, h],
+                            &pointer.bitmap_data,
+                        );
+                        let texture = match self.cursor_texture.as_mut() {
+                            Some(handle) => {
+                                handle.set(image, TextureOptions::LINEAR);
+                                handle.clone()
+                            }
+                            None => {
+                                let handle = ctx.load_texture(
+                                    format!("rdp-cursor-{}", self.id),
+                                    image,
+                                    TextureOptions::LINEAR,
+                                );
+                                self.cursor_texture = Some(handle.clone());
+                                handle
+                            }
+                        };
                         self.cursor = Cursor::Bitmap {
-                            texture: ctx.load_texture(
-                                format!("rdp-cursor-{}", self.id),
-                                egui::ColorImage::from_rgba_unmultiplied(
-                                    [w, h],
-                                    &pointer.bitmap_data,
-                                ),
-                                TextureOptions::LINEAR,
-                            ),
+                            texture,
                             size: egui::vec2(w as f32, h as f32),
                             hotspot: egui::vec2(pointer.hotspot_x as f32, pointer.hotspot_y as f32),
                         };
@@ -3572,7 +3665,13 @@ impl Client {
         );
         if !self.error.is_empty()
             && self.connection.is_none()
-            && self.failure_kind == Some(crate::rdp_transport::RdpFailureKind::NlaCredSspRejected)
+            && matches!(
+                self.failure_kind,
+                Some(
+                    crate::rdp_transport::RdpFailureKind::NlaCredSspRejected
+                        | crate::rdp_transport::RdpFailureKind::ProtocolNegotiationXrdp
+                )
+            )
         {
             if self.can_disable_nla() {
                 ui.add_space(4.0);
@@ -3780,6 +3879,9 @@ impl Drop for Client {
         #[cfg(windows)]
         self.disarm_shell_shortcuts();
         self.release_relative_capture();
+        self.credentials.zeroize();
+        self.session_password.zeroize();
+        self.session_gateway_password.zeroize();
     }
 }
 
@@ -7714,6 +7816,22 @@ impl Manager {
         }
     }
 
+    fn workspace_recovery_reason(&self) -> crate::ui_widgets::SnapshotRecoveryReason {
+        match self.own_error.as_ref().map(|(_, kind)| kind) {
+            Some(ManagerError::Save(_)) => crate::ui_widgets::SnapshotRecoveryReason::Conflict,
+            Some(ManagerError::Workspace(_)) => {
+                crate::ui_widgets::SnapshotRecoveryReason::Corrupted
+            }
+            _ => {
+                if self.error.contains(crate::i18n::text("msg.ff608b8147525391")) {
+                    crate::ui_widgets::SnapshotRecoveryReason::Conflict
+                } else {
+                    crate::ui_widgets::SnapshotRecoveryReason::Corrupted
+                }
+            }
+        }
+    }
+
     fn show_workspace_recovery(&mut self, ui: &mut egui::Ui) {
         for client in &mut self.clients {
             client.release();
@@ -7724,12 +7842,16 @@ impl Manager {
             .filter(|(original, _)| original == &self.error)
             .map(|(_, kind)| kind.display())
             .unwrap_or_else(|| self.error.clone());
-        ui.add(egui::Label::new(error).wrap());
-        let (reset, reload) = crate::ui_widgets::snapshot_recovery_actions(ui);
-        if reset {
+        let recovery = crate::ui_widgets::show_workspace_snapshot_recovery(
+            ui,
+            "rdp-workspace",
+            self.workspace_recovery_reason(),
+            &error,
+        );
+        if recovery.reset {
             self.persist_mode(true);
         }
-        if reload {
+        if recovery.reload {
             self.reload_merge_workspace();
         }
     }

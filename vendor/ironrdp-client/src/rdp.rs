@@ -1344,7 +1344,9 @@ struct TimedResizeRequest {
     deadline: tokio::time::Instant,
 }
 
-const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(3);
+const DISPLAY_CONTROL_READY_TIMEOUT: Duration = Duration::from_secs(20);
+const READ_WATCHDOG_IDLE_SECS: u64 = 20;
+const READ_WATCHDOG_PROBE_GRACE_SECS: u64 = 12;
 
 /// The largest virtual desktop width or height the GCC Client Monitor Data block may describe.
 const MAX_VIRTUAL_DESKTOP_DIMENSION: u32 = 32_766;
@@ -1933,6 +1935,7 @@ impl RdpClient {
         let auto_reconnect_policy = self.auto_reconnect_maximum_attempts.map(AutoReconnectPolicy::new);
         let mut auto_reconnect_cookie = None;
         let mut reconnect_attempt = 0;
+        let mut cookie_fallback_used = false;
         let mut server_redirections = 0;
 
         loop {
@@ -1943,12 +1946,9 @@ impl RdpClient {
             #[cfg(feature = "sound")]
             self.input_event_sender.session_status.playback.reset();
 
-            // Only a transport-loss retry may attach the session-bound ARC cookie. Display
-            // fallback reconnects establish a new desktop session and must not reuse it.
-            let reconnect_cookie = (reconnect_attempt != 0)
+            let reconnect_cookie = (reconnect_attempt != 0 && !cookie_fallback_used)
                 .then_some(auto_reconnect_cookie.as_ref())
                 .flatten();
-            let used_auto_reconnect_cookie = reconnect_cookie.is_some();
             #[cfg(feature = "telemetry")]
             let connection_started = Instant::now();
             let (connection_outcome, framed, udp_tunnel) = match &self.config.transport {
@@ -2173,15 +2173,6 @@ impl RdpClient {
                 },
             };
 
-            // A successful ARC connection consumes the session-bound cookie.
-            // Only a subsequent Save Session Info PDU may provide a replacement.
-            if used_auto_reconnect_cookie {
-                auto_reconnect_cookie = None;
-                self.input_event_sender
-                    .session_status
-                    .set_auto_reconnect_cookie_available(false);
-            }
-
             let connection_result = match connection_outcome {
                 ConnectionOutcome::Connected(connection_result) => connection_result,
                 ConnectionOutcome::Redirected(redirection) => {
@@ -2233,16 +2224,16 @@ impl RdpClient {
                 }
             }
 
-            let input_keepalive_interval =
-                match (self.config.input_keepalive_interval, self.config.fake_events_interval) {
-                    (Some(input_keepalive), Some(fake_events)) => Some(input_keepalive.min(fake_events)),
-                    (input_keepalive, fake_events) => input_keepalive.or(fake_events),
-                };
+            let rail_execute = if reconnect_attempt == 0 {
+                self.config.rail_initial_execute.clone()
+            } else {
+                None
+            };
             let outcome = active_session(
                 framed,
                 connection_result,
                 udp_tunnel,
-                self.config.rail_initial_execute.clone(),
+                rail_execute,
                 &self.output_event_sender,
                 self.desktop_update_enabled,
                 self.resize_reconnect,
@@ -2253,7 +2244,7 @@ impl RdpClient {
                 &mut self.close_receiver,
                 &mut self.graceful_close_receiver,
                 self.config.input_send_interval,
-                input_keepalive_interval,
+                self.config.fake_events_interval,
                 &mut auto_reconnect_cookie,
                 &mut reconnect_attempt,
                 &self.input_event_sender.session_status,
@@ -2342,12 +2333,47 @@ impl RdpClient {
                         }
                     }
                 }
+                Ok(RdpControlFlow::AutoReconnectCookieRejected) => {
+                    auto_reconnect_cookie = None;
+                    self.input_event_sender
+                        .session_status
+                        .set_auto_reconnect_cookie_available(false);
+                    if !cookie_fallback_used {
+                        cookie_fallback_used = true;
+                        continue;
+                    }
+                    if !self
+                        .send_output_event(RdpOutputEvent::Terminated(Ok(
+                            GracefulDisconnectReason::ReconnectRejected,
+                        )))
+                        .await
+                    {
+                        self.emit_user_initiated_termination();
+                    }
+                    break;
+                }
+                Ok(RdpControlFlow::DisableEgfxAndReconnect) => {
+                    if self.config.connector.support_dyn_vc_gfx_protocol {
+                        warn!("Disabling EGFX dynamic channel after protocol error; reconnecting in bitmap mode");
+                        self.config.connector.support_dyn_vc_gfx_protocol = false;
+                        auto_reconnect_cookie = None;
+                        self.input_event_sender
+                            .session_status
+                            .set_auto_reconnect_cookie_available(false);
+                        reconnect_attempt = 0;
+                        cookie_fallback_used = false;
+                        continue;
+                    }
+                    let err = ironrdp_session::general_err!("EGFX dynamic channel failed");
+                    if !self.send_output_event(RdpOutputEvent::Terminated(Err(err))).await {
+                        self.emit_user_initiated_termination();
+                    }
+                    break;
+                }
                 Ok(RdpControlFlow::TransportFailure { error, udp_lost }) => {
+                    cookie_fallback_used = false;
                     #[cfg(feature = "udp")]
                     if udp_lost {
-                        // Channels already moved by Soft-Sync cannot safely be
-                        // returned to TCP in place. Use the normal cookie-based
-                        // reconnect and do not negotiate another UDP sideband.
                         self.config.udp_transport_enabled = false;
                     }
                     if (udp_lost || is_retryable_connection_error(&error))
@@ -2479,8 +2505,8 @@ impl AutoReconnectPolicy {
         Self { maximum_attempts }
     }
 
-    const fn next_attempt(self, previous_attempt: u32, has_cookie: bool) -> Option<u32> {
-        if has_cookie && previous_attempt < self.maximum_attempts {
+    const fn next_attempt(self, previous_attempt: u32, _has_cookie: bool) -> Option<u32> {
+        if previous_attempt < self.maximum_attempts {
             Some(previous_attempt + 1)
         } else {
             None
@@ -2488,17 +2514,20 @@ impl AutoReconnectPolicy {
     }
 }
 
-/// Exponential backoff with small jitter (`1s -> 2s -> 4s -> 8s`, capped at `15s`).
 fn auto_reconnect_backoff(attempt: u32) -> Duration {
-    let shift = attempt.saturating_sub(1).min(4);
-    let base_secs = (1u64 << shift).min(15);
-    let jitter_ms = std::time::SystemTime::now()
+    const SCHEDULE_MS: [u64; 7] = [1_000, 2_000, 4_000, 8_000, 15_000, 30_000, 30_000];
+    let entropy = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::from(d.subsec_nanos() % 250))
-        .unwrap_or(0);
-    Duration::from_secs(base_secs)
-        .saturating_add(Duration::from_millis(jitter_ms))
-        .min(Duration::from_secs(15))
+        .map(|d| u64::from(d.subsec_nanos()))
+        .unwrap_or(0)
+        ^ (u64::from(attempt).wrapping_mul(0x9E37_79B9));
+    if attempt <= 1 {
+        return Duration::from_millis(entropy % 80);
+    }
+    let idx = (attempt as usize).saturating_sub(2).min(SCHEDULE_MS.len() - 1);
+    let base_ms = SCHEDULE_MS[idx];
+    let factor_pct = 80 + (entropy % 41);
+    Duration::from_millis(base_ms.saturating_mul(factor_pct) / 100)
 }
 
 #[cfg(feature = "gateway")]
@@ -2533,6 +2562,7 @@ pub fn classify_gateway_error(error: &(dyn core::error::Error + 'static)) -> Opt
 #[cfg(all(windows, feature = "clipboard"))]
 pub struct WinClipboardStaGuard {
     thread_id: u32,
+    hwnd: isize,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2542,6 +2572,11 @@ impl WinClipboardStaGuard {
         input: RdpInputSender,
         file_transfer: bool,
     ) -> Option<(Self, Box<dyn CliprdrBackendFactory + Send>)> {
+        const PM_NOREMOVE: u32 = 0x0000;
+        const WM_CLOSE: u32 = 0x0010;
+        const WM_QUIT: u32 = 0x0012;
+        const HWND_MESSAGE: isize = -3;
+
         #[repr(C)]
         struct WinPoint {
             x: i32,
@@ -2567,6 +2602,28 @@ impl WinClipboardStaGuard {
         }
         #[link(name = "user32")]
         unsafe extern "system" {
+            fn PeekMessageW(
+                lp_msg: *mut WinMsg,
+                hwnd: *mut core::ffi::c_void,
+                w_msg_filter_min: u32,
+                w_msg_filter_max: u32,
+                w_remove_msg: u32,
+            ) -> i32;
+            fn CreateWindowExW(
+                dw_ex_style: u32,
+                lp_class_name: *const u16,
+                lp_window_name: *const u16,
+                dw_style: u32,
+                x: i32,
+                y: i32,
+                n_width: i32,
+                n_height: i32,
+                hwnd_parent: *mut core::ffi::c_void,
+                h_menu: *mut core::ffi::c_void,
+                h_instance: *mut core::ffi::c_void,
+                lp_param: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn DestroyWindow(hwnd: *mut core::ffi::c_void) -> i32;
             fn GetMessageW(
                 lp_msg: *mut WinMsg,
                 hwnd: *mut core::ffi::c_void,
@@ -2577,7 +2634,9 @@ impl WinClipboardStaGuard {
             fn DispatchMessageW(lp_msg: *const WinMsg) -> isize;
         }
 
-        let (tx, rx) = std::sync::mpsc::sync_channel::<Result<(u32, Box<dyn CliprdrBackendFactory + Send>), String>>(1);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<
+            Result<(u32, isize, Box<dyn CliprdrBackendFactory + Send>), String>,
+        >(1);
         let handle = std::thread::Builder::new()
             .name("rdp-win-clipboard".into())
             .spawn(move || {
@@ -2592,23 +2651,46 @@ impl WinClipboardStaGuard {
                 }
                 // SAFETY: Always safe to query current thread ID.
                 let thread_id = unsafe { GetCurrentThreadId() };
+                let mut msg = WinMsg {
+                    hwnd: core::ptr::null_mut(),
+                    message: 0,
+                    wparam: 0,
+                    lparam: 0,
+                    time: 0,
+                    pt: WinPoint { x: 0, y: 0 },
+                };
+                // SAFETY: Forces the OS to create this thread's message queue before signaling readiness.
+                unsafe {
+                    let _ = PeekMessageW(&mut msg, core::ptr::null_mut(), 0, 0, PM_NOREMOVE);
+                }
+                let class_name: [u16; 7] = [b'S' as u16, b'T' as u16, b'A' as u16, b'T' as u16, b'I' as u16, b'C' as u16, 0];
+                let empty_name: [u16; 1] = [0];
+                // SAFETY: Creates a hidden message-only window owned by this STA thread for deterministic WM_CLOSE shutdown.
+                let hwnd = unsafe {
+                    CreateWindowExW(
+                        0,
+                        class_name.as_ptr(),
+                        empty_name.as_ptr(),
+                        0,
+                        0,
+                        0,
+                        0,
+                        0,
+                        HWND_MESSAGE as *mut core::ffi::c_void,
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                        core::ptr::null_mut(),
+                    )
+                };
                 let proxy = crate::clipboard::ClientClipboardMessageProxy::new(input);
                 match ironrdp_cliprdr_native::WinClipboard::with_file_transfer(proxy, file_transfer) {
                     Ok(clipboard) => {
                         let factory = clipboard.backend_factory();
-                        let _ = tx.send(Ok((thread_id, factory)));
-                        let mut msg = WinMsg {
-                            hwnd: core::ptr::null_mut(),
-                            message: 0,
-                            wparam: 0,
-                            lparam: 0,
-                            time: 0,
-                            pt: WinPoint { x: 0, y: 0 },
-                        };
+                        let _ = tx.send(Ok((thread_id, hwnd as isize, factory)));
                         loop {
                             // SAFETY: Standard Win32 message loop for this STA thread.
                             let res = unsafe { GetMessageW(&mut msg, core::ptr::null_mut(), 0, 0) };
-                            if res <= 0 {
+                            if res <= 0 || msg.message == WM_CLOSE || msg.message == WM_QUIT {
                                 break;
                             }
                             // SAFETY: Translates and dispatches messages retrieved by GetMessageW.
@@ -2623,6 +2705,12 @@ impl WinClipboardStaGuard {
                         let _ = tx.send(Err(err.to_string()));
                     }
                 }
+                if !hwnd.is_null() {
+                    // SAFETY: Destroys the message-only window created on this same STA thread.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
                 if ole_ok {
                     // SAFETY: Balances OleInitialize on the same thread.
                     unsafe { OleUninitialize() };
@@ -2631,9 +2719,10 @@ impl WinClipboardStaGuard {
             .ok()?;
 
         match rx.recv() {
-            Ok(Ok((thread_id, factory))) => Some((
+            Ok(Ok((thread_id, hwnd, factory))) => Some((
                 Self {
                     thread_id,
+                    hwnd,
                     handle: Some(handle),
                 },
                 factory,
@@ -2654,10 +2743,18 @@ impl WinClipboardStaGuard {
 #[cfg(all(windows, feature = "clipboard"))]
 impl Drop for WinClipboardStaGuard {
     fn drop(&mut self) {
+        const WM_CLOSE: u32 = 0x0010;
         const WM_QUIT: u32 = 0x0012;
         #[link(name = "user32")]
         unsafe extern "system" {
+            fn PostMessageW(hwnd: *mut core::ffi::c_void, msg: u32, wparam: usize, lparam: isize) -> i32;
             fn PostThreadMessageW(id_thread: u32, msg: u32, wparam: usize, lparam: isize) -> i32;
+        }
+        if self.hwnd != 0 {
+            // SAFETY: Posting WM_CLOSE to the message-only window created by our own STA thread.
+            unsafe {
+                let _ = PostMessageW(self.hwnd as *mut core::ffi::c_void, WM_CLOSE, 0, 0);
+            }
         }
         if self.thread_id != 0 {
             for _ in 0..10 {
@@ -3961,13 +4058,18 @@ pub(crate) type ConnectOutput = (ConnectionOutcome, UpgradedFramed, UdpTunnel);
 /// Opens a TCP connection, abandoning each resolved address after `attempt_timeout`.
 async fn connect_tcp(dest: &str, attempt_timeout: Option<Duration>) -> io::Result<TcpStream> {
     let Some(attempt_timeout) = attempt_timeout else {
-        return TcpStream::connect(dest).await;
+        let stream = TcpStream::connect(dest).await?;
+        let _ = stream.set_nodelay(true);
+        return Ok(stream);
     };
 
     let mut last_error = None;
     for address in tokio::net::lookup_host(dest).await? {
         match tokio::time::timeout(attempt_timeout, TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
             Ok(Err(error)) => last_error = Some(error),
             Err(_) => {
                 last_error = Some(io::Error::new(
@@ -4013,10 +4115,34 @@ async fn connect_direct(
         rdpdr_factory,
         auto_reconnect_cookie,
         false,
+        false,
     )
     .await
     {
         Ok(output) => Ok(output),
+        Err(error)
+            if !is_restricted_admin(config)
+                && config.connector.enable_credssp
+                && !config.connector.enable_standard_rdp_security
+                && is_hybrid_ex_fallback_retryable_error(&error) =>
+        {
+            debug!("HYBRID_EX negotiation/early-auth failed; retrying with HYBRID (CredSSP)");
+            let socket = tcp_connect_destination(config)
+                .await
+                .map_err(|error| ironrdp_connector::custom_err!("TCP connect", error))?;
+            connect_direct_on_socket_with_tls(
+                config,
+                socket,
+                input_sender,
+                output_event_sender,
+                cliprdr_factory,
+                rdpdr_factory,
+                auto_reconnect_cookie,
+                false,
+                true,
+            )
+            .await
+        }
         Err(error) if !is_restricted_admin(config) && is_tls_compat_retryable_error(&error) => {
             debug!("TLS upgrade reset/rejected by peer; retrying with TLS 1.2 compatibility mode");
             let socket = tcp_connect_destination(config)
@@ -4031,6 +4157,7 @@ async fn connect_direct(
                 rdpdr_factory,
                 auto_reconnect_cookie,
                 true,
+                false,
             )
             .await
         }
@@ -4056,10 +4183,15 @@ async fn connect_direct_on_socket(
         rdpdr_factory,
         auto_reconnect_cookie,
         false,
+        false,
     )
     .await
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "transport connect helper carries tls/protocol fallback flags"
+)]
 async fn connect_direct_on_socket_with_tls(
     config: &Config,
     (stream, direct_route): (TcpStream, bool),
@@ -4069,6 +4201,7 @@ async fn connect_direct_on_socket_with_tls(
     rdpdr_factory: RdpdrFactoryRef<'_>,
     auto_reconnect_cookie: Option<&ServerAutoReconnect>,
     tls_compat: bool,
+    force_no_hybrid_ex: bool,
 ) -> ConnectorResult<ConnectOutput> {
     #[cfg(feature = "vmconnect")]
     let pcb_deadline = tokio::time::Instant::now() + ironrdp_vmconnect::PCB_TRANSMIT_DEADLINE;
@@ -4134,6 +4267,7 @@ async fn connect_direct_on_socket_with_tls(
         output_event_sender,
         udp_peer,
         tls_compat,
+        force_no_hybrid_ex,
     ))
     .await
 }
@@ -4542,6 +4676,7 @@ where
         output_event_sender,
         udp_peer,
         false,
+        false,
     ))
     .await
 }
@@ -4830,8 +4965,46 @@ fn is_tls_compat_retryable_error(_error: &ConnectorError) -> bool {
     false
 }
 
-/// After X.224 negotiation, either perform TLS (enhanced security) or mark a no-op upgrade
-/// for standard RDP security / plain local transports (Windows Sandbox named pipe).
+fn is_hybrid_ex_fallback_retryable_error(error: &ConnectorError) -> bool {
+    let text = error.report().to_string().to_ascii_lowercase();
+    if text.contains("earlyuserauth")
+        || text.contains("early user auth")
+        || text.contains("hybrid_ex")
+        || text.contains("hybridex")
+    {
+        return true;
+    }
+    if text.contains("credssp") && (text.contains("unexpected eof") || text.contains("connection reset")) {
+        return true;
+    }
+    false
+}
+
+fn is_egfx_dvc_error(error: &SessionError) -> bool {
+    let text = error.report().to_string().to_ascii_lowercase();
+    text.contains("egfx")
+        || text.contains("rdpgfx")
+        || text.contains("graphics pipeline")
+        || text.contains("avc420")
+        || text.contains("avc444")
+}
+
+fn modifier_release_events() -> [FastPathInputEvent; 8] {
+    use ironrdp_pdu::input::fast_path::KeyboardFlags;
+    let rel = KeyboardFlags::RELEASE;
+    let ext_rel = KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE;
+    [
+        FastPathInputEvent::KeyboardEvent(rel, 0x2A),
+        FastPathInputEvent::KeyboardEvent(rel, 0x36),
+        FastPathInputEvent::KeyboardEvent(rel, 0x1D),
+        FastPathInputEvent::KeyboardEvent(ext_rel, 0x1D),
+        FastPathInputEvent::KeyboardEvent(rel, 0x38),
+        FastPathInputEvent::KeyboardEvent(ext_rel, 0x38),
+        FastPathInputEvent::KeyboardEvent(ext_rel, 0x5B),
+        FastPathInputEvent::KeyboardEvent(ext_rel, 0x5C),
+    ]
+}
+
 async fn security_upgrade_and_finalize<S>(
     framed: ironrdp_tokio::TokioFramed<S>,
     connector: ironrdp_connector::ClientConnector,
@@ -4842,7 +5015,7 @@ async fn security_upgrade_and_finalize<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
 {
-    security_upgrade_and_finalize_with_tls(framed, connector, config, output_event_sender, udp_peer, false).await
+    security_upgrade_and_finalize_with_tls(framed, connector, config, output_event_sender, udp_peer, false, false).await
 }
 
 async fn security_upgrade_and_finalize_with_tls<S>(
@@ -4866,6 +5039,7 @@ async fn security_upgrade_and_finalize_with_tls<S>(
         )
     )]
     tls_compat: bool,
+    force_no_hybrid_ex: bool,
 ) -> ConnectorResult<ConnectOutput>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + Sync + 'static,
@@ -4878,6 +5052,24 @@ where
             || config.redirection.is_some())
     {
         return Err(ironrdp_connector::general_err!("Restricted Admin requires strict TLS for its original direct endpoint"));
+    }
+
+    if force_no_hybrid_ex
+        && config.connector.enable_credssp
+        && !config.connector.enable_standard_rdp_security
+    {
+        use ironrdp_pdu::nego::SecurityProtocol;
+        let protocol = if config.connector.enable_tls {
+            SecurityProtocol::HYBRID | SecurityProtocol::SSL
+        } else {
+            SecurityProtocol::HYBRID
+        };
+        let mut init_buf = WriteBuf::new();
+        connector.initiate_with_security_protocol(protocol, &mut init_buf)?;
+        framed
+            .write_all(init_buf.filled())
+            .await
+            .map_err(|e| ironrdp_connector::custom_err!("write HYBRID initiation", e))?;
     }
 
     let should_upgrade = ironrdp_tokio::connect_begin(&mut framed, &mut connector).await?;
@@ -5536,13 +5728,13 @@ enum RdpControlFlow {
     ReconnectWithNewSize {
         width: u16,
         height: u16,
-        /// The monitor layout to advertise on reconnection, when the request carried one.
         monitor_layout: Option<ClientMonitorData>,
         reason: DisplayResizeFallbackReason,
     },
+    AutoReconnectCookieRejected,
+    DisableEgfxAndReconnect,
     TransportFailure { error: SessionError, udp_lost: bool },
     TerminatedGracefully(GracefulDisconnectReason),
-    /// The server sent a Server Redirection PDU during the session.
     ServerRedirection(Box<ServerRedirectionPdu>),
 }
 
@@ -5906,6 +6098,11 @@ async fn active_session(
     // corner.
     let now = tokio::time::Instant::now();
     let mut last_input = now;
+    let mut last_rx_at = now;
+    let mut watchdog_probe_sent_at: Option<tokio::time::Instant> = None;
+    let mut watchdog_interval = tokio::time::interval(Duration::from_secs(4));
+    watchdog_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut display_control_disabled = false;
     let mut last_mouse_pos = (desktop_size.width / 2, desktop_size.height / 2);
     let mut input_batcher = FastPathInputBatcher::new(input_send_interval, now);
     let mut fake_events_interval =
@@ -6064,8 +6261,16 @@ async fn active_session(
                         Err(error) => return Err(ironrdp_session::custom_err!("read frame", error)),
                     };
                     trace!(target: "ironrdp_client::rdp::wire_frame", ?action, frame_length = payload.len(), "Frame received");
-                    let mut outputs =
-                        active_stage.process(&mut image, action, &payload, reader.last_read_at())?;
+                    last_rx_at = tokio::time::Instant::now();
+                    watchdog_probe_sent_at = None;
+                    let mut outputs = match active_stage.process(&mut image, action, &payload, reader.last_read_at()) {
+                        Ok(outputs) => outputs,
+                        Err(error) if is_egfx_dvc_error(&error) => {
+                            warn!(%error, "EGFX dynamic channel decode error; falling back to bitmap mode");
+                            return Ok(RdpControlFlow::DisableEgfxAndReconnect);
+                        }
+                        Err(error) => return Err(error),
+                    };
                     #[cfg(feature = "experimental-classic-glyph")]
                     if let Some(rejection) = active_stage.take_classic_glyph_rejection() {
                         warn!(?rejection, "FastIndex disabled for this activation");
@@ -6087,9 +6292,7 @@ async fn active_session(
                         *auto_reconnect_cookie = None;
                         session_status.set_auto_reconnect_cookie_available(false);
                         if *reconnect_attempt != 0 {
-                            return Ok(RdpControlFlow::TerminatedGracefully(
-                                GracefulDisconnectReason::ReconnectRejected,
-                            ));
+                            return Ok(RdpControlFlow::AutoReconnectCookieRejected);
                         }
                     }
                     if *reconnect_attempt != 0
@@ -6115,6 +6318,15 @@ async fn active_session(
                             return Ok(RdpControlFlow::TerminatedGracefully(
                                 GracefulDisconnectReason::UserInitiated,
                             ));
+                        }
+                        let release_events = modifier_release_events();
+                        let release_outputs = if input_transport != InputTransport::Negotiated {
+                            active_stage.process_slowpath_input(&mut image, &release_events)
+                        } else {
+                            active_stage.process_fastpath_input(&mut image, &release_events)
+                        };
+                        if let Ok(release_outputs) = release_outputs {
+                            outputs.extend(release_outputs);
                         }
                         *reconnect_attempt = 0;
                     }
@@ -6168,6 +6380,8 @@ async fn active_session(
                         ActiveSessionIteration::outputs(Vec::new())
                     }
                     Some(payload) => {
+                        last_rx_at = tokio::time::Instant::now();
+                        watchdog_probe_sent_at = None;
                         if active_stage.reliable_udp_dvc_tunnel_in_use() {
                             ActiveSessionIteration::tunnel(
                                 SoftSyncTunnelType::RELIABLE_UDP,
@@ -6250,8 +6464,8 @@ async fn active_session(
                                     width, height, "Desktop resize requested"
                                 );
                                 ResizeRequest {
-                                    width: u16::try_from(width).expect("always in the range"),
-                                    height: u16::try_from(height).expect("always in the range"),
+                                    width: u16::try_from(width).unwrap_or(u16::MAX),
+                                    height: u16::try_from(height).unwrap_or(u16::MAX),
                                     scale_factor,
                                     physical_size,
                                     layout: None,
@@ -6261,10 +6475,21 @@ async fn active_session(
                                 trace!(monitor_count = layout.monitors().len(), "Monitor layout event");
                                 ResizeRequest::from_layout(layout)
                             }
-                            _ => unreachable!("only resize events reach this arm"),
+                            _ => {
+                                continue 'outer;
+                            }
                         };
                         let mut request = request;
-                        if resize_queue.in_flight.is_some() || active_stage.display_control_ready() == Some(false) {
+                        if display_control_disabled {
+                            let reason = DisplayResizeFallbackReason::DisplayControlUnavailable;
+                            if resize_reconnect {
+                                return Ok(request.reconnect_with_new_size(reason));
+                            }
+                            if !report_skipped_resize(output_event_sender, close_receiver, &request, reason).await? {
+                                break 'outer GracefulDisconnectReason::UserInitiated;
+                            }
+                            ActiveSessionIteration::outputs(Vec::new())
+                        } else if resize_queue.in_flight.is_some() || active_stage.display_control_ready() == Some(false) {
                             resize_queue.defer(request);
                             ActiveSessionIteration::outputs(Vec::new())
                         } else if let Some(dvc_batch) = request.prepare(&mut active_stage) {
@@ -6278,7 +6503,8 @@ async fn active_session(
                                     ActiveSessionIteration::outputs(Vec::new())
                                 }
                                 Err(error) => {
-                                    debug!(%error, "Display Control rejected the resize layout");
+                                    debug!(%error, "Display Control rejected the resize layout; disabling DisplayControl for session");
+                                    display_control_disabled = true;
                                     if !report_skipped_resize(output_event_sender, close_receiver, &request, DisplayResizeFallbackReason::LayoutRejected).await? {
                                         break 'outer GracefulDisconnectReason::UserInitiated;
                                     }
@@ -6725,17 +6951,44 @@ async fn active_session(
                     None => core::future::pending().await,
                 }
                 } => {
-                let (request, reason) = resize_queue
-                    .timed_out_request(tokio::time::Instant::now())
-                    .expect("resize deadline must correspond to a queued request");
-                if resize_reconnect {
-                    return Ok(request.reconnect_with_new_size(reason));
-                }
-                resize_queue = ResizeQueue::default();
-                if !report_skipped_resize(output_event_sender, close_receiver, &request, reason).await? {
-                    break 'outer GracefulDisconnectReason::UserInitiated;
+                if let Some((request, reason)) = resize_queue.timed_out_request(tokio::time::Instant::now()) {
+                    if resize_reconnect {
+                        return Ok(request.reconnect_with_new_size(reason));
+                    }
+                    resize_queue = ResizeQueue::default();
+                    if !report_skipped_resize(output_event_sender, close_receiver, &request, reason).await? {
+                        break 'outer GracefulDisconnectReason::UserInitiated;
+                    }
                 }
                 ActiveSessionIteration::outputs(Vec::new())
+                }
+                _ = watchdog_interval.tick() => {
+                    let idle = last_rx_at.elapsed();
+                    if let Some(probed_at) = watchdog_probe_sent_at {
+                        if probed_at.elapsed() >= Duration::from_secs(READ_WATCHDOG_PROBE_GRACE_SECS)
+                            && idle >= Duration::from_secs(READ_WATCHDOG_IDLE_SECS + READ_WATCHDOG_PROBE_GRACE_SECS)
+                        {
+                            let err = io::Error::new(
+                                io::ErrorKind::TimedOut,
+                                "RDP server did not respond to liveness probe",
+                            );
+                            return Ok(RdpControlFlow::transport_failure(ironrdp_session::custom_err!(
+                                "read watchdog dead-peer timeout",
+                                err
+                            )));
+                        }
+                        ActiveSessionIteration::outputs(Vec::new())
+                    } else if idle >= Duration::from_secs(READ_WATCHDOG_IDLE_SECS) {
+                        watchdog_probe_sent_at = Some(tokio::time::Instant::now());
+                        let frames = active_stage
+                            .request_full_redraw(1, 1, refresh_rect_support, suppress_output_support)
+                            .unwrap_or_default();
+                        ActiveSessionIteration::outputs(
+                            frames.into_iter().map(ActiveStageOutput::ResponseFrame).collect(),
+                        )
+                    } else {
+                        ActiveSessionIteration::outputs(Vec::new())
+                    }
                 }
                 _ = async {
                     match rail_queue_release_deadline {
@@ -7159,18 +7412,21 @@ async fn active_session(
                     let mut buf = WriteBuf::new();
                     'activation_seq: loop {
                         let step = single_sequence_step_read(&mut reader, &mut connection_activation, &mut buf);
+                        let step_deadline = tokio::time::Instant::now() + DISPLAY_CONTROL_READY_TIMEOUT;
                         let written = if let Some(in_flight) = resize_queue.in_flight.as_ref() {
                             match cancelable_operation(
-                                tokio::time::timeout_at(in_flight.deadline, step),
+                                tokio::time::timeout_at(step_deadline, step),
                                 close_receiver,
                             )
                             .await
                             {
-                                Some(Ok(result)) => result,
+                                Some(Ok(result)) => {
+                                    last_rx_at = tokio::time::Instant::now();
+                                    watchdog_probe_sent_at = None;
+                                    result
+                                }
                                 Some(Err(_)) => {
                                     if !resize_reconnect {
-                                        // The server already deactivated the desktop. Normal
-                                        // input cannot resume until the sequence completes.
                                         let error = io::Error::new(io::ErrorKind::TimedOut, "RDP reactivation timed out");
                                         return Ok(RdpControlFlow::transport_failure(ironrdp_session::custom_err!(
                                             "read deactivation-reactivation sequence step",
@@ -7191,12 +7447,30 @@ async fn active_session(
                                 }
                             }
                         } else {
-                            let Some(result) = cancelable_operation(step, close_receiver).await else {
-                                return Ok(RdpControlFlow::TerminatedGracefully(
-                                    GracefulDisconnectReason::UserInitiated,
-                                ));
-                            };
-                            result
+                            match cancelable_operation(
+                                tokio::time::timeout_at(step_deadline, step),
+                                close_receiver,
+                            )
+                            .await
+                            {
+                                Some(Ok(result)) => {
+                                    last_rx_at = tokio::time::Instant::now();
+                                    watchdog_probe_sent_at = None;
+                                    result
+                                }
+                                Some(Err(_)) => {
+                                    let error = io::Error::new(io::ErrorKind::TimedOut, "RDP reactivation timed out");
+                                    return Ok(RdpControlFlow::transport_failure(ironrdp_session::custom_err!(
+                                        "read deactivation-reactivation sequence step",
+                                        error
+                                    )));
+                                }
+                                None => {
+                                    return Ok(RdpControlFlow::TerminatedGracefully(
+                                        GracefulDisconnectReason::UserInitiated,
+                                    ));
+                                }
+                            }
                         };
                         let written = match written {
                             Ok(written) => written,
@@ -8455,10 +8729,10 @@ mod tests {
     }
 
     #[test]
-    fn auto_reconnect_policy_requires_a_cookie_and_respects_its_limit() {
+    fn auto_reconnect_policy_allows_without_cookie_and_respects_its_limit() {
         let policy = AutoReconnectPolicy::new(2);
 
-        assert_eq!(policy.next_attempt(0, false), None);
+        assert_eq!(policy.next_attempt(0, false), Some(1));
         assert_eq!(policy.next_attempt(0, true), Some(1));
         assert_eq!(policy.next_attempt(1, true), Some(2));
         assert_eq!(policy.next_attempt(2, true), None);
@@ -10223,12 +10497,34 @@ mod tests {
         let d2 = auto_reconnect_backoff(2);
         let d3 = auto_reconnect_backoff(3);
         let d4 = auto_reconnect_backoff(4);
-        let d10 = auto_reconnect_backoff(10);
-        assert!(d1 >= Duration::from_secs(1) && d1 < Duration::from_secs(2));
-        assert!(d2 >= Duration::from_secs(2) && d2 < Duration::from_secs(3));
-        assert!(d3 >= Duration::from_secs(4) && d3 < Duration::from_secs(5));
-        assert!(d4 >= Duration::from_secs(8) && d4 < Duration::from_secs(9));
-        assert!(d10 <= Duration::from_secs(15));
+        let d8 = auto_reconnect_backoff(8);
+        assert!(d1 < Duration::from_millis(80));
+        assert!(d2 >= Duration::from_millis(800) && d2 <= Duration::from_millis(1200));
+        assert!(d3 >= Duration::from_millis(1600) && d3 <= Duration::from_millis(2400));
+        assert!(d4 >= Duration::from_millis(3200) && d4 <= Duration::from_millis(4800));
+        assert!(d8 >= Duration::from_millis(24_000) && d8 <= Duration::from_millis(36_000));
+    }
+
+    #[test]
+    fn modifier_release_covers_all_eight_modifier_keys() {
+        let events = modifier_release_events();
+        assert_eq!(events.len(), 8);
+    }
+
+    #[test]
+    fn egfx_and_hybrid_ex_classifiers_detect_expected_errors() {
+        assert!(is_egfx_dvc_error(&ironrdp_session::general_err!(
+            "rdpgfx surface decode failed"
+        )));
+        assert!(!is_egfx_dvc_error(&ironrdp_session::general_err!(
+            "unrelated session error"
+        )));
+        assert!(is_hybrid_ex_fallback_retryable_error(
+            &ironrdp_connector::general_err!("HYBRID_EX EarlyUserAuthResult failed")
+        ));
+        assert!(!is_hybrid_ex_fallback_retryable_error(
+            &ironrdp_connector::general_err!("invalid username or password")
+        ));
     }
 }
 

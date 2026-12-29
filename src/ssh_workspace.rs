@@ -105,6 +105,8 @@ pub(crate) struct KeepaliveRttMonitor {
     window_visible: Arc<AtomicBool>,
     last_rtt_ms: Option<u32>,
     consecutive_timeouts: u32,
+    last_inbound_rx_at: Option<Instant>,
+    unanswered_probe_since: Option<Instant>,
 }
 
 impl KeepaliveRttMonitor {
@@ -116,16 +118,41 @@ impl KeepaliveRttMonitor {
             window_visible,
             last_rtt_ms: None,
             consecutive_timeouts: 0,
+            last_inbound_rx_at: None,
+            unanswered_probe_since: None,
         }
     }
 
     pub(crate) fn configure_session(session: &ssh2::Session, interval_secs: u16) {
-        session.set_keepalive(false, u32::from(interval_secs.max(2)));
+        session.set_keepalive(true, u32::from(interval_secs.max(2)));
     }
 
     pub(crate) fn is_paused(&self) -> bool {
         !self.window_visible.load(Ordering::Relaxed)
             || !WORKSPACE_WINDOW_VISIBLE.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn dead_peer_timeout(&self) -> Duration {
+        self.interval
+            .saturating_mul(2)
+            .max(Duration::from_secs(20))
+    }
+
+    pub(crate) fn record_inbound_rx(&mut self, now: Instant) {
+        if self.last_inbound_rx_at.is_none_or(|prev| now > prev) {
+            self.last_inbound_rx_at = Some(now);
+        }
+        if let Some(sent_at) = self.unanswered_probe_since {
+            if now >= sent_at {
+                let rtt_ms = now
+                    .saturating_duration_since(sent_at)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                self.last_rtt_ms = Some(rtt_ms);
+                self.unanswered_probe_since = None;
+                self.consecutive_timeouts = 0;
+            }
+        }
     }
 
     #[allow(dead_code)]
@@ -138,19 +165,31 @@ impl KeepaliveRttMonitor {
         session: &ssh2::Session,
         now: Instant,
     ) -> Result<Option<u32>> {
+        if let Some(sent_at) = self.unanswered_probe_since {
+            if let Some(rx_at) = self.last_inbound_rx_at.filter(|&rx| rx >= sent_at) {
+                let rtt_ms = rx_at
+                    .saturating_duration_since(sent_at)
+                    .as_millis()
+                    .min(u128::from(u32::MAX)) as u32;
+                self.last_rtt_ms = Some(rtt_ms);
+                self.unanswered_probe_since = None;
+                self.consecutive_timeouts = 0;
+            } else if now.saturating_duration_since(sent_at) >= self.dead_peer_timeout() {
+                bail!(crate::file_ops::LocalizedFileError("msg.5130cdd65c588e42"));
+            }
+        }
         if now < self.next_due {
             return Ok(None);
         }
         let _timeout = TimeoutGuard::enter(session, KEEPALIVE_REPLY_TIMEOUT_MS);
-        let started = Instant::now();
         match session.keepalive_send() {
             Ok(seconds) => {
-                self.consecutive_timeouts = 0;
-                let elapsed = started.elapsed();
-                let rtt_ms = elapsed.as_millis().min(u128::from(u32::MAX)) as u32;
-                self.last_rtt_ms = Some(rtt_ms);
-                self.next_due = Instant::now() + Duration::from_secs(u64::from(seconds.max(1)));
-                Ok(Some(rtt_ms))
+                let sent_at = Instant::now();
+                if self.unanswered_probe_since.is_none() {
+                    self.unanswered_probe_since = Some(sent_at);
+                }
+                self.next_due = sent_at + Duration::from_secs(u64::from(seconds.max(1)));
+                Ok(self.last_rtt_ms)
             }
             Err(error) if error.code() == ssh2::ErrorCode::Session(-37) => {
                 self.next_due = Instant::now() + Duration::from_secs(1);
@@ -456,7 +495,6 @@ impl WorkspaceWaiter {
         self.wait_io_directions(tcp, true, want_write, timeout)
     }
 
-    #[cfg(windows)]
     fn wait_io_directions(
         &self,
         tcp: Option<&std::net::TcpStream>,
@@ -464,17 +502,31 @@ impl WorkspaceWaiter {
         want_write: bool,
         timeout: Duration,
     ) -> bool {
+        self.wait_io_directions_detail(tcp, want_read, want_write, timeout).0
+    }
+
+    #[cfg(windows)]
+    fn wait_io_directions_detail(
+        &self,
+        tcp: Option<&std::net::TcpStream>,
+        want_read: bool,
+        want_write: bool,
+        timeout: Duration,
+    ) -> (bool, bool) {
         use std::os::windows::io::AsRawSocket;
         use windows_sys::Win32::Networking::WinSock::{select, FD_SET, TIMEVAL};
 
         let mut read_set: FD_SET = unsafe { std::mem::zeroed() };
         read_set.fd_array[0] = self.wake_rx.as_raw_socket() as usize;
         read_set.fd_count = 1;
-        if want_read {
-            if let Some(stream) = tcp {
-                read_set.fd_array[1] = stream.as_raw_socket() as usize;
-                read_set.fd_count = 2;
-            }
+        let tcp_sock = if want_read {
+            tcp.map(|stream| stream.as_raw_socket() as usize)
+        } else {
+            None
+        };
+        if let Some(sock) = tcp_sock {
+            read_set.fd_array[1] = sock;
+            read_set.fd_count = 2;
         }
 
         let mut write_set: FD_SET = unsafe { std::mem::zeroed() };
@@ -496,17 +548,22 @@ impl WorkspaceWaiter {
         };
         // SAFETY: `read_set`, optional `write_set`, and `tv` are valid initialized WinSock structs.
         let ready = unsafe { select(0, &mut read_set, write_ptr, std::ptr::null_mut(), &tv) };
-        self.drain_wake() || ready > 0
+        let tcp_readable = ready > 0
+            && tcp_sock.is_some_and(|sock| {
+                let count = (read_set.fd_count as usize).min(read_set.fd_array.len());
+                read_set.fd_array[..count].contains(&sock)
+            });
+        (self.drain_wake() || ready > 0, tcp_readable)
     }
 
     #[cfg(unix)]
-    fn wait_io_directions(
+    fn wait_io_directions_detail(
         &self,
         tcp: Option<&std::net::TcpStream>,
         want_read: bool,
         want_write: bool,
         timeout: Duration,
-    ) -> bool {
+    ) -> (bool, bool) {
         use std::os::unix::io::AsRawFd;
 
         let mut fds = [
@@ -540,7 +597,8 @@ impl WorkspaceWaiter {
         let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
         // SAFETY: `fds` points to `count` valid initialized `pollfd` structs.
         let ready = unsafe { libc::poll(fds.as_mut_ptr(), count, timeout_ms) };
-        self.drain_wake() || ready > 0
+        let tcp_readable = ready > 0 && count > 1 && (fds[1].revents & libc::POLLIN) != 0;
+        (self.drain_wake() || ready > 0, tcp_readable)
     }
 }
 
@@ -560,13 +618,13 @@ pub(crate) fn send_forward_command(
     cmd: crate::ssh_port_forward::ForwardCommand,
 ) -> bool {
     let key = stop_token_key(stop_token);
-    let target = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&key)
-                .map(|bridge| (bridge.cmd_tx.clone(), bridge.waker.clone()))
-        });
+    let target = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key)
+            .map(|bridge| (bridge.cmd_tx.clone(), bridge.waker.clone()))
+    };
     target.is_some_and(|(tx, waker)| {
         let ok = tx.send(cmd).is_ok();
         if ok {
@@ -582,12 +640,19 @@ pub(crate) fn active_port_forwards(
     stop_token: &Arc<AtomicBool>,
 ) -> Vec<crate::ssh_port_forward::PortForwardRule> {
     let key = stop_token_key(stop_token);
-    let snapshot = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.snapshot.clone()));
+    let snapshot = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.snapshot.clone())
+    };
     snapshot
-        .and_then(|snap| snap.lock().ok().map(|guard| guard.active_rules.clone()))
+        .map(|snap| {
+            snap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .active_rules
+                .clone()
+        })
         .unwrap_or_default()
 }
 
@@ -595,34 +660,55 @@ pub(crate) fn detected_remote_ports(
     stop_token: &Arc<AtomicBool>,
 ) -> Vec<crate::ssh_port_forward::DetectedRemotePort> {
     let key = stop_token_key(stop_token);
-    let snapshot = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.snapshot.clone()));
+    let snapshot = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.snapshot.clone())
+    };
     snapshot
-        .and_then(|snap| snap.lock().ok().map(|guard| guard.detected_ports.clone()))
+        .map(|snap| {
+            snap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .detected_ports
+                .clone()
+        })
         .unwrap_or_default()
 }
 
 pub(crate) fn forward_last_error(stop_token: &Arc<AtomicBool>) -> Option<String> {
     let key = stop_token_key(stop_token);
-    let snapshot = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.snapshot.clone()));
-    snapshot.and_then(|snap| snap.lock().ok().and_then(|guard| guard.last_error.clone()))
+    let snapshot = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.snapshot.clone())
+    };
+    snapshot.and_then(|snap| {
+        snap.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .last_error
+            .clone()
+    })
 }
 
 pub(crate) fn forward_stats(
     stop_token: &Arc<AtomicBool>,
 ) -> HashMap<String, (usize, u64, u64)> {
     let key = stop_token_key(stop_token);
-    let snapshot = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.snapshot.clone()));
+    let snapshot = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.snapshot.clone())
+    };
     snapshot
-        .and_then(|snap| snap.lock().ok().map(|guard| guard.stats.clone()))
+        .map(|snap| {
+            snap.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .stats
+                .clone()
+        })
         .unwrap_or_default()
 }
 
@@ -632,13 +718,13 @@ pub(crate) fn send_intake_upload(
     bytes: Vec<u8>,
 ) -> bool {
     let key = stop_token_key(stop_token);
-    let target = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&key)
-                .map(|bridge| (bridge.intake_tx.clone(), bridge.waker.clone()))
-        });
+    let target = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key)
+            .map(|bridge| (bridge.intake_tx.clone(), bridge.waker.clone()))
+    };
     target.is_some_and(|(tx, waker)| {
         let ok = tx
             .send(IntakeUploadTask {
@@ -661,12 +747,19 @@ pub(crate) fn take_intake_upload_results(
     stop_token: &Arc<AtomicBool>,
 ) -> Vec<std::result::Result<String, String>> {
     let key = stop_token_key(stop_token);
-    let results = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.intake_results.clone()));
+    let results = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.intake_results.clone())
+    };
     results
-        .and_then(|arc| arc.lock().ok().map(|mut guard| std::mem::take(&mut *guard)))
+        .map(|arc| {
+            let mut guard = arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        })
         .unwrap_or_default()
 }
 
@@ -676,13 +769,13 @@ pub(crate) fn send_host_tools_exec(
     command: String,
 ) -> bool {
     let key = stop_token_key(stop_token);
-    let target = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| {
-            map.get(&key)
-                .map(|bridge| (bridge.host_tools_tx.clone(), bridge.waker.clone()))
-        });
+    let target = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key)
+            .map(|bridge| (bridge.host_tools_tx.clone(), bridge.waker.clone()))
+    };
     target.is_some_and(|(tx, waker)| {
         let ok = tx
             .send(HostToolsExecRequest {
@@ -703,12 +796,20 @@ pub(crate) fn take_host_tools_results(
     stop_token: &Arc<AtomicBool>,
 ) -> Vec<(u64, std::result::Result<String, String>)> {
     let key = stop_token_key(stop_token);
-    let results = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.host_tools_results.clone()));
+    let results = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key)
+            .map(|bridge| bridge.host_tools_results.clone())
+    };
     results
-        .and_then(|arc| arc.lock().ok().map(|mut guard| std::mem::take(&mut *guard)))
+        .map(|arc| {
+            let mut guard = arc
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            std::mem::take(&mut *guard)
+        })
         .unwrap_or_default()
 }
 
@@ -716,11 +817,17 @@ pub(crate) fn remote_monitor_metrics(
     stop_token: &Arc<AtomicBool>,
 ) -> Option<RemoteMonitorSnapshot> {
     let key = stop_token_key(stop_token);
-    let slot = forward_bridges()
-        .lock()
-        .ok()
-        .and_then(|map| map.get(&key).map(|bridge| bridge.remote_monitor.clone()));
-    slot.and_then(|arc| arc.lock().ok().and_then(|guard| guard.clone()))
+    let slot = {
+        let map = forward_bridges()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        map.get(&key).map(|bridge| bridge.remote_monitor.clone())
+    };
+    slot.and_then(|arc| {
+        arc.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    })
 }
 
 fn drain_forward_events(
@@ -730,25 +837,26 @@ fn drain_forward_events(
     let mut updated = false;
     while let Ok(event) = rx.try_recv() {
         updated = true;
-        if let Ok(mut snap) = snapshot.lock() {
-            match event {
-                crate::ssh_port_forward::ForwardEvent::Added { id, bound_port } => {
-                    snap.last_error = None;
-                    if let Some(rule) = snap.active_rules.iter_mut().find(|r| r.id == id) {
-                        rule.local_port = bound_port;
-                    }
+        let mut snap = snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match event {
+            crate::ssh_port_forward::ForwardEvent::Added { id, bound_port } => {
+                snap.last_error = None;
+                if let Some(rule) = snap.active_rules.iter_mut().find(|r| r.id == id) {
+                    rule.local_port = bound_port;
                 }
-                crate::ssh_port_forward::ForwardEvent::Removed { id } => {
-                    snap.active_rules.retain(|entry| entry.id != id);
-                    snap.stats.remove(&id);
-                }
-                crate::ssh_port_forward::ForwardEvent::Error { message } => {
-                    snap.last_error = Some(message);
-                }
-                crate::ssh_port_forward::ForwardEvent::DetectedPorts(ports) => {
-                    snap.last_error = None;
-                    snap.detected_ports = ports;
-                }
+            }
+            crate::ssh_port_forward::ForwardEvent::Removed { id } => {
+                snap.active_rules.retain(|entry| entry.id != id);
+                snap.stats.remove(&id);
+            }
+            crate::ssh_port_forward::ForwardEvent::Error { message } => {
+                snap.last_error = Some(message);
+            }
+            crate::ssh_port_forward::ForwardEvent::DetectedPorts(ports) => {
+                snap.last_error = None;
+                snap.detected_ports = ports;
             }
         }
     }
@@ -757,12 +865,24 @@ fn drain_forward_events(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 fn run_oneshot_exec(
     session: &ssh2::Session,
     command: &str,
     timeout: Duration,
     max_bytes: usize,
     stop: &AtomicBool,
+) -> Result<String> {
+    run_oneshot_exec_with_forwards(session, command, timeout, max_bytes, stop, None)
+}
+
+fn run_oneshot_exec_with_forwards(
+    session: &ssh2::Session,
+    command: &str,
+    timeout: Duration,
+    max_bytes: usize,
+    stop: &AtomicBool,
+    mut forward_manager: Option<&mut crate::ssh_port_forward::ForwardManager>,
 ) -> Result<String> {
     let deadline = Instant::now() + timeout;
     let mut channel = {
@@ -785,6 +905,9 @@ fn run_oneshot_exec(
             bail!("Command timed out");
         }
         let _ = pump_active();
+        if let Some(fm) = forward_manager.as_deref_mut() {
+            let _ = fm.pump(session);
+        }
         let read_res = {
             let _blocking = BlockingGuard::enter(session, false);
             channel.read(&mut buf)
@@ -889,6 +1012,7 @@ struct CrossOsMonitorPoller {
     prev_cpu: Option<crate::remote_monitor::CpuCoreSample>,
     next_due: Instant,
     enabled: bool,
+    consecutive_errors: u32,
 }
 
 impl CrossOsMonitorPoller {
@@ -898,14 +1022,34 @@ impl CrossOsMonitorPoller {
             prev_cpu: None,
             next_due: Instant::now() + Duration::from_secs(4),
             enabled,
+            consecutive_errors: 0,
         }
     }
 
+    fn error_backoff(consecutive_errors: u32) -> Duration {
+        match consecutive_errors {
+            0 | 1 => Duration::from_secs(30),
+            2 => Duration::from_secs(60),
+            _ => Duration::from_secs(120),
+        }
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
     fn poll_if_due(
         &mut self,
         session: &ssh2::Session,
         stop: &AtomicBool,
         paused: bool,
+    ) -> Option<RemoteMonitorSnapshot> {
+        self.poll_if_due_with_forwards(session, stop, paused, None)
+    }
+
+    fn poll_if_due_with_forwards(
+        &mut self,
+        session: &ssh2::Session,
+        stop: &AtomicBool,
+        paused: bool,
+        forward_manager: Option<&mut crate::ssh_port_forward::ForwardManager>,
     ) -> Option<RemoteMonitorSnapshot> {
         if !self.enabled
             || !is_workspace_monitoring_enabled()
@@ -919,44 +1063,49 @@ impl CrossOsMonitorPoller {
             return None;
         }
         if self.state.env_info.is_none() {
-            match run_oneshot_exec(
+            match run_oneshot_exec_with_forwards(
                 session,
                 crate::remote_monitor::PHASE1_ENV_PROBE_CMD,
                 Duration::from_secs(4),
                 16 * 1024,
                 stop,
+                forward_manager,
             ) {
                 Ok(out) => {
                     let info = crate::remote_monitor::parse_remote_env_info(&out);
                     let _ = crate::remote_monitor::choose_monitor_exec_mode(&info.login_shell);
                     self.state.env_info = Some(info);
+                    self.consecutive_errors = 0;
                     return None;
                 }
                 Err(_) => {
-                    self.state.on_agent_refusal();
-                    return Some(RemoteMonitorSnapshot {
-                        agent_stopped: true,
-                        ..Default::default()
-                    });
+                    self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                    self.next_due = Instant::now() + Self::error_backoff(self.consecutive_errors);
+                    return None;
                 }
             }
         }
         let env = self.state.env_info.clone()?;
         let cmd =
             crate::remote_monitor::phase2_metrics_command(&env, self.state.should_fetch_processes());
-        let outcome = run_oneshot_exec(session, &cmd, Duration::from_secs(4), 128 * 1024, stop);
+        let outcome = run_oneshot_exec_with_forwards(
+            session,
+            &cmd,
+            Duration::from_secs(4),
+            128 * 1024,
+            stop,
+            forward_manager,
+        );
         match outcome {
             Ok(out) => {
+                self.consecutive_errors = 0;
                 self.next_due = Instant::now() + Duration::from_secs(10);
                 Some(parse_cross_os_phase2_output(&env, &out, &mut self.prev_cpu))
             }
             Err(_) => {
-                self.state.on_agent_refusal();
-                Some(RemoteMonitorSnapshot {
-                    env_info: Some(env),
-                    agent_stopped: true,
-                    ..Default::default()
-                })
+                self.consecutive_errors = self.consecutive_errors.saturating_add(1);
+                self.next_due = Instant::now() + Self::error_backoff(self.consecutive_errors);
+                None
             }
         }
     }
@@ -1004,6 +1153,8 @@ pub(super) struct Port {
     remote_monitor: Arc<Mutex<Option<RemoteMonitorSnapshot>>>,
     had_user_input: bool,
     last_interactive_at: Option<Instant>,
+    last_inbound_rx_at: Option<Instant>,
+    registered_in_bridges: bool,
     waiter: Option<WorkspaceWaiter>,
     exec_fallback_deadline: Option<Instant>,
     exec_fallback_cfg: Option<(String, (u32, u32), bool, bool)>,
@@ -1135,8 +1286,11 @@ fn open_configured_channel(
                 let fallback_modes = build_pty_modes(false, backspace_ctrl_h);
                 opened = channel.request_pty(term, Some(fallback_modes), size).is_ok();
                 if !opened {
-                    let _ = channel.close();
-                    let _ = channel.wait_close();
+                    {
+                        let _timeout = TimeoutGuard::enter(session, 2_000);
+                        let _ = channel.close();
+                        let _ = channel.wait_close();
+                    }
                     drop(channel);
                     channel = session.channel_session()?;
                     channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
@@ -1145,8 +1299,11 @@ fn open_configured_channel(
                 }
             }
             if !opened && channel.request_pty(term, None, size).is_err() {
-                let _ = channel.close();
-                let _ = channel.wait_close();
+                {
+                    let _timeout = TimeoutGuard::enter(session, 2_000);
+                    let _ = channel.close();
+                    let _ = channel.wait_close();
+                }
                 drop(channel);
                 channel = session.channel_session()?;
                 channel.handle_extended_data(ssh2::ExtendedData::Merge)?;
@@ -1449,7 +1606,10 @@ impl Port {
         let intake_results = Arc::new(Mutex::new(Vec::new()));
         let host_tools_results = Arc::new(Mutex::new(Vec::new()));
         let remote_monitor = Arc::new(Mutex::new(None));
-        if let Ok(mut map) = forward_bridges().lock() {
+        {
+            let mut map = forward_bridges()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.insert(
                 stop_token_key(&stop),
                 ForwardBridge {
@@ -1494,12 +1654,58 @@ impl Port {
                 remote_monitor,
                 had_user_input: false,
                 last_interactive_at: None,
+                last_inbound_rx_at: None,
+                registered_in_bridges: true,
                 waiter,
                 exec_fallback_deadline: None,
                 exec_fallback_cfg: None,
                 resume: None,
             },
         )
+    }
+
+    fn placeholder() -> Self {
+        let (_conn, input, controls, output) =
+            terminal_io::Connection::channels_with_waker(terminal_io::Kind::Pty, None);
+        let stop = Arc::new(AtomicBool::new(true));
+        let zmodem_reset = Arc::new(AtomicBool::new(false));
+        let (intake_tx, _intake_rx) = mpsc::channel();
+        let (host_tools_tx, _host_tools_rx) = mpsc::channel();
+        Self {
+            input,
+            controls,
+            output,
+            stop,
+            pending: VecDeque::new(),
+            pending_output: VecDeque::new(),
+            zmodem_filter: terminal_io::ZmodemStreamFilter::new(),
+            zmodem_reset,
+            in_flight_resize: None,
+            pending_resize: None,
+            resize_enabled: false,
+            interactive_shell: false,
+            workspace_mode: WorkspaceMode::Interactive,
+            window_visible: Arc::new(AtomicBool::new(false)),
+            intake_tx,
+            intake_rx: None,
+            intake_results: Arc::new(Mutex::new(Vec::new())),
+            forward_rx: None,
+            forward_tx: None,
+            forward_event_rx: None,
+            forward_snapshot: Arc::new(Mutex::new(ForwardSnapshot::default())),
+            host_tools_tx,
+            host_tools_rx: None,
+            host_tools_results: Arc::new(Mutex::new(Vec::new())),
+            remote_monitor: Arc::new(Mutex::new(None)),
+            had_user_input: false,
+            last_interactive_at: None,
+            last_inbound_rx_at: None,
+            registered_in_bridges: false,
+            waiter: None,
+            exec_fallback_deadline: None,
+            exec_fallback_cfg: None,
+            resume: None,
+        }
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1767,7 +1973,9 @@ impl Port {
                 }
                 Ok(count) => {
                     chunks_read += 1;
-                    self.last_interactive_at = Some(Instant::now());
+                    let now = Instant::now();
+                    self.last_interactive_at = Some(now);
+                    self.last_inbound_rx_at = Some(now);
                     if !self.emit_read_bytes(&buffer[..count]) {
                         return Ok(PumpState::Ended);
                     }
@@ -1816,7 +2024,13 @@ fn busy_wait_directions(directions: ssh2::BlockDirections) -> (bool, bool) {
 }
 impl Drop for Port {
     fn drop(&mut self) {
-        if let Ok(mut map) = forward_bridges().lock() {
+        if !self.registered_in_bridges {
+            return;
+        }
+        {
+            let mut map = forward_bridges()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             map.remove(&stop_token_key(&self.stop));
         }
         let tail = self.zmodem_filter.flush_pending();
@@ -1858,6 +2072,14 @@ fn active_interactive_recent(window: Duration) -> bool {
             .ok()
             .and_then(|guard| guard.as_ref().and_then(|(port, _, _)| port.last_interactive_at))
             .is_some_and(|at| at.elapsed() < window)
+    })
+}
+
+fn active_last_inbound_rx_at() -> Option<Instant> {
+    ACTIVE_PUMP.with(|slot| {
+        slot.try_borrow()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|(port, _, _)| port.last_inbound_rx_at))
     })
 }
 
@@ -1917,6 +2139,7 @@ pub(super) fn pump_active() -> Result<ShellPump> {
                     {
                         let status = {
                             let _blocking = BlockingGuard::enter(session, true);
+                            let _timeout = TimeoutGuard::enter(session, 2_000);
                             let _ = channel.wait_eof();
                             let _ = channel.close();
                             let _ = channel.wait_close();
@@ -2098,6 +2321,7 @@ impl Worker<'_> {
                     |slot, reopen| {
                         if reopen {
                             if let Some(mut old) = slot.take() {
+                                let _timeout = TimeoutGuard::enter(&transport.session, 2_000);
                                 let _ = old.close();
                                 let _ = old.wait_close();
                                 drop(old);
@@ -2171,7 +2395,11 @@ impl Worker<'_> {
             && (self.profile.options.browser == Browser::Sftp
                 || workspace_mode == WorkspaceMode::SftpOnly);
         if open_sftp {
-            match transport.session.sftp() {
+            let sftp_res = {
+                let _timeout = TimeoutGuard::enter(&transport.session, 4_000);
+                transport.session.sftp()
+            };
+            match sftp_res {
                 Ok(sftp) => transport.sftp = Some(sftp),
                 Err(error) => {
                     let error = Arc::new(anyhow::Error::new(error));
@@ -2228,10 +2456,10 @@ impl Worker<'_> {
         let wake_tcp = self
             .socket
             .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().and_then(|s| s.try_clone().ok()));
-        let (_, placeholder) = Port::new();
-        let owned = std::mem::replace(terminal, placeholder);
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .and_then(|s| s.try_clone().ok());
+        let owned = std::mem::replace(terminal, Port::placeholder());
         ACTIVE_PUMP.with(|slot| {
             *slot.borrow_mut() = Some((owned, channel, transport.session.clone()))
         });
@@ -2416,19 +2644,38 @@ impl Worker<'_> {
                     }
                 }
                 let forward_active = forward_manager.pump(&transport.session);
-                if let Ok(mut snap) = forward_snapshot.lock() {
+                for err_msg in forward_manager.take_errors() {
+                    if let Some(tx) = forward_tx.as_ref() {
+                        let _ = tx.send(crate::ssh_port_forward::ForwardEvent::Error {
+                            message: err_msg,
+                        });
+                    }
+                }
+                {
+                    let mut snap = forward_snapshot
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
                     snap.active_streams = forward_manager.active_stream_count();
+                    snap.stats = forward_manager.rule_stats();
                 }
                 if let Some(ev_rx) = forward_event_rx.as_ref() {
                     drain_forward_events(ev_rx, &forward_snapshot);
                 }
-                if !active_interactive_recent(INTERACTIVE_GRACE) {
-                    keepalive_monitor.probe_if_due(&transport.session, Instant::now())?;
+                if let Some(rx_at) = active_last_inbound_rx_at() {
+                    keepalive_monitor.record_inbound_rx(rx_at);
                 }
+                if forward_active {
+                    keepalive_monitor.record_inbound_rx(Instant::now());
+                }
+                keepalive_monitor.probe_if_due(&transport.session, Instant::now())?;
                 if let Some(rx) = intake_rx.as_ref() {
                     while let Ok(task) = rx.try_recv() {
                         if transport.sftp.is_none() && !shell_only {
-                            if let Ok(sftp) = transport.session.sftp() {
+                            let sftp_res = {
+                                let _timeout = TimeoutGuard::enter(&transport.session, 4_000);
+                                transport.session.sftp()
+                            };
+                            if let Ok(sftp) = sftp_res {
                                 transport.sftp = Some(sftp);
                             }
                         }
@@ -2459,12 +2706,13 @@ impl Worker<'_> {
                         let outcome = if shell_only {
                             Err("Host tools exec is disabled in shell-only mode".to_owned())
                         } else {
-                            run_oneshot_exec(
+                            run_oneshot_exec_with_forwards(
                                 &transport.session,
                                 &req.command,
                                 Duration::from_secs(5),
                                 512 * 1024,
                                 self.stop,
+                                Some(&mut forward_manager),
                             )
                             .map_err(|err| format!("{err:#}"))
                         };
@@ -2498,7 +2746,13 @@ impl Worker<'_> {
                                 } else {
                                     Duration::from_millis(4)
                                 };
-                                if waiter.wait_io_directions(poll_tcp, true, false, timeout) {
+                                let (woken, tcp_readable) = waiter.wait_io_directions_detail(
+                                    poll_tcp, true, false, timeout,
+                                );
+                                if tcp_readable {
+                                    keepalive_monitor.record_inbound_rx(Instant::now());
+                                }
+                                if woken {
                                     continue;
                                 }
                                 match receive.try_recv() {
@@ -2544,10 +2798,11 @@ impl Worker<'_> {
                                     }
                                     continue;
                                 }
-                                if let Some(snapshot) = cross_os_poller.poll_if_due(
+                                if let Some(snapshot) = cross_os_poller.poll_if_due_with_forwards(
                                     &transport.session,
                                     self.stop,
                                     keepalive_monitor.is_paused(),
+                                    Some(&mut forward_manager),
                                 ) {
                                     let mem_pct = snapshot.memory.as_ref().and_then(|m| {
                                         (m.total_kib > 0).then(|| {
@@ -2590,7 +2845,11 @@ impl Worker<'_> {
                                 && !self.stop.load(Ordering::Relaxed)
                                 && !request.cancel.load(Ordering::Relaxed) =>
                         {
-                            if let Ok(reopened) = transport.session.sftp() {
+                            let reopened_res = {
+                                let _timeout = TimeoutGuard::enter(&transport.session, 4_000);
+                                transport.session.sftp()
+                            };
+                            if let Ok(reopened) = reopened_res {
                                 transport.sftp = Some(reopened);
                                 proc_poller.reset();
                                 if request.operation.can_retry() {

@@ -547,8 +547,8 @@ mod platform {
                             if IsWindowVisible(root) == 0 || IsIconic(root) != 0 {
                                 let show = if IsIconic(root) != 0 { SW_RESTORE } else { SW_SHOW };
                                 ShowWindow(root, show);
-                                SetForegroundWindow(root);
                             }
+                            SetForegroundWindow(root);
                         }
                     }
                     (*state).ctx.request_repaint();

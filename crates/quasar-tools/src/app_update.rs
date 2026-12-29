@@ -540,6 +540,7 @@ fn write_protocol_handoff(path: &std::path::Path, content: &str) -> Result<()> {
     let mut file = options.open(path)?;
     file.write_all(content.as_bytes())?;
     file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -636,12 +637,31 @@ fn retry_delay(failures: u32) -> Duration {
 
 type Version = [u16; 4];
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Platform {
     #[cfg_attr(not(windows), allow(dead_code))]
     Windows,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     Fedora(u16),
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    LinuxGeneric,
+}
+
+fn parse_linux_generic_version(tag: &str) -> Option<Version> {
+    let tag = tag.strip_prefix('v').unwrap_or(tag);
+    if let Some((base, release)) = tag.split_once('-') {
+        if base.split('.').count() == 3 {
+            if let Some((revision, suffix)) = release.split_once(".fc") {
+                if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+                    return version(&format!("{base}.{revision}"));
+                }
+            }
+            if !release.is_empty() && release.bytes().all(|b| b.is_ascii_digit()) {
+                return version(&format!("{base}.{release}"));
+            }
+        }
+    }
+    version(tag)
 }
 
 impl Platform {
@@ -657,20 +677,43 @@ impl Platform {
                 }
                 version(&format!("{base}.{revision}"))
             }
+            Self::LinuxGeneric => parse_linux_generic_version(tag),
+        }
+    }
+
+    fn matches_mode(self, mode: CheckMode, current: Version, candidate: Version) -> bool {
+        if matches!(self, Self::LinuxGeneric) && current[3] == 0 {
+            let cur3 = [current[0], current[1], current[2]];
+            let cand3 = [candidate[0], candidate[1], candidate[2]];
+            return match mode {
+                CheckMode::Upgrade => cand3 > cur3,
+                CheckMode::Downgrade => cand3 < cur3,
+            };
+        }
+        mode.matches(current, candidate)
+    }
+
+    fn matches_release_branch(self, target_commitish: &str) -> bool {
+        match self {
+            Self::Windows => target_commitish == "windows",
+            Self::Fedora(_) => target_commitish == "linux",
+            Self::LinuxGeneric => matches!(target_commitish, "linux" | "main" | "windows"),
         }
     }
 
     fn asset_name(self, version: &str) -> String {
         match self {
             Self::Windows => format!("QUASAR-{version}-win64.zip"),
-            Self::Fedora(_) => format!("quasar-terminal-{version}.x86_64.rpm"),
+            Self::Fedora(_) | Self::LinuxGeneric => {
+                format!("quasar-terminal-{version}.x86_64.rpm")
+            }
         }
     }
 
     fn branch(self) -> &'static str {
         match self {
             Self::Windows => "windows",
-            Self::Fedora(_) => "linux",
+            Self::Fedora(_) | Self::LinuxGeneric => "linux",
         }
     }
 
@@ -689,18 +732,23 @@ impl Platform {
                 if let Some(t) = trace.as_deref_mut() {
                     t.log(
                         "PLATFORM",
-                        format!("Ineligible: build version '{version}' has no '.fc' suffix"),
+                        format!(
+                            "Build version '{version}' has no '.fc' suffix; using LinuxGeneric browser-download update check"
+                        ),
                     );
                 }
-                return None;
+                return Some(Self::LinuxGeneric);
             };
             let os = match std::fs::read_to_string("/etc/os-release") {
                 Ok(text) => text,
                 Err(err) => {
                     if let Some(t) = trace.as_deref_mut() {
-                        t.log("PLATFORM", format!("Ineligible: cannot read /etc/os-release: {err}"));
+                        t.log(
+                            "PLATFORM",
+                            format!("Cannot read /etc/os-release ({err}); using LinuxGeneric update check"),
+                        );
                     }
-                    return None;
+                    return Some(Self::LinuxGeneric);
                 }
             };
             let field = |key| {
@@ -731,11 +779,16 @@ impl Platform {
                 || !pkexec_ok
             {
                 if let Some(t) = trace.as_deref_mut() {
-                    t.log("PLATFORM", "Fedora platform check FAILED (see fields above)");
+                    t.log(
+                        "PLATFORM",
+                        "Not an eligible Fedora dnf5 RPM install; falling back to LinuxGeneric browser-download update check",
+                    );
                 }
-                return None;
+                return Some(Self::LinuxGeneric);
             }
-            let parsed = distro.parse().ok()?;
+            let Some(parsed) = distro.parse().ok() else {
+                return Some(Self::LinuxGeneric);
+            };
             if let Some(t) = trace.as_deref_mut() {
                 t.log("PLATFORM", format!("Detected eligible Fedora {parsed} RPM install"));
             }
@@ -796,6 +849,15 @@ struct Release {
     signature_size: Option<u64>,
 }
 
+impl Release {
+    fn is_manual_download(&self) -> bool {
+        self.sha256.is_empty()
+            && self
+                .url
+                .starts_with("https://github.com/qzartec/quasar/releases/tag/")
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 struct UpdatePreferences {
@@ -831,20 +893,32 @@ fn collect_release_notes(
     platform: Platform,
     eligible: &impl Fn(Version) -> bool,
 ) -> Vec<(Version, String, String)> {
-    releases
+    let mut entries: Vec<(Version, u8, String, String)> = releases
         .iter()
         .filter(|release| {
-            !release.draft && !release.prerelease && release.target_commitish == platform.branch()
+            !release.draft
+                && !release.prerelease
+                && platform.matches_release_branch(&release.target_commitish)
         })
         .filter_map(|release| {
             let number = platform.number(&release.tag_name)?;
             if !eligible(number) {
                 return None;
             }
+            let priority = if release.target_commitish == platform.branch() {
+                0u8
+            } else {
+                1u8
+            };
             let version = release.tag_name.trim_start_matches('v').to_owned();
             let cleaned = clean_release_notes(release.body.as_deref().unwrap_or_default());
-            Some((number, version, cleaned))
+            Some((number, priority, version, cleaned))
         })
+        .collect();
+    entries.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    entries
+        .into_iter()
+        .map(|(number, _, version, cleaned)| (number, version, cleaned))
         .collect()
 }
 
@@ -913,7 +987,9 @@ fn select_release_with_notes(
     let (target_number, mut selected) = releases
         .into_iter()
         .filter(|release| {
-            !release.draft && !release.prerelease && release.target_commitish == platform.branch()
+            !release.draft
+                && !release.prerelease
+                && platform.matches_release_branch(&release.target_commitish)
         })
         .filter_map(|release| {
             let number = platform.number(&release.tag_name)?;
@@ -921,12 +997,47 @@ fn select_release_with_notes(
                 return None;
             }
             let version = release.tag_name.trim_start_matches('v');
+            let branch_rank: u8 = if release.target_commitish == platform.branch() {
+                1
+            } else {
+                0
+            };
+            if matches!(platform, Platform::LinuxGeneric) {
+                if release.tag_name.is_empty()
+                    || !release
+                        .tag_name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+                {
+                    return None;
+                }
+                let notes = clean_release_notes(release.body.as_deref().unwrap_or_default());
+                let page_url = format!(
+                    "https://github.com/qzartec/quasar/releases/tag/{}",
+                    release.tag_name
+                );
+                return Some((
+                    number,
+                    branch_rank,
+                    Release {
+                        version: version.into(),
+                        notes,
+                        url: page_url,
+                        size: 0,
+                        sha256: String::new(),
+                        channel: platform.branch().to_owned(),
+                        signature_url: None,
+                        signature_size: None,
+                    },
+                ));
+            }
             let preferred_names: Vec<String> = match platform {
                 Platform::Windows => vec![
                     format!("QUASAR-{version}-win64-setup.exe"),
                     platform.asset_name(version),
                 ],
                 Platform::Fedora(_) => vec![platform.asset_name(version)],
+                Platform::LinuxGeneric => unreachable!(),
             };
             let (name, url, asset) = preferred_names.into_iter().find_map(|candidate_name| {
                 let candidate_url = format!("{DOWNLOADS}/{}/{candidate_name}", release.tag_name);
@@ -973,6 +1084,7 @@ fn select_release_with_notes(
             let notes = clean_release_notes(release.body.as_deref().unwrap_or_default());
             Some((
                 number,
+                branch_rank,
                 Release {
                     version: version.into(),
                     notes,
@@ -985,7 +1097,8 @@ fn select_release_with_notes(
                 },
             ))
         })
-        .max_by_key(|(number, _)| *number)?;
+        .max_by_key(|(number, branch_rank, _)| (*number, *branch_rank))
+        .map(|(number, _, release)| (number, release))?;
     if aggregate_notes {
         let composed = compose_release_notes(&notes_entries, target_number);
         if !composed.is_empty() {
@@ -1536,7 +1649,7 @@ fn check_latest_update_with_trace(
             discover_from_with_notes_traced(
                 RELEASES,
                 platform,
-                |candidate| mode.matches(number, candidate),
+                |candidate| platform.matches_mode(mode, number, candidate),
                 etag.as_deref(),
                 !mode.is_downgrade(),
                 Some(trace),
@@ -1588,13 +1701,44 @@ fn latest_update_for_mode(
             Duration::from_secs(70),
             discover_with_notes_traced(
                 platform,
-                |candidate| mode.matches(number, candidate),
+                |candidate| platform.matches_mode(mode, number, candidate),
                 !mode.is_downgrade(),
                 Some(trace),
             ),
         )
         .await?
     })
+}
+
+const DOWNLOAD_BACKOFF_MS: [u64; 7] = [0, 500, 1_000, 2_000, 4_000, 8_000, 15_000];
+
+fn validate_content_range(header: &str, expected_start: u64, expected_total: u64) -> bool {
+    let Some(rest) = header.trim().strip_prefix("bytes ") else {
+        return false;
+    };
+    let Some((range_part, total_part)) = rest.trim().split_once('/') else {
+        return false;
+    };
+    let Some((start_str, end_str)) = range_part.trim().split_once('-') else {
+        return false;
+    };
+    let Ok(start) = start_str.trim().parse::<u64>() else {
+        return false;
+    };
+    let Ok(end) = end_str.trim().parse::<u64>() else {
+        return false;
+    };
+    if start != expected_start || end < start {
+        return false;
+    }
+    let total_str = total_part.trim();
+    if total_str == "*" {
+        return expected_total == 0 || end < expected_total;
+    }
+    let Ok(total) = total_str.parse::<u64>() else {
+        return false;
+    };
+    total == expected_total && end < total
 }
 
 async fn download(
@@ -1656,19 +1800,31 @@ async fn download(
     let mut percent = 0;
     let mut next_log_milestone: u64 = 25;
     let mut last_error: Option<anyhow::Error> = None;
-    for attempt in 0..4u32 {
+    let mut sticky_proxy_mode: Option<bool> = None;
+    for (attempt, &delay_ms) in DOWNLOAD_BACKOFF_MS.iter().enumerate() {
         ensure!(
             !cancel.load(Ordering::Relaxed),
             "Update download was canceled."
         );
-        if attempt > 0 {
-            tokio::time::sleep(Duration::from_millis(500 * u64::from(attempt))).await;
-            ensure!(
-                !cancel.load(Ordering::Relaxed),
-                "Update download was canceled."
-            );
+        if delay_ms > 0 {
+            let mut slept = 0u64;
+            while slept < delay_ms {
+                let step = (delay_ms - slept).min(100);
+                tokio::time::sleep(Duration::from_millis(step)).await;
+                slept += step;
+                ensure!(
+                    !cancel.load(Ordering::Relaxed),
+                    "Update download was canceled."
+                );
+            }
         }
-        let allow_system_proxy = !is_loopback && (attempt % 2 == 0);
+        let allow_system_proxy = if is_loopback {
+            false
+        } else if let Some(sticky) = sticky_proxy_mode {
+            sticky
+        } else {
+            attempt % 2 == 0
+        };
         let mode_label = if allow_system_proxy {
             "system-proxy"
         } else {
@@ -1758,6 +1914,25 @@ async fn download(
             }
             return Err(err);
         }
+        if received > 0 && status == reqwest::StatusCode::PARTIAL_CONTENT {
+            if !validate_content_range(&content_range, received, release.size) {
+                if let Some(t) = trace.as_deref_mut() {
+                    t.log(
+                        "DOWNLOAD",
+                        format!(
+                            "HTTP 206 Content-Range mismatch (got '{content_range}', expected start={received} total={}): resetting partial file to 0",
+                            release.size
+                        ),
+                    );
+                }
+                file.seek(SeekFrom::Start(0))?;
+                file.set_len(0)?;
+                received = 0;
+                hash = Sha256::new();
+                percent = 0;
+                continue;
+            }
+        }
         if received > 0 && status == reqwest::StatusCode::OK {
             if let Some(t) = trace.as_deref_mut() {
                 t.log("DOWNLOAD", "Server ignored Range (HTTP 200): restarting download from 0");
@@ -1776,6 +1951,9 @@ async fn download(
                         !cancel.load(Ordering::Relaxed),
                         "Update download was canceled."
                     );
+                    if !chunk.is_empty() && !is_loopback && sticky_proxy_mode.is_none() {
+                        sticky_proxy_mode = Some(allow_system_proxy);
+                    }
                     received += chunk.len() as u64;
                     ensure!(
                         received <= release.size,
@@ -1879,6 +2057,7 @@ async fn download(
         "Update archive integrity check failed (SHA-256 mismatch)."
     );
     file.flush()?;
+    file.sync_all()?;
     Ok(())
 }
 
@@ -2848,6 +3027,7 @@ fn prepare_fedora(
         "Update preparation was canceled."
     );
     let platform = Platform::installed_traced(Some(trace))
+        .filter(|p| matches!(p, Platform::Fedora(_)))
         .context("Fedora package changed or /usr/bin/dnf5 / /usr/bin/pkexec missing")?;
     let installed = env!("QUASAR_RELEASE_VERSION");
     let version = platform
@@ -4163,7 +4343,9 @@ impl Update {
                     ui.add_space(6.0);
                     ui.separator();
                     ui.add_space(4.0);
-                    let action_key = if self.mode.is_downgrade() {
+                    let action_key = if release.is_manual_download() {
+                        "msg.5a07ca917db2234d"
+                    } else if self.mode.is_downgrade() {
                         "msg.baca5006eaf61fdd"
                     } else {
                         "msg.8a858910555f7754"
@@ -4206,6 +4388,8 @@ impl Update {
                 } else if self.remind_later(&version, self.current_unix_secs()).is_err() {
                     keep_confirm_open = true;
                 }
+            } else if install && open && release.is_manual_download() {
+                ctx.open_url(egui::OpenUrl::new_tab(release.url.clone()));
             } else if install && open {
                 let generation = crate::ui_dialogs::application_exit_generation(ctx);
                 let (tx, rx) = mpsc::channel();

@@ -1,6 +1,3 @@
-//! Fixed-size, zero-allocation-per-frame motion controller implementing the
-//! "Zero-Waste Motion" choreography for Troy Disk Auditor.
-
 use std::f32::consts::TAU;
 
 use troy_model::{MotionPreset, NodeId, Rgba8};
@@ -8,24 +5,21 @@ use troy_model::{MotionPreset, NodeId, Rgba8};
 use crate::layout::Point2;
 use crate::spring::{SpringParams, SpringState};
 
-/// Maximum number of concentric rings driven by Blossom Unfurl stagger.
 pub const MAX_BLOSSOM_RINGS: usize = 8;
-/// Stagger delay between consecutive rings during Blossom Unfurl (35 ms).
 pub const BLOSSOM_STAGGER_SEC: f32 = 0.035;
-/// Fixed pool capacity for Gravitational Arc ghost petals flying to the Collector.
 pub const MAX_GHOST_PETALS: usize = 4;
-/// Fixed pool capacity for simultaneous Post-Delete Collapse animations.
 pub const MAX_COLLAPSE_ANIMS: usize = 8;
-/// Maximum Sonar/Orbital Sweep step frequency in `FullMotion` mode (Hz).
 pub const SCAN_THROTTLE_HZ: f32 = 30.0;
-/// Maximum Sonar/Orbital Sweep step frequency in `Eco` mode (Hz).
 pub const ECO_SCAN_THROTTLE_HZ: f32 = 20.0;
-/// Opacity multiplier for unrelated sectors during Lineage Spotlight (`1.0 → 0.72`).
 pub const SPOTLIGHT_DIM_FACTOR: f32 = 0.72;
-/// Radial hover lift in logical pixels (`+4..6 px`).
 pub const HOVER_LIFT_PX: f32 = 5.0;
 
-/// Ghost petal travelling along a quadratic Bézier arc into the Collector dock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverTarget {
+    Node(NodeId),
+    SmallerGroup(NodeId),
+}
+
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct GhostPetal {
     pub start: Point2,
@@ -36,10 +30,13 @@ pub struct GhostPetal {
 }
 
 impl GhostPetal {
-    /// Evaluates the quadratic Bézier curve at normalized parameter `t ∈ [0, 1]`.
     #[must_use]
     pub fn sample(&self, t: f32) -> Point2 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
         let u = 1.0 - t;
         let uu = u * u;
         let tt = t * t;
@@ -50,47 +47,41 @@ impl GhostPetal {
         )
     }
 
-    /// Current interpolated position along the arc.
     #[must_use]
     pub fn current_pos(&self) -> Point2 {
-        self.sample(self.progress.value)
+        self.sample(self.progress.value_f32())
     }
 
-    /// Scale multiplier tapering as the ghost petal lands in the Collector.
     #[must_use]
     pub fn current_scale(&self) -> f32 {
-        let t = self.progress.value.clamp(0.0, 1.0);
+        let t = self.progress.value_f32().clamp(0.0, 1.0);
         1.0 - 0.55 * t
     }
 
-    /// Opacity multiplier fading cleanly on arrival.
     #[must_use]
     pub fn current_opacity(&self) -> f32 {
-        let t = self.progress.value.clamp(0.0, 1.0);
+        let t = self.progress.value_f32().clamp(0.0, 1.0);
         1.0 - 0.85 * t * t
     }
 }
 
-/// Active Post-Delete Collapse animation shrinking a deleted sector's angular span `Δθ → 0°`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CollapseAnim {
     pub node_id: NodeId,
     pub start_angle: f32,
     pub initial_span: f32,
     pub ring: u8,
-    /// Factor animating from `1.0` down to `0.0`.
+    pub color: Option<Rgba8>,
     pub factor: SpringState,
 }
 
 impl CollapseAnim {
-    /// Current remaining angular span in radians.
     #[must_use]
     pub fn current_span(&self) -> f32 {
-        self.initial_span * self.factor.value.clamp(0.0, 1.0)
+        self.initial_span * self.factor.value_f32().clamp(0.0, 1.0)
     }
 }
 
-/// Fluid Polar Morph Zoom interpolation state (`[θ₀, θ₁, r₀, r₁] ↔ 360°`).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PolarMorphState {
     pub active: bool,
@@ -98,7 +89,6 @@ pub struct PolarMorphState {
     pub from_end_angle: f32,
     pub from_inner_radius: f32,
     pub from_outer_radius: f32,
-    /// Progress `0.0` (source wedge) → `1.0` (full 360° ring).
     pub progress: SpringState,
 }
 
@@ -116,10 +106,9 @@ impl Default for PolarMorphState {
 }
 
 impl PolarMorphState {
-    /// Returns the interpolated `(start_angle, end_angle, inner_radius, outer_radius)`.
     #[must_use]
     pub fn interpolated_arc(&self, target_inner: f32, target_outer: f32) -> (f32, f32, f32, f32) {
-        let t = self.progress.value.clamp(0.0, 1.0);
+        let t = self.progress.value_f32().clamp(0.0, 1.0);
         let full_start = -std::f32::consts::FRAC_PI_2;
         let full_end = full_start + TAU;
         let start = lerp(self.from_start_angle, full_start, t);
@@ -130,45 +119,35 @@ impl PolarMorphState {
     }
 }
 
-/// Fixed-size, zero-heap-allocation-per-frame animation controller.
-///
-/// Guaranteed `std::mem::size_of::<MotionController>() < 65_536` (typically `< 1 KB`).
 #[derive(Debug, Clone)]
 pub struct MotionController {
     preset: MotionPreset,
 
-    // Sonar / Orbital Sweep (throttled ≤ 30 Hz)
     scan_active: bool,
     scan_phase: f32,
     scan_accum_sec: f32,
 
-    // Blossom Unfurl (stagger 35 ms per ring)
     blossom_active: bool,
     blossom_elapsed_sec: f32,
     blossom_rings: [SpringState; MAX_BLOSSOM_RINGS],
 
-    // Fluid Polar Morph Zoom
     zoom_morph: PolarMorphState,
 
-    // Magnetic Hover & Lineage Spotlight
     hovered_sector: Option<usize>,
-    // Keep outgoing sectors alive while the pointer moves across ring boundaries.
+    hovered_target: Option<HoverTarget>,
     lifts: [Option<(usize, SpringState)>; 12],
+    target_lifts: [Option<(HoverTarget, SpringState)>; 12],
     spotlight_dim: SpringState,
     hub_crossfade: SpringState,
 
-    // Gravitational Arc pool (≤ 4)
     ghost_petals: [Option<GhostPetal>; MAX_GHOST_PETALS],
 
-    // Post-Delete Collapse pool (≤ 8)
     collapses: [Option<CollapseAnim>; MAX_COLLAPSE_ANIMS],
 
-    // Collector Pill Bounce & Rolling Counter
     pill_bounce: SpringState,
     rolling_bytes: SpringState,
     rolling_rate: SpringState,
 
-    // Cached active flag updated after every tick/trigger for O(1) idle checks
     has_active_springs: bool,
 }
 
@@ -179,7 +158,6 @@ impl Default for MotionController {
 }
 
 impl MotionController {
-    /// Creates an idle controller with the given [`MotionPreset`].
     #[must_use]
     pub fn new(preset: MotionPreset) -> Self {
         Self {
@@ -192,7 +170,9 @@ impl MotionController {
             blossom_rings: [SpringState::new(1.0); MAX_BLOSSOM_RINGS],
             zoom_morph: PolarMorphState::default(),
             hovered_sector: None,
+            hovered_target: None,
             lifts: [None; 12],
+            target_lifts: [None; 12],
             spotlight_dim: SpringState::new(1.0),
             hub_crossfade: SpringState::new(0.0),
             ghost_petals: [None; MAX_GHOST_PETALS],
@@ -204,14 +184,11 @@ impl MotionController {
         }
     }
 
-    /// Returns the active [`MotionPreset`].
     #[must_use]
     pub const fn preset(&self) -> MotionPreset {
         self.preset
     }
 
-    /// Switches the motion preset. Switching to [`MotionPreset::Reduced`] immediately snaps
-    /// all active springs and clears decorative ghost petals and collapse animations.
     pub fn set_preset(&mut self, preset: MotionPreset) {
         self.preset = preset;
         if preset == MotionPreset::Reduced {
@@ -219,33 +196,29 @@ impl MotionController {
         }
     }
 
-    /// Starts the throttled Sonar/Orbital Sweep animation.
     pub fn start_scan(&mut self) {
         self.scan_active = true;
         self.scan_accum_sec = 0.0;
     }
 
-    /// Stops the Sonar/Orbital Sweep animation.
     pub fn stop_scan(&mut self) {
         self.scan_active = false;
         self.scan_accum_sec = 0.0;
     }
 
-    /// Returns `true` if the Sonar/Orbital Sweep is active.
     #[must_use]
     pub const fn is_scanning(&self) -> bool {
         self.scan_active
     }
 
-    /// Current orbital sweep phase in `[0.0, 1.0)`.
     #[must_use]
     pub const fn scan_phase(&self) -> f32 {
         self.scan_phase
     }
 
-    /// Triggers the staggered Blossom Unfurl ring reveal.
     pub fn trigger_blossom(&mut self) {
         self.lifts.fill(None);
+        self.target_lifts.fill(None);
         self.zoom_morph = PolarMorphState::default();
         if self.preset == MotionPreset::Reduced {
             for ring in &mut self.blossom_rings {
@@ -266,13 +239,11 @@ impl MotionController {
         self.has_active_springs = true;
     }
 
-    /// Returns the reveal progress (`0 → 1`, with gentle overshoot in `FullMotion`) for `ring`.
     #[must_use]
     pub fn blossom_ring_progress(&self, ring: usize) -> f32 {
-        self.blossom_rings.get(ring).map_or(1.0, |s| s.value)
+        self.blossom_rings.get(ring).map_or(1.0, SpringState::value_f32)
     }
 
-    /// Starts a Fluid Polar Morph Zoom from source wedge polar bounds into a full 360° ring.
     pub fn trigger_zoom_morph(
         &mut self,
         from_start_angle: f32,
@@ -280,10 +251,17 @@ impl MotionController {
         from_inner_radius: f32,
         from_outer_radius: f32,
     ) {
-        // A new root replaces an unfinished reveal, including rapid navigation.
+        if !from_start_angle.is_finite()
+            || !from_end_angle.is_finite()
+            || !from_inner_radius.is_finite()
+            || !from_outer_radius.is_finite()
+        {
+            return;
+        }
         self.blossom_active = false;
-        self.blossom_rings.fill(SpringState::new(1.));
+        self.blossom_rings.fill(SpringState::new(1.0));
         self.lifts.fill(None);
+        self.target_lifts.fill(None);
         self.zoom_morph.from_start_angle = from_start_angle;
         self.zoom_morph.from_end_angle = from_end_angle;
         self.zoom_morph.from_inner_radius = from_inner_radius;
@@ -302,49 +280,50 @@ impl MotionController {
         self.has_active_springs = true;
     }
 
-    /// Read-only access to the current polar morph zoom state.
     #[must_use]
     pub const fn zoom_morph(&self) -> &PolarMorphState {
         &self.zoom_morph
     }
 
-    /// Updates the hovered sector, driving Magnetic Hover lift, Lineage Spotlight dimming,
-    /// and center hub cross-fade.
     pub fn set_hovered_sector(&mut self, sector: Option<usize>) {
-        if self.hovered_sector == sector {
+        if self.hovered_sector == sector && self.hovered_target.is_none() {
             return;
         }
         self.hovered_sector = sector;
-        let is_hovered = sector.is_some();
+        self.hovered_target = None;
         for (_, lift) in self.lifts.iter_mut().flatten() {
             lift.set_target(0.0);
         }
-        if let Some(id) = sector {
-            // Re-entering a settling sector preserves its position and velocity.
-            let idx = self
-                .lifts
-                .iter()
-                .position(|v| v.is_some_and(|(i, _)| i == id))
-                .or_else(|| self.lifts.iter().position(Option::is_none))
-                .unwrap_or_else(|| {
-                    self.lifts
-                        .iter()
-                        .enumerate()
-                        .min_by(|(_, a), (_, b)| a.unwrap().1.value.total_cmp(&b.unwrap().1.value))
-                        .unwrap()
-                        .0
-                });
-            if !self.lifts[idx].is_some_and(|(i, _)| i == id) {
-                self.lifts[idx] = Some((id, SpringState::new(0.0)));
-            }
-            self.lifts[idx]
-                .as_mut()
-                .unwrap()
-                .1
-                .set_target(HOVER_LIFT_PX);
+        for (_, lift) in self.target_lifts.iter_mut().flatten() {
+            lift.set_target(0.0);
         }
+        if let Some(id) = sector {
+            upsert_lift(&mut self.lifts, id, f64::from(HOVER_LIFT_PX));
+        }
+        self.apply_hover_targets(sector.is_some());
+    }
+
+    pub fn set_hovered_target(&mut self, target: Option<HoverTarget>) {
+        if self.hovered_target == target && self.hovered_sector.is_none() {
+            return;
+        }
+        self.hovered_target = target;
+        self.hovered_sector = None;
+        for (_, lift) in self.lifts.iter_mut().flatten() {
+            lift.set_target(0.0);
+        }
+        for (_, lift) in self.target_lifts.iter_mut().flatten() {
+            lift.set_target(0.0);
+        }
+        if let Some(t) = target {
+            upsert_lift(&mut self.target_lifts, t, f64::from(HOVER_LIFT_PX));
+        }
+        self.apply_hover_targets(target.is_some());
+    }
+
+    fn apply_hover_targets(&mut self, is_hovered: bool) {
         self.spotlight_dim.set_target(if is_hovered {
-            SPOTLIGHT_DIM_FACTOR
+            f64::from(SPOTLIGHT_DIM_FACTOR)
         } else {
             1.0
         });
@@ -360,50 +339,68 @@ impl MotionController {
         }
     }
 
-    /// Currently hovered sector index, if any.
     #[must_use]
     pub const fn hovered_sector(&self) -> Option<usize> {
         self.hovered_sector
     }
 
-    /// Current radial hover lift in pixels (`0.0..=HOVER_LIFT_PX`).
+    #[must_use]
+    pub const fn hovered_target(&self) -> Option<HoverTarget> {
+        self.hovered_target
+    }
+
     #[must_use]
     pub fn hover_lift_px(&self) -> f32 {
+        if let Some(target) = self.hovered_target {
+            return self.target_lift_px(target);
+        }
         self.sector_lifts()
             .find(|(id, _)| Some(*id) == self.hovered_sector)
             .map_or(0.0, |(_, v)| v)
     }
 
-    /// Per-sector travel in points, including sectors still springing back.
+    #[must_use]
+    pub fn target_lift_px(&self, target: HoverTarget) -> f32 {
+        self.target_lifts()
+            .find(|(t, _)| *t == target)
+            .map_or(0.0, |(_, v)| v)
+    }
+
     pub fn sector_lifts(&self) -> impl Iterator<Item = (usize, f32)> + '_ {
         self.lifts
             .iter()
             .flatten()
-            .map(|(id, s)| (*id, s.value.clamp(0.0, HOVER_LIFT_PX)))
+            .map(|(id, s)| (*id, s.value_f32().clamp(0.0, HOVER_LIFT_PX)))
+    }
+
+    pub fn target_lifts(&self) -> impl Iterator<Item = (HoverTarget, f32)> + '_ {
+        self.target_lifts
+            .iter()
+            .flatten()
+            .map(|(t, s)| (*t, s.value_f32().clamp(0.0, HOVER_LIFT_PX)))
     }
 
     fn snap_lifts(&mut self) {
         self.lifts.fill(None);
+        self.target_lifts.fill(None);
         self.lifts[0] = self
             .hovered_sector
-            .map(|id| (id, SpringState::new(HOVER_LIFT_PX)));
+            .map(|id| (id, SpringState::new(f64::from(HOVER_LIFT_PX))));
+        self.target_lifts[0] = self
+            .hovered_target
+            .map(|t| (t, SpringState::new(f64::from(HOVER_LIFT_PX))));
     }
 
-    /// Current Lineage Spotlight dim multiplier for unrelated sectors (`1.0 → 0.72`).
     #[must_use]
     pub const fn spotlight_dim(&self) -> f32 {
-        self.spotlight_dim.value
+        self.spotlight_dim.value_f32()
     }
 
-    /// Current center hub text cross-fade progress (`0.0` = root, `1.0` = hovered).
     #[must_use]
     pub const fn hub_crossfade(&self) -> f32 {
-        self.hub_crossfade.value
+        self.hub_crossfade.value_f32()
     }
 
-    /// Spawns a Gravitational Arc ghost petal in the fixed pool of 4.
-    ///
-    /// Returns `false` and performs a no-op in [`MotionPreset::Eco`] or [`MotionPreset::Reduced`].
     pub fn spawn_ghost_petal(
         &mut self,
         start: Point2,
@@ -412,6 +409,15 @@ impl MotionController {
         color: Rgba8,
     ) -> bool {
         if self.preset != MotionPreset::FullMotion {
+            return false;
+        }
+        if !start.x.is_finite()
+            || !start.y.is_finite()
+            || !control.x.is_finite()
+            || !control.y.is_finite()
+            || !end.x.is_finite()
+            || !end.y.is_finite()
+        {
             return false;
         }
         let petal = GhostPetal {
@@ -428,9 +434,8 @@ impl MotionController {
         if let Some(slot) = self.ghost_petals.iter_mut().find(|s| s.is_none()) {
             *slot = Some(petal);
         } else {
-            // Pool full: replace the petal closest to completion.
             let mut best_idx = 0;
-            let mut best_val = -1.0f32;
+            let mut best_val = -1.0f64;
             for (idx, existing) in self.ghost_petals.iter().enumerate() {
                 if let Some(p) = existing {
                     if p.progress.value > best_val {
@@ -445,15 +450,11 @@ impl MotionController {
         true
     }
 
-    /// Read-only view of the fixed ghost petal pool.
     #[must_use]
     pub const fn ghost_petals(&self) -> &[Option<GhostPetal>; MAX_GHOST_PETALS] {
         &self.ghost_petals
     }
 
-    /// Spawns a Post-Delete Collapse animation in the fixed pool of 8.
-    ///
-    /// Returns `false` and performs a no-op in [`MotionPreset::Reduced`].
     pub fn spawn_collapse(
         &mut self,
         node_id: NodeId,
@@ -461,26 +462,65 @@ impl MotionController {
         initial_span: f32,
         ring: u8,
     ) -> bool {
-        if self.preset == MotionPreset::Reduced {
+        if self.preset == MotionPreset::Reduced
+            || !start_angle.is_finite()
+            || !initial_span.is_finite()
+        {
             return false;
         }
-        let anim = CollapseAnim {
+        self.push_collapse(CollapseAnim {
             node_id,
             start_angle,
             initial_span: initial_span.max(0.0),
             ring,
+            color: None,
             factor: SpringState {
                 value: 1.0,
                 target: 0.0,
                 velocity: 0.0,
             },
-        };
+        });
+        true
+    }
+
+    pub fn spawn_collapse_at(
+        &mut self,
+        angle_start: f32,
+        angle_end: f32,
+        ring: u8,
+        color: Rgba8,
+    ) -> bool {
+        if self.preset == MotionPreset::Reduced
+            || !angle_start.is_finite()
+            || !angle_end.is_finite()
+        {
+            return false;
+        }
+        let span = (angle_end - angle_start).max(0.0);
+        if span <= 0.0 {
+            return false;
+        }
+        self.push_collapse(CollapseAnim {
+            node_id: NodeId::ROOT,
+            start_angle: angle_start,
+            initial_span: span,
+            ring,
+            color: Some(color),
+            factor: SpringState {
+                value: 1.0,
+                target: 0.0,
+                velocity: 0.0,
+            },
+        });
+        true
+    }
+
+    fn push_collapse(&mut self, anim: CollapseAnim) {
         if let Some(slot) = self.collapses.iter_mut().find(|s| s.is_none()) {
             *slot = Some(anim);
         } else {
-            // Pool full: replace the animation closest to completion.
             let mut best_idx = 0;
-            let mut best_factor = f32::INFINITY;
+            let mut best_factor = f64::INFINITY;
             for (idx, existing) in self.collapses.iter().enumerate() {
                 if let Some(c) = existing {
                     if c.factor.value < best_factor {
@@ -492,16 +532,13 @@ impl MotionController {
             self.collapses[best_idx] = Some(anim);
         }
         self.has_active_springs = true;
-        true
     }
 
-    /// Read-only view of the fixed collapse animation pool.
     #[must_use]
     pub const fn collapses(&self) -> &[Option<CollapseAnim>; MAX_COLLAPSE_ANIMS] {
         &self.collapses
     }
 
-    /// Triggers a tactile spring bounce on the Collector pill.
     pub fn trigger_pill_bounce(&mut self) {
         if self.preset == MotionPreset::Reduced {
             self.pill_bounce = SpringState::new(1.0);
@@ -513,15 +550,16 @@ impl MotionController {
         self.has_active_springs = true;
     }
 
-    /// Current Collector pill scale multiplier.
     #[must_use]
     pub const fn pill_scale(&self) -> f32 {
-        self.pill_bounce.value
+        self.pill_bounce.value_f32()
     }
 
-    /// Sets the target value for the rolling freed-bytes counter.
     pub fn set_rolling_bytes(&mut self, bytes: f64) {
-        let target_mb = (bytes / 1_000_000.0) as f32;
+        if !bytes.is_finite() {
+            return;
+        }
+        let target_mb = bytes.max(0.0) / 1_000_000.0;
         self.rolling_bytes.set_target(target_mb);
         if self.preset == MotionPreset::Reduced {
             self.rolling_bytes.snap_to_target();
@@ -530,15 +568,17 @@ impl MotionController {
         }
     }
 
-    /// Current interpolated rolling bytes value.
     #[must_use]
     pub fn rolling_bytes(&self) -> f64 {
-        f64::from(self.rolling_bytes.value.max(0.0)) * 1_000_000.0
+        self.rolling_bytes.value.max(0.0) * 1_000_000.0
     }
 
-    /// Sets the target value for the rolling scan rate (`files/s`).
     pub fn set_rolling_rate(&mut self, rate: f32) {
-        self.rolling_rate.set_target((rate.max(0.0)) / 1000.0);
+        if !rate.is_finite() {
+            return;
+        }
+        self.rolling_rate
+            .set_target(f64::from(rate.max(0.0)) / 1000.0);
         if self.preset == MotionPreset::Reduced {
             self.rolling_rate.snap_to_target();
         } else {
@@ -546,17 +586,11 @@ impl MotionController {
         }
     }
 
-    /// Current interpolated rolling scan rate (`files/s`).
     #[must_use]
     pub fn rolling_rate(&self) -> f32 {
-        self.rolling_rate.value.max(0.0) * 1000.0
+        (self.rolling_rate.value.max(0.0) * 1000.0) as f32
     }
 
-    /// Recommended repaint delay in seconds for the host event loop.
-    ///
-    /// - Returns `None` when completely idle (**0% GPU**).
-    /// - Returns `Some(0.0)` when springs need full-frame stepping.
-    /// - Returns `Some(1.0 / throttle_hz)` when only the Sonar/Orbital Sweep is active.
     #[must_use]
     pub fn next_repaint_delay(&self) -> Option<f32> {
         if self.has_active_springs {
@@ -569,14 +603,11 @@ impl MotionController {
         }
     }
 
-    /// Advances all active animations by `dt_sec`.
-    ///
-    /// Returns `true` if any animation or throttled scan sweep remains active, or `false`
-    /// once everything has settled (auto-sleep).
     pub fn tick(&mut self, dt_sec: f32) -> bool {
         if !dt_sec.is_finite() || dt_sec < 0.0 {
             return self.is_animating();
         }
+        let dt_sec = dt_sec.clamp(0.0, 0.5);
 
         let eco = self.preset == MotionPreset::Eco;
         let blossom_p = scale_params(SpringParams::blossom(), eco);
@@ -587,20 +618,25 @@ impl MotionController {
 
         let mut any_spring = false;
 
-        // 1. Throttled Sonar / Orbital Sweep
         if self.scan_active {
             let interval = 1.0 / self.effective_scan_hz();
+            if !self.scan_accum_sec.is_finite() {
+                self.scan_accum_sec = 0.0;
+            }
             self.scan_accum_sec += dt_sec;
             if self.scan_accum_sec >= interval {
                 let steps = (self.scan_accum_sec / interval).floor();
                 let consumed = steps * interval;
-                self.scan_accum_sec -= consumed;
-                // Complete one smooth orbital revolution every ~1.6 seconds.
-                self.scan_phase = (self.scan_phase + consumed / 1.6).rem_euclid(1.0);
+                self.scan_accum_sec = (self.scan_accum_sec - consumed).max(0.0);
+                let next_phase = (self.scan_phase + consumed / 1.6).rem_euclid(1.0);
+                self.scan_phase = if next_phase.is_finite() {
+                    next_phase
+                } else {
+                    0.0
+                };
             }
         }
 
-        // 2. Blossom Unfurl (stagger 35 ms per ring)
         if self.blossom_active {
             self.blossom_elapsed_sec += dt_sec;
             let mut blossom_running = false;
@@ -614,16 +650,23 @@ impl MotionController {
             any_spring |= blossom_running;
         }
 
-        // 3. Fluid Polar Morph Zoom
         if self.zoom_morph.active {
             let running = self.zoom_morph.progress.step(dt_sec, zoom_p);
             self.zoom_morph.active = running;
             any_spring |= running;
         }
 
-        // 4. Magnetic Hover, Lineage Spotlight & Hub Cross-fade
         let lift_params = scale_params(SpringParams::new(350.0, 34.0, 0.002), eco);
         for slot in &mut self.lifts {
+            if let Some((_, spring)) = slot {
+                if spring.step(dt_sec, lift_params) {
+                    any_spring = true;
+                } else if spring.target == 0.0 {
+                    *slot = None;
+                }
+            }
+        }
+        for slot in &mut self.target_lifts {
             if let Some((_, spring)) = slot {
                 if spring.step(dt_sec, lift_params) {
                     any_spring = true;
@@ -635,7 +678,6 @@ impl MotionController {
         any_spring |= self.spotlight_dim.step(dt_sec, hover_p);
         any_spring |= self.hub_crossfade.step(dt_sec, hover_p);
 
-        // 5. Gravitational Arc Ghost Petals
         for slot in &mut self.ghost_petals {
             if let Some(petal) = slot {
                 if petal.progress.step(dt_sec, zoom_p) {
@@ -646,7 +688,6 @@ impl MotionController {
             }
         }
 
-        // 6. Post-Delete Collapse animations
         for slot in &mut self.collapses {
             if let Some(anim) = slot {
                 if anim.factor.step(dt_sec, collapse_p) {
@@ -657,7 +698,6 @@ impl MotionController {
             }
         }
 
-        // 7. Collector Pill Bounce & Rolling Counters
         any_spring |= self.pill_bounce.step(dt_sec, hover_p);
         any_spring |= self.rolling_bytes.step(dt_sec, counter_p);
         any_spring |= self.rolling_rate.step(dt_sec, counter_p);
@@ -666,10 +706,14 @@ impl MotionController {
         self.is_animating()
     }
 
-    /// Returns `true` if any spring or scan sweep is currently active.
     #[must_use]
     pub const fn is_animating(&self) -> bool {
         self.has_active_springs || self.scan_active
+    }
+
+    #[must_use]
+    pub const fn has_active_springs(&self) -> bool {
+        self.has_active_springs
     }
 
     fn effective_scan_hz(&self) -> f32 {
@@ -701,6 +745,42 @@ impl MotionController {
     }
 }
 
+fn upsert_lift<K: Copy + PartialEq>(
+    slots: &mut [Option<(K, SpringState)>; 12],
+    key: K,
+    target: f64,
+) {
+    if let Some((_, spring)) = slots
+        .iter_mut()
+        .flatten()
+        .find(|(existing_key, _)| *existing_key == key)
+    {
+        spring.set_target(target);
+        return;
+    }
+
+    if let Some(empty_slot) = slots.iter_mut().find(|slot| slot.is_none()) {
+        let mut spring = SpringState::new(0.0);
+        spring.set_target(target);
+        *empty_slot = Some((key, spring));
+        return;
+    }
+
+    let mut evict_idx = 0usize;
+    let mut min_value = f64::INFINITY;
+    for (idx, slot) in slots.iter().enumerate() {
+        if let Some((_, spring)) = slot {
+            if spring.value < min_value {
+                min_value = spring.value;
+                evict_idx = idx;
+            }
+        }
+    }
+    let mut spring = SpringState::new(0.0);
+    spring.set_target(target);
+    slots[evict_idx] = Some((key, spring));
+}
+
 fn lerp(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -730,6 +810,7 @@ mod tests {
     fn idle_controller_sleeps_with_none_delay() {
         let mut mc = MotionController::default();
         assert!(!mc.is_animating());
+        assert!(!mc.has_active_springs());
         assert_eq!(mc.next_repaint_delay(), None);
         assert!(!mc.tick(0.016));
         assert!(!mc.is_animating());
@@ -744,10 +825,8 @@ mod tests {
         let delay = mc.next_repaint_delay().unwrap();
         assert!((delay - 1.0 / 30.0).abs() < 1e-4);
 
-        // Smaller than 1/30 s does not advance phase yet.
         mc.tick(0.01);
         assert_eq!(mc.scan_phase(), 0.0);
-        // Crossing threshold advances phase.
         mc.tick(0.03);
         assert!(mc.scan_phase() > 0.0);
 
@@ -767,13 +846,11 @@ mod tests {
         assert!(mc.is_animating());
         assert_eq!(mc.next_repaint_delay(), Some(0.0));
 
-        // After 20 ms ring 0 started while ring 2 is still waiting on stagger.
         mc.tick(0.02);
         assert!(mc.blossom_ring_progress(0) > 0.0);
         assert_eq!(mc.blossom_ring_progress(2), 0.0);
         assert_eq!(mc.blossom_ring_progress(99), 1.0);
 
-        // Run until settled.
         let mut ticks = 0;
         while mc.tick(1.0 / 60.0) && ticks < 200 {
             ticks += 1;
@@ -807,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn crossing_sectors_preserves_outgoing_motion() {
+    fn crossing_sectors_preserves_outgoing_motion_and_evicts_when_full() {
         let mut mc = MotionController::default();
         mc.set_hovered_sector(Some(3));
         mc.tick(0.35);
@@ -821,18 +898,58 @@ mod tests {
         assert!(mc.hover_lift_px() > 0.0 && mc.hover_lift_px() < old);
         mc.set_hovered_sector(Some(3));
         assert_eq!(mc.hover_lift_px(), returning);
+
+        for idx in 10..26 {
+            mc.set_hovered_sector(Some(idx));
+            mc.tick(0.005);
+        }
+        assert!(mc.sector_lifts().count() <= 12);
+
         mc.set_preset(MotionPreset::Reduced);
         assert_eq!(
             mc.sector_lifts().collect::<Vec<_>>(),
-            vec![(3, HOVER_LIFT_PX)]
+            vec![(25, HOVER_LIFT_PX)]
         );
+    }
+
+    #[test]
+    fn typed_hover_target_supports_nodes_and_smaller_groups() {
+        let mut mc = MotionController::new(MotionPreset::FullMotion);
+        let node_target = HoverTarget::Node(NodeId(7));
+        let group_target = HoverTarget::SmallerGroup(NodeId::ROOT);
+
+        mc.set_hovered_target(Some(group_target));
+        mc.set_hovered_target(Some(group_target));
+        assert_eq!(mc.hovered_target(), Some(group_target));
+        assert_eq!(mc.hovered_sector(), None);
+
+        for _ in 0..90 {
+            mc.tick(1.0 / 60.0);
+        }
+        assert!(!mc.is_animating());
+        assert!((mc.hover_lift_px() - HOVER_LIFT_PX).abs() < 1e-2);
+        assert!((mc.target_lift_px(group_target) - HOVER_LIFT_PX).abs() < 1e-2);
+        assert!((mc.spotlight_dim() - SPOTLIGHT_DIM_FACTOR).abs() < 1e-2);
+
+        mc.set_hovered_target(Some(node_target));
+        mc.tick(0.02);
+        assert!(mc.target_lift_px(group_target) > 0.0);
+        assert!(mc.target_lift_px(node_target) > 0.0);
+
+        mc.set_hovered_target(None);
+        for _ in 0..90 {
+            mc.tick(1.0 / 60.0);
+        }
+        assert!(!mc.is_animating());
+        assert_eq!(mc.hover_lift_px(), 0.0);
+        assert_eq!(mc.target_lifts().count(), 0);
     }
 
     #[test]
     fn hover_lift_spotlight_and_hub_crossfade() {
         let mut mc = MotionController::new(MotionPreset::FullMotion);
         mc.set_hovered_sector(Some(3));
-        mc.set_hovered_sector(Some(3)); // duplicate call is a no-op
+        mc.set_hovered_sector(Some(3));
         assert_eq!(mc.hovered_sector(), Some(3));
 
         for _ in 0..90 {
@@ -867,6 +984,7 @@ mod tests {
         let mid = sample.sample(0.5);
         assert!((mid.x - 50.0).abs() < 1e-3);
         assert!((mid.y - (-25.0)).abs() < 1e-3);
+        assert_eq!(sample.sample(f32::NAN), p0);
         assert!(sample.current_scale() <= 1.0);
         assert!(sample.current_opacity() <= 1.0);
         assert_eq!(sample.current_pos(), p0);
@@ -876,7 +994,17 @@ mod tests {
         }
         assert!(mc.collapses()[0].unwrap().current_span() > 0.0);
 
-        // Step to completion: pools automatically clear.
+        let collapse_color = Rgba8::rgb(220, 40, 60);
+        assert!(mc.spawn_collapse_at(0.5, 1.25, 2, collapse_color));
+        assert!(!mc.spawn_collapse_at(1.0, 1.0, 2, collapse_color));
+        assert!(!mc.spawn_collapse_at(f32::NAN, 1.0, 2, collapse_color));
+        assert!(mc.collapses().iter().flatten().any(|c| {
+            c.color == Some(collapse_color)
+                && c.ring == 2
+                && (c.start_angle - 0.5).abs() < 1e-6
+                && (c.initial_span - 0.75).abs() < 1e-6
+        }));
+
         for _ in 0..120 {
             mc.tick(1.0 / 60.0);
         }
@@ -908,6 +1036,59 @@ mod tests {
     }
 
     #[test]
+    fn test_spring_convergence_above_262gb_and_nan_immunity() {
+        let targets_bytes = [
+            262_144_000_000.0,
+            400_000_000_000.0,
+            20_000_000_000_000.0,
+        ];
+        for bytes in targets_bytes {
+            for fps in [60.0f32, 240.0f32] {
+                let mut mc = MotionController::new(MotionPreset::FullMotion);
+                mc.set_rolling_bytes(bytes);
+                assert!(mc.has_active_springs());
+                let dt = 1.0 / fps;
+                let max_frames = if fps <= 60.0 { 120 } else { 480 };
+                let mut frames = 0;
+                while mc.tick(dt) && frames < max_frames {
+                    frames += 1;
+                }
+                assert!(
+                    !mc.has_active_springs(),
+                    "rolling_bytes={bytes} did not settle in {max_frames} frames at {fps}fps"
+                );
+                assert_eq!(mc.next_repaint_delay(), None);
+                assert!((mc.rolling_bytes() - bytes).abs() < 1.0);
+            }
+        }
+
+        let mut mc = MotionController::new(MotionPreset::FullMotion);
+        mc.start_scan();
+        mc.tick(f32::MAX);
+        mc.tick(f32::INFINITY);
+        mc.tick(f32::NEG_INFINITY);
+        mc.tick(f32::NAN);
+        mc.tick(30.0);
+        assert!(mc.scan_phase().is_finite());
+        assert!((0.0..1.0).contains(&mc.scan_phase()));
+
+        mc.set_rolling_bytes(f64::NAN);
+        mc.set_rolling_bytes(f64::INFINITY);
+        mc.set_rolling_rate(f32::NAN);
+        mc.set_rolling_rate(f32::INFINITY);
+        mc.trigger_zoom_morph(f32::NAN, 1.0, 10.0, 20.0);
+        assert!(!mc.spawn_ghost_petal(
+            Point2::new(f32::NAN, 0.0),
+            Point2::default(),
+            Point2::default(),
+            Rgba8::rgb(0, 0, 0)
+        ));
+        assert!(!mc.spawn_collapse(NodeId(1), f32::NAN, 0.5, 0));
+        assert!(mc.rolling_bytes().is_finite());
+        assert!(mc.rolling_rate().is_finite());
+    }
+
+    #[test]
     fn reduced_preset_snaps_instantly_and_skips_ghost_arcs() {
         let mut mc = MotionController::new(MotionPreset::Reduced);
         assert_eq!(mc.preset(), MotionPreset::Reduced);
@@ -918,6 +1099,8 @@ mod tests {
         mc.set_hovered_sector(Some(1));
         assert_eq!(mc.hover_lift_px(), HOVER_LIFT_PX);
         assert_eq!(mc.spotlight_dim(), SPOTLIGHT_DIM_FACTOR);
+        mc.set_hovered_target(Some(HoverTarget::SmallerGroup(NodeId::ROOT)));
+        assert_eq!(mc.hover_lift_px(), HOVER_LIFT_PX);
         assert!(!mc.spawn_ghost_petal(
             Point2::default(),
             Point2::default(),
@@ -925,6 +1108,7 @@ mod tests {
             Rgba8::rgb(0, 0, 0)
         ));
         assert!(!mc.spawn_collapse(NodeId(1), 0.0, 0.4, 0));
+        assert!(!mc.spawn_collapse_at(0.0, 0.4, 0, Rgba8::rgb(1, 2, 3)));
         mc.trigger_pill_bounce();
         assert_eq!(mc.pill_scale(), 1.0);
         mc.set_rolling_bytes(10_000_000.0);
@@ -933,7 +1117,6 @@ mod tests {
         assert_eq!(mc.rolling_rate(), 1234.0);
         assert!(!mc.is_animating());
 
-        // Invalid dt ignored safely.
         assert!(!mc.tick(-1.0));
     }
 

@@ -304,7 +304,7 @@ impl Default for Profile {
             persistent_graphics_cache: false,
             classic_glyphs: false,
             administrative: false,
-            reconnect_attempts: 3,
+            reconnect_attempts: 8,
             gateway_mode: GatewayMode::Disabled,
             gateway_endpoint: String::new(),
             gateway_same_account: true,
@@ -1363,9 +1363,17 @@ pub struct Frame {
     pub pixels: Vec<u32>,
 }
 
+pub struct PartialFrame {
+    pub width: u16,
+    pub height: u16,
+    pub region: quasar_base::remote_surface::RgbaRegion,
+    pub rgba: Vec<u8>,
+}
+
 #[derive(Default)]
 struct FrameMailbox {
     latest: Option<Frame>,
+    partials: Vec<PartialFrame>,
     cursor: Option<RdpOutputEvent>,
     dimensions: (u16, u16),
 }
@@ -1374,6 +1382,7 @@ impl FrameMailbox {
     fn update_geometry(&mut self, size: (u16, u16)) {
         if self.dimensions != size {
             self.latest = None;
+            self.partials.clear();
             self.dimensions = size;
         }
     }
@@ -1407,10 +1416,65 @@ async fn relay_engine_events(
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 mailbox.dimensions = (width.get(), height.get());
+                mailbox.partials.clear();
                 mailbox.latest = Some(Frame {
                     width: width.get(),
                     height: height.get(),
                     pixels: buffer,
+                });
+                drop(mailbox);
+                crate::ui_widgets::wake_ui();
+            }
+            RdpOutputEvent::DesktopUpdate(update) => {
+                let width = update.width().get();
+                let height = update.height().get();
+                if !supported_frame_size(width, height) {
+                    let _ = fault_sender.send(Fault::ScreenLimit);
+                    crate::ui_widgets::wake_ui();
+                    relay_input.request_close();
+                    continue;
+                }
+                let (buffer, _, _, region) = update.into_parts();
+                let Some(right) = region.right.checked_add(1) else {
+                    continue;
+                };
+                let Some(bottom) = region.bottom.checked_add(1) else {
+                    continue;
+                };
+                let mut rgba = Vec::new();
+                if rgba.try_reserve_exact(buffer.len().saturating_mul(4)).is_err() {
+                    continue;
+                }
+                for pixel in buffer {
+                    rgba.extend_from_slice(&[
+                        (pixel >> 16) as u8,
+                        (pixel >> 8) as u8,
+                        pixel as u8,
+                        255,
+                    ]);
+                }
+                crate::rdp_trace::desktop_size(&mut desktop_size, width, height);
+                let mut mailbox = latest_frame
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if mailbox.dimensions != (width, height) {
+                    mailbox.dimensions = (width, height);
+                    mailbox.latest = None;
+                    mailbox.partials.clear();
+                }
+                if mailbox.partials.len() >= 256 {
+                    mailbox.partials.remove(0);
+                }
+                mailbox.partials.push(PartialFrame {
+                    width,
+                    height,
+                    region: quasar_base::remote_surface::RgbaRegion {
+                        left: region.left,
+                        top: region.top,
+                        right,
+                        bottom,
+                    },
+                    rgba,
                 });
                 drop(mailbox);
                 crate::ui_widgets::wake_ui();
@@ -2672,30 +2736,48 @@ pub fn classify_connection_failure(
         };
     }
 
+    if let Some(detailed) = crate::rdp_session_failure::classify_detailed_code(&report) {
+        return match detailed {
+            crate::rdp_session_failure::RdpDetailedCode::AccountLocked
+            | crate::rdp_session_failure::RdpDetailedCode::PasswordExpired
+            | crate::rdp_session_failure::RdpDetailedCode::AccountDisabledOrExpired
+            | crate::rdp_session_failure::RdpDetailedCode::LogonRightDenied => {
+                RdpFailureKind::AuthOrDomainFormat
+            }
+            crate::rdp_session_failure::RdpDetailedCode::KerberosSpnMismatch
+            | crate::rdp_session_failure::RdpDetailedCode::ClockSkew => {
+                RdpFailureKind::NlaCredSspRejected
+            }
+            crate::rdp_session_failure::RdpDetailedCode::GatewayCapDenied
+            | crate::rdp_session_failure::RdpDetailedCode::GatewayRapDenied => {
+                RdpFailureKind::GatewayRejected
+            }
+            crate::rdp_session_failure::RdpDetailedCode::DisconnectedByOtherConnection => {
+                RdpFailureKind::Other
+            }
+        };
+    }
+
     let mut cause = error.source();
     while let Some(err) = cause {
-        if err.is::<rustls::Error>() {
+        if let Some(rustls_err) = err.downcast_ref::<rustls::Error>() {
+            let msg = rustls_err.to_string().to_ascii_lowercase();
+            if msg.contains("unexpected eof") || msg.contains("close_notify") {
+                return RdpFailureKind::PortUnreachableOrTimeout;
+            }
             return RdpFailureKind::TlsCertificateUntrusted;
         }
         if err.is::<ProxyIoError>() {
             return RdpFailureKind::PortUnreachableOrTimeout;
         }
         if let Some(io_err) = err.downcast_ref::<std::io::Error>() {
-            if report_lower.contains("[tls upgrade]")
-                && matches!(
-                    io_err.kind(),
-                    std::io::ErrorKind::ConnectionReset
-                        | std::io::ErrorKind::UnexpectedEof
-                        | std::io::ErrorKind::BrokenPipe
-                )
-            {
-                return RdpFailureKind::TlsCertificateUntrusted;
-            }
             if matches!(
                 io_err.kind(),
                 std::io::ErrorKind::TimedOut
                     | std::io::ErrorKind::ConnectionRefused
                     | std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::BrokenPipe
                     | std::io::ErrorKind::NotConnected
             ) {
                 return RdpFailureKind::PortUnreachableOrTimeout;
@@ -2748,7 +2830,11 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
     }
     let mut cause = error.source();
     while let Some(error) = cause {
-        if error.is::<rustls::Error>() {
+        if let Some(rustls_err) = error.downcast_ref::<rustls::Error>() {
+            let msg = rustls_err.to_string().to_ascii_lowercase();
+            if msg.contains("unexpected eof") || msg.contains("close_notify") {
+                return "msg.fa570eaaf1a7f101";
+            }
             return "msg.6db3d415068c3ed0";
         }
         if let Some(error) = error.downcast_ref::<ProxyIoError>() {
@@ -2776,9 +2862,6 @@ pub fn connection_failure_label(error: &ironrdp_client::rdp::ConnectorError) -> 
     ) {
         return "msg.3980a929ce8c48c5";
     }
-    if error.report().to_string().contains("[TLS upgrade]") {
-        return "msg.6db3d415068c3ed0";
-    }
     if ironrdp_client::rdp::is_retryable_connection_error(error) {
         "msg.fa570eaaf1a7f101"
     } else {
@@ -2801,6 +2884,18 @@ impl Drop for CancelOnDrop {
             flag.store(true, Ordering::Release);
         }
     }
+}
+
+fn configure_rdp_tcp_stream(
+    stream: tokio::net::TcpStream,
+) -> std::io::Result<tokio::net::TcpStream> {
+    let std_stream = stream.into_std()?;
+    let _ = quasar_base::net_keepalive::configure_persistent_socket(
+        &std_stream,
+        quasar_base::net_keepalive::DEFAULT_KEEPALIVE_SECS,
+    );
+    std_stream.set_nonblocking(true)?;
+    tokio::net::TcpStream::from_std(std_stream)
 }
 
 async fn direct_tcp_stream(
@@ -2857,7 +2952,7 @@ async fn direct_tcp_stream(
             ));
         }
         match tokio::time::timeout(share, tokio::net::TcpStream::connect(address)).await {
-            Ok(Ok(stream)) => return Ok(stream),
+            Ok(Ok(stream)) => return configure_rdp_tcp_stream(stream),
             Ok(Err(error)) => last = Some(error),
             Err(_) => last = Some(std::io::Error::from(std::io::ErrorKind::TimedOut)),
         }
@@ -2931,6 +3026,10 @@ async fn routed_tcp_stream_cancellable(
         .map_err(|_| std::io::Error::other(RdpText("msg.70f5095c6c5bc2e5")))?
         .map_err(std::io::Error::other)
         .and_then(|(stream, direct)| {
+            let _ = quasar_base::net_keepalive::configure_persistent_socket(
+                &stream,
+                quasar_base::net_keepalive::DEFAULT_KEEPALIVE_SECS,
+            );
             stream.set_nonblocking(true)?;
             Ok((tokio::net::TcpStream::from_std(stream)?, direct))
         })
@@ -2990,6 +3089,7 @@ fn tcp_connector_with_stop(
                 )
                 .await
                 .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))??;
+                let socket = configure_rdp_tcp_stream(socket)?;
                 Ok((socket, true))
             })
         });
@@ -3002,9 +3102,16 @@ fn tcp_connector_with_stop(
     };
     let destination = Destination::from_parts(&profile.host, profile.port);
     Arc::new(move |host, port, timeout| {
+        let stop = stop.clone();
         let matches_destination =
             destination.name().eq_ignore_ascii_case(&host) && destination.port() == port;
         Box::pin(async move {
+            if stop
+                .as_ref()
+                .is_some_and(|flag| flag.load(Ordering::Acquire))
+            {
+                return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
+            }
             if !matches_destination {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::PermissionDenied,
@@ -3012,14 +3119,35 @@ fn tcp_connector_with_stop(
                 ));
             }
             let loopback = std::net::SocketAddrV4::new(std::net::Ipv4Addr::LOCALHOST, local_port);
-            let stream = tokio::time::timeout(
-                timeout.unwrap_or(CONNECT_TIMEOUT),
-                tokio::net::TcpStream::connect(loopback),
-            )
-            .await
-            .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))
-            .and_then(|result| result)
-            .map_err(|error| std::io::Error::new(error.kind(), SshForwardError::Connect(error)))?;
+            let deadline = tokio::time::Instant::now() + timeout.unwrap_or(CONNECT_TIMEOUT);
+            let connect = tokio::net::TcpStream::connect(loopback);
+            tokio::pin!(connect);
+            let stream = loop {
+                if stop
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::Acquire))
+                {
+                    return Err(std::io::Error::from(std::io::ErrorKind::ConnectionAborted));
+                }
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::TimedOut,
+                        SshForwardError::Connect(std::io::Error::from(std::io::ErrorKind::TimedOut)),
+                    ));
+                }
+                let step = remaining.min(Duration::from_millis(50));
+                tokio::select! {
+                    result = &mut connect => {
+                        break result.map_err(|error| {
+                            std::io::Error::new(error.kind(), SshForwardError::Connect(error))
+                        })?;
+                    }
+                    _ = tokio::time::sleep(step) => {}
+                }
+            };
+            let stream = configure_rdp_tcp_stream(stream)
+                .map_err(|error| std::io::Error::new(error.kind(), SshForwardError::Connect(error)))?;
             Ok((stream, false))
         })
     })
@@ -3027,9 +3155,18 @@ fn tcp_connector_with_stop(
 
 
 
+
+
 pub(crate) fn guard_engine<T>(work: impl FnOnce() -> T) -> std::result::Result<T, RdpText> {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work))
-        .map_err(|_| RdpText("msg.de3052d02dce0f37"))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(work)).map_err(|payload| {
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("non-string panic payload");
+        tracing::error!(panic = %message, "RDP engine worker panicked");
+        RdpText("msg.de3052d02dce0f37")
+    })
 }
 
 pub(crate) fn initialize_tls_provider() {
@@ -3197,6 +3334,7 @@ impl Connection {
             frame: Arc::new(Mutex::new(FrameMailbox {
                 cursor: None,
                 latest: Some(frame),
+                partials: Vec::new(),
                 dimensions,
             })),
             input,
@@ -3678,8 +3816,7 @@ impl Connection {
         drop(gateway_password);
         let redirect_profile = profile.rdpdr_enabled().then(|| profile.clone());
         let force_slow_path_input = profile.force_slow_path_input;
-        let reconnect_attempts = (!camera_requested && !webauthn && !usb && !location_requested
-            && profile.vmconnect.is_none()
+        let reconnect_attempts = (profile.vmconnect.is_none()
             && !profile.smartcard_login
             && !profile.uses_gateway_smartcard()
             && profile.credential_guard == CredentialGuard::Disabled
@@ -3796,13 +3933,17 @@ impl Connection {
             persistent_graphics_cache: config.channels().egfx_persistent_cache.is_some(),
             timezone: config.connector().timezone_info.clone(),
         };
+        let client_uses_rail = config.uses_rail();
         let worker_stop = stop.clone();
         let (engine_sender, engine_events) = output_channel(64);
         #[cfg(windows)]
         let want_win_clipboard = matches!(config.channels().clipboard, ClipboardType::Enable);
         #[cfg(windows)]
         let clipboard_files = config.channels().clipboard_policy.files;
-        let client = RdpClient::new(config, engine_sender).with_in_place_resize_only();
+        let mut client = RdpClient::new(config, engine_sender).with_in_place_resize_only();
+        if !client_uses_rail {
+            client = client.with_desktop_updates();
+        }
         let input = client.input_sender();
         let relay_input = input.clone();
         let (control_sender, events) = tokio::sync::mpsc::channel(64);
@@ -3920,6 +4061,17 @@ impl Connection {
             mailbox.dimensions,
             if present { mailbox.latest.take() } else { None },
         )
+    }
+
+    pub fn poll_partials(&self, present: bool) -> Vec<PartialFrame> {
+        if !present {
+            return Vec::new();
+        }
+        let mut mailbox = self
+            .frame
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::mem::take(&mut mailbox.partials)
     }
     pub(crate) fn runtime_usb(&self) -> Option<Arc<ironrdp_client::usb::RuntimeUsbControl>> {
         self.input.runtime_usb()

@@ -1,4 +1,4 @@
-use super::{read, Event, Outbound, OutboundMessage, MAX_TEXT};
+use super::{read, ControlOutbound, ControlReply, Event, MAX_TEXT};
 use anyhow::{ensure, Context, Result};
 use flate2::{write::ZlibEncoder, Compression, Decompress, FlushDecompress, Status};
 use std::{
@@ -23,7 +23,7 @@ const ACTIONS: u32 = 0xff00_0000;
 const MAX_WIRE: usize = MAX_TEXT + 64 * 1024;
 const MAX_DRAIN: usize = 32 * 1024 * 1024;
 
-pub(super) enum Control {
+pub(crate) enum Control {
     Caps { flags: u32, limit: u32 },
     Request(u32),
     Peek,
@@ -145,12 +145,12 @@ impl Writer {
     pub(super) fn offer(&mut self, text: Zeroizing<String>) -> Result<Vec<Zeroizing<Vec<u8>>>> {
         let extended = self.flags & (TEXT | PROVIDE) == (TEXT | PROVIDE);
         validate(&text, extended)?;
-        self.local = Some(text);
+        let local = self.local.insert(text);
         if extended {
             if self.flags & NOTIFY != 0 {
                 return Ok(vec![packet(NOTIFY | TEXT, &[])]);
             }
-            let size = wire_length(self.local.as_ref().unwrap());
+            let size = wire_length(local);
             ensure!(
                 size <= self.limit as usize,
                 super::RfbText("msg.928d1d1bbb6f6eb1")
@@ -158,7 +158,7 @@ impl Writer {
             return Ok(vec![self.provide()?]);
         }
         let mut latin = Zeroizing::new(Vec::new());
-        let mut chars = self.local.as_ref().unwrap().chars().peekable();
+        let mut chars = local.chars().peekable();
         while let Some(ch) = chars.next() {
             if ch == '\r' && chars.peek() == Some(&'\n') {
                 continue;
@@ -347,7 +347,7 @@ fn parse_extended(payload: &[u8]) -> Result<ExtendedOutcome> {
 pub(super) fn receive(
     input: &mut impl Read,
     events: &SyncSender<Event>,
-    outbound: &Outbound,
+    control_outbound: &ControlOutbound,
 ) -> Result<()> {
     let length = i32::from_be_bytes(read(input)?);
     if length >= 0 {
@@ -396,12 +396,8 @@ pub(super) fn receive(
             events.send(Event::Clipboard(text))?;
         }
         ExtendedOutcome::Text(None) | ExtendedOutcome::Ignore => {}
-        ExtendedOutcome::Control(control) => {
-            outbound.send(OutboundMessage::ClipboardControl(control))?;
-        }
-        ExtendedOutcome::Notify(control) => {
-            events.send(Event::Clipboard(String::new()))?;
-            outbound.send(OutboundMessage::ClipboardControl(control))?;
+        ExtendedOutcome::Control(control) | ExtendedOutcome::Notify(control) => {
+            control_outbound.push(ControlReply::ClipboardControl(control));
         }
     }
     Ok(())

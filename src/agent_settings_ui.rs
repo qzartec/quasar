@@ -771,9 +771,12 @@ pub fn format_active_agent_badge_text(active_clients: usize) -> String {
     crate::tr_format!("msg.e394eafb534d5070", count = active_clients)
 }
 
-pub fn render_active_agent_badge(ui: &mut egui::Ui, active_clients: usize) -> bool {
+pub fn render_active_agent_badge_response(
+    ui: &mut egui::Ui,
+    active_clients: usize,
+) -> Option<egui::Response> {
     if active_clients == 0 {
-        return false;
+        return None;
     }
     let text = format_active_agent_badge_text(active_clients);
     let padding = egui::vec2(7.0, 2.0);
@@ -799,9 +802,12 @@ pub fn render_active_agent_badge(ui: &mut egui::Ui, active_clients: usize) -> bo
     );
     ui.painter().galley(text_pos, galley, BADGE_TEXT);
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
-    response
-        .on_hover_text(crate::i18n::text(I18N_AGENT_BADGE_TOOLTIP))
-        .clicked()
+    Some(response.on_hover_text(crate::i18n::text(I18N_AGENT_BADGE_TOOLTIP)))
+}
+
+#[allow(dead_code)]
+pub fn render_active_agent_badge(ui: &mut egui::Ui, active_clients: usize) -> bool {
+    render_active_agent_badge_response(ui, active_clients).is_some_and(|r| r.clicked())
 }
 
 pub fn action_class_label(action_class: AgentActionClass) -> &'static str {

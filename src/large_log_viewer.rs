@@ -1021,6 +1021,17 @@ impl LargeLogViewer {
     }
 
     pub fn jump_to_line(&mut self, line_idx: usize) {
+        if self.tail_follow {
+            self.tail_follow = false;
+            if let Some(tx) = self.cmd_tx.as_ref() {
+                let _ = tx.send(WorkerCmd::SetTailFollow {
+                    generation: self.generation,
+                    enabled: false,
+                    window_size: self.window_size.max(50),
+                    encoding: self.encoding,
+                });
+            }
+        }
         self.pending_scroll = Some(PendingScrollTarget::Line(line_idx));
         let ws = self.window_size.max(50);
         let start = line_idx.saturating_sub(ws / 4);
@@ -1346,6 +1357,7 @@ impl LargeLogViewer {
                 lines = self.index.total_lines(),
                 bytes = self.index.total_bytes()
             ));
+            ui.small(crate::i18n::text("msg.2e4100d3ffb26b19"));
             if self.loading {
                 ui.spinner();
                 ui.small(crate::i18n::text("msg.db491ef5033fe069"));
@@ -1356,6 +1368,7 @@ impl LargeLogViewer {
 
         ui.horizontal(|ui| {
             crate::ui_widgets::field_label(ui, crate::i18n::text("msg.fb09874d384f588d"));
+            ui.small(crate::i18n::text("msg.a2c43738bfc6f244"));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add_enabled(

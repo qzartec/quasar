@@ -1773,6 +1773,13 @@ impl SnippetLibraryUi {
             );
         });
 
+        egui::CollapsingHeader::new(crate::i18n::text("msg.3e202cd422f5fdfa"))
+            .id_salt("snippets-help-header")
+            .default_open(controller.store.entries.is_empty())
+            .show(ui, |ui| {
+                ui.small(crate::i18n::text("msg.2353d45d1a0b031b"));
+            });
+
         ui.add_space(crate::ui_widgets::GAP);
 
         let selected_entry = self
@@ -2435,6 +2442,13 @@ impl SnippetLibraryUi {
                     .hint_text(crate::i18n::text("msg.1d9fc3cc66ec4fd6")),
             );
         });
+
+        egui::CollapsingHeader::new(crate::i18n::text("msg.3e202cd422f5fdfa"))
+            .id_salt("snippets-help-header-lib")
+            .default_open(store.entries.is_empty())
+            .show(ui, |ui| {
+                ui.small(crate::i18n::text("msg.2353d45d1a0b031b"));
+            });
 
         ui.add_space(crate::ui_widgets::GAP);
 

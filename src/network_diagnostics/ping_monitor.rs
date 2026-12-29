@@ -194,12 +194,16 @@ impl Target {
         }
         let target = self.target.clone();
         let known = self.address;
+        let is_hostname = parse_ip_literal(&target).is_none();
         let (send, receive) = mpsc::sync_channel(8);
         let cancel = Arc::new(AtomicBool::new(false));
         let stop = cancel.clone();
         ping_pool().schedule(ScheduledPing {
             target,
             address: known,
+            is_hostname,
+            resolved_epoch: NETWORK_EPOCH.load(Ordering::Acquire),
+            consecutive_timeouts: 0,
             resolve_name,
             name_looked_up: !resolve_name || self.hostname.is_some(),
             remaining: max_packets,
@@ -215,10 +219,17 @@ impl Target {
 }
 
 const PING_POOL_WORKERS: usize = 8;
+const DNS_POOL_WORKERS: usize = 8;
+const RE_RESOLVE_TIMEOUT_THRESHOLD: u32 = 3;
+
+static NETWORK_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 struct ScheduledPing {
     target: String,
     address: Option<IpAddr>,
+    is_hostname: bool,
+    resolved_epoch: u64,
+    consecutive_timeouts: u32,
     resolve_name: bool,
     name_looked_up: bool,
     remaining: Option<u32>,
@@ -226,6 +237,139 @@ struct ScheduledPing {
     stop: Arc<AtomicBool>,
     next_due: Instant,
     backoff_secs: u64,
+}
+
+enum DnsJob {
+    Forward(ScheduledPing),
+    Reverse {
+        ip: IpAddr,
+        send: mpsc::SyncSender<MonitorEvent>,
+        stop: Arc<AtomicBool>,
+    },
+}
+
+struct DnsPool {
+    queue: Arc<(std::sync::Mutex<VecDeque<DnsJob>>, std::sync::Condvar)>,
+}
+
+fn dns_pool() -> &'static DnsPool {
+    static POOL: std::sync::OnceLock<DnsPool> = std::sync::OnceLock::new();
+    POOL.get_or_init(DnsPool::start)
+}
+
+impl DnsPool {
+    fn start() -> Self {
+        let queue = Arc::new((
+            std::sync::Mutex::new(VecDeque::<DnsJob>::new()),
+            std::sync::Condvar::new(),
+        ));
+        for worker_idx in 0..DNS_POOL_WORKERS {
+            let queue = Arc::clone(&queue);
+            let _ = thread::Builder::new()
+                .name(format!("ping-dns-pool-{worker_idx}"))
+                .spawn(move || loop {
+                    let job = {
+                        let (lock, cvar) = &*queue;
+                        let mut items = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        loop {
+                            if let Some(job) = items.pop_front() {
+                                break job;
+                            }
+                            items = cvar.wait(items).unwrap_or_else(|e| e.into_inner());
+                        }
+                    };
+                    match job {
+                        DnsJob::Forward(mut task) => {
+                            if task.stop.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            let epoch = NETWORK_EPOCH.load(Ordering::Acquire);
+                            match resolve_ip_sync(&task.target) {
+                                Ok(ip) => {
+                                    task.address = Some(ip);
+                                    task.resolved_epoch = epoch;
+                                    task.consecutive_timeouts = 0;
+                                    if !emit(&task.send, &task.stop, MonitorEvent::Resolved(ip)) {
+                                        continue;
+                                    }
+                                    task.next_due = Instant::now();
+                                    ping_pool().schedule(task);
+                                }
+                                Err(err) => {
+                                    let wait = Duration::from_secs(task.backoff_secs);
+                                    task.backoff_secs = next_backoff_secs(task.backoff_secs);
+                                    let _ = emit(
+                                        &task.send,
+                                        &task.stop,
+                                        MonitorEvent::TransientError(err.to_string()),
+                                    );
+                                    let ev = MonitorEvent::Probe(
+                                        chrono::Utc::now(),
+                                        Ok(Echo {
+                                            ip: String::new(),
+                                            status: 11010,
+                                            rtt_ms: None,
+                                            ttl: 0,
+                                        }),
+                                    );
+                                    let has_more = match &mut task.remaining {
+                                        Some(left) => {
+                                            *left = left.saturating_sub(1);
+                                            *left > 0
+                                        }
+                                        None => true,
+                                    };
+                                    if emit(&task.send, &task.stop, ev)
+                                        && has_more
+                                        && !task.stop.load(Ordering::Relaxed)
+                                    {
+                                        task.next_due = Instant::now() + wait;
+                                        ping_pool().schedule(task);
+                                    }
+                                }
+                            }
+                        }
+                        DnsJob::Reverse { ip, send, stop } => {
+                            if stop.load(Ordering::Relaxed) {
+                                continue;
+                            }
+                            if let Some(name) = network_probe::reverse_dns(ip) {
+                                let _ = emit(&send, &stop, MonitorEvent::Hostname(name));
+                            }
+                        }
+                    }
+                });
+        }
+        Self { queue }
+    }
+
+    fn schedule(&self, job: DnsJob) {
+        let (lock, cvar) = &*self.queue;
+        let mut items = lock.lock().unwrap_or_else(|e| e.into_inner());
+        items.push_back(job);
+        cvar.notify_one();
+    }
+}
+
+fn should_re_resolve_cached_ip(task: &ScheduledPing, current_epoch: u64) -> bool {
+    task.is_hostname
+        && task.address.is_some()
+        && (task.resolved_epoch != current_epoch
+            || task.consecutive_timeouts >= RE_RESOLVE_TIMEOUT_THRESHOLD)
+}
+
+fn record_probe_timeout_state(task: &mut ScheduledPing, event: &MonitorEvent) {
+    if let MonitorEvent::Probe(_, Ok(echo)) = event {
+        if echo.status == 0 {
+            task.consecutive_timeouts = 0;
+        } else if matches!(echo.status, 11010 | 11002 | 11003) {
+            task.consecutive_timeouts = task.consecutive_timeouts.saturating_add(1);
+            if task.is_hostname && task.consecutive_timeouts >= RE_RESOLVE_TIMEOUT_THRESHOLD {
+                task.address = None;
+                task.consecutive_timeouts = 0;
+            }
+        }
+    }
 }
 
 struct PingPool {
@@ -485,101 +629,33 @@ impl PingPool {
                         if task.stop.load(Ordering::Relaxed) {
                             continue;
                         }
+                        let current_epoch = NETWORK_EPOCH.load(Ordering::Acquire);
+                        if should_re_resolve_cached_ip(&task, current_epoch) {
+                            task.address = None;
+                            task.consecutive_timeouts = 0;
+                        }
                         let ip = match task.address {
                             Some(ip) => ip,
                             None => {
-                                let queue_dns = queue.clone();
-                                let _ = thread::Builder::new()
-                                    .name("ping-dns".into())
-                                    .spawn(move || {
-                                        if task.stop.load(Ordering::Relaxed) {
-                                            return;
-                                        }
-                                        match resolve_ip_sync(&task.target) {
-                                            Ok(ip) => {
-                                                task.address = Some(ip);
-                                                if !emit(
-                                                    &task.send,
-                                                    &task.stop,
-                                                    MonitorEvent::Resolved(ip),
-                                                ) {
-                                                    return;
-                                                }
-                                                task.next_due = Instant::now();
-                                                let (lock, cvar) = &*queue_dns;
-                                                lock.lock()
-                                                    .unwrap_or_else(|e| e.into_inner())
-                                                    .push(task);
-                                                cvar.notify_one();
-                                            }
-                                            Err(err) => {
-                                                let wait = Duration::from_secs(task.backoff_secs);
-                                                task.backoff_secs =
-                                                    next_backoff_secs(task.backoff_secs);
-                                                let _ = emit(
-                                                    &task.send,
-                                                    &task.stop,
-                                                    MonitorEvent::TransientError(err.to_string()),
-                                                );
-                                                let ev = MonitorEvent::Probe(
-                                                    chrono::Utc::now(),
-                                                    Ok(Echo {
-                                                        ip: String::new(),
-                                                        status: 11010,
-                                                        rtt_ms: None,
-                                                        ttl: 0,
-                                                    }),
-                                                );
-                                                let has_more = match &mut task.remaining {
-                                                    Some(left) => {
-                                                        *left = left.saturating_sub(1);
-                                                        *left > 0
-                                                    }
-                                                    None => true,
-                                                };
-                                                if emit(&task.send, &task.stop, ev)
-                                                    && has_more
-                                                    && !task.stop.load(Ordering::Relaxed)
-                                                {
-                                                    task.next_due = Instant::now() + wait;
-                                                    let (lock, cvar) = &*queue_dns;
-                                                    lock.lock()
-                                                        .unwrap_or_else(|e| e.into_inner())
-                                                        .push(task);
-                                                    cvar.notify_one();
-                                                }
-                                            }
-                                        }
-                                    });
+                                dns_pool().schedule(DnsJob::Forward(task));
                                 continue;
                             }
                         };
                         if task.resolve_name && !task.name_looked_up {
                             task.name_looked_up = true;
-                            let send_rdns = task.send.clone();
-                            let stop_rdns = task.stop.clone();
-                            let _ = thread::Builder::new()
-                                .name("ping-rdns".into())
-                                .spawn(move || {
-                                    if stop_rdns.load(Ordering::Relaxed) {
-                                        return;
-                                    }
-                                    if let Some(name) = network_probe::reverse_dns(ip) {
-                                        let _ = emit(
-                                            &send_rdns,
-                                            &stop_rdns,
-                                            MonitorEvent::Hostname(name),
-                                        );
-                                    }
-                                });
+                            dns_pool().schedule(DnsJob::Reverse {
+                                ip,
+                                send: task.send.clone(),
+                                stop: task.stop.clone(),
+                            });
                         }
                         #[cfg(windows)]
                         let result = match &icmp {
                             Some(handle) => handle.echo(ip, 64, 1000),
-                            None => network_probe::echo(ip, 64, 1000),
+                            None => network_probe::echo_with_stop(ip, 64, 1000, &task.stop),
                         };
                         #[cfg(not(windows))]
-                        let result = network_probe::echo(ip, 64, 1000);
+                        let result = network_probe::echo_with_stop(ip, 64, 1000, &task.stop);
                         let transient_err = match &result {
                             Err(err) if !is_fatal_probe_error(err) => Some(err.to_string()),
                             _ => None,
@@ -595,6 +671,7 @@ impl PingPool {
                         }
                         let (event, wait) =
                             probe_outcome_to_event(ip, result, &mut task.backoff_secs);
+                        record_probe_timeout_state(&mut task, &event);
                         let fatal = matches!(&event, MonitorEvent::Probe(_, Err(_)));
                         if !emit(&task.send, &task.stop, event) || fatal {
                             continue;
@@ -1151,6 +1228,17 @@ impl Monitor {
         }
     }
 
+    #[allow(dead_code)]
+    pub(super) fn on_network_change(&mut self) {
+        NETWORK_EPOCH.fetch_add(1, Ordering::AcqRel);
+        for target in &mut self.targets {
+            if parse_ip_literal(&target.target).is_none() {
+                target.address = None;
+            }
+        }
+        self.view_dirty = true;
+    }
+
     fn active(&self) -> bool {
         self.targets.iter().any(|target| target.job.is_some())
     }
@@ -1596,8 +1684,8 @@ impl Monitor {
         if self.packet_count == 0 {
             self.packet_count = 1;
         }
-        self.process_file_picker(ui.ctx(), broker);
         self.toolbar(ui);
+        self.process_file_picker(ui.ctx(), broker);
         if !self.error.is_empty() {
             ui.colored_label(egui::Color32::LIGHT_RED, &self.error);
         }
@@ -1611,7 +1699,11 @@ impl Monitor {
             ui.add_space(6.);
             self.right(ui);
         }
-        if self.active() || self.io_task.is_some() || self.picker.is_some() {
+        if self.active()
+            || self.io_task.is_some()
+            || self.picker.is_some()
+            || self.picker_request.is_some()
+        {
             ui.ctx().request_repaint_after(Duration::from_millis(50));
         }
     }
@@ -2343,8 +2435,8 @@ impl Monitor {
         );
         
         let plot = egui::Rect::from_min_max(
-            egui::pos2(rect.left() + 46., rect.top() + 8.),
-            egui::pos2(rect.right() - 8., rect.bottom() - 20.),
+            egui::pos2(rect.left() + 52., rect.top() + 8.),
+            egui::pos2(rect.right() - 8., rect.bottom() - 22.),
         );
         if plot.width() < 24. || plot.height() < 24. {
             return;
@@ -2397,7 +2489,8 @@ impl Monitor {
                     .filter_map(|(_, minute)| response_ms(minute))
                     .fold(1.0_f32, f32::max),
             );
-            let divisions = if plot.height() < 90. { 2 } else { 4 };
+            const CHART_AXIS_FONT_SIZE: f32 = 12.0;
+            let divisions = chart_y_divisions(plot.height());
             let step = top / divisions as f32;
             let weak = ui.visuals().weak_text_color();
             let grid = ui
@@ -2418,6 +2511,7 @@ impl Monitor {
                 rect.shrink(0.5),
                 egui::CornerRadius::same(6),
                 egui::Stroke::new(1_f32, ui.visuals().widgets.noninteractive.bg_stroke.color), egui::StrokeKind::Inside,);
+            let axis_font = egui::FontId::monospace(CHART_AXIS_FONT_SIZE);
             for tick in 0..=divisions {
                 let value = top * tick as f32 / divisions as f32;
                 let y = plot.bottom() - value.min(top) / top * plot.height();
@@ -2431,7 +2525,7 @@ impl Monitor {
                     egui::pos2(plot.left() - 6., y),
                     egui::Align2::RIGHT_CENTER,
                     tick_label(value, step),
-                    egui::FontId::monospace(10.),
+                    axis_font.clone(),
                     weak,
                 );
             }
@@ -2443,16 +2537,11 @@ impl Monitor {
                 [plot.left_bottom(), plot.right_bottom()],
                 egui::Stroke::new(1_f32, weak.gamma_multiply(0.7)),
             );
-            let mut label_step = 1i64;
-            for candidate in [1, 2, 5, 10, 15, 30, 60, 120, 360, 720, 1440, 2880] {
-                label_step = candidate;
-                if candidate as f32 * slot >= 52. {
-                    break;
-                }
-            }
+            let label_step = chart_x_label_step_minutes(slot);
             let mut tick = (start + label_step * MINUTE - 1).div_euclid(label_step * MINUTE)
                 * label_step
                 * MINUTE;
+            let mut last_label_right = f32::NEG_INFINITY;
             while tick <= end {
                 let k = ((tick - start) / MINUTE) as f32;
                 let x = plot.left() + k / (window - 1) as f32 * plot.width();
@@ -2463,20 +2552,19 @@ impl Monitor {
                 let label = chrono::DateTime::from_timestamp(tick, 0)
                     .map(|dt| dt.with_timezone(&chrono::Local).format("%H:%M").to_string())
                     .unwrap_or_default();
-                let (label_x, align) = if x > plot.right() - 20. {
-                    (plot.right(), egui::Align2::RIGHT_TOP)
-                } else if x < plot.left() + 20. {
-                    (plot.left(), egui::Align2::LEFT_TOP)
+                let galley = painter.layout_no_wrap(label, axis_font.clone(), weak);
+                let label_w = galley.size().x;
+                let draw_x = if x > plot.right() - label_w * 0.5 {
+                    plot.right() - label_w
+                } else if x < plot.left() + label_w * 0.5 {
+                    plot.left()
                 } else {
-                    (x, egui::Align2::CENTER_TOP)
+                    x - label_w * 0.5
                 };
-                painter.text(
-                    egui::pos2(label_x, plot.bottom() + 4.),
-                    align,
-                    label,
-                    egui::FontId::monospace(9.),
-                    weak,
-                );
+                if draw_x >= last_label_right + 8.0 {
+                    painter.galley(egui::pos2(draw_x, plot.bottom() + 4.), galley, weak);
+                    last_label_right = draw_x + label_w;
+                }
                 tick += label_step * MINUTE;
             }
             let data_painter = painter.with_clip_rect(plot.expand(2.));
@@ -2881,4 +2969,27 @@ fn format_results_csv(targets: &[Target]) -> String {
         ));
     }
     out
+}
+
+
+
+fn chart_y_divisions(plot_height: f32) -> usize {
+    if plot_height < 64.0 {
+        1
+    } else if plot_height < 110.0 {
+        2
+    } else {
+        4
+    }
+}
+
+fn chart_x_label_step_minutes(slot_width: f32) -> i64 {
+    let mut label_step = 1i64;
+    for candidate in [1, 2, 5, 10, 15, 30, 60, 120, 360, 720, 1440, 2880] {
+        label_step = candidate;
+        if candidate as f32 * slot_width >= 68.0 {
+            break;
+        }
+    }
+    label_step
 }

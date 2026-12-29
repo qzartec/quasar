@@ -1,5 +1,12 @@
 use super::*;
 
+#[cfg(any(windows, target_os = "linux", test))]
+const ERR_DRAG_STAGING_FAILED: &str = "msg.13b5db739645d815";
+#[cfg(any(windows, target_os = "linux", test))]
+const ERR_DRAG_STAGING_TIMEOUT: &str = "msg.a1fed3d67eb03beb";
+#[cfg(windows)]
+const ERR_DRAG_MEMORY_ALLOC: &str = "msg.2c8a3760c4854111";
+
 pub(super) struct PreparedFiles {
     pub paths: Vec<PathBuf>,
     pub temporary: Option<tempfile::TempDir>,
@@ -40,12 +47,13 @@ pub(super) fn start_wayland(
         static RETAINED_DRAG_DIRS: std::sync::Mutex<Option<VecDeque<tempfile::TempDir>>> =
             std::sync::Mutex::new(None);
         fn retain_temp(temp: tempfile::TempDir) {
-            if let Ok(mut guard) = RETAINED_DRAG_DIRS.lock() {
-                let queue = guard.get_or_insert_with(VecDeque::new);
-                queue.push_back(temp);
-                while queue.len() > 32 {
-                    queue.pop_front();
-                }
+            let mut guard = RETAINED_DRAG_DIRS
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let queue = guard.get_or_insert_with(VecDeque::new);
+            queue.push_back(temp);
+            while queue.len() > 32 {
+                queue.pop_front();
             }
         }
 
@@ -204,6 +212,7 @@ pub(super) fn format_gnome_copied_files(paths: &[PathBuf]) -> String {
 #[cfg(all(windows, not(test)))]
 pub(super) fn cursor_position() -> Option<egui::Pos2> {
     let mut point = windows_sys::Win32::Foundation::POINT { x: 0, y: 0 };
+    // SAFETY: point is a valid mutable POINT struct for GetCursorPos.
     (unsafe { windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut point) } != 0)
         .then(|| egui::pos2(point.x as f32, point.y as f32))
 }
@@ -222,6 +231,7 @@ pub(super) fn cursor_position() -> Option<egui::Pos2> {
 
 #[cfg(all(windows, not(test)))]
 pub(super) fn left_pressed() -> bool {
+    // SAFETY: GetAsyncKeyState takes a virtual-key code and has no pointer preconditions.
     unsafe { windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x01) < 0 }
 }
 #[cfg(all(target_os = "linux", not(test)))]
@@ -237,6 +247,7 @@ pub(super) fn left_pressed() -> bool {
 pub(super) fn foreign_window_at(point: egui::Pos2) -> bool {
     
     #[cfg(windows)]
+    // SAFETY: WindowFromPoint and GetWindowThreadProcessId accept value/mutable-out args with no lifetime aliasing.
     unsafe {
         use windows_sys::Win32::UI::WindowsAndMessaging::{
             GetWindowThreadProcessId, WindowFromPoint,
@@ -267,6 +278,7 @@ pub(super) fn start(
     let (send, result) = mpsc::channel();
     thread::spawn(move || {
         #[cfg(windows)]
+        // SAFETY: windows::run initializes and uninitializes OLE on this dedicated STA thread.
         let outcome = unsafe { windows::run(ready) };
         #[cfg(target_os = "linux")]
         let outcome = linux_x11::run(ready);
@@ -313,6 +325,8 @@ mod windows {
     use windows_sys::core::GUID;
     type Hr = i32;
     const OK: Hr = 0;
+    const E_FAIL: Hr = 0x80004005u32 as i32;
+    const E_OUTOFMEMORY: Hr = 0x8007000eu32 as i32;
     const NOT_IMPL: Hr = 0x80004001u32 as i32;
     const NO_INTERFACE: Hr = 0x80004002u32 as i32;
     const INVALID: Hr = 0x80070057u32 as i32;
@@ -353,6 +367,7 @@ mod windows {
         references: AtomicU32,
         receiver: Option<mpsc::Receiver<PreparedFiles>>,
         prepared: Option<PreparedFiles>,
+        staging_error: Option<String>,
         memory: Vec<*mut c_void>,
     }
     #[repr(C)]
@@ -402,12 +417,13 @@ mod windows {
     static RETAINED_DRAG_DIRS: std::sync::Mutex<Option<std::collections::VecDeque<tempfile::TempDir>>> =
         std::sync::Mutex::new(None);
     fn retain_temp(temp: tempfile::TempDir) {
-        if let Ok(mut guard) = RETAINED_DRAG_DIRS.lock() {
-            let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
-            queue.push_back(temp);
-            while queue.len() > 32 {
-                queue.pop_front();
-            }
+        let mut guard = RETAINED_DRAG_DIRS
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
+        queue.push_back(temp);
+        while queue.len() > 32 {
+            queue.pop_front();
         }
     }
     unsafe fn retain_if_dropped(data: *mut Data, effect: u32) {
@@ -430,6 +446,7 @@ mod windows {
         };
         let deadline = std::time::Instant::now() + timeout;
         loop {
+            // SAFETY: message is zero-initialized and PeekMessageW/TranslateMessage/DispatchMessageW pump this STA thread queue.
             unsafe {
                 let mut message: MSG = std::mem::zeroed();
                 while PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -521,24 +538,50 @@ mod windows {
         }
         if (*this).prepared.is_none() {
             let Some(receiver) = (*this).receiver.take() else {
-                return 0x80004005u32 as i32;
+                if (*this).staging_error.is_none() {
+                    (*this).staging_error =
+                        Some(crate::i18n::text(ERR_DRAG_STAGING_FAILED).to_owned());
+                }
+                return E_FAIL;
             };
             match recv_pumping_messages(&receiver, std::time::Duration::from_secs(1800)) {
                 Ok(prepared) => (*this).prepared = Some(prepared),
-                Err(_) => return 0x80004005u32 as i32,
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    (*this).staging_error =
+                        Some(crate::i18n::text(ERR_DRAG_STAGING_TIMEOUT).to_owned());
+                    return E_FAIL;
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    (*this).staging_error =
+                        Some(crate::i18n::text(ERR_DRAG_STAGING_FAILED).to_owned());
+                    return E_FAIL;
+                }
             }
         }
-        let Ok(bytes) = hdrop_bytes(&(*this).prepared.as_ref().unwrap().paths) else {
-            return INVALID;
+        let Some(prepared) = (*this).prepared.as_ref() else {
+            if (*this).staging_error.is_none() {
+                (*this).staging_error =
+                    Some(crate::i18n::text(ERR_DRAG_STAGING_FAILED).to_owned());
+            }
+            return E_FAIL;
+        };
+        let bytes = match hdrop_bytes(&prepared.paths) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                (*this).staging_error = Some(format!("{err:#}"));
+                return INVALID;
+            }
         };
         let handle = GlobalAlloc(0x42, bytes.len());
         if handle.is_null() {
-            return 0x8007000eu32 as i32;
+            (*this).staging_error = Some(crate::i18n::text(ERR_DRAG_MEMORY_ALLOC).to_owned());
+            return E_OUTOFMEMORY;
         }
         let pointer = GlobalLock(handle);
         if pointer.is_null() {
             GlobalFree(handle);
-            return 0x8007000eu32 as i32;
+            (*this).staging_error = Some(crate::i18n::text(ERR_DRAG_MEMORY_ALLOC).to_owned());
+            return E_OUTOFMEMORY;
         }
         ptr::copy_nonoverlapping(bytes.as_ptr(), pointer.cast::<u8>(), bytes.len());
         GlobalUnlock(handle);
@@ -612,6 +655,22 @@ mod windows {
         unadvise,
         enum_advise,
     };
+    fn finalize_drag_outcome(
+        status: Hr,
+        staging_error: Option<String>,
+        receiver_disconnected: bool,
+    ) -> Result<()> {
+        if let Some(err) = staging_error {
+            bail!("{err}");
+        }
+        if receiver_disconnected {
+            bail!(crate::i18n::text(ERR_DRAG_STAGING_FAILED));
+        }
+        if status < 0 {
+            bail!(crate::tr_format!("msg.51fe3501f9e78074", status = status));
+        }
+        Ok(())
+    }
     pub(super) unsafe fn run(receiver: mpsc::Receiver<PreparedFiles>) -> Result<()> {
         let status = OleInitialize(ptr::null_mut());
         if status < 0 {
@@ -625,6 +684,7 @@ mod windows {
             references: AtomicU32::new(1),
             receiver: Some(receiver),
             prepared: None,
+            staging_error: None,
             memory: Vec::new(),
         }));
         let mut effect = 0;
@@ -636,14 +696,114 @@ mod windows {
             &mut effect,
         );
         retain_if_dropped(data, effect);
+        let staging_error = (*data).staging_error.take();
+        let receiver_disconnected = (*data).prepared.is_none()
+            && (*data)
+                .receiver
+                .as_ref()
+                .is_some_and(|rx| matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
         release(data);
         OleUninitialize();
-        if status < 0 {
-            bail!(crate::tr_format!("msg.51fe3501f9e78074", status = status));
-        }
-        Ok(())
+        finalize_drag_outcome(status, staging_error, receiver_disconnected)
     }
     
+}
+
+#[cfg(any(target_os = "linux", test))]
+struct X11DragState {
+    current_target: Option<u64>,
+    target_accepted: Option<bool>,
+    drop_target: Option<u64>,
+    drop_pos: (i32, i32),
+    cancelled: bool,
+    staging_failed: bool,
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl X11DragState {
+    fn new() -> Self {
+        Self {
+            current_target: None,
+            target_accepted: None,
+            drop_target: None,
+            drop_pos: (0, 0),
+            cancelled: false,
+            staging_failed: false,
+        }
+    }
+
+    fn on_motion(&mut self, target: Option<u64>) -> (Option<u64>, Option<u64>) {
+        if self.cancelled || self.drop_target.is_some() {
+            return (None, None);
+        }
+        if target != self.current_target {
+            let leave = self.current_target.take();
+            self.target_accepted = None;
+            self.current_target = target;
+            return (leave, target);
+        }
+        (None, None)
+    }
+
+    fn on_xdnd_status(&mut self, sender: u64, accepted: bool) {
+        if self.current_target == Some(sender) {
+            self.target_accepted = Some(accepted);
+        }
+    }
+
+    fn on_escape(&mut self) -> Option<u64> {
+        self.cancelled = true;
+        self.drop_target = None;
+        self.current_target.take()
+    }
+
+    fn on_staging_disconnected(&mut self) -> Option<u64> {
+        self.cancelled = true;
+        self.staging_failed = true;
+        self.drop_target = None;
+        self.current_target.take()
+    }
+
+    fn on_button_release(
+        &mut self,
+        target_at_release: Option<u64>,
+        pos: (i32, i32),
+    ) -> (Option<u64>, Option<u64>) {
+        if self.cancelled {
+            return (self.current_target.take(), None);
+        }
+        match target_at_release {
+            None => (self.current_target.take(), None),
+            Some(target) => {
+                if self.current_target == Some(target) && self.target_accepted == Some(false) {
+                    return (self.current_target.take(), None);
+                }
+                let leave = self.current_target.filter(|&prev| prev != target);
+                self.current_target = Some(target);
+                self.drop_target = Some(target);
+                self.drop_pos = pos;
+                (leave, Some(target))
+            }
+        }
+    }
+
+    fn current_target(&self) -> Option<u64> {
+        self.current_target
+    }
+
+    fn captured_drop(&self) -> Option<(u64, (i32, i32))> {
+        (!self.cancelled)
+            .then(|| self.drop_target.map(|target| (target, self.drop_pos)))
+            .flatten()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    fn staging_failed(&self) -> bool {
+        self.staging_failed
+    }
 }
 
 
@@ -705,19 +865,94 @@ mod linux_x11 {
     }
 
     #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct XKeyEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: Window,
+        root: Window,
+        subwindow: Window,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        keycode: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct XButtonEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: Window,
+        root: Window,
+        subwindow: Window,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        button: c_uint,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    #[allow(dead_code)]
+    struct XMotionEvent {
+        kind: c_int,
+        serial: c_ulong,
+        send_event: c_int,
+        display: *mut Display,
+        window: Window,
+        root: Window,
+        subwindow: Window,
+        time: c_ulong,
+        x: c_int,
+        y: c_int,
+        x_root: c_int,
+        y_root: c_int,
+        state: c_uint,
+        is_hint: c_char,
+        same_screen: c_int,
+    }
+
+    #[repr(C)]
     #[allow(dead_code)]
     union XEvent {
         kind: c_int,
+        key: XKeyEvent,
+        button: XButtonEvent,
+        motion: XMotionEvent,
         client: XClientMessageEvent,
         selection_request: XSelectionRequestEvent,
         selection_notify: XSelectionEvent,
         pad: [c_long; 24],
     }
 
+    const KEY_PRESS: c_int = 2;
+    const BUTTON_RELEASE: c_int = 5;
+    const MOTION_NOTIFY: c_int = 6;
     const CLIENT_MESSAGE: c_int = 33;
     const SELECTION_REQUEST: c_int = 30;
     const SELECTION_NOTIFY: c_int = 31;
     const PROP_MODE_REPLACE: c_int = 0;
+    const GRAB_SUCCESS: c_int = 0;
+    const GRAB_MODE_ASYNC: c_int = 1;
+    const CURRENT_TIME: c_ulong = 0;
+    const BUTTON_RELEASE_MASK: c_uint = 1 << 3;
+    const POINTER_MOTION_MASK: c_uint = 1 << 6;
+    const XK_ESCAPE: c_ulong = 0xff1b;
 
     struct X11Api {
         open_display: unsafe extern "C" fn(*const c_char) -> *mut Display,
@@ -735,6 +970,28 @@ mod linux_x11 {
             *mut c_int,
             *mut c_uint,
         ) -> c_int,
+        grab_pointer: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            c_int,
+            c_uint,
+            c_int,
+            c_int,
+            Window,
+            c_ulong,
+            c_ulong,
+        ) -> c_int,
+        ungrab_pointer: unsafe extern "C" fn(*mut Display, c_ulong) -> c_int,
+        grab_keyboard: unsafe extern "C" fn(
+            *mut Display,
+            Window,
+            c_int,
+            c_int,
+            c_int,
+            c_ulong,
+        ) -> c_int,
+        ungrab_keyboard: unsafe extern "C" fn(*mut Display, c_ulong) -> c_int,
+        keysym_to_keycode: unsafe extern "C" fn(*mut Display, c_ulong) -> c_uchar,
         create_simple_window: unsafe extern "C" fn(
             *mut Display,
             Window,
@@ -782,6 +1039,7 @@ mod linux_x11 {
     impl X11Api {
         fn load() -> Option<&'static Self> {
             static API: std::sync::OnceLock<Option<X11Api>> = std::sync::OnceLock::new();
+            // SAFETY: dlopen/dlsym resolve standard libX11 C ABI symbols whose signatures match the field types.
             API.get_or_init(|| unsafe {
                 if wayland_active() || std::env::var_os("DISPLAY").is_none() {
                     return None;
@@ -805,6 +1063,11 @@ mod linux_x11 {
                     default_root: sym!("XDefaultRootWindow"),
                     intern_atom: sym!("XInternAtom"),
                     query_pointer: sym!("XQueryPointer"),
+                    grab_pointer: sym!("XGrabPointer"),
+                    ungrab_pointer: sym!("XUngrabPointer"),
+                    grab_keyboard: sym!("XGrabKeyboard"),
+                    ungrab_keyboard: sym!("XUngrabKeyboard"),
+                    keysym_to_keycode: sym!("XKeysymToKeycode"),
                     create_simple_window: sym!("XCreateSimpleWindow"),
                     destroy_window: sym!("XDestroyWindow"),
                     set_selection_owner: sym!("XSetSelectionOwner"),
@@ -824,6 +1087,7 @@ mod linux_x11 {
     #[cfg(not(test))]
     pub(super) fn query_pointer() -> Option<(i32, i32, u32)> {
         let api = X11Api::load()?;
+        // SAFETY: opens a private X11 Display connection, queries root pointer into valid stack outputs, and closes it.
         unsafe {
             let display = (api.open_display)(ptr::null());
             if display.is_null() {
@@ -850,6 +1114,7 @@ mod linux_x11 {
     }
 
     fn window_pid(api: &X11Api, display: *mut Display, window: Window, net_wm_pid: Atom) -> Option<u32> {
+        // SAFETY: display is a valid open X11 Display; returned property buffer is freed with XFree.
         unsafe {
             let mut actual_type: Atom = 0;
             let mut actual_format: c_int = 0;
@@ -886,6 +1151,7 @@ mod linux_x11 {
         let Some(api) = X11Api::load() else {
             return false;
         };
+        // SAFETY: opens a private X11 Display connection, queries pointer and _NET_WM_PID, and closes it.
         unsafe {
             let display = (api.open_display)(ptr::null());
             if display.is_null() {
@@ -926,6 +1192,7 @@ mod linux_x11 {
             if window == 0 {
                 return None;
             }
+            // SAFETY: display is a valid open X11 Display; returned property buffer is freed with XFree.
             unsafe {
                 let mut actual_type: Atom = 0;
                 let mut actual_format: c_int = 0;
@@ -979,13 +1246,8 @@ mod linux_x11 {
     pub(super) fn run(ready: mpsc::Receiver<PreparedFiles>) -> Result<()> {
         let api = X11Api::load()
             .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.0cdf5355a1cdcac5")))?;
-        let prepared = ready
-            .recv()
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.0cdf5355a1cdcac5")))?;
-        let mut temp_dir = prepared.temporary;
-        let uri_list = format_uri_list(&prepared.paths).into_bytes();
-        let gnome_list = format_gnome_copied_files(&prepared.paths).into_bytes();
 
+        // SAFETY: opens a dedicated X11 Display for this drag thread, manages grabs/windows/properties, and cleans up before return.
         unsafe {
             let display = (api.open_display)(ptr::null());
             if display.is_null() {
@@ -999,6 +1261,7 @@ mod linux_x11 {
             let xdnd_aware = atom(b"XdndAware\0");
             let xdnd_enter = atom(b"XdndEnter\0");
             let xdnd_position = atom(b"XdndPosition\0");
+            let xdnd_status = atom(b"XdndStatus\0");
             let xdnd_drop = atom(b"XdndDrop\0");
             let xdnd_leave = atom(b"XdndLeave\0");
             let xdnd_finished = atom(b"XdndFinished\0");
@@ -1006,7 +1269,38 @@ mod linux_x11 {
             let mime_uri_list = atom(b"text/uri-list\0");
             let mime_gnome = atom(b"x-special/gnome-copied-files\0");
 
-            (api.set_selection_owner)(display, xdnd_selection, source, 0);
+            (api.set_selection_owner)(display, xdnd_selection, source, CURRENT_TIME);
+            (api.flush)(display);
+
+            let mut pointer_grabbed = false;
+            let grab_deadline = Instant::now() + Duration::from_millis(200);
+            while Instant::now() < grab_deadline {
+                if (api.grab_pointer)(
+                    display,
+                    root,
+                    0,
+                    BUTTON_RELEASE_MASK | POINTER_MOTION_MASK,
+                    GRAB_MODE_ASYNC,
+                    GRAB_MODE_ASYNC,
+                    0,
+                    0,
+                    CURRENT_TIME,
+                ) == GRAB_SUCCESS
+                {
+                    pointer_grabbed = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let keyboard_grabbed = (api.grab_keyboard)(
+                display,
+                root,
+                0,
+                GRAB_MODE_ASYNC,
+                GRAB_MODE_ASYNC,
+                CURRENT_TIME,
+            ) == GRAB_SUCCESS;
+            let esc_keycode = (api.keysym_to_keycode)(display, XK_ESCAPE) as c_uint;
             (api.flush)(display);
 
             let send_client = |target: Window, msg_type: Atom, data: [c_long; 5]| {
@@ -1026,9 +1320,34 @@ mod linux_x11 {
                 (api.flush)(display);
             };
 
-            let mut current_target: Option<Window> = None;
-            let mut last_pos = (0i32, 0i32);
-            loop {
+            let send_enter = |target: Window| {
+                send_client(
+                    target,
+                    xdnd_enter,
+                    [
+                        source as c_long,
+                        (5i64 << 24) as c_long,
+                        mime_uri_list as c_long,
+                        mime_gnome as c_long,
+                        0,
+                    ],
+                );
+            };
+
+            let send_leave = |target: Window| {
+                send_client(target, xdnd_leave, [source as c_long, 0, 0, 0, 0]);
+            };
+
+            let send_position = |target: Window, pos: (i32, i32)| {
+                let coords = (((pos.0 as u32) << 16) | ((pos.1 as u32) & 0xffff)) as c_long;
+                send_client(
+                    target,
+                    xdnd_position,
+                    [source as c_long, 0, coords, 0, xdnd_action_copy as c_long],
+                );
+            };
+
+            let query_target = || -> Option<(Option<u64>, (i32, i32), c_uint)> {
                 let (mut r_ret, mut child) = (0, 0);
                 let (mut rx, mut ry, mut wx, mut wy) = (0, 0, 0, 0);
                 let mut mask = 0;
@@ -1044,129 +1363,232 @@ mod linux_x11 {
                     &mut mask,
                 ) == 0
                 {
-                    break;
+                    return None;
                 }
-                last_pos = (rx, ry);
                 let target = (child != 0)
                     .then(|| find_xdnd_aware(api, display, child, xdnd_aware))
-                    .flatten();
-                if target != current_target {
-                    if let Some(prev) = current_target {
-                        send_client(prev, xdnd_leave, [source as c_long, 0, 0, 0, 0]);
+                    .flatten()
+                    .map(|w| w as u64);
+                Some((target, (rx, ry), mask))
+            };
+
+            let mut state = X11DragState::new();
+            let mut prepared: Option<PreparedFiles> = None;
+            let mut drop_time: c_ulong = CURRENT_TIME;
+
+            'track: loop {
+                if prepared.is_none() {
+                    match ready.try_recv() {
+                        Ok(files) => prepared = Some(files),
+                        Err(mpsc::TryRecvError::Empty) => {}
+                        Err(mpsc::TryRecvError::Disconnected) => {
+                            if let Some(prev) = state.on_staging_disconnected() {
+                                send_leave(prev as Window);
+                            }
+                            break 'track;
+                        }
                     }
-                    if let Some(next) = target {
-                        send_client(
-                            next,
-                            xdnd_enter,
-                            [
-                                source as c_long,
-                                (5i64 << 24) as c_long,
-                                mime_uri_list as c_long,
-                                mime_gnome as c_long,
-                                0,
-                            ],
-                        );
+                }
+
+                let mut saw_motion = false;
+                while (api.pending)(display) > 0 {
+                    let mut ev: XEvent = std::mem::zeroed();
+                    (api.next_event)(display, &mut ev);
+                    if ev.kind == KEY_PRESS && esc_keycode != 0 && ev.key.keycode == esc_keycode {
+                        if let Some(prev) = state.on_escape() {
+                            send_leave(prev as Window);
+                        }
+                        break 'track;
+                    } else if ev.kind == BUTTON_RELEASE {
+                        drop_time = ev.button.time;
+                        let release_pos = (ev.button.x_root, ev.button.y_root);
+                        let release_target = query_target()
+                            .map(|(target, _, _)| target)
+                            .unwrap_or_else(|| {
+                                (ev.button.subwindow != 0)
+                                    .then(|| {
+                                        find_xdnd_aware(
+                                            api,
+                                            display,
+                                            ev.button.subwindow,
+                                            xdnd_aware,
+                                        )
+                                    })
+                                    .flatten()
+                                    .map(|w| w as u64)
+                            });
+                        let (leave, captured) = state.on_button_release(release_target, release_pos);
+                        if let Some(prev) = leave {
+                            send_leave(prev as Window);
+                            if let Some(next) = captured {
+                                send_enter(next as Window);
+                            }
+                        }
+                        break 'track;
+                    } else if ev.kind == MOTION_NOTIFY {
+                        saw_motion = true;
+                    } else if ev.kind == CLIENT_MESSAGE && ev.client.message_type == xdnd_status {
+                        let sender = ev.client.data[0] as Window as u64;
+                        let accepted = (ev.client.data[1] & 1) != 0;
+                        state.on_xdnd_status(sender, accepted);
                     }
-                    current_target = target;
                 }
-                if let Some(t) = current_target {
-                    let coords = (((rx as u32) << 16) | ((ry as u32) & 0xffff)) as c_long;
-                    send_client(
-                        t,
-                        xdnd_position,
-                        [source as c_long, 0, coords, 0, xdnd_action_copy as c_long],
-                    );
+
+                if saw_motion || !pointer_grabbed || state.current_target().is_none() {
+                    let Some((target, pos, mask)) = query_target() else {
+                        if let Some(prev) = state.on_escape() {
+                            send_leave(prev as Window);
+                        }
+                        break 'track;
+                    };
+                    let (leave, enter) = state.on_motion(target);
+                    if let Some(prev) = leave {
+                        send_leave(prev as Window);
+                    }
+                    if let Some(next) = enter {
+                        send_enter(next as Window);
+                    }
+                    if let Some(active) = state.current_target() {
+                        send_position(active as Window, pos);
+                    }
+                    if (mask & (1 << 8)) == 0 {
+                        let (leave_rel, captured) = state.on_button_release(target, pos);
+                        if let Some(prev) = leave_rel {
+                            send_leave(prev as Window);
+                            if let Some(next) = captured {
+                                send_enter(next as Window);
+                            }
+                        }
+                        break 'track;
+                    }
                 }
-                if (mask & (1 << 8)) == 0 {
-                    break;
-                }
+
                 thread::sleep(Duration::from_millis(16));
             }
 
-            if let Some(target) = current_target {
-                let coords = (((last_pos.0 as u32) << 16) | ((last_pos.1 as u32) & 0xffff)) as c_long;
-                send_client(
-                    target,
-                    xdnd_position,
-                    [source as c_long, 0, coords, 0, xdnd_action_copy as c_long],
-                );
-                send_client(target, xdnd_drop, [source as c_long, 0, 0, 0, 0]);
+            if keyboard_grabbed {
+                (api.ungrab_keyboard)(display, CURRENT_TIME);
+            }
+            if pointer_grabbed {
+                (api.ungrab_pointer)(display, CURRENT_TIME);
+            }
+            (api.flush)(display);
 
-                let deadline = Instant::now() + Duration::from_secs(10);
-                let mut served = false;
-                'wait: while Instant::now() < deadline {
-                    while (api.pending)(display) > 0 {
-                        let mut ev: XEvent = std::mem::zeroed();
-                        (api.next_event)(display, &mut ev);
-                        if ev.kind == SELECTION_REQUEST {
-                            let req = ev.selection_request;
-                            let prop = if req.property != 0 {
-                                req.property
-                            } else {
-                                req.target
-                            };
-                            let payload = if req.target == mime_gnome {
-                                Some(gnome_list.as_slice())
-                            } else if req.target == mime_uri_list {
-                                Some(uri_list.as_slice())
-                            } else {
-                                None
-                            };
-                            let reply_prop = if let Some(bytes) = payload {
-                                (api.change_property)(
-                                    display,
-                                    req.requestor,
-                                    prop,
-                                    req.target,
-                                    8,
-                                    PROP_MODE_REPLACE,
-                                    bytes.as_ptr(),
-                                    bytes.len() as c_int,
-                                );
-                                served = true;
-                                prop
-                            } else {
-                                0
-                            };
-                            let mut reply = XEvent {
-                                selection_notify: XSelectionEvent {
-                                    kind: SELECTION_NOTIFY,
-                                    serial: 0,
-                                    send_event: 1,
-                                    display,
-                                    requestor: req.requestor,
-                                    selection: req.selection,
-                                    target: req.target,
-                                    property: reply_prop,
-                                    time: req.time,
-                                },
-                            };
-                            (api.send_event)(display, req.requestor, 0, 0, &mut reply);
-                            (api.flush)(display);
-                        } else if ev.kind == CLIENT_MESSAGE
-                            && ev.client.message_type == xdnd_finished
-                        {
-                            break 'wait;
-                        }
+            let Some((drop_target_u64, drop_pos)) = (!state.is_cancelled())
+                .then(|| state.captured_drop())
+                .flatten()
+            else {
+                let staging_failed = state.staging_failed();
+                (api.destroy_window)(display, source);
+                (api.close_display)(display);
+                if staging_failed {
+                    bail!(crate::i18n::text(ERR_DRAG_STAGING_FAILED));
+                }
+                return Ok(());
+            };
+            let target = drop_target_u64 as Window;
+
+            let prepared = match prepared {
+                Some(files) => files,
+                None => match ready.recv_timeout(Duration::from_secs(1800)) {
+                    Ok(files) => files,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        send_leave(target);
+                        (api.destroy_window)(display, source);
+                        (api.close_display)(display);
+                        bail!(crate::i18n::text(ERR_DRAG_STAGING_TIMEOUT));
                     }
-                    if served && Instant::now() + Duration::from_secs(8) > deadline {
-                        thread::sleep(Duration::from_millis(50));
-                    } else {
-                        thread::sleep(Duration::from_millis(20));
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        send_leave(target);
+                        (api.destroy_window)(display, source);
+                        (api.close_display)(display);
+                        bail!(crate::i18n::text(ERR_DRAG_STAGING_FAILED));
+                    }
+                },
+            };
+
+            let mut temp_dir = prepared.temporary;
+            let uri_list = format_uri_list(&prepared.paths).into_bytes();
+            let gnome_list = format_gnome_copied_files(&prepared.paths).into_bytes();
+
+            send_position(target, drop_pos);
+            send_client(target, xdnd_drop, [source as c_long, 0, drop_time as c_long, 0, 0]);
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let mut served = false;
+            'wait: while Instant::now() < deadline {
+                while (api.pending)(display) > 0 {
+                    let mut ev: XEvent = std::mem::zeroed();
+                    (api.next_event)(display, &mut ev);
+                    if ev.kind == SELECTION_REQUEST {
+                        let req = ev.selection_request;
+                        let prop = if req.property != 0 {
+                            req.property
+                        } else {
+                            req.target
+                        };
+                        let payload = if req.target == mime_gnome {
+                            Some(gnome_list.as_slice())
+                        } else if req.target == mime_uri_list {
+                            Some(uri_list.as_slice())
+                        } else {
+                            None
+                        };
+                        let reply_prop = if let Some(bytes) = payload {
+                            (api.change_property)(
+                                display,
+                                req.requestor,
+                                prop,
+                                req.target,
+                                8,
+                                PROP_MODE_REPLACE,
+                                bytes.as_ptr(),
+                                bytes.len() as c_int,
+                            );
+                            served = true;
+                            prop
+                        } else {
+                            0
+                        };
+                        let mut reply = XEvent {
+                            selection_notify: XSelectionEvent {
+                                kind: SELECTION_NOTIFY,
+                                serial: 0,
+                                send_event: 1,
+                                display,
+                                requestor: req.requestor,
+                                selection: req.selection,
+                                target: req.target,
+                                property: reply_prop,
+                                time: req.time,
+                            },
+                        };
+                        (api.send_event)(display, req.requestor, 0, 0, &mut reply);
+                        (api.flush)(display);
+                    } else if ev.kind == CLIENT_MESSAGE
+                        && ev.client.message_type == xdnd_finished
+                    {
+                        break 'wait;
                     }
                 }
-                if served {
-                    if let Some(temp) = temp_dir.take() {
-                        static RETAINED_X11_DRAG_DIRS: std::sync::Mutex<
-                            Option<std::collections::VecDeque<tempfile::TempDir>>,
-                        > = std::sync::Mutex::new(None);
-                        if let Ok(mut guard) = RETAINED_X11_DRAG_DIRS.lock() {
-                            let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
-                            queue.push_back(temp);
-                            while queue.len() > 32 {
-                                queue.pop_front();
-                            }
-                        }
+                if served && Instant::now() + Duration::from_secs(8) > deadline {
+                    thread::sleep(Duration::from_millis(50));
+                } else {
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if served {
+                if let Some(temp) = temp_dir.take() {
+                    static RETAINED_X11_DRAG_DIRS: std::sync::Mutex<
+                        Option<std::collections::VecDeque<tempfile::TempDir>>,
+                    > = std::sync::Mutex::new(None);
+                    let mut guard = RETAINED_X11_DRAG_DIRS
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    let queue = guard.get_or_insert_with(std::collections::VecDeque::new);
+                    queue.push_back(temp);
+                    while queue.len() > 32 {
+                        queue.pop_front();
                     }
                 }
             }

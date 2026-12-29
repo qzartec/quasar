@@ -140,7 +140,7 @@ impl CleanupPermit {
         reaper
             .available
             .lock()
-            .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9d3f8495f50d7b14")))?
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .try_recv()
             .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.9ef8e1939aa7029e")))?;
         IN_FLIGHT.fetch_add(1, Ordering::AcqRel);
@@ -228,7 +228,7 @@ impl BrowserRuntime {
             let mut tree = self
                 .tree
                 .lock()
-                .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.979c32199c4c8595")))?;
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(tree) = &*tree {
                 tree.add_pid(pid)?;
             } else {
@@ -249,7 +249,7 @@ pub(super) fn shared_runtime() -> Result<Arc<BrowserRuntime>> {
     let mut slot = RUNTIME
         .get_or_init(|| Mutex::new(Weak::new()))
         .lock()
-        .map_err(|_| anyhow::anyhow!(crate::i18n::text("msg.6dc81ed7b9ea8823")))?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(runtime) = slot.upgrade() {
         if runtime.proxy_binding == current_binding {
             return Ok(runtime);

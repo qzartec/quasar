@@ -1185,8 +1185,9 @@ fn show_text_mode(
             })
         });
         let (steps, reset_zoom) = ui.input_mut(|input| {
+            let allow_keys = focused && !find_or_goto_focused;
             let mut reset = false;
-            if !find_or_goto_focused {
+            if allow_keys {
                 input.events.retain(|event| {
                     if let egui::Event::Key {
                         key: egui::Key::Num0,
@@ -1205,7 +1206,7 @@ fn show_text_mode(
             }
             let steps = crate::terminal_input::take_font_zoom_for(
                 &mut input.events,
-                !find_or_goto_focused,
+                allow_keys,
                 editor_hovered,
             );
             (steps, reset)
@@ -1217,8 +1218,8 @@ fn show_text_mode(
             }
         }
         if reset_zoom {
-            tools.font_size = DEFAULT_FONT_SIZE;
-            crate::ssh_view_zoom::record_editor_zoom(zoom_key, tools.font_size);
+            tools.font_size =
+                quasar_base::panel_zoom::reset_editor_zoom(zoom_key, DEFAULT_FONT_SIZE);
         }
         if steps != 0.0 {
             tools.font_size =

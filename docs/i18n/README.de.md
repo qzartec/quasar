@@ -60,9 +60,10 @@ Kostenlos und Open Source für Privatpersonen und Unternehmen — ohne Browser-L
 
 ## Hauptfunktionen
 
-- **SSH + SSH Explorer + Splits:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung; interaktive schematische Split-Layouts (6 Layouts per Langdruck oder Kontextmenü, Drag & Drop in Sektoren, hellgrüner Hintergrund des aktiven Tabs, grüne Split-Umrandung, Reset Split und Persistenz angehefteter Tabs); SSH-Verbindungskopf (Gruppe, Name, IP mit Streamer-Mode-Maskierung) oben rechts am Rahmen; gehärtete `Ctrl+C`- und Pfeiltasten-Verarbeitung (`bash`-Upgrade, `DECCKM`-Reset, Konsolenschutz); native PIV-Smartcard-SSH-Anmeldung über PC/SC (Slot-Auswahl, isolierte PIN, Berührungsbestätigung); Profiloption „SSH-Agent zuerst verwenden“ mit automatischem Fallback; adaptive VPN-Bypass-Routen; Schnell-Untermenüs per 1-Sekunden-Halten oder Doppeltippen auf `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Befehlsverlauf, `Alt+1..9`); Tastaturlayout-Anzeige an Cursor und Passwort-/Vault-Feldern; schnelles Hinzufügen pro Gruppe per `+`; echte SSH-Verbindungstests; globaler Monitoring-Schalter; Smart Paste Guard; `PROD`/`STG`/`LAB`-Markierungen; Regex-Ausgabehervorhebung; `OSC 8`/`OSC 133`; integriertes `ZMODEM`; `ssh-copy-id`; `Run on N Hosts`; Auto-Logging & HTML/TXT-Export; `Tear-off`-Fenster; Befehlspalette `Ctrl+K`; vollständiges OpenSSH-SFTP (`ssh -s sftp`) und Konfliktkarten.
-- **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal (markier- und kopierbar bei Fehlern), TLS-1.2-Kompatibilitäts-Fallback, echte Verbindungstests & Ping-Marker auf RDP-Karten, Fehlerdiagnose & bestätigter NLA-Neustart, Multi-Monitor, Zwischenablage-Steuerung, Laufwerks- und USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard-Anmeldung, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit Zwischenablagesynchronisierung und Vollbild.
-- **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, SCP, FTP/FTPS, SMB, NFS, virtualisiertes S3), Server-zu-Server-Kopieren, zweistufiger Fortschrittsbalken, rekursive Suche, Archivfunktionen und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
+- **SSH + SSH Explorer + Splits + Telemetrie:** Hochreaktives Terminal und Dateibaum über eine SSH-Sitzung; einheitliche automatische Wiederverbindung mit OS-TCP-Keepalive und automatischen `.bak`-Profil-Backups; eigenständiges Fenster **Prozesse & Telemetrie** (2×4-Braille-Diagramme für CPU, RAM/SWAP, Disk R/W, Net/Tunnel RX/TX, sortierbare Prozesstabelle, `SIGTERM`/`SIGKILL`-Bestätigung); Kachel-Werkzeugmenü & aktive Werkzeug-Taskleiste in der linken Leiste; gruppierte Split-Tabs im dunkelgrünen Rahmen mit Ein-Klick-Abbruch, hellgrüner aktiver Tab und SSH-Verbindungskopf (Gruppe, Name, IP); bidirektionaler Berechtigungsdialog (Oktal ↔ Checkboxen ↔ Symbolisch); native PIV-Smartcard-SSH-Anmeldung über PC/SC; adaptive VPN-Bypass-Routen; Schnell-Untermenüs per `Shift` (Passwörter, `Shift+1..9`) und `Alt` (Verlauf, `Alt+1..9`); Tastaturlayout-Anzeige; Smart Paste Guard; `PROD`/`STG`/`LAB`-Markierungen; Regex-Ausgabehervorhebung & Regeleditor; `OSC 8`/`OSC 133`; `ZMODEM`; `ssh-copy-id`; `Run on N Hosts`; Sitzungsprotokoll & TXT/HTML-Export; WinRM-Wiederverbindung; `Tear-off`-Fenster; Befehlspalette `Ctrl+K` und OpenSSH-SFTP.
+- **Integrierter Troy Disk Auditor (`v0.12.0`):** Interaktive Sunburst-Karte mit 8-Kategorien-Legende für Lokal, SMB/UNC, SSH, SFTP, FTP/FTPS und S3, vollständiger Linux-Btrfs-Subvolume-Scan (lokal & SSH), Unterordner-Rescan (`F5`), verzögerte Besitzerindizierung, Streaming-ZIP64-Backup ohne temporäre Dateien sowie protokollübergreifendes Kopieren, Verschieben und Löschen.
+- **RDP & VNC (Windows & Linux):** Live-RDP-Verbindungsprotokoll-Terminal, TLS-1.2-Kompatibilitäts-Fallback, automatische Wiederverbindung, echte Verbindungstests & Ping-Marker, Multi-Monitor, Laufwerks-/USB-Weiterleitung, Entra ID, Touch & Relative Mouse, Audio, Smartcard, RD-Gateway, `.rdp`-Import/Export sowie VNC (RFB) mit 2K/4K-Tight-Inkrementalrendering, nicht blockierendem Reconnect-Overlay und Vollbild.
+- **Zwei-Fenster-Dateimanager:** Unabhängige Endpunkte (Lokal, SSH/SFTP, SCP, selbstheilendes FTP/FTPS mit `REST`/`MDTM`, SMB, NFS, virtualisiertes S3 mit `Range`/`If-Match`-Resume und STS-Token-Aktualisierung), sortierbare Spalte „Typ“, gebündelte Drag-&-Drop-Aufgaben mit grüner Schaltfläche „FERTIG. Schließen“, Server-zu-Server-Kopieren, rekursive Suche, Archive und natives Drag & Drop unter Windows, GNOME/Wayland und X11.
 - **Code-Editor & Fehlerprotokoll:** Syntaxhervorhebung (`syntect`/`two-face`), **Markdown-Vorschau**, **JSON-Baum**, **Diff-Ansicht**, Großdatei-Logviewer, Suchen & Ersetzen mit Regex, JSON/XML-Formatierung, mehrstufige `sudo`/`doas`-Remote-Speicherung & `0600 root`-Lesen sowie ein durchsuch- und sortierbares Fehlerprotokoll mit zoombaren Details und Kopieren bei Auswahl.
 - **3D-Netzwerktopologie, Traceroute & lokale Server:** Einheitliche native 3D-Topologie unter Windows & Linux mit VPN-Catch-All-Schutz, Port-Farbcodierung (Grün/Orange/Rot), Name+IP-Beschriftung, Host-Inspektor und XLSX-Export; Traceroute-Karte (5 pt rote Linie, nativ unter Linux); Multi-Host-Ping-Monitor mit RTT-Diagrammen & CSV-Export; Port-Scanner; Wake-on-LAN; IPv6 und integrierte SFTP/HTTP/TFTP/VNC/NFS-Server.
 - **Installer, Updates, KI-Steuerung, Vault, Richtlinien & 6 Sprachen:** Nativer Windows-Installer `setup.exe` mit in Echtzeit animierter Quasar-Seitenleiste und In-App-Updates (Windows-Installer/ZIP, Fedora RPM, `.deb`, AppImage) mit Web-Style-Changelog und `UPDATE`-Protokoll; einheitliches Untermenü **Einstellungen → KI** für den optionalen SSH-KI-Assistenten (Antworten bis 64 KiB, bestätigte `ui_action`-Aktionen inkl. direktem Öffnen entfernter Dateien im Editor, sicherer Wiederholungslauf, bearbeitbares Aufgabenziel) sowie vierstufige Opt-in-Steuerung für externe KI-Agenten; Zentrale „Bestätigungen & gemerkte Entscheidungen“, automatische Vault-Backups & benannte Zugangsdaten, `known_hosts`-Manager, Enterprise-Policy-Modus (ADMX/GPO & Linux JSON), Sitzungs-Importer & `ssh_config`, Grafikmodi (`LowPower`/`Software` Direct3D 12 WARP/`HighPerformance`), minimalistischer Modus (`0` Leerlauf-Repaints); 6 Sprachen und DPI-Skalierung 75–175 %.
@@ -98,18 +99,18 @@ QUASAR Terminal bietet eine standardmäßig deaktivierte (fail-closed) vierstufi
   ```
 - **Fedora Linux x86_64 (Direktes RPM):**
   ```bash
-  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal-6.43.0-1.fc45.x86_64.rpm
+  sudo dnf5 install -y https://github.com/qzartec/quasar/releases/download/v6.44.0-1.fc45/quasar-terminal-6.44.0-1.fc45.x86_64.rpm
   ```
 - **Debian / Ubuntu x86_64 (`.deb`-Paket):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/quasar-terminal_6.43.0_amd64.deb
-  sudo apt install ./quasar-terminal_6.43.0_amd64.deb
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.44.0-1.fc45/quasar-terminal_6.44.0_amd64.deb
+  sudo apt install ./quasar-terminal_6.44.0_amd64.deb
   ```
 - **Linux x86_64 (Universelles AppImage — Ubuntu, Debian, Mint, Arch, Fedora):**
   ```bash
-  curl -LO https://github.com/qzartec/quasar/releases/download/v6.43.0-1.fc45/QUASAR-Terminal-6.43.0-x86_64.AppImage
-  chmod +x QUASAR-Terminal-6.43.0-x86_64.AppImage
-  ./QUASAR-Terminal-6.43.0-x86_64.AppImage
+  curl -LO https://github.com/qzartec/quasar/releases/download/v6.44.0-1.fc45/QUASAR-Terminal-6.44.0-x86_64.AppImage
+  chmod +x QUASAR-Terminal-6.44.0-x86_64.AppImage
+  ./QUASAR-Terminal-6.44.0-x86_64.AppImage
   ```
 - **Linux x86_64 (Homebrew):**
   ```bash

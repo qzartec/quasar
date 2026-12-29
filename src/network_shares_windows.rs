@@ -38,6 +38,7 @@ fn format_wnet_error(code: u32) -> String {
         let mut ext_code: u32 = 0;
         let mut err_buf = vec![0u16; 512];
         let mut prov_buf = vec![0u16; 256];
+        // SAFETY: ext_code, err_buf, and prov_buf are valid writable buffers with matching capacities.
         let rc = unsafe {
             WNetGetLastErrorW(
                 &mut ext_code,
@@ -75,6 +76,7 @@ fn current_remote(drive: &str) -> Option<String> {
     let drive = wide(drive);
     let mut size = 32768;
     let mut buffer = vec![0u16; size as usize];
+    // SAFETY: drive is NUL-terminated UTF-16 and buffer/size are valid mutable outputs.
     let code = unsafe { WNetGetConnectionW(drive.as_ptr(), buffer.as_mut_ptr(), &mut size) };
     if code != 0 {
         return None;
@@ -113,6 +115,12 @@ fn normalized_target(value: &str) -> (String, String) {
 fn smb_owned(probe: u32) -> bool {
     matches!(probe, 2250 | 67)
 }
+fn should_cancel_stale_before_reconnect(probe: u32, root_accessible: bool) -> bool {
+    !smb_owned(probe) && !root_accessible
+}
+fn should_retry_after_wnet_cancel(code: u32) -> bool {
+    matches!(code, 59 | 64 | 1219)
+}
 #[derive(Clone)]
 struct LeaseRecord {
     id: u64,
@@ -149,6 +157,7 @@ fn release_lease_record(record: LeaseRecord, budget: Duration) {
         }
     } else {
         let target = wide(&record.target);
+        // SAFETY: target is a valid NUL-terminated UTF-16 string passed to WNetCancelConnection2W.
         unsafe {
             WNetCancelConnection2W(target.as_ptr(), 0, 0);
         }
@@ -271,6 +280,16 @@ impl Lease {
     pub(super) fn set_interactive_release(&mut self, _interactive: bool) {}
     
     
+}
+pub(super) fn cancel_stale_connection(candidate: &ReuseCandidate) {
+    if candidate.nfs {
+        return;
+    }
+    let target = wide(&candidate.target);
+    // SAFETY: target is a valid NUL-terminated UTF-16 string passed to WNetCancelConnection2W.
+    unsafe {
+        WNetCancelConnection2W(target.as_ptr(), 0, 1);
+    }
 }
 pub(super) fn is_connection_alive(candidate: &ReuseCandidate, cancel: &AtomicBool) -> bool {
     if cancel.load(Ordering::Acquire) {
@@ -441,7 +460,14 @@ pub(super) fn connect(
         let mut user_probe = [0u16; 1];
         // SAFETY: remote is a valid NUL-terminated UTF-16 string and user_probe/size are valid mutable outputs.
         let probe = unsafe { WNetGetUserW(remote.as_ptr(), user_probe.as_mut_ptr(), &mut size) };
-        let existed = !smb_owned(probe);
+        let mut existed = !smb_owned(probe);
+        if should_cancel_stale_before_reconnect(probe, std::fs::metadata(&root).is_ok()) {
+            // SAFETY: remote is a valid NUL-terminated UTF-16 string passed to WNetCancelConnection2W.
+            let cancel_rc = unsafe { WNetCancelConnection2W(remote.as_ptr(), 0, 1) };
+            if cancel_rc == 0 {
+                existed = false;
+            }
+        }
         let anonymous = profile.anonymous || profile.user.trim().is_empty();
         let account = Zeroizing::new(wide(&profile.account()));
         let secret = Zeroizing::new(wide(&password));
@@ -455,23 +481,31 @@ pub(super) fn connect(
             lpComment: std::ptr::null_mut(),
             lpProvider: std::ptr::null_mut(),
         };
-        // SAFETY: resource and optional UTF-16 credentials remain alive for the duration of the call.
-        let code = unsafe {
-            WNetAddConnection2W(
-                &resource,
-                if anonymous || password.is_empty() {
-                    std::ptr::null()
-                } else {
-                    secret.as_ptr()
-                },
-                if anonymous {
-                    std::ptr::null()
-                } else {
-                    account.as_ptr()
-                },
-                CONNECT_TEMPORARY,
-            )
+        let password_ptr = if anonymous || password.is_empty() {
+            std::ptr::null()
+        } else {
+            secret.as_ptr()
         };
+        let account_ptr = if anonymous {
+            std::ptr::null()
+        } else {
+            account.as_ptr()
+        };
+        // SAFETY: resource and optional UTF-16 credentials remain alive for the duration of the call.
+        let mut code = unsafe {
+            WNetAddConnection2W(&resource, password_ptr, account_ptr, CONNECT_TEMPORARY)
+        };
+        if should_retry_after_wnet_cancel(code) && !cancel.load(Ordering::Acquire) {
+            // SAFETY: remote is a valid NUL-terminated UTF-16 string passed to WNetCancelConnection2W.
+            let cancel_rc = unsafe { WNetCancelConnection2W(remote.as_ptr(), 0, 1) };
+            if cancel_rc == 0 {
+                existed = false;
+                // SAFETY: resource and optional UTF-16 credentials remain alive for the duration of the call.
+                code = unsafe {
+                    WNetAddConnection2W(&resource, password_ptr, account_ptr, CONNECT_TEMPORARY)
+                };
+            }
+        }
         ensure!(code == 0, "{}", format_wnet_error(code));
         let lease = Lease::new(root.clone(), root, false, !existed);
         ensure!(

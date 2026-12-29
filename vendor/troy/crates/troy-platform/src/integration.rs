@@ -1,33 +1,55 @@
-//! OS integration: file manager reveal, lightweight file previews, and motion preferences.
-
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Mutex;
+#[cfg(not(windows))]
+use std::time::Duration;
 
 use troy_model::MotionPreset;
 
 use crate::safety::TargetOs;
+use crate::storage_ops::is_cloud_placeholder_metadata;
 
-/// Maximum bytes read from a file when building a text preview snippet (16 KiB).
 pub const MAX_TEXT_PREVIEW_BYTES: usize = 16 * 1024;
+#[cfg(not(windows))]
+const CHILD_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Pure description of a shell command used to reveal a path in the OS file manager.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileManagerCommandSpec {
     pub program: String,
     pub args: Vec<String>,
 }
 
-/// Percent-encodes a local filesystem path as a `file://` URI.
+fn is_windows_style_path_bytes(bytes: &[u8]) -> bool {
+    (bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' && bytes[2] == b'\\')
+        || (bytes.len() >= 2 && bytes[0] == b'\\' && bytes[1] == b'\\')
+}
+
 #[must_use]
 pub fn percent_encode_file_uri(path: &Path) -> String {
-    let raw = path.to_string_lossy().replace('\\', "/");
+    let raw_bytes: Vec<u8> = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            path.as_os_str().as_bytes().to_vec()
+        }
+        #[cfg(not(unix))]
+        {
+            path.to_string_lossy().as_bytes().to_vec()
+        }
+    };
+
+    let convert_backslash = is_windows_style_path_bytes(&raw_bytes);
     let mut out = String::from("file://");
-    if !raw.starts_with('/') {
+    if !raw_bytes.starts_with(b"/") && !(convert_backslash && raw_bytes.starts_with(b"\\\\")) {
         out.push('/');
     }
-    for byte in raw.bytes() {
+    for &raw_byte in &raw_bytes {
+        let byte = if convert_backslash && raw_byte == b'\\' {
+            b'/'
+        } else {
+            raw_byte
+        };
         let keep = byte.is_ascii_alphanumeric()
             || matches!(byte, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
         if keep {
@@ -40,17 +62,17 @@ pub fn percent_encode_file_uri(path: &Path) -> String {
     out
 }
 
-/// Builds the OS-specific command to reveal `path` in the default file manager.
 #[must_use]
 pub fn build_reveal_command(path: &Path, os: TargetOs) -> FileManagerCommandSpec {
     match os {
-        TargetOs::Windows => FileManagerCommandSpec {
-            program: "explorer.exe".to_string(),
-            args: vec![
-                "/select,".to_string(),
-                path.to_string_lossy().into_owned(),
-            ],
-        },
+        TargetOs::Windows => {
+            let cleaned = troy_model::path_norm::strip_windows_verbatim_prefix(&path.to_string_lossy())
+                .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+            FileManagerCommandSpec {
+                program: "explorer.exe".to_string(),
+                args: vec!["/select,".to_string(), cleaned],
+            }
+        }
         TargetOs::Linux => {
             let uri = percent_encode_file_uri(path);
             FileManagerCommandSpec {
@@ -69,32 +91,142 @@ pub fn build_reveal_command(path: &Path, os: TargetOs) -> FileManagerCommandSpec
     }
 }
 
-/// Bridge for revealing files or directories in the OS file manager.
 pub trait FileManagerBridge: Send + Sync {
-    /// Opens the OS file manager with `path` selected.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if the file manager cannot be launched.
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String>;
 }
 
-/// Operating-system backed [`FileManagerBridge`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsFileManagerBridge;
 
 impl FileManagerBridge for OsFileManagerBridge {
     fn reveal_in_file_manager(&self, path: &Path) -> Result<(), String> {
-        let spec = build_reveal_command(path, TargetOs::current());
-        Command::new(&spec.program)
-            .args(&spec.args)
-            .spawn()
-            .map(|_| ())
-            .map_err(|e| format!("failed to launch {}: {e}", spec.program))
+        #[cfg(windows)]
+        {
+            if reveal_windows_shell_api(path).is_ok() {
+                return Ok(());
+            }
+            let spec = build_reveal_command(path, TargetOs::Windows);
+            Command::new(&spec.program)
+                .args(&spec.args)
+                .spawn()
+                .map(|_| ())
+                .map_err(|e| format!("failed to launch {}: {e}", spec.program))
+        }
+        #[cfg(not(windows))]
+        {
+            let spec = build_reveal_command(path, TargetOs::Linux);
+            let mut child = Command::new(&spec.program)
+                .args(&spec.args)
+                .spawn()
+                .map_err(|e| format!("failed to launch {}: {e}", spec.program))?;
+            wait_child_with_timeout(&mut child, CHILD_WAIT_TIMEOUT)
+                .map_err(|e| format!("{} failed: {e}", spec.program))
+        }
     }
 }
 
-/// Deterministic in-memory [`FileManagerBridge`] for tests.
+#[cfg(windows)]
+fn reveal_windows_shell_api(path: &Path) -> Result<(), String> {
+    use std::ffi::c_void;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr;
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+
+    #[link(name = "ole32")]
+    extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    extern "system" {
+        fn ILCreateFromPathW(psz_path: *const u16) -> *mut c_void;
+        fn ILFree(pidl: *mut c_void);
+        fn SHOpenFolderAndSelectItems(
+            pidl_folder: *const c_void,
+            cidl: u32,
+            apidl: *const *const c_void,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    struct ComGuard(bool);
+    impl Drop for ComGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() };
+            }
+        }
+    }
+
+    struct PidlGuard(*mut c_void);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(self.0) };
+            }
+        }
+    }
+
+    let cleaned = troy_model::path_norm::strip_windows_verbatim_prefix(&path.to_string_lossy())
+        .unwrap_or_else(|_| path.to_string_lossy().into_owned());
+    let wide: Vec<u16> = Path::new(&cleaned)
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+
+    let hr_init = unsafe {
+        CoInitializeEx(
+            ptr::null_mut(),
+            COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE,
+        )
+    };
+    let _com = ComGuard(hr_init == 0 || hr_init == 1);
+
+    let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+    if pidl.is_null() {
+        return Err("ILCreateFromPathW returned null".to_string());
+    }
+    let _pidl_guard = PidlGuard(pidl);
+
+    let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, ptr::null(), 0) };
+    if hr >= 0 {
+        Ok(())
+    } else {
+        Err(format!("SHOpenFolderAndSelectItems failed: 0x{:08X}", hr as u32))
+    }
+}
+
+#[cfg(not(windows))]
+fn wait_child_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(), String> {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    return Ok(());
+                }
+                return Err(format!("exited with status {status}"));
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err("timed out waiting for child process".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct MockFileManagerBridge {
     revealed: Mutex<Vec<PathBuf>>,
@@ -102,20 +234,17 @@ pub struct MockFileManagerBridge {
 }
 
 impl MockFileManagerBridge {
-    /// Creates an empty mock bridge.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Configures subsequent calls to fail with `message`.
     pub fn set_error(&self, message: impl Into<String>) {
         if let Ok(mut err) = self.forced_error.lock() {
             *err = Some(message.into());
         }
     }
 
-    /// Returns all paths successfully revealed.
     #[must_use]
     pub fn revealed_paths(&self) -> Vec<PathBuf> {
         self.revealed.lock().map(|v| v.clone()).unwrap_or_default()
@@ -136,7 +265,6 @@ impl FileManagerBridge for MockFileManagerBridge {
     }
 }
 
-/// Lightweight preview payload displayed in the Inspector / Quick Preview panel.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PreviewKind {
     TextSnippet(String),
@@ -148,7 +276,6 @@ pub enum PreviewKind {
     MetadataOnly,
 }
 
-/// Full preview response returned by a [`PreviewProvider`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreviewContent {
     pub path: PathBuf,
@@ -158,17 +285,10 @@ pub struct PreviewContent {
     pub kind: PreviewKind,
 }
 
-/// Provider generating lightweight previews without heavyweight decoders.
 pub trait PreviewProvider: Send + Sync {
-    /// Loads a preview for `path`.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if `path` cannot be inspected or read.
     fn load_preview(&self, path: &Path) -> Result<PreviewContent, String>;
 }
 
-/// Parses width and height from a PNG header.
 #[must_use]
 pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     const SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
@@ -180,7 +300,6 @@ pub fn parse_png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// Parses width and height from a GIF header.
 #[must_use]
 pub fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 10 || (&bytes[..6] != b"GIF87a" && &bytes[..6] != b"GIF89a") {
@@ -191,7 +310,6 @@ pub fn parse_gif_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     Some((w, h))
 }
 
-/// Parses width and height from a WEBP header (`VP8X`, `VP8L`, or `VP8 `).
 #[must_use]
 pub fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 16 || &bytes[..4] != b"RIFF" || &bytes[8..12] != b"WEBP" {
@@ -221,7 +339,6 @@ pub fn parse_webp_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     }
 }
 
-/// Parses width and height from a JPEG header by scanning for SOF markers.
 #[must_use]
 pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
@@ -249,7 +366,11 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
         if seg_len < 2 || i + seg_len > bytes.len() {
             return None;
         }
-        if matches!(marker, 0xC0..=0xC3) && seg_len >= 7 {
+        if matches!(
+            marker,
+            0xC0..=0xC3 | 0xC5..=0xC7 | 0xC9..=0xCB | 0xCD..=0xCF
+        ) && seg_len >= 7
+        {
             let h = u32::from(u16::from_be_bytes([bytes[i + 3], bytes[i + 4]]));
             let w = u32::from(u16::from_be_bytes([bytes[i + 5], bytes[i + 6]]));
             return Some((w, h));
@@ -259,7 +380,6 @@ pub fn parse_jpeg_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-/// Detects image format and dimensions from the leading bytes of a file.
 #[must_use]
 pub fn detect_image_info(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     if let Some((w, h)) = parse_png_dimensions(bytes) {
@@ -277,18 +397,37 @@ pub fn detect_image_info(bytes: &[u8]) -> Option<(u32, u32, &'static str)> {
     None
 }
 
-/// Operating-system backed [`PreviewProvider`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsPreviewProvider;
 
+fn cloud_placeholder_preview(path: &Path, title: String, size_bytes: u64) -> PreviewContent {
+    PreviewContent {
+        path: path.to_path_buf(),
+        title,
+        size_bytes,
+        mime_hint: "application/x-cloud-placeholder".to_string(),
+        kind: PreviewKind::MetadataOnly,
+    }
+}
+
 impl PreviewProvider for OsPreviewProvider {
     fn load_preview(&self, path: &Path) -> Result<PreviewContent, String> {
-        let meta = std::fs::metadata(path)
+        let sym_meta = std::fs::symlink_metadata(path)
             .map_err(|e| format!("cannot stat {}: {e}", path.display()))?;
         let title = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_else(|| path.to_string_lossy().into_owned());
+
+        if is_cloud_placeholder_metadata(&sym_meta) {
+            return Ok(cloud_placeholder_preview(path, title, sym_meta.len()));
+        }
+
+        let meta = if sym_meta.file_type().is_symlink() {
+            std::fs::metadata(path).map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+        } else {
+            sym_meta
+        };
         let size_bytes = meta.len();
 
         if meta.is_dir() {
@@ -297,6 +436,20 @@ impl PreviewProvider for OsPreviewProvider {
                 title,
                 size_bytes: 0,
                 mime_hint: "inode/directory".to_string(),
+                kind: PreviewKind::MetadataOnly,
+            });
+        }
+
+        if is_cloud_placeholder_metadata(&meta) {
+            return Ok(cloud_placeholder_preview(path, title, size_bytes));
+        }
+
+        if !meta.file_type().is_file() {
+            return Ok(PreviewContent {
+                path: path.to_path_buf(),
+                title,
+                size_bytes: 0,
+                mime_hint: "inode/special".to_string(),
                 kind: PreviewKind::MetadataOnly,
             });
         }
@@ -332,8 +485,6 @@ impl PreviewProvider for OsPreviewProvider {
         if !buf.contains(&0) {
             let valid_utf8 = match std::str::from_utf8(&buf) {
                 Ok(text) => Some(text),
-                // If we truncated right in the middle of a multi-byte UTF-8 code point
-                // at the 16 KiB preview cap, keep the valid UTF-8 prefix.
                 Err(err) if err.error_len().is_none() => {
                     std::str::from_utf8(&buf[..err.valid_up_to()]).ok()
                 }
@@ -360,14 +511,12 @@ impl PreviewProvider for OsPreviewProvider {
     }
 }
 
-/// Deterministic in-memory [`PreviewProvider`] for tests.
 #[derive(Debug, Clone)]
 pub struct MockPreviewProvider {
     result: Result<PreviewContent, String>,
 }
 
 impl MockPreviewProvider {
-    /// Creates a mock preview provider returning `content`.
     #[must_use]
     pub fn with_content(content: PreviewContent) -> Self {
         Self {
@@ -375,7 +524,6 @@ impl MockPreviewProvider {
         }
     }
 
-    /// Creates a mock preview provider returning `error`.
     #[must_use]
     pub fn failing(error: impl Into<String>) -> Self {
         Self {
@@ -390,15 +538,11 @@ impl PreviewProvider for MockPreviewProvider {
     }
 }
 
-/// Provider querying OS accessibility reduced-motion and battery power state.
 pub trait MotionPreferencesProvider: Send + Sync {
-    /// Returns `true` if the user has requested reduced animations in OS settings.
     fn prefers_reduced_motion(&self) -> bool;
 
-    /// Returns `true` if the device is currently running on battery power.
     fn is_on_battery(&self) -> bool;
 
-    /// Computes the recommended [`MotionPreset`] from accessibility and power state.
     fn detect_preset(&self) -> MotionPreset {
         if self.prefers_reduced_motion() {
             MotionPreset::Reduced
@@ -410,8 +554,6 @@ pub trait MotionPreferencesProvider: Send + Sync {
     }
 }
 
-/// Parses `gsettings get org.gnome.desktop.interface enable-animations` output.
-/// Returns `Some(true)` if animations are enabled, `Some(false)` if disabled.
 #[must_use]
 pub fn parse_gnome_enable_animations(output: &str) -> Option<bool> {
     match output.trim() {
@@ -421,8 +563,6 @@ pub fn parse_gnome_enable_animations(output: &str) -> Option<bool> {
     }
 }
 
-/// Parses Linux `/sys/class/power_supply/*/online` contents.
-/// Returns `Some(true)` when connected to AC power (`"1"`), `Some(false)` on battery (`"0"`).
 #[must_use]
 pub fn parse_power_supply_online(contents: &str) -> Option<bool> {
     match contents.trim() {
@@ -432,7 +572,6 @@ pub fn parse_power_supply_online(contents: &str) -> Option<bool> {
     }
 }
 
-/// Operating-system backed [`MotionPreferencesProvider`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct OsMotionPreferencesProvider;
 
@@ -452,7 +591,6 @@ fn os_prefers_reduced_motion() -> bool {
         SystemParametersInfoW, SPI_GETCLIENTAREAANIMATION,
     };
     let mut enabled: i32 = 1;
-    // SAFETY: `enabled` is a valid out-parameter of size `BOOL` (i32).
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_GETCLIENTAREAANIMATION,
@@ -489,23 +627,29 @@ fn os_is_on_battery() -> bool {
         battery_life_time: u32::MAX,
         battery_full_life_time: u32::MAX,
     };
-    // SAFETY: `status` is properly initialized and aligned for `GetSystemPowerStatus`.
     let ok = unsafe { GetSystemPowerStatus(&mut status) };
     ok != 0 && status.ac_line_status == 0
 }
 
 #[cfg(not(windows))]
 fn os_prefers_reduced_motion() -> bool {
-    let Ok(out) = Command::new("gsettings")
+    use std::process::Stdio;
+    let Ok(mut child) = Command::new("gsettings")
         .args(["get", "org.gnome.desktop.interface", "enable-animations"])
-        .output()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
     else {
         return false;
     };
-    if !out.status.success() {
+    if wait_child_with_timeout(&mut child, CHILD_WAIT_TIMEOUT).is_err() {
         return false;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+    let Some(mut stdout) = child.stdout.take() else {
+        return false;
+    };
+    let mut text = String::new();
+    let _ = stdout.read_to_string(&mut text);
     matches!(parse_gnome_enable_animations(&text), Some(false))
 }
 
@@ -528,7 +672,6 @@ fn os_is_on_battery() -> bool {
     saw_ac && !any_online
 }
 
-/// Deterministic in-memory [`MotionPreferencesProvider`] for tests.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MockMotionPreferencesProvider {
     pub reduced_motion: bool,
@@ -536,7 +679,6 @@ pub struct MockMotionPreferencesProvider {
 }
 
 impl MockMotionPreferencesProvider {
-    /// Creates a mock provider with the specified flags.
     #[must_use]
     pub const fn new(reduced_motion: bool, on_battery: bool) -> Self {
         Self {
@@ -562,10 +704,10 @@ mod tests {
     use tempfile::TempDir;
 
     #[test]
-    fn reveal_command_builders_and_uri_encoding() {
-        let win = build_reveal_command(Path::new(r"C:\My Docs\a b.txt"), TargetOs::Windows);
+    fn reveal_command_builders_and_uri_encoding_preserve_posix_backslash() {
+        let win = build_reveal_command(Path::new(r"\\?\C:\My Docs\a,b.txt"), TargetOs::Windows);
         assert_eq!(win.program, "explorer.exe");
-        assert_eq!(win.args, vec!["/select,", r"C:\My Docs\a b.txt"]);
+        assert_eq!(win.args, vec!["/select,", r"C:\My Docs\a,b.txt"]);
 
         let linux = build_reveal_command(Path::new("/home/alice/My File.iso"), TargetOs::Linux);
         assert_eq!(linux.program, "dbus-send");
@@ -578,13 +720,17 @@ mod tests {
             percent_encode_file_uri(Path::new(r"C:\a b\c.txt")),
             "file:///C:/a%20b/c.txt"
         );
+        assert_eq!(
+            percent_encode_file_uri(Path::new(r"/home/alice/a\b.txt")),
+            "file:///home/alice/a%5Cb.txt"
+        );
     }
 
     #[test]
     fn mock_file_manager_bridge_records_and_errors() {
         let bridge = MockFileManagerBridge::new();
         let p = PathBuf::from("/tmp/hello.txt");
-        bridge.reveal_in_file_manager(&p).expect("ok");
+        bridge.reveal_in_file_manager(&p).unwrap();
         assert_eq!(bridge.revealed_paths(), vec![p.clone()]);
 
         bridge.set_error("no dbus");
@@ -595,8 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn image_header_parsers_all_formats() {
-        // PNG 640x480
+    fn image_header_parsers_cover_all_formats_and_extended_jpeg_sof() {
         let mut png = vec![0u8; 24];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         png[12..16].copy_from_slice(b"IHDR");
@@ -605,7 +750,6 @@ mod tests {
         assert_eq!(detect_image_info(&png), Some((640, 480, "PNG")));
         assert_eq!(parse_png_dimensions(&[0u8; 4]), None);
 
-        // GIF89a 320x200
         let mut gif = vec![0u8; 10];
         gif[..6].copy_from_slice(b"GIF89a");
         gif[6..8].copy_from_slice(&320u16.to_le_bytes());
@@ -613,7 +757,6 @@ mod tests {
         assert_eq!(detect_image_info(&gif), Some((320, 200, "GIF")));
         assert_eq!(parse_gif_dimensions(b"GIF"), None);
 
-        // WEBP VP8X 800x600
         let mut vp8x = vec![0u8; 30];
         vp8x[..4].copy_from_slice(b"RIFF");
         vp8x[8..12].copy_from_slice(b"WEBP");
@@ -622,7 +765,6 @@ mod tests {
         vp8x[27..30].copy_from_slice(&(599u32.to_le_bytes())[..3]);
         assert_eq!(detect_image_info(&vp8x), Some((800, 600, "WEBP")));
 
-        // WEBP VP8L 100x50
         let mut vp8l = vec![0u8; 25];
         vp8l[..4].copy_from_slice(b"RIFF");
         vp8l[8..12].copy_from_slice(b"WEBP");
@@ -632,7 +774,6 @@ mod tests {
         vp8l[21..25].copy_from_slice(&bits.to_le_bytes());
         assert_eq!(parse_webp_dimensions(&vp8l), Some((100, 50)));
 
-        // WEBP VP8 lossy 256x128
         let mut vp8 = vec![0u8; 30];
         vp8[..4].copy_from_slice(b"RIFF");
         vp8[8..12].copy_from_slice(b"WEBP");
@@ -643,16 +784,17 @@ mod tests {
         assert_eq!(parse_webp_dimensions(&vp8), Some((256, 128)));
         assert_eq!(parse_webp_dimensions(b"RIFF0000WEBPXXXX0000"), None);
 
-        // JPEG SOF0 1024x768
-        let jpeg = [
-            0xFF, 0xD8, // SOI
-            0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00, // APP0 dummy
-            0xFF, 0xC0, 0x00, 0x0B, 0x08, // SOF0 len=11, prec=8
-            0x03, 0x00, // height = 768
-            0x04, 0x00, // width = 1024
-            0x03, 0x01, 0x00, 0x00,
-        ];
-        assert_eq!(detect_image_info(&jpeg), Some((1024, 768, "JPEG")));
+        for sof in [0xC0u8, 0xC2, 0xC5, 0xC9, 0xCF] {
+            let jpeg = [
+                0xFF, 0xD8,
+                0xFF, 0xE0, 0x00, 0x04, 0x00, 0x00,
+                0xFF, sof, 0x00, 0x0B, 0x08,
+                0x03, 0x00,
+                0x04, 0x00,
+                0x03, 0x01, 0x00, 0x00,
+            ];
+            assert_eq!(detect_image_info(&jpeg), Some((1024, 768, "JPEG")));
+        }
         assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8]), None);
         assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8, 0x00, 0xFF, 0xFF, 0xD9]), None);
         assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8, 0xFF, 0xE0, 0x00]), None);
@@ -662,38 +804,37 @@ mod tests {
 
     #[test]
     fn os_preview_provider_handles_text_image_binary_dir_and_missing() {
-        let dir = TempDir::new().expect("tempdir");
+        let dir = TempDir::new().unwrap();
         let txt = dir.path().join("notes.txt");
         let png_path = dir.path().join("pic.png");
         let bin = dir.path().join("blob.bin");
         let sub = dir.path().join("folder");
         let missing = dir.path().join("nope.txt");
 
-        std::fs::write(&txt, "hello troy").expect("write txt");
+        std::fs::write(&txt, "hello troy").unwrap();
         let mut png = vec![0u8; 24];
         png[..8].copy_from_slice(b"\x89PNG\r\n\x1a\n");
         png[12..16].copy_from_slice(b"IHDR");
         png[16..20].copy_from_slice(&32u32.to_be_bytes());
         png[20..24].copy_from_slice(&16u32.to_be_bytes());
-        std::fs::write(&png_path, png).expect("write png");
-        std::fs::write(&bin, [0u8, 1, 2, 0xFF]).expect("write bin");
-        std::fs::create_dir(&sub).expect("mkdir");
+        std::fs::write(&png_path, png).unwrap();
+        std::fs::write(&bin, [0u8, 1, 2, 0xFF]).unwrap();
+        std::fs::create_dir(&sub).unwrap();
 
         let provider = OsPreviewProvider;
-        let p_txt = provider.load_preview(&txt).expect("txt");
+        let p_txt = provider.load_preview(&txt).unwrap();
         assert_eq!(p_txt.kind, PreviewKind::TextSnippet("hello troy".to_string()));
         assert_eq!(p_txt.mime_hint, "text/plain");
 
-        // Multi-byte UTF-8 text file whose byte 16,384 splits a Cyrillic character.
         let utf8_split = dir.path().join("cyrillic_large.txt");
         let mut big_text = String::from("a");
         big_text.push_str(&"Я".repeat(MAX_TEXT_PREVIEW_BYTES));
-        std::fs::write(&utf8_split, big_text).expect("write cyrillic");
-        let p_utf8 = provider.load_preview(&utf8_split).expect("cyrillic preview");
+        std::fs::write(&utf8_split, big_text).unwrap();
+        let p_utf8 = provider.load_preview(&utf8_split).unwrap();
         assert_eq!(p_utf8.mime_hint, "text/plain");
         assert!(matches!(p_utf8.kind, PreviewKind::TextSnippet(ref s) if s.starts_with("aЯЯ")));
 
-        let p_img = provider.load_preview(&png_path).expect("png");
+        let p_img = provider.load_preview(&png_path).unwrap();
         assert_eq!(
             p_img.kind,
             PreviewKind::ImageInfo {
@@ -703,18 +844,18 @@ mod tests {
             }
         );
 
-        let p_bin = provider.load_preview(&bin).expect("bin");
+        let p_bin = provider.load_preview(&bin).unwrap();
         assert_eq!(p_bin.kind, PreviewKind::MetadataOnly);
         assert_eq!(p_bin.mime_hint, "application/octet-stream");
 
-        let p_dir = provider.load_preview(&sub).expect("dir");
+        let p_dir = provider.load_preview(&sub).unwrap();
         assert_eq!(p_dir.kind, PreviewKind::MetadataOnly);
         assert_eq!(p_dir.mime_hint, "inode/directory");
 
         assert!(provider.load_preview(&missing).is_err());
 
         let mock_ok = MockPreviewProvider::with_content(p_txt.clone());
-        assert_eq!(mock_ok.load_preview(&missing).expect("mock ok"), p_txt);
+        assert_eq!(mock_ok.load_preview(&missing).unwrap(), p_txt);
 
         let mock_err = MockPreviewProvider::failing("boom");
         assert_eq!(mock_err.load_preview(&txt).unwrap_err(), "boom");
@@ -744,6 +885,78 @@ mod tests {
         );
 
         let _ = OsMotionPreferencesProvider.detect_preset();
+
+        let bad_utf8 = dir_for_extra_preview_tests();
+        let p_bad = OsPreviewProvider.load_preview(&bad_utf8.1).unwrap();
+        assert_eq!(p_bad.kind, PreviewKind::MetadataOnly);
+        assert_eq!(p_bad.mime_hint, "application/octet-stream");
+
+        let large_txt = bad_utf8.0.path().join("big.txt");
+        std::fs::write(&large_txt, "A".repeat(MAX_TEXT_PREVIEW_BYTES + 1024)).unwrap();
+        let p_big = OsPreviewProvider.load_preview(&large_txt).unwrap();
+        assert!(matches!(p_big.kind, PreviewKind::TextSnippet(ref s) if s.len() == MAX_TEXT_PREVIEW_BYTES));
+
+        assert_eq!(
+            percent_encode_file_uri(Path::new(r"\\server\share\a b.txt")),
+            "file:////server/share/a%20b.txt"
+        );
+        assert_eq!(parse_webp_dimensions(b"RIFF1234"), None);
+        assert_eq!(
+            build_reveal_command(Path::new(r"\\?\"), TargetOs::Windows).args,
+            vec!["/select,", r"\\?\"]
+        );
+        let rst_jpeg = [
+            0xFF, 0xD8, 0xFF, 0xFF, 0xD0, 0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x10, 0x00, 0x20,
+            0x03, 0x01, 0x00, 0x00,
+        ];
+        assert_eq!(parse_jpeg_dimensions(&rst_jpeg), Some((32, 16)));
+        assert_eq!(parse_jpeg_dimensions(&[0xFF, 0xD8, 0x01, 0xFF, 0xC0, 0x00, 0xFF]), None);
+        assert_eq!(parse_png_dimensions(&[0x89, b'P', b'N', b'G', b'\r', b'\n', 0x1A, b'\n', 0, 0, 0, 0, b'X', b'X', b'X', b'X', 0, 0, 0, 0, 0, 0, 0, 0]), None);
+        let mut gif87 = vec![0u8; 10];
+        gif87[..6].copy_from_slice(b"GIF87a");
+        gif87[6..8].copy_from_slice(&10u16.to_le_bytes());
+        gif87[8..10].copy_from_slice(&20u16.to_le_bytes());
+        assert_eq!(parse_gif_dimensions(&gif87), Some((10, 20)));
+        assert_eq!(MockMotionPreferencesProvider::default().detect_preset(), MotionPreset::FullMotion);
+        let _ = OsMotionPreferencesProvider.detect_preset();
+        assert!(MockFileManagerBridge::default().revealed_paths().is_empty());
+
+        let empty_f = bad_utf8.0.path().join("empty.txt");
+        std::fs::write(&empty_f, b"").unwrap();
+        let p_empty = OsPreviewProvider.load_preview(&empty_f).unwrap();
+        assert_eq!(p_empty.kind, PreviewKind::TextSnippet(String::new()));
+
+        #[cfg(windows)]
+        {
+            assert!(reveal_windows_shell_api(Path::new(r"Z:\__troy_nonexistent_path_999__")).is_err());
+
+            let stub = bad_utf8.0.path().join("onedrive_stub.bin");
+            std::fs::write(&stub, b"stub").unwrap();
+            {
+                use std::os::windows::ffi::OsStrExt;
+                use windows_sys::Win32::Storage::FileSystem::{
+                    SetFileAttributesW, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_OFFLINE,
+                };
+                let wide: Vec<u16> = stub
+                    .as_os_str()
+                    .encode_wide()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let ok = unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_OFFLINE) };
+                if ok != 0 {
+                    let prev = OsPreviewProvider.load_preview(&stub).unwrap();
+                    assert_eq!(prev.mime_hint, "application/x-cloud-placeholder");
+                    assert_eq!(prev.kind, PreviewKind::MetadataOnly);
+                    let _ = unsafe { SetFileAttributesW(wide.as_ptr(), FILE_ATTRIBUTE_NORMAL) };
+                }
+            }
+        }
+    }
+
+    fn dir_for_extra_preview_tests() -> (TempDir, PathBuf) {
+        let dir = TempDir::new().unwrap();
+        let f = dir.path().join("invalid_utf8.dat");
+        std::fs::write(&f, [0xFFu8, 0xFE, 0xFD, 0xFC]).unwrap();
+        (dir, f)
     }
 }
-

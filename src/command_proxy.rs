@@ -235,9 +235,10 @@ impl Bridge {
                 #[cfg(windows)]
                 if let Some(pid) = child.id() {
                     if let Ok(tree) = crate::process_tree::ProcessTree::attach_pid(pid) {
-                        if let Ok(mut guard) = worker_tree.lock() {
-                            *guard = Some(tree);
-                        }
+                        let mut guard = worker_tree
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        *guard = Some(tree);
                     }
                 }
                 #[cfg(unix)]
@@ -251,11 +252,12 @@ impl Bridge {
                     let mut buffer = [0u8; 1024];
                     while let Ok(count) = errors.read(&mut buffer).await {
                         if count == 0 { break; }
-                        if let Ok(mut log) = log.lock() {
-                            log.extend(&buffer[..count]);
-                            let excess = log.len().saturating_sub(4096);
-                            log.drain(..excess);
-                        }
+                        let mut log = log
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        log.extend(&buffer[..count]);
+                        let excess = log.len().saturating_sub(4096);
+                        log.drain(..excess);
                     }
                 });
                 let _ = ready.send(Ok(()));
@@ -320,7 +322,10 @@ impl Bridge {
                         bail!(crate::tr_format!("msg.f592cad7a66e8ae6", status = status));
                     }
                 } else if !worker_flag.load(Ordering::Relaxed) {
-                    let has_stderr = diagnostics.lock().map(|log| !log.is_empty()).unwrap_or(false);
+                    let has_stderr = !diagnostics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .is_empty();
                     if has_stderr {
                         bail!(crate::i18n::text("msg.36f51f81813f7b6c"));
                     }
@@ -330,7 +335,12 @@ impl Bridge {
             if let Err(error) = result {
                 let _ = ready.try_send(Err(format!("{error:#}")));
                 if !worker_flag.load(Ordering::Relaxed) {
-                    let bytes: Vec<u8> = diagnostics.lock().map(|log| log.iter().copied().collect()).unwrap_or_default();
+                    let bytes: Vec<u8> = diagnostics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .iter()
+                        .copied()
+                        .collect();
                     let tail = String::from_utf8_lossy(&bytes);
                     let sanitized_tail = crate::ai_security::redact_text(tail.trim());
                     let _ = events.send(crate::sftp::Event::Notice(crate::tr_format!("msg.d98bc7eeab9f496e", sanitized_tail.as_str(), error = error)));
@@ -368,12 +378,16 @@ impl Drop for Bridge {
         if let Some(stop) = self.stop.take() {
             let _ = stop.send(());
         }
+        #[cfg(windows)]
+        {
+            let mut guard = self
+                ._process_tree
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.take();
+        }
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
-        }
-        #[cfg(windows)]
-        if let Ok(mut guard) = self._process_tree.lock() {
-            guard.take();
         }
     }
 }

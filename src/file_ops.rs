@@ -783,21 +783,82 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
         .find(|&i| tail[i..i + 4] == [0x50, 0x4b, 0x05, 0x06])
         .context(LocalizedFileError("msg.2138aa322edc18d3"))?;
     let eocd = &tail[eocd_pos..];
-    let entry_count = u16::from_le_bytes([eocd[10], eocd[11]]) as usize;
-    let cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as usize;
-    let cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
-    if cd_offset.saturating_add(cd_size as u64) > file_len {
+    let mut entry_count = u16::from_le_bytes([eocd[10], eocd[11]]) as u64;
+    let mut cd_size = u32::from_le_bytes([eocd[12], eocd[13], eocd[14], eocd[15]]) as u64;
+    let mut cd_offset = u32::from_le_bytes([eocd[16], eocd[17], eocd[18], eocd[19]]) as u64;
+
+    let eocd_abs_pos = tail_start.saturating_add(eocd_pos as u64);
+    let needs_zip64 =
+        entry_count == 0xFFFF || cd_size == 0xFFFF_FFFF || cd_offset == 0xFFFF_FFFF;
+    if eocd_abs_pos >= 20 {
+        let mut locator = [0u8; 20];
+        file.seek(SeekFrom::Start(eocd_abs_pos - 20))?;
+        file.read_exact(&mut locator)?;
+        if locator[0..4] == [0x50, 0x4b, 0x06, 0x07] {
+            let eocd64_offset = u64::from_le_bytes([
+                locator[8],
+                locator[9],
+                locator[10],
+                locator[11],
+                locator[12],
+                locator[13],
+                locator[14],
+                locator[15],
+            ]);
+            if eocd64_offset.saturating_add(56) > file_len {
+                bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+            }
+            file.seek(SeekFrom::Start(eocd64_offset))?;
+            let mut eocd64 = [0u8; 56];
+            file.read_exact(&mut eocd64)?;
+            if eocd64[0..4] != [0x50, 0x4b, 0x06, 0x06] {
+                bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+            }
+            let count64 = u64::from_le_bytes([
+                eocd64[32], eocd64[33], eocd64[34], eocd64[35], eocd64[36], eocd64[37],
+                eocd64[38], eocd64[39],
+            ]);
+            let size64 = u64::from_le_bytes([
+                eocd64[40], eocd64[41], eocd64[42], eocd64[43], eocd64[44], eocd64[45],
+                eocd64[46], eocd64[47],
+            ]);
+            let offset64 = u64::from_le_bytes([
+                eocd64[48], eocd64[49], eocd64[50], eocd64[51], eocd64[52], eocd64[53],
+                eocd64[54], eocd64[55],
+            ]);
+            if entry_count == 0xFFFF {
+                entry_count = count64;
+            }
+            if cd_size == 0xFFFF_FFFF {
+                cd_size = size64;
+            }
+            if cd_offset == 0xFFFF_FFFF {
+                cd_offset = offset64;
+            }
+        } else if needs_zip64 {
+            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+    } else if needs_zip64 {
         bail!(LocalizedFileError("msg.2138aa322edc18d3"));
     }
 
+    const MAX_ZIP_CD_BYTES: u64 = 256 * 1024 * 1024;
+    if cd_size > MAX_ZIP_CD_BYTES || cd_offset.saturating_add(cd_size) > file_len {
+        bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+    }
+    let cd_size_usize = usize::try_from(cd_size)
+        .map_err(|_| anyhow::anyhow!(LocalizedFileError("msg.2138aa322edc18d3")))?;
+    let entry_count_usize = usize::try_from(entry_count)
+        .map_err(|_| anyhow::anyhow!(LocalizedFileError("msg.2138aa322edc18d3")))?;
+
     file.seek(SeekFrom::Start(cd_offset))?;
-    let mut cd = vec![0u8; cd_size];
+    let mut cd = vec![0u8; cd_size_usize];
     file.read_exact(&mut cd)?;
 
     const MAX_ZIP_TOTAL_UNCOMPRESSED: u64 = 16 * 1024 * 1024 * 1024;
     let mut total_uncompressed = 0u64;
     let mut cursor = 0usize;
-    for _ in 0..entry_count {
+    for _ in 0..entry_count_usize {
         if cursor + 46 > cd.len() || cd[cursor..cursor + 4] != [0x50, 0x4b, 0x01, 0x02] {
             bail!(LocalizedFileError("msg.2138aa322edc18d3"));
         }
@@ -810,13 +871,13 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
             cd[cursor + 18],
             cd[cursor + 19],
         ]);
-        let compressed_size = u32::from_le_bytes([
+        let mut compressed_size = u32::from_le_bytes([
             cd[cursor + 20],
             cd[cursor + 21],
             cd[cursor + 22],
             cd[cursor + 23],
         ]) as u64;
-        let uncompressed_size = u32::from_le_bytes([
+        let mut uncompressed_size = u32::from_le_bytes([
             cd[cursor + 24],
             cd[cursor + 25],
             cd[cursor + 26],
@@ -831,7 +892,7 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
             cd[cursor + 40],
             cd[cursor + 41],
         ]);
-        let local_offset = u32::from_le_bytes([
+        let mut local_offset = u32::from_le_bytes([
             cd[cursor + 42],
             cd[cursor + 43],
             cd[cursor + 44],
@@ -840,9 +901,84 @@ fn extract_zip_archive(archive: &Path, destination: &Path) -> Result<()> {
 
         let name_start = cursor + 46;
         let name_end = name_start + name_len;
-        let next_cursor = name_end + extra_len + comment_len;
+        let extra_end = name_end + extra_len;
+        let next_cursor = extra_end + comment_len;
         if next_cursor > cd.len() {
             bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+        }
+        let extra = &cd[name_end..extra_end];
+        if uncompressed_size == 0xFFFF_FFFF
+            || compressed_size == 0xFFFF_FFFF
+            || local_offset == 0xFFFF_FFFF
+        {
+            let mut parsed = false;
+            let mut ex = 0usize;
+            while ex + 4 <= extra.len() {
+                let id = u16::from_le_bytes([extra[ex], extra[ex + 1]]);
+                let sz = u16::from_le_bytes([extra[ex + 2], extra[ex + 3]]) as usize;
+                let data_start = ex + 4;
+                let data_end = data_start.saturating_add(sz);
+                if data_end > extra.len() {
+                    bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+                }
+                if id == 0x0001 {
+                    let field = &extra[data_start..data_end];
+                    let mut pos = 0usize;
+                    if uncompressed_size == 0xFFFF_FFFF {
+                        if pos + 8 > field.len() {
+                            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+                        }
+                        uncompressed_size = u64::from_le_bytes([
+                            field[pos],
+                            field[pos + 1],
+                            field[pos + 2],
+                            field[pos + 3],
+                            field[pos + 4],
+                            field[pos + 5],
+                            field[pos + 6],
+                            field[pos + 7],
+                        ]);
+                        pos += 8;
+                    }
+                    if compressed_size == 0xFFFF_FFFF {
+                        if pos + 8 > field.len() {
+                            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+                        }
+                        compressed_size = u64::from_le_bytes([
+                            field[pos],
+                            field[pos + 1],
+                            field[pos + 2],
+                            field[pos + 3],
+                            field[pos + 4],
+                            field[pos + 5],
+                            field[pos + 6],
+                            field[pos + 7],
+                        ]);
+                        pos += 8;
+                    }
+                    if local_offset == 0xFFFF_FFFF {
+                        if pos + 8 > field.len() {
+                            bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+                        }
+                        local_offset = u64::from_le_bytes([
+                            field[pos],
+                            field[pos + 1],
+                            field[pos + 2],
+                            field[pos + 3],
+                            field[pos + 4],
+                            field[pos + 5],
+                            field[pos + 6],
+                            field[pos + 7],
+                        ]);
+                    }
+                    parsed = true;
+                    break;
+                }
+                ex = data_end;
+            }
+            if !parsed {
+                bail!(LocalizedFileError("msg.2138aa322edc18d3"));
+            }
         }
         cursor = next_cursor;
 
@@ -1710,3 +1846,5 @@ pub(crate) fn remove_verified_local(
     verify_same_tree(source, staged, cancel)?;
     bail!(LocalizedFileError("msg.325f8411acbf5079"))
 }
+
+

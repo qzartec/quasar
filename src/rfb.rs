@@ -4,7 +4,9 @@ use des::{
     Des,
 };
 use flate2::{Decompress, FlushDecompress};
+use quasar_base::remote_surface::RgbaRegion;
 use std::{
+    collections::VecDeque,
     io::{Read, Write},
     net::{Shutdown, TcpStream},
     sync::{
@@ -85,12 +87,96 @@ impl std::error::Error for RfbFailure {}
 fn send_failure(send: &mpsc::SyncSender<Event>, error: anyhow::Error) {
     let error = Arc::new(error);
     let original = format!("{error:#}");
-    let _ = send.send(Event::ErrorDetail {
+    let _ = send.try_send(Event::ErrorDetail {
         original: original.clone(),
         error,
     });
-    let _ = send.send(Event::Error(original));
+    let _ = send.try_send(Event::Error(original));
     crate::ui_widgets::wake_ui();
+}
+
+pub(crate) fn classify_error(error: &anyhow::Error) -> quasar_base::connection_errors::FailureCategory {
+    use quasar_base::connection_errors::FailureCategory;
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<RfbFailure>() {
+            match failure {
+                RfbFailure::Authentication(_) | RfbFailure::Rejected(_) => {
+                    return FailureCategory::AuthInvalidCredentials;
+                }
+                RfbFailure::SecurityType(_)
+                | RfbFailure::Methods(_)
+                | RfbFailure::Version(_, _)
+                | RfbFailure::Subtypes(_)
+                | RfbFailure::Subtype(_) => {
+                    return FailureCategory::ProtocolModeMismatch;
+                }
+                RfbFailure::Write(io_err) => {
+                    return if io_err.kind() == std::io::ErrorKind::TimedOut {
+                        FailureCategory::DeadPeerTimeout
+                    } else {
+                        FailureCategory::TransientNetwork
+                    };
+                }
+                _ => {}
+            }
+        }
+        if let Some(text) = cause.downcast_ref::<RfbText>() {
+            match text.0 {
+                "msg.efdfb28539c04e04" => return FailureCategory::UserCancelled,
+                "msg.aa3d096bcc31c8a3" | "msg.db9fa50fc7be46ef" => {
+                    return FailureCategory::ProtocolModeMismatch;
+                }
+                _ => {}
+            }
+        }
+        if let Some(tls_err) = cause.downcast_ref::<rustls::Error>() {
+            if matches!(tls_err, rustls::Error::InvalidCertificate(_)) {
+                return FailureCategory::TlsCertificateUntrusted;
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.kind() == std::io::ErrorKind::TimedOut {
+                return FailureCategory::DeadPeerTimeout;
+            }
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::ConnectionReset
+                    | std::io::ErrorKind::ConnectionAborted
+                    | std::io::ErrorKind::BrokenPipe
+                    | std::io::ErrorKind::UnexpectedEof
+                    | std::io::ErrorKind::ConnectionRefused
+                    | std::io::ErrorKind::NotConnected
+            ) {
+                return FailureCategory::TransientNetwork;
+            }
+        }
+    }
+    let lower = format!("{error:#}").to_ascii_lowercase();
+    if lower.contains("unexpected eof")
+        || lower.contains("connection reset")
+        || lower.contains("broken pipe")
+    {
+        return FailureCategory::TransientNetwork;
+    }
+    if lower.contains("timed out") || lower.contains("timeout") || lower.contains("keepalive") {
+        return FailureCategory::DeadPeerTimeout;
+    }
+    if lower.contains("invalidcertificate")
+        || lower.contains("badcertificate")
+        || lower.contains("unknownissuer")
+        || lower.contains("certificate")
+        || lower.contains("сертификат")
+    {
+        return FailureCategory::TlsCertificateUntrusted;
+    }
+    if lower.contains("authentication")
+        || lower.contains("аутентификац")
+        || lower.contains("permission denied")
+        || lower.contains("access denied")
+    {
+        return FailureCategory::AuthInvalidCredentials;
+    }
+    FailureCategory::TransientNetwork
 }
 
 pub(crate) fn is_nonfatal_error(error: &anyhow::Error) -> bool {
@@ -109,6 +195,34 @@ struct FrameSlot {
     in_channel: bool,
     pending: Option<(u16, u16, Vec<u8>)>,
     recycle: Option<Vec<u8>>,
+    dirty_region: Option<RgbaRegion>,
+    dirty_dimensions: (u16, u16),
+}
+
+struct CursorUpdate {
+    width: u16,
+    height: u16,
+    x: u16,
+    y: u16,
+    rgba: Vec<u8>,
+}
+
+#[derive(Default)]
+struct CursorSlot {
+    in_channel: bool,
+    pending: Option<CursorUpdate>,
+}
+
+fn union_region(existing: Option<RgbaRegion>, next: RgbaRegion) -> RgbaRegion {
+    match existing {
+        Some(prev) => RgbaRegion {
+            left: prev.left.min(next.left),
+            top: prev.top.min(next.top),
+            right: prev.right.max(next.right),
+            bottom: prev.bottom.max(next.bottom),
+        },
+        None => next,
+    }
 }
 
 fn copy_pixels_fallible(pixels: &[u8], reuse: Option<Vec<u8>>) -> Result<Vec<u8>> {
@@ -131,24 +245,38 @@ fn publish_frame(
     send: &SyncSender<Event>,
     frame_slot: &Mutex<FrameSlot>,
     paused: &AtomicBool,
+    dirty_region: Option<RgbaRegion>,
 ) -> Result<bool> {
-    let reuse = match frame_slot.lock() {
-        Ok(mut slot) => {
-            if slot.in_channel {
-                slot.pending
-                    .take()
-                    .map(|(_, _, pixels)| pixels)
-                    .or_else(|| slot.recycle.take())
-            } else {
-                slot.recycle.take()
-            }
+    let reuse = {
+        let mut slot = frame_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if slot.in_channel {
+            slot.pending
+                .take()
+                .map(|(_, _, pixels)| pixels)
+                .or_else(|| slot.recycle.take())
+        } else {
+            slot.recycle.take()
         }
-        Err(_) => None,
     };
     let rgba = copy_pixels_fallible(&frame.pixels, reuse)?;
     let mut slot = frame_slot
         .lock()
-        .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))?;
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let full = RgbaRegion {
+        left: 0,
+        top: 0,
+        right: frame.width,
+        bottom: frame.height,
+    };
+    if slot.dirty_dimensions != (frame.width, frame.height) {
+        slot.dirty_dimensions = (frame.width, frame.height);
+        slot.dirty_region = Some(full);
+    } else {
+        let next = dirty_region.unwrap_or(full);
+        slot.dirty_region = Some(union_region(slot.dirty_region, next));
+    }
     if !slot.in_channel {
         match send.try_send(Event::Frame {
             width: frame.width,
@@ -168,11 +296,9 @@ fn publish_frame(
             Err(mpsc::TrySendError::Full(_)) => {}
             Err(mpsc::TrySendError::Disconnected(_)) => return Ok(false),
         }
-    } else {
-        if let Some((_, _, old)) = slot.pending.replace((frame.width, frame.height, rgba)) {
-            if old.capacity() == frame.pixels.len() {
-                slot.recycle = Some(old);
-            }
+    } else if let Some((_, _, old)) = slot.pending.replace((frame.width, frame.height, rgba)) {
+        if old.capacity() == frame.pixels.len() {
+            slot.recycle = Some(old);
         }
     }
     drop(slot);
@@ -180,6 +306,49 @@ fn publish_frame(
         crate::ui_widgets::wake_ui();
     }
     Ok(true)
+}
+
+fn publish_cursor(
+    update: CursorUpdate,
+    send: &SyncSender<Event>,
+    cursor_slot: &Mutex<CursorSlot>,
+) {
+    let mut slot = cursor_slot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !slot.in_channel {
+        match send.try_send(Event::Cursor {
+            width: update.width,
+            height: update.height,
+            x: update.x,
+            y: update.y,
+            rgba: update.rgba,
+        }) {
+            Ok(()) => {
+                slot.in_channel = true;
+            }
+            Err(mpsc::TrySendError::Full(Event::Cursor {
+                width,
+                height,
+                x,
+                y,
+                rgba,
+            })) => {
+                slot.pending = Some(CursorUpdate {
+                    width,
+                    height,
+                    x,
+                    y,
+                    rgba,
+                });
+            }
+            Err(_) => {}
+        }
+    } else {
+        slot.pending = Some(update);
+    }
+    drop(slot);
+    crate::ui_widgets::wake_ui();
 }
 const AUTH_VNC_LABEL: &str = "VNC Authentication";
 const AUTH_TLS_VNC_LABEL: &str = "VeNCrypt X.509 · VNC Authentication";
@@ -189,19 +358,135 @@ use zeroize::Zeroizing;
 
 const MAX_PIXELS: usize = 64 * 1024 * 1024;
 const MAX_TEXT: usize = 4 * 1024 * 1024;
+const MAX_CONTROL_REPLIES: usize = 128;
+const HEARTBEAT_IDLE_INTERVAL: Duration = Duration::from_secs(15);
+const HEARTBEAT_DEAD_PEER_TIMEOUT: Duration = Duration::from_secs(15);
+const READ_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct VncLinkMetrics {
     pub rtt_ms: Option<u32>,
     pub bytes_per_sec: u64,
 }
 
-type Outbound = SyncSender<OutboundMessage>;
+type Outbound = crossbeam_channel::Sender<OutboundMessage>;
 enum OutboundMessage {
     Bytes(Zeroizing<Vec<u8>>),
     Clipboard(Zeroizing<String>),
-    ClipboardControl(clipboard::Control),
     SetPaused(bool),
     SetJpegQuality(Option<u8>),
+}
+
+pub(super) enum ControlReply {
+    Bytes(Zeroizing<Vec<u8>>),
+    ClipboardControl(clipboard::Control),
+    UpdateRequest {
+        width: u16,
+        height: u16,
+        incremental: bool,
+    },
+    Heartbeat {
+        width: u16,
+        height: u16,
+    },
+}
+
+#[derive(Clone)]
+pub(super) struct ControlOutbound {
+    queue: Arc<Mutex<VecDeque<ControlReply>>>,
+    wake: crossbeam_channel::Sender<()>,
+}
+
+pub(super) struct ControlInbound {
+    queue: Arc<Mutex<VecDeque<ControlReply>>>,
+    wake: crossbeam_channel::Receiver<()>,
+}
+
+impl ControlOutbound {
+    pub(super) fn new() -> (Self, ControlInbound) {
+        let queue = Arc::new(Mutex::new(VecDeque::new()));
+        let (wake_tx, wake_rx) = crossbeam_channel::bounded(1);
+        (
+            Self {
+                queue: queue.clone(),
+                wake: wake_tx,
+            },
+            ControlInbound {
+                queue,
+                wake: wake_rx,
+            },
+        )
+    }
+
+    pub(super) fn push(&self, reply: ControlReply) {
+        let mut queue = self
+            .queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &reply {
+            ControlReply::UpdateRequest {
+                width,
+                height,
+                incremental,
+            } => {
+                let (w, h, inc) = (*width, *height, *incremental);
+                let mut replaced = false;
+                for existing in queue.iter_mut() {
+                    if let ControlReply::UpdateRequest {
+                        incremental: prev_inc,
+                        ..
+                    } = existing
+                    {
+                        *existing = ControlReply::UpdateRequest {
+                            width: w,
+                            height: h,
+                            incremental: *prev_inc && inc,
+                        };
+                        replaced = true;
+                        break;
+                    }
+                }
+                if !replaced {
+                    if queue.len() >= MAX_CONTROL_REPLIES {
+                        let _ = queue.pop_front();
+                    }
+                    queue.push_back(reply);
+                }
+            }
+            ControlReply::Heartbeat { .. } => {
+                if !queue
+                    .iter()
+                    .any(|existing| matches!(existing, ControlReply::Heartbeat { .. }))
+                {
+                    if queue.len() >= MAX_CONTROL_REPLIES {
+                        let _ = queue.pop_front();
+                    }
+                    queue.push_back(reply);
+                }
+            }
+            _ => {
+                if queue.len() >= MAX_CONTROL_REPLIES {
+                    let _ = queue.pop_front();
+                }
+                queue.push_back(reply);
+            }
+        }
+        drop(queue);
+        let _ = self.wake.try_send(());
+    }
+}
+
+impl ControlInbound {
+    pub(super) fn try_pop(&self) -> Option<ControlReply> {
+        self.queue
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .pop_front()
+    }
+
+    pub(super) fn wake_rx(&self) -> &crossbeam_channel::Receiver<()> {
+        &self.wake
+    }
 }
 #[path = "rfb_clipboard.rs"]
 mod clipboard;
@@ -269,6 +554,7 @@ pub struct Connection {
     clipboard_utf8: Arc<AtomicBool>,
     clipboard_pending: Arc<AtomicBool>,
     frame_slot: Arc<Mutex<FrameSlot>>,
+    cursor_slot: Arc<Mutex<CursorSlot>>,
     paused: Arc<AtomicBool>,
     #[allow(dead_code)]
     update_stopped: Arc<AtomicBool>,
@@ -286,21 +572,50 @@ impl Connection {
         &self,
         saw_channel_frame: bool,
     ) -> Option<(u16, u16, Vec<u8>)> {
-        let mut slot = self.frame_slot.lock().ok()?;
+        let mut slot = self
+            .frame_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if saw_channel_frame {
             slot.in_channel = false;
         }
         slot.pending.take()
     }
 
-    pub(crate) fn recycle_frame(&self, pixels: Vec<u8>) {
-        if let Ok(mut slot) = self.frame_slot.lock() {
-            slot.recycle = Some(pixels);
+    pub(crate) fn take_dirty_region(&self) -> Option<RgbaRegion> {
+        let mut slot = self
+            .frame_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.dirty_region.take()
+    }
+
+    pub(crate) fn take_latest_cursor(
+        &self,
+        saw_channel_cursor: bool,
+    ) -> Option<(u16, u16, u16, u16, Vec<u8>)> {
+        let mut slot = self
+            .cursor_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if saw_channel_cursor {
+            slot.in_channel = false;
         }
+        slot.pending
+            .take()
+            .map(|c| (c.width, c.height, c.x, c.y, c.rgba))
+    }
+
+    pub(crate) fn recycle_frame(&self, pixels: Vec<u8>) {
+        let mut slot = self
+            .frame_slot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.recycle = Some(pixels);
     }
 
     pub fn start(options: Options, password: Zeroizing<String>) -> Self {
-        let (send, events) = mpsc::sync_channel(16);
+        let (send, events) = mpsc::sync_channel(256);
         let (cert_out, certificates) = mpsc::sync_channel(4);
         let certificate_sender = if options.tls == TlsPolicy::Disabled {
             cert_out
@@ -318,7 +633,8 @@ impl Connection {
                 });
             raw_cert_tx
         };
-        let (outbound, receive) = mpsc::sync_channel::<OutboundMessage>(256);
+        let (outbound, receive) = crossbeam_channel::bounded::<OutboundMessage>(256);
+        let (control_out, control_in) = ControlOutbound::new();
         let stop = Arc::new(AtomicBool::new(false));
         let socket = Arc::new(Mutex::new(None));
         let clipboard_utf8 = Arc::new(AtomicBool::new(false));
@@ -327,6 +643,8 @@ impl Connection {
         let thread_clipboard_pending = clipboard_pending.clone();
         let frame_slot = Arc::new(Mutex::new(FrameSlot::default()));
         let thread_frame_slot = frame_slot.clone();
+        let cursor_slot = Arc::new(Mutex::new(CursorSlot::default()));
+        let thread_cursor_slot = cursor_slot.clone();
         let paused = Arc::new(AtomicBool::new(false));
         let thread_paused = paused.clone();
         let update_stopped = Arc::new(AtomicBool::new(false));
@@ -341,7 +659,7 @@ impl Connection {
         let thread_last_request = last_request_sent.clone();
         let thread_stop = stop.clone();
         let thread_socket = socket.clone();
-        let thread_out = outbound.clone();
+        let thread_control = control_out.clone();
         thread::spawn(move || {
             let result = (|| -> Result<()> {
                 let (host, port) = (options.host.clone(), options.port);
@@ -384,13 +702,19 @@ impl Connection {
                 };
                 *thread_socket
                     .lock()
-                    .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))? =
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
                     Some(transport.try_clone()?);
                 if thread_stop.load(Ordering::Relaxed) {
                     bail!(RfbText("msg.efdfb28539c04e04"));
                 }
-                transport.set_nodelay(true)?;
-                let _ = crate::sftp::enable_tcp_keepalive(&transport, 30);
+                if options.ssh.is_some() {
+                    transport.set_nodelay(true)?;
+                } else {
+                    let _ = quasar_base::net_keepalive::configure_persistent_socket(
+                        &transport,
+                        quasar_base::net_keepalive::DEFAULT_KEEPALIVE_SECS,
+                    );
+                }
                 transport.set_read_timeout(Some(Duration::from_secs(15)))?;
                 transport.set_write_timeout(Some(Duration::from_secs(15)))?;
                 let negotiated =
@@ -398,7 +722,7 @@ impl Connection {
                 let report = {
                     let send = send.clone();
                     move |message: String| {
-                        let _ = send.send(Event::Error(message));
+                        let _ = send.try_send(Event::Error(message));
                         crate::ui_widgets::wake_ui();
                     }
                 };
@@ -408,7 +732,7 @@ impl Connection {
                         .context(RfbText("msg.fb2dd06df553f25d"))?;
                     *thread_socket
                         .lock()
-                        .map_err(|_| anyhow::anyhow!(RfbText("msg.9115beea5be997bf")))? =
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) =
                         Some(tunnel.client.try_clone()?);
                     tunnel.client
                 } else {
@@ -425,9 +749,10 @@ impl Connection {
                     &options.username,
                 )?;
                 drop(password);
-                if let Ok(mut dims) = thread_dimensions.lock() {
-                    *dims = (frame.width, frame.height);
-                }
+                *thread_dimensions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                    (frame.width, frame.height);
                 send.send(Event::Connected {
                     name,
                     width: frame.width,
@@ -436,7 +761,7 @@ impl Connection {
                     encrypted,
                 })?;
                 crate::ui_widgets::wake_ui();
-                stream.set_read_timeout(None)?;
+                stream.set_read_timeout(Some(READ_TIMEOUT))?;
                 let mut writer = stream.try_clone()?;
                 let writer_stop = thread_stop.clone();
                 let writer_send = send.clone();
@@ -445,94 +770,147 @@ impl Connection {
                 thread::spawn(move || {
                     let mut clipboard = clipboard::Writer::new(thread_clipboard.clone());
                     let mut was_paused = false;
+                    let write_packets = |writer: &mut TcpStream,
+                                         packets: Vec<Zeroizing<Vec<u8>>>,
+                                         writer_send: &SyncSender<Event>|
+                     -> bool {
+                        for bytes in packets {
+                            if let Err(error) = writer.write_all(&bytes) {
+                                let _ = writer.shutdown(Shutdown::Both);
+                                send_failure(writer_send, RfbFailure::Write(error).into());
+                                return false;
+                            }
+                        }
+                        true
+                    };
                     'writer: while !writer_stop.load(Ordering::Relaxed) {
-                        match receive.recv_timeout(Duration::from_millis(200)) {
-                            Ok(message) => {
-                                let clipboard_offer =
-                                    matches!(&message, OutboundMessage::Clipboard(_));
-                                let packets = match message {
-                                    OutboundMessage::Bytes(bytes) => Ok(vec![bytes]),
-                                    OutboundMessage::Clipboard(text) => clipboard.offer(text),
-                                    OutboundMessage::ClipboardControl(control) => {
-                                        clipboard.control(control)
+                        while let Some(reply) = control_in.try_pop() {
+                            let packets = match reply {
+                                ControlReply::Bytes(bytes) => Ok(vec![bytes]),
+                                ControlReply::ClipboardControl(control) => {
+                                    clipboard.control(control)
+                                }
+                                ControlReply::UpdateRequest {
+                                    width,
+                                    height,
+                                    incremental,
+                                } => Ok(vec![Zeroizing::new(update_request(
+                                    width,
+                                    height,
+                                    incremental,
+                                ))]),
+                                ControlReply::Heartbeat { width, height } => Ok(vec![
+                                    Zeroizing::new(update_request(width, height, true)),
+                                ]),
+                            };
+                            match packets {
+                                Ok(packets) => {
+                                    if !write_packets(&mut writer, packets, &writer_send) {
+                                        break 'writer;
                                     }
-                                    OutboundMessage::SetPaused(is_paused) => {
-                                        let prev_paused = was_paused;
-                                        was_paused = is_paused;
-                                        if !is_paused {
-                                            let stopped =
-                                                writer_update_stopped.swap(false, Ordering::SeqCst);
-                                            if prev_paused || stopped {
-                                                let (w, h) = writer_dimensions
-                                                    .lock()
-                                                    .map(|d| *d)
-                                                    .unwrap_or((0, 0));
-                                                if w > 0 && h > 0 {
-                                                    Ok(vec![Zeroizing::new(update_request(
-                                                        w, h, true,
-                                                    ))])
-                                                } else {
-                                                    Ok(Vec::new())
-                                                }
+                                }
+                                Err(error) => {
+                                    send_failure(
+                                        &writer_send,
+                                        RfbFailure::Clipboard(error).into(),
+                                    );
+                                }
+                            }
+                        }
+                        if writer_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let received_user: Option<OutboundMessage>;
+                        crossbeam_channel::select! {
+                            recv(control_in.wake_rx()) -> _ => {
+                                continue 'writer;
+                            }
+                            recv(receive) -> msg => {
+                                match msg {
+                                    Ok(message) => received_user = Some(message),
+                                    Err(_) => break 'writer,
+                                }
+                            }
+                            default(Duration::from_millis(200)) => {
+                                continue 'writer;
+                            }
+                        }
+                        if let Some(message) = received_user {
+                            let clipboard_offer =
+                                matches!(&message, OutboundMessage::Clipboard(_));
+                            let packets = match message {
+                                OutboundMessage::Bytes(bytes) => Ok(vec![bytes]),
+                                OutboundMessage::Clipboard(text) => clipboard.offer(text),
+                                OutboundMessage::SetPaused(is_paused) => {
+                                    let prev_paused = was_paused;
+                                    was_paused = is_paused;
+                                    if !is_paused {
+                                        let stopped =
+                                            writer_update_stopped.swap(false, Ordering::SeqCst);
+                                        if prev_paused || stopped {
+                                            let (w, h) = *writer_dimensions
+                                                .lock()
+                                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                            if w > 0 && h > 0 {
+                                                Ok(vec![Zeroizing::new(update_request(
+                                                    w, h, true,
+                                                ))])
                                             } else {
                                                 Ok(Vec::new())
                                             }
                                         } else {
                                             Ok(Vec::new())
                                         }
-                                    }
-                                    OutboundMessage::SetJpegQuality(quality) => {
-                                        Ok(vec![Zeroizing::new(set_encodings_packet(quality))])
-                                    }
-                                };
-                                let packets = match packets {
-                                    Ok(packets) => packets,
-                                    Err(error) => {
-                                        if clipboard_offer {
-                                            thread_clipboard_pending
-                                                .store(false, Ordering::Release);
-                                        }
-                                        send_failure(
-                                            &writer_send,
-                                            RfbFailure::Clipboard(error).into(),
-                                        );
-                                        continue;
-                                    }
-                                };
-                                for bytes in packets {
-                                    if let Err(error) = writer.write_all(&bytes) {
-                                        let _ = writer.shutdown(Shutdown::Both);
-                                        send_failure(&writer_send, RfbFailure::Write(error).into());
-                                        break 'writer;
+                                    } else {
+                                        Ok(Vec::new())
                                     }
                                 }
-                                if clipboard_offer {
-                                    thread_clipboard_pending.store(false, Ordering::Release);
+                                OutboundMessage::SetJpegQuality(quality) => {
+                                    Ok(vec![Zeroizing::new(set_encodings_packet(quality))])
                                 }
+                            };
+                            let packets = match packets {
+                                Ok(packets) => packets,
+                                Err(error) => {
+                                    if clipboard_offer {
+                                        thread_clipboard_pending
+                                            .store(false, Ordering::Release);
+                                    }
+                                    send_failure(
+                                        &writer_send,
+                                        RfbFailure::Clipboard(error).into(),
+                                    );
+                                    continue;
+                                }
+                            };
+                            if !write_packets(&mut writer, packets, &writer_send) {
+                                break 'writer;
                             }
-                            Err(mpsc::RecvTimeoutError::Timeout) => continue,
-                            Err(_) => break,
+                            if clipboard_offer {
+                                thread_clipboard_pending.store(false, Ordering::Release);
+                            }
                         }
                     }
                     thread_clipboard.store(false, Ordering::Release);
                     thread_clipboard_pending.store(false, Ordering::Release);
                 });
-                if let Ok(mut sent) = thread_last_request.lock() {
-                    *sent = Some(Instant::now());
-                }
-                thread_out.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
-                    frame.width,
-                    frame.height,
-                    false,
-                ))))?;
+                *thread_last_request
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Instant::now());
+                thread_control.push(ControlReply::UpdateRequest {
+                    width: frame.width,
+                    height: frame.height,
+                    incremental: false,
+                });
                 read_messages(
                     &mut stream,
                     frame,
                     &send,
-                    &thread_out,
+                    &thread_control,
                     &thread_stop,
                     true,
                     &thread_frame_slot,
+                    &thread_cursor_slot,
                     &thread_paused,
                     &thread_update_stopped,
                     &thread_metrics,
@@ -542,7 +920,10 @@ impl Connection {
                 )
             })();
             let stopped_by_caller = thread_stop.swap(true, Ordering::AcqRel);
-            if let Ok(socket) = thread_socket.lock() {
+            {
+                let socket = thread_socket
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(socket) = socket.as_ref() {
                     let _ = socket.shutdown(Shutdown::Both);
                 }
@@ -552,7 +933,7 @@ impl Connection {
                     send_failure(&send, error);
                 }
             }
-            let _ = send.send(Event::Disconnected);
+            let _ = send.try_send(Event::Disconnected);
             crate::ui_widgets::wake_ui();
         });
         Self {
@@ -564,6 +945,7 @@ impl Connection {
             clipboard_utf8,
             clipboard_pending,
             frame_slot,
+            cursor_slot,
             paused,
             update_stopped,
             metrics,
@@ -592,12 +974,11 @@ impl Connection {
             .metrics
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let idle = self
+        let idle = (*self
             .last_traffic
             .lock()
-            .ok()
-            .and_then(|ts| *ts)
-            .is_some_and(|at| at.elapsed() > Duration::from_secs(2));
+            .unwrap_or_else(std::sync::PoisonError::into_inner))
+        .is_some_and(|at| at.elapsed() > Duration::from_secs(2));
         if idle {
             snapshot.bytes_per_sec = 0;
         }
@@ -655,12 +1036,13 @@ impl Connection {
         let prev = self
             .last_request_sent
             .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(Instant::now());
         if let Err(err) = self.send(update_request(width, height, false)) {
-            if let Ok(mut slot) = self.last_request_sent.lock() {
-                *slot = prev;
-            }
+            *self
+                .last_request_sent
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = prev;
             return Err(err);
         }
         Ok(())
@@ -687,10 +1069,12 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Ok(socket) = self.socket.lock() {
-            if let Some(socket) = socket.as_ref() {
-                let _ = socket.shutdown(Shutdown::Both);
-            }
+        let socket = self
+            .socket
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(socket) = socket.as_ref() {
+            let _ = socket.shutdown(Shutdown::Both);
         }
     }
 }
@@ -993,7 +1377,20 @@ fn finish(
 }
 
 fn set_encodings_packet(jpeg_quality: Option<u8>) -> Vec<u8> {
-    let mut encodings = vec![7i32, 16, 5, 2, 1, 0, -223, -239, -224, clipboard::ENCODING];
+    let mut encodings = vec![
+        7i32,
+        16,
+        5,
+        2,
+        1,
+        0,
+        -223,
+        -308,
+        -312,
+        -239,
+        -224,
+        clipboard::ENCODING,
+    ];
     if let Some(quality) = jpeg_quality {
         encodings.push(-32 + i32::from(quality.min(9)));
     }
@@ -1235,7 +1632,12 @@ fn hextile(stream: &mut impl Read, frame: &mut Framebuffer, rect: Rect) -> Resul
     Ok(())
 }
 
-fn cursor(stream: &mut impl Read, rect: Rect, send: &SyncSender<Event>) -> Result<()> {
+fn cursor(
+    stream: &mut impl Read,
+    rect: Rect,
+    send: &SyncSender<Event>,
+    cursor_slot: &Mutex<CursorSlot>,
+) -> Result<()> {
     let count = rect.width as usize * rect.height as usize;
     if count > 1024 * 1024 {
         bail!(RfbText("msg.fb2f374aaa1421dd"));
@@ -1260,14 +1662,17 @@ fn cursor(stream: &mut impl Read, rect: Rect, send: &SyncSender<Event>) -> Resul
                 };
         }
     }
-    send.send(Event::Cursor {
-        width: rect.width,
-        height: rect.height,
-        x: rect.x,
-        y: rect.y,
-        rgba,
-    })?;
-    crate::ui_widgets::wake_ui();
+    publish_cursor(
+        CursorUpdate {
+            width: rect.width,
+            height: rect.height,
+            x: rect.x,
+            y: rect.y,
+            rgba,
+        },
+        send,
+        cursor_slot,
+    );
     Ok(())
 }
 
@@ -1456,24 +1861,96 @@ fn zrle(
 struct CountingReader<'a, R: ?Sized> {
     inner: &'a mut R,
     bytes: u64,
+    stop: &'a AtomicBool,
+    last_rx: Instant,
+    mid_message_timeout: Duration,
 }
 
 impl<R: Read + ?Sized> Read for CountingReader<'_, R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let count = self.inner.read(buf)?;
-        self.bytes = self.bytes.saturating_add(count as u64);
-        Ok(count)
+        let started = Instant::now();
+        loop {
+            match self.inner.read(buf) {
+                Ok(count) => {
+                    if count > 0 {
+                        self.bytes = self.bytes.saturating_add(count as u64);
+                        self.last_rx = Instant::now();
+                    }
+                    return Ok(count);
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.stop.load(Ordering::Relaxed) {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::ConnectionAborted,
+                            "VNC stopped",
+                        ));
+                    }
+                    if started.elapsed() >= self.mid_message_timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "VNC read timed out mid-message",
+                        ));
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
     }
+}
+
+fn read_message_kind(
+    reader: &mut CountingReader<'_, impl Read + ?Sized>,
+) -> std::io::Result<Option<u8>> {
+    let mut buf = [0u8; 1];
+    loop {
+        match reader.inner.read(&mut buf) {
+            Ok(0) => {
+                return Err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof));
+            }
+            Ok(_) => {
+                reader.bytes = reader.bytes.saturating_add(1);
+                reader.last_rx = Instant::now();
+                return Ok(Some(buf[0]));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Ok(None);
+            }
+            Err(error) => return Err(error),
+        }
+    }
+}
+
+fn client_fence_packet(flags: u32, payload: &[u8]) -> Zeroizing<Vec<u8>> {
+    let len = payload.len().min(64);
+    let mut reply = Zeroizing::new(Vec::with_capacity(9 + len));
+    reply.extend_from_slice(&[248, 0, 0, 0]);
+    reply.extend_from_slice(&flags.to_be_bytes());
+    reply.push(len as u8);
+    reply.extend_from_slice(&payload[..len]);
+    reply
 }
 
 fn read_messages(
     stream: &mut impl Read,
-    mut frame: Framebuffer,
+    frame: Framebuffer,
     send: &SyncSender<Event>,
-    outbound: &Outbound,
+    control: &ControlOutbound,
     stop: &AtomicBool,
     allow_jpeg: bool,
     frame_slot: &Mutex<FrameSlot>,
+    cursor_slot: &Mutex<CursorSlot>,
     paused: &AtomicBool,
     update_stopped: &AtomicBool,
     metrics: &Mutex<VncLinkMetrics>,
@@ -1481,37 +1958,118 @@ fn read_messages(
     dimensions: &Mutex<(u16, u16)>,
     last_request_sent: &Mutex<Option<Instant>>,
 ) -> Result<()> {
+    read_messages_with_timers(
+        stream,
+        frame,
+        send,
+        control,
+        stop,
+        allow_jpeg,
+        frame_slot,
+        cursor_slot,
+        paused,
+        update_stopped,
+        metrics,
+        last_traffic,
+        dimensions,
+        last_request_sent,
+        HEARTBEAT_IDLE_INTERVAL,
+        HEARTBEAT_DEAD_PEER_TIMEOUT,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn read_messages_with_timers(
+    stream: &mut impl Read,
+    mut frame: Framebuffer,
+    send: &SyncSender<Event>,
+    control: &ControlOutbound,
+    stop: &AtomicBool,
+    allow_jpeg: bool,
+    frame_slot: &Mutex<FrameSlot>,
+    cursor_slot: &Mutex<CursorSlot>,
+    paused: &AtomicBool,
+    update_stopped: &AtomicBool,
+    metrics: &Mutex<VncLinkMetrics>,
+    last_traffic: &Mutex<Option<Instant>>,
+    dimensions: &Mutex<(u16, u16)>,
+    last_request_sent: &Mutex<Option<Instant>>,
+    heartbeat_idle: Duration,
+    dead_peer_timeout: Duration,
+) -> Result<()> {
     let mut reader = CountingReader {
         inner: stream,
         bytes: 0,
+        stop,
+        last_rx: Instant::now(),
+        mid_message_timeout: dead_peer_timeout,
     };
     let mut zrle_decoder = Decompress::new(true);
     let mut tight_decoder = tight::Decoder::new(allow_jpeg);
     let mut window_start = Instant::now();
     let mut window_bytes = 0u64;
     let mut smoothed_rtt_ms: Option<u32> = None;
+    let mut heartbeat_sent: Option<Instant> = None;
+    let mut server_supports_fence = false;
     while !stop.load(Ordering::Relaxed) {
         let start_bytes = reader.bytes;
-        match byte(&mut reader)? {
-            0 => {
-                let is_paused_before = paused.load(Ordering::Acquire);
-                if !is_paused_before {
-                    if let Some(sent) = last_request_sent
+        let kind = match read_message_kind(&mut reader)? {
+            Some(kind) => {
+                heartbeat_sent = None;
+                kind
+            }
+            None => {
+                if stop.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
+                if let Some(sent_at) = heartbeat_sent {
+                    if sent_at.elapsed() >= dead_peer_timeout {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "VNC keepalive timeout: peer did not respond",
+                        )
+                        .into());
+                    }
+                } else if reader.last_rx.elapsed() >= heartbeat_idle {
+                    let now = Instant::now();
+                    heartbeat_sent = Some(now);
+                    *last_request_sent
                         .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take())
-                    {
-                        let sample_ms = sent.elapsed().as_millis().min(u32::MAX as u128) as u32;
-                        smoothed_rtt_ms = Some(match smoothed_rtt_ms {
-                            Some(prev) => (prev.saturating_mul(3).saturating_add(sample_ms)) / 4,
-                            None => sample_ms,
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
+                    if server_supports_fence {
+                        control.push(ControlReply::Bytes(client_fence_packet(0x8000_0000, &[])));
+                    } else {
+                        control.push(ControlReply::Heartbeat {
+                            width: frame.width.min(1),
+                            height: frame.height.min(1),
                         });
                     }
+                }
+                continue;
+            }
+        };
+        match kind {
+            0 => {
+                if let Some(sent) = last_request_sent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let sample_ms = sent.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    smoothed_rtt_ms = Some(match smoothed_rtt_ms {
+                        Some(prev) => (prev.saturating_mul(3).saturating_add(sample_ms)) / 4,
+                        None => sample_ms,
+                    });
+                    let mut m = metrics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    m.rtt_ms = smoothed_rtt_ms;
                 }
                 byte(&mut reader)?;
                 let count = word(&mut reader)?;
                 let mut resized = false;
                 let mut dirty = false;
+                let mut dirty_region: Option<RgbaRegion> = None;
                 for _ in 0..count {
                     let rect = Rect {
                         x: word(&mut reader)?,
@@ -1525,19 +2083,57 @@ fn read_messages(
                     }
                     if encoding == -223 {
                         frame.resize(rect.width, rect.height)?;
-                        if let Ok(mut dims) = dimensions.lock() {
-                            *dims = (frame.width, frame.height);
-                        }
+                        *dimensions
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            (frame.width, frame.height);
                         resized = true;
                         dirty = true;
+                        dirty_region = Some(RgbaRegion {
+                            left: 0,
+                            top: 0,
+                            right: frame.width,
+                            bottom: frame.height,
+                        });
+                        continue;
+                    }
+                    if encoding == -308 {
+                        let screens = byte(&mut reader)? as usize;
+                        let _pad = read::<3>(&mut reader)?;
+                        let mut screen_data = vec![0u8; screens * 16];
+                        reader.read_exact(&mut screen_data)?;
+                        if rect.width > 0 && rect.height > 0 {
+                            frame.resize(rect.width, rect.height)?;
+                            *dimensions
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                (frame.width, frame.height);
+                            resized = true;
+                            dirty = true;
+                            dirty_region = Some(RgbaRegion {
+                                left: 0,
+                                top: 0,
+                                right: frame.width,
+                                bottom: frame.height,
+                            });
+                        }
                         continue;
                     }
                     if encoding == -239 {
-                        cursor(&mut reader, rect, send)?;
+                        cursor(&mut reader, rect, send, cursor_slot)?;
                         continue;
                     }
                     frame.validate(rect)?;
-                    dirty |= rect.width > 0 && rect.height > 0;
+                    if rect.width > 0 && rect.height > 0 {
+                        dirty = true;
+                        let region = RgbaRegion {
+                            left: rect.x,
+                            top: rect.y,
+                            right: rect.x.saturating_add(rect.width),
+                            bottom: rect.y.saturating_add(rect.height),
+                        };
+                        dirty_region = Some(union_region(dirty_region, region));
+                    }
                     match encoding {
                         0 => frame.raw(&mut reader, rect)?,
                         1 => {
@@ -1553,28 +2149,32 @@ fn read_messages(
                     }
                 }
                 if dirty {
-                    if !publish_frame(&frame, send, frame_slot, paused)? {
+                    if !publish_frame(&frame, send, frame_slot, paused, dirty_region)? {
                         return Ok(());
                     }
                 }
                 if !paused.load(Ordering::SeqCst) {
                     update_stopped.store(false, Ordering::SeqCst);
                     let now = Instant::now();
-                    if let Ok(mut traffic) = last_traffic.lock() {
-                        *traffic = Some(now);
-                    }
+                    *last_traffic
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(now);
                     let msg_bytes = reader.bytes.saturating_sub(start_bytes);
                     window_bytes = window_bytes.saturating_add(msg_bytes);
                     let elapsed = window_start.elapsed();
                     if elapsed >= Duration::from_secs(1) {
                         let bps = ((window_bytes as f64) / elapsed.as_secs_f64()).round() as u64;
-                        if let Ok(mut m) = metrics.lock() {
-                            m.rtt_ms = smoothed_rtt_ms;
-                            m.bytes_per_sec = bps;
-                        }
+                        let mut m = metrics
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        m.rtt_ms = smoothed_rtt_ms;
+                        m.bytes_per_sec = bps;
                         window_start = now;
                         window_bytes = 0;
-                    } else if let Ok(mut m) = metrics.lock() {
+                    } else {
+                        let mut m = metrics
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         m.rtt_ms = smoothed_rtt_ms;
                         if m.bytes_per_sec == 0 && window_bytes > 0 {
                             let ms = elapsed.as_millis().max(1) as u64;
@@ -1582,30 +2182,32 @@ fn read_messages(
                         }
                     }
                     if resized {
-                        if let Ok(mut sent) = last_request_sent.lock() {
-                            *sent = Some(Instant::now());
-                        }
+                        *last_request_sent
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                            Some(Instant::now());
                     }
-                    outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
-                        frame.width,
-                        frame.height,
-                        !resized,
-                    ))))?;
+                    control.push(ControlReply::UpdateRequest {
+                        width: frame.width,
+                        height: frame.height,
+                        incremental: !resized,
+                    });
                 } else {
                     update_stopped.store(true, Ordering::SeqCst);
                     if !paused.load(Ordering::SeqCst)
                         && update_stopped.swap(false, Ordering::SeqCst)
                     {
                         if resized {
-                            if let Ok(mut sent) = last_request_sent.lock() {
-                                *sent = Some(Instant::now());
-                            }
+                            *last_request_sent
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                                Some(Instant::now());
                         }
-                        outbound.send(OutboundMessage::Bytes(Zeroizing::new(update_request(
-                            frame.width,
-                            frame.height,
-                            !resized,
-                        ))))?;
+                        control.push(ControlReply::UpdateRequest {
+                            width: frame.width,
+                            height: frame.height,
+                            incremental: !resized,
+                        });
                     }
                 }
             }
@@ -1617,13 +2219,44 @@ fn read_messages(
                 reader.read_exact(&mut colors)?;
             }
             2 => {
-                send.send(Event::Bell)?;
+                let _ = send.try_send(Event::Bell);
                 crate::ui_widgets::wake_ui();
             }
             3 => {
                 read::<3>(&mut reader)?;
-                clipboard::receive(&mut reader, send, outbound)?;
+                clipboard::receive(&mut reader, send, control)?;
                 crate::ui_widgets::wake_ui();
+            }
+            248 => {
+                server_supports_fence = true;
+                let _pad = read::<3>(&mut reader)?;
+                let flags = long(&mut reader)?;
+                let len = byte(&mut reader)? as usize;
+                if len > 64 {
+                    bail!(RfbFailure::Message(248));
+                }
+                let mut payload = vec![0u8; len];
+                reader.read_exact(&mut payload)?;
+                if flags & 0x8000_0000 != 0 {
+                    control.push(ControlReply::Bytes(client_fence_packet(
+                        flags & 0x0000_0007,
+                        &payload,
+                    )));
+                } else if let Some(sent) = last_request_sent
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    let sample_ms = sent.elapsed().as_millis().min(u32::MAX as u128) as u32;
+                    smoothed_rtt_ms = Some(match smoothed_rtt_ms {
+                        Some(prev) => (prev.saturating_mul(3).saturating_add(sample_ms)) / 4,
+                        None => sample_ms,
+                    });
+                    let mut m = metrics
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    m.rtt_ms = smoothed_rtt_ms;
+                }
             }
             kind => bail!(RfbFailure::Message(kind)),
         }

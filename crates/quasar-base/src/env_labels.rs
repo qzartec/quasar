@@ -540,23 +540,155 @@ fn paint_shape_marker(painter: &egui::Painter, center: Pos2, radius: f32, shape:
     }
 }
 
+pub const BADGE_FONT_SIZE: f32 = 12.0_f32;
+pub const ACTION_CONTEXT_FONT_SIZE: f32 = 12.0_f32;
+
+fn badge_display_text(env: &ResolvedEnvironment) -> String {
+    if env.is_prod() {
+        let lower = env.display_label.to_ascii_lowercase();
+        if lower.contains("prod") {
+            format!("! {}", env.display_label)
+        } else {
+            format!("! PROD · {}", env.display_label)
+        }
+    } else {
+        env.display_label.clone()
+    }
+}
+
+pub fn format_persistent_tab_title(
+    display_title: &str,
+    server_identity: Option<&str>,
+) -> String {
+    let title = display_title.trim();
+    let Some(identity) = server_identity.map(str::trim).filter(|s| !s.is_empty()) else {
+        return title.to_owned();
+    };
+    if title.is_empty() {
+        return identity.to_owned();
+    }
+    if title.to_ascii_lowercase().contains(&identity.to_ascii_lowercase()) {
+        title.to_owned()
+    } else {
+        format!("{title} ({identity})")
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecipientConfirmationGuard {
+    confirmed_recipients: Option<Vec<u64>>,
+}
+
+impl RecipientConfirmationGuard {
+    fn canonicalize(recipients: &[u64]) -> Vec<u64> {
+        let mut ids = recipients.to_vec();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
+
+    pub fn confirm(&mut self, recipients: &[u64]) {
+        self.confirmed_recipients = Some(Self::canonicalize(recipients));
+    }
+
+    pub fn clear(&mut self) {
+        self.confirmed_recipients = None;
+    }
+
+    pub fn is_confirmed(&self) -> bool {
+        self.confirmed_recipients.is_some()
+    }
+
+    pub fn is_confirmed_for(&self, recipients: &[u64]) -> bool {
+        let Some(confirmed) = &self.confirmed_recipients else {
+            return false;
+        };
+        *confirmed == Self::canonicalize(recipients)
+    }
+
+    /// Returns `true` when an existing confirmation was invalidated because the
+    /// recipient set changed.
+    pub fn sync_recipients(&mut self, recipients: &[u64]) -> bool {
+        if self.confirmed_recipients.is_none() {
+            return false;
+        }
+        if self.is_confirmed_for(recipients) {
+            return false;
+        }
+        self.confirmed_recipients = None;
+        true
+    }
+}
+
+pub fn draw_action_context(
+    ui: &mut Ui,
+    env: &ResolvedEnvironment,
+    server_identity: Option<&str>,
+    recipient_count: Option<usize>,
+) {
+    let server = server_identity.map(str::trim).filter(|s| !s.is_empty());
+    if env.is_none() && server.is_none() && recipient_count.is_none() {
+        return;
+    }
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0_f32;
+        if !env.is_none() {
+            let _ = draw_badge(ui, env);
+        }
+        if let Some(identity) = server {
+            ui.label(
+                RichText::new(identity)
+                    .font(egui::FontId::monospace(ACTION_CONTEXT_FONT_SIZE))
+                    .strong(),
+            );
+        }
+        if let Some(count) = recipient_count {
+            let text = crate::tr_format!("msg.0cc6ef2bb05aaec0", count = count);
+            let fill = if env.is_prod() {
+                ColorId::Red.bg_color()
+            } else {
+                Color32::from_rgb(38, 48, 58)
+            };
+            let stroke_color = if env.is_prod() {
+                ColorId::Red.border_color()
+            } else {
+                Color32::from_rgb(108, 128, 148)
+            };
+            let fg = if env.is_prod() {
+                ColorId::Red.fg_color()
+            } else {
+                Color32::from_rgb(232, 238, 244)
+            };
+            egui::Frame::NONE
+                .fill(fill)
+                .stroke(Stroke::new(1.0_f32, stroke_color))
+                .corner_radius(CornerRadius::same(3))
+                .inner_margin(egui::Margin::symmetric(6, 1))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(text)
+                            .font(egui::FontId::proportional(ACTION_CONTEXT_FONT_SIZE))
+                            .strong()
+                            .color(fg),
+                    );
+                });
+        }
+    });
+}
+
 pub fn badge_size(ui: &Ui, env: &ResolvedEnvironment) -> egui::Vec2 {
     if env.is_none() {
         return egui::Vec2::ZERO;
     }
-    let font = egui::FontId::proportional(10.5_f32);
-    let text = if env.is_prod() {
-        format!("! {}", env.display_label)
-    } else {
-        env.display_label.clone()
-    };
+    let font = egui::FontId::proportional(BADGE_FONT_SIZE);
+    let text = badge_display_text(env);
     let galley = ui.painter().layout_no_wrap(text, font, env.fg_color());
-    let marker_space = 11.0_f32;
-    let pad_x = 5.0_f32;
-    let pad_y = 2.0_f32;
+    let marker_space = 12.0_f32;
+    let pad_x = 6.0_f32;
+    let pad_y = 1.5_f32;
     egui::vec2(
         galley.size().x + marker_space + pad_x * 2.0_f32,
-        (galley.size().y + pad_y * 2.0_f32).max(16.0_f32),
+        (galley.size().y + pad_y * 2.0_f32).max(18.0_f32),
     )
 }
 
@@ -593,19 +725,15 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
     if env.is_none() {
         return None;
     }
-    let font = egui::FontId::proportional(10.5);
-    let text = if env.is_prod() {
-        format!("! {}", env.display_label)
-    } else {
-        env.display_label.clone()
-    };
+    let font = egui::FontId::proportional(BADGE_FONT_SIZE);
+    let text = badge_display_text(env);
     let galley = ui.painter().layout_no_wrap(text, font, env.fg_color());
-    let marker_space = 11.0;
-    let pad_x = 5.0;
-    let pad_y = 2.0;
+    let marker_space = 12.0_f32;
+    let pad_x = 6.0_f32;
+    let pad_y = 1.5_f32;
     let size = egui::vec2(
-        galley.size().x + marker_space + pad_x * 2.0,
-        (galley.size().y + pad_y * 2.0).max(16.0),
+        galley.size().x + marker_space + pad_x * 2.0_f32,
+        (galley.size().y + pad_y * 2.0_f32).max(18.0_f32),
     );
     let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
     if ui.is_rect_visible(rect) {
@@ -615,7 +743,7 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
             BadgeShape::Circle => CornerRadius::same((size.y * 0.5).round() as u8),
             BadgeShape::Tag | BadgeShape::None => CornerRadius::same(3),
         };
-        let stroke_width = if env.is_prod() { 1.5_f32 } else { 1.0_f32 };
+        let stroke_width = if env.is_prod() { 1.75_f32 } else { 1.15_f32 };
         ui.painter().rect(
             rect,
             rounding,
@@ -623,8 +751,8 @@ pub fn draw_badge(ui: &mut Ui, env: &ResolvedEnvironment) -> Option<Response> {
             Stroke::new(stroke_width, env.border_color()),
             egui::StrokeKind::Inside,
         );
-        let center = Pos2::new(rect.min.x + pad_x + 4.0, rect.center().y);
-        paint_shape_marker(ui.painter(), center, 3.6, env.shape, env.border_color());
+        let center = Pos2::new(rect.min.x + pad_x + 4.5, rect.center().y);
+        paint_shape_marker(ui.painter(), center, 4.0, env.shape, env.border_color());
         let text_pos = Pos2::new(
             rect.min.x + pad_x + marker_space,
             rect.center().y - galley.size().y * 0.5,

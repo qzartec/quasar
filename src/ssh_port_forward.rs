@@ -357,13 +357,19 @@ fn bind_rule_listeners(rule: &PortForwardRule) -> Result<(Vec<TcpListener>, u16)
     Ok((listeners, bound_port))
 }
 
-
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DynamicProtocol {
+    Socks5,
+    Socks4,
+    HttpConnect,
+    HttpPlain,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DynamicTarget {
     pub host: String,
     pub port: u16,
-    
+    pub protocol: DynamicProtocol,
     pub initial_payload: Vec<u8>,
 }
 
@@ -521,7 +527,7 @@ impl DynamicHandshake {
             target: DynamicTarget {
                 host,
                 port,
-                
+                protocol: DynamicProtocol::Socks5,
                 initial_payload: leftover,
             },
             reply: vec![0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0],
@@ -569,7 +575,7 @@ impl DynamicHandshake {
             target: DynamicTarget {
                 host,
                 port,
-                
+                protocol: DynamicProtocol::Socks4,
                 initial_payload: leftover,
             },
             reply: vec![0x00, 0x5A, 0, 0, 0, 0, 0, 0],
@@ -612,7 +618,7 @@ impl DynamicHandshake {
                 target: DynamicTarget {
                     host,
                     port,
-                    
+                    protocol: DynamicProtocol::HttpConnect,
                     initial_payload: leftover,
                 },
                 reply: b"HTTP/1.1 200 Connection Established\r\n\r\n".to_vec(),
@@ -666,7 +672,7 @@ impl DynamicHandshake {
             target: DynamicTarget {
                 host,
                 port,
-                
+                protocol: DynamicProtocol::HttpPlain,
                 initial_payload: rewritten,
             },
             reply: Vec::new(),
@@ -755,8 +761,8 @@ pub struct ActiveStream<C: NonBlockingChannel> {
     ssh_eof: bool,
     ssh_eof_sent: bool,
     tcp_shutdown_sent: bool,
-    
-    
+    pub bytes_tx: u64,
+    pub bytes_rx: u64,
 }
 
 impl<C: NonBlockingChannel> ActiveStream<C> {
@@ -781,8 +787,8 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
             ssh_eof: false,
             ssh_eof_sent: false,
             tcp_shutdown_sent: false,
-            
-            
+            bytes_tx: 0,
+            bytes_rx: 0,
         }
     }
 
@@ -808,7 +814,7 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
                 }
                 Ok(n) => {
                     self.tcp_to_ssh_offset += n;
-                    
+                    self.bytes_tx = self.bytes_tx.saturating_add(n as u64);
                     progressed = true;
                     if self.tcp_to_ssh_offset >= self.tcp_to_ssh.len() {
                         self.tcp_to_ssh.clear();
@@ -834,7 +840,7 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
                     match self.channel.write_channel(&self.tcp_to_ssh) {
                         Ok(written) if written > 0 => {
                             self.tcp_to_ssh_offset = written;
-                            
+                            self.bytes_tx = self.bytes_tx.saturating_add(written as u64);
                             if self.tcp_to_ssh_offset >= self.tcp_to_ssh.len() {
                                 self.tcp_to_ssh.clear();
                                 self.tcp_to_ssh_offset = 0;
@@ -860,7 +866,7 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
                 Ok(0) => return StreamPumpStatus::Closed,
                 Ok(n) => {
                     self.ssh_to_tcp_offset += n;
-                    
+                    self.bytes_rx = self.bytes_rx.saturating_add(n as u64);
                     progressed = true;
                     if self.ssh_to_tcp_offset >= self.ssh_to_tcp.len() {
                         self.ssh_to_tcp.clear();
@@ -888,7 +894,7 @@ impl<C: NonBlockingChannel> ActiveStream<C> {
                     match self.tcp.write(&self.ssh_to_tcp) {
                         Ok(written) if written > 0 => {
                             self.ssh_to_tcp_offset = written;
-                            
+                            self.bytes_rx = self.bytes_rx.saturating_add(written as u64);
                             if self.ssh_to_tcp_offset >= self.ssh_to_tcp.len() {
                                 self.ssh_to_tcp.clear();
                                 self.ssh_to_tcp_offset = 0;
@@ -1044,10 +1050,98 @@ impl Drop for NonBlockingGuard<'_> {
     }
 }
 
+struct SessionTimeoutGuard<'a> {
+    session: &'a ssh2::Session,
+    previous_ms: u32,
+}
+
+impl<'a> SessionTimeoutGuard<'a> {
+    fn enter(session: &'a ssh2::Session, timeout_ms: u32) -> Self {
+        let previous_ms = session.timeout();
+        session.set_timeout(timeout_ms);
+        Self {
+            session,
+            previous_ms,
+        }
+    }
+}
+
+impl Drop for SessionTimeoutGuard<'_> {
+    fn drop(&mut self) {
+        self.session.set_timeout(self.previous_ms);
+    }
+}
+
+const DIRECT_CHANNEL_TIMEOUT_MS: u32 = 4_000;
+const REMOTE_LISTEN_TIMEOUT_MS: u32 = 4_000;
+const SCAN_REMOTE_PORTS_TIMEOUT_MS: u32 = 4_000;
+
+pub(crate) fn dynamic_connect_error_reply(protocol: DynamicProtocol, err_msg: &str) -> Vec<u8> {
+    let lower = err_msg.to_ascii_lowercase();
+    match protocol {
+        DynamicProtocol::Socks5 => {
+            let rep = if lower.contains("prohibited")
+                || lower.contains("not allowed")
+                || lower.contains("disabled")
+                || lower.contains("denied")
+            {
+                0x02 // Connection not allowed by ruleset
+            } else if lower.contains("refused") {
+                0x05 // Connection refused
+            } else {
+                0x04 // Host unreachable
+            };
+            vec![0x05, rep, 0x00, 0x01, 0, 0, 0, 0, 0, 0]
+        }
+        DynamicProtocol::Socks4 => vec![0x00, 0x5B, 0, 0, 0, 0, 0, 0],
+        DynamicProtocol::HttpConnect | DynamicProtocol::HttpPlain => {
+            b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".to_vec()
+        }
+    }
+}
+
+fn format_direct_channel_error(host: &str, port: u16, err: &anyhow::Error) -> String {
+    let raw = format!("{err:#}");
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("prohibited") || lower.contains("disabled") || lower.contains("denied") {
+        format!("Port forward to {host}:{port} denied by server (AllowTcpForwarding disabled): {raw}")
+    } else if lower.contains("refused") {
+        format!("Port forward target {host}:{port} refused connection: {raw}")
+    } else {
+        format!("Port forward to {host}:{port} failed: {raw}")
+    }
+}
+
+fn connect_remote_forward_target(host: &str, port: u16, timeout: Duration) -> Option<TcpStream> {
+    let mut candidates: Vec<SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .ok()
+        .map(|iter| iter.collect())
+        .unwrap_or_default();
+    if host.eq_ignore_ascii_case("localhost") {
+        let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
+        let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
+        if !candidates.contains(&v4) {
+            candidates.push(v4);
+        }
+        if !candidates.contains(&v6) {
+            candidates.push(v6);
+        }
+    }
+    for addr in candidates {
+        if let Ok(tcp) = TcpStream::connect_timeout(&addr, timeout) {
+            let _ = tcp.set_nodelay(true);
+            return Some(tcp);
+        }
+    }
+    None
+}
+
 pub struct ForwardManager {
     rules: Vec<ActiveRule>,
     streams: StreamPool<ssh2::Channel>,
     pending_dynamic: Vec<PendingDynamicClient>,
+    pending_errors: Vec<String>,
 }
 
 impl Default for ForwardManager {
@@ -1062,11 +1156,39 @@ impl ForwardManager {
             rules: Vec::new(),
             streams: StreamPool::new(),
             pending_dynamic: Vec::new(),
+            pending_errors: Vec::new(),
         }
     }
 
     pub fn active_stream_count(&self) -> usize {
         self.streams.len().saturating_add(self.pending_dynamic.len())
+    }
+
+    pub fn rule_stats(&self) -> std::collections::HashMap<String, (usize, u64, u64)> {
+        let mut stats: std::collections::HashMap<String, (usize, u64, u64)> =
+            std::collections::HashMap::new();
+        for stream in &self.streams.streams {
+            let entry = stats.entry(stream.rule_id.clone()).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_add(1);
+            entry.1 = entry.1.saturating_add(stream.bytes_tx);
+            entry.2 = entry.2.saturating_add(stream.bytes_rx);
+        }
+        for pending in &self.pending_dynamic {
+            let entry = stats.entry(pending.rule_id.clone()).or_insert((0, 0, 0));
+            entry.0 = entry.0.saturating_add(1);
+        }
+        stats
+    }
+
+    pub fn take_errors(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.pending_errors)
+    }
+
+    fn push_error(&mut self, msg: String) {
+        if self.pending_errors.len() >= 32 {
+            let _ = self.pending_errors.remove(0);
+        }
+        self.pending_errors.push(msg);
     }
 
     pub fn add_rule(
@@ -1095,6 +1217,7 @@ impl ForwardManager {
             ForwardKind::Remote => {
                 let (remote_listener, bound_port) = if let Some(sess) = session {
                     let _guard = NonBlockingGuard::enter(sess, true);
+                    let _timeout = SessionTimeoutGuard::enter(sess, REMOTE_LISTEN_TIMEOUT_MS);
                     let host = if rule.bind_addr.trim().is_empty() {
                         None
                     } else {
@@ -1140,7 +1263,14 @@ impl ForwardManager {
         }
     }
 
-    
+    #[allow(dead_code)]
+    pub fn on_session_disconnected(&mut self) {
+        self.streams.clear();
+        self.pending_dynamic.clear();
+        for entry in &mut self.rules {
+            entry.remote_listener = None;
+        }
+    }
 
     pub fn pump(&mut self, session: &ssh2::Session) -> bool {
         let now = Instant::now();
@@ -1239,7 +1369,12 @@ impl ForwardManager {
                                 rejected.close_now();
                             }
                         }
-                        Err(_) => {
+                        Err(err) => {
+                            self.push_error(format_direct_channel_error(
+                                &remote_host,
+                                remote_port,
+                                &err,
+                            ));
                             let _ = tcp.shutdown(Shutdown::Both);
                         }
                     }
@@ -1262,11 +1397,11 @@ impl ForwardManager {
                 let _ = channel.close();
                 continue;
             }
-            let local_tcp = (target_host.as_str(), target_port)
-                .to_socket_addrs()
-                .ok()
-                .and_then(|mut addrs| addrs.next())
-                .and_then(|addr| TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok());
+            let local_tcp = connect_remote_forward_target(
+                &target_host,
+                target_port,
+                Duration::from_millis(500),
+            );
             match local_tcp {
                 Some(tcp) => {
                     let stream = ActiveStream::new(
@@ -1302,6 +1437,7 @@ impl ForwardManager {
         let src_ref = src.as_ref().map(|(ip, p)| (ip.as_str(), *p));
         let started = Instant::now();
         let _guard = NonBlockingGuard::enter(session, true);
+        let _timeout = SessionTimeoutGuard::enter(session, DIRECT_CHANNEL_TIMEOUT_MS);
         match session.channel_direct_tcpip(host, port, src_ref) {
             Ok(channel) => Ok(channel),
             Err(err) => {
@@ -1382,7 +1518,7 @@ impl ForwardManager {
                             idx += 1;
                         }
                         HandshakeStep::Ready { target, reply } => {
-                            let client = self.pending_dynamic.swap_remove(idx);
+                            let mut client = self.pending_dynamic.swap_remove(idx);
                             match self.open_direct_channel(
                                 session,
                                 &target.host,
@@ -1403,8 +1539,17 @@ impl ForwardManager {
                                         rejected.close_now();
                                     }
                                 }
-                                Err(_) => {
+                                Err(err) => {
+                                    let msg = format_direct_channel_error(
+                                        &target.host,
+                                        target.port,
+                                        &err,
+                                    );
+                                    let err_reply =
+                                        dynamic_connect_error_reply(target.protocol, &msg);
+                                    let _ = client.tcp.write_all(&err_reply);
                                     let _ = client.tcp.shutdown(Shutdown::Both);
+                                    self.push_error(msg);
                                 }
                             }
                         }
@@ -1454,6 +1599,7 @@ impl ForwardManager {
 
     pub fn scan_remote_ports(session: &ssh2::Session) -> Result<Vec<DetectedRemotePort>> {
         let _guard = NonBlockingGuard::enter(session, true);
+        let _timeout = SessionTimeoutGuard::enter(session, SCAN_REMOTE_PORTS_TIMEOUT_MS);
         let ss_out = exec_capture(session, "ss -tlnp 2>/dev/null || netstat -tlnp 2>/dev/null")
             .unwrap_or_default();
         let docker_out = exec_capture(
@@ -1489,6 +1635,7 @@ fn exec_capture(session: &ssh2::Session, command: &str) -> Result<String> {
             Err(_) => break,
         }
     }
+    let _close_timeout = SessionTimeoutGuard::enter(session, 1_000);
     let _ = channel.close();
     let _ = channel.wait_close();
     Ok(output)

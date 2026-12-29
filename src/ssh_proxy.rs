@@ -331,6 +331,7 @@ impl Proxy {
             port: target.port,
             hops,
             global_proxy: None,
+            proxy_password: None,
         };
         route.validate()?;
         let executable = std::env::current_exe()?;
@@ -359,6 +360,15 @@ impl Proxy {
         &self,
         target: &crate::session::Session,
         jump: &str,
+    ) -> Result<String> {
+        self.command_option_for_session_with_password(target, jump, None)
+    }
+
+    pub fn command_option_for_session_with_password(
+        &self,
+        target: &crate::session::Session,
+        jump: &str,
+        proxy_password: Option<&str>,
     ) -> Result<String> {
         let hops = crate::sftp::jump::parse_for_target(jump, target)?
             .into_iter()
@@ -389,10 +399,52 @@ impl Proxy {
             port: target.port,
             hops,
             global_proxy,
+            proxy_password: proxy_password.filter(|p| !p.is_empty()).map(str::to_owned),
         };
         route.validate()?;
         route.command_option()
     }
+}
+
+pub(crate) struct TempRouteFile {
+    path: Option<std::path::PathBuf>,
+}
+
+impl TempRouteFile {
+    pub(crate) fn new(path: std::path::PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn path(&self) -> Option<&std::path::Path> {
+        self.path.as_deref()
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn disarm(&mut self) -> Option<std::path::PathBuf> {
+        self.path.take()
+    }
+}
+
+impl Drop for TempRouteFile {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            wipe_and_remove_temp_file(&path);
+        }
+    }
+}
+
+fn wipe_and_remove_temp_file(path: &std::path::Path) {
+    if let Ok(meta) = std::fs::metadata(path) {
+        let len = meta.len().min(64 * 1024) as usize;
+        if len > 0 {
+            if let Ok(mut file) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = vec![0u8; len];
+                let _ = file.write_all(&zeros);
+                let _ = file.flush();
+            }
+        }
+    }
+    let _ = std::fs::remove_file(path);
 }
 
 #[derive(Serialize, Deserialize)]
@@ -422,6 +474,16 @@ struct Route {
     hops: Vec<Hop>,
     #[serde(default)]
     global_proxy: Option<GlobalProxy>,
+    #[serde(default)]
+    proxy_password: Option<String>,
+}
+
+impl Drop for Route {
+    fn drop(&mut self) {
+        if let Some(pw) = self.proxy_password.as_mut() {
+            pw.zeroize();
+        }
+    }
 }
 
 impl Route {
@@ -447,7 +509,7 @@ impl Route {
         Ok(())
     }
 
-    fn command_option(&self) -> Result<String> {
+    fn command_option_with_guard(&self) -> Result<(String, TempRouteFile)> {
         let executable = std::env::current_exe()?;
         let executable = executable
             .to_str()
@@ -460,13 +522,29 @@ impl Route {
         );
         let payload_path =
             crate::network_proxy::write_one_time_secret_file("qzartec-ssh-proxy", &encoded)?;
-        let payload_path = payload_path
-            .to_str()
+        let guard = TempRouteFile::new(payload_path);
+        let payload_str = guard
+            .path()
+            .and_then(std::path::Path::to_str)
             .context(ProxyFailure::Phrase("msg.cc53cf0e3942ef40"))?;
-        let quoted_path = crate::network_proxy::quote_proxy_command_arg(payload_path)?;
-        Ok(format!(
-            "ProxyCommand={executable} --ssh-proxy-stdio {quoted_path}"
+        let quoted_path = crate::network_proxy::quote_proxy_command_arg(payload_str)?;
+        Ok((
+            format!("ProxyCommand={executable} --ssh-proxy-stdio {quoted_path}"),
+            guard,
         ))
+    }
+
+    fn command_option(&self) -> Result<String> {
+        let (option, mut guard) = self.command_option_with_guard()?;
+        if let Some(path) = guard.disarm() {
+            let _ = std::thread::Builder::new()
+                .name("quasar-proxy-temp-gc".into())
+                .spawn(move || {
+                    std::thread::sleep(Duration::from_secs(30));
+                    wipe_and_remove_temp_file(&path);
+                });
+        }
+        Ok(option)
     }
 
     fn forward_hop(mut self, hop: Hop) -> Result<()> {
@@ -543,16 +621,14 @@ pub fn run_stdio(token: &str) -> Result<()> {
     if let Some(hop) = route.hops.pop() {
         return route.forward_hop(hop);
     }
-    let Route {
-        proxy,
-        host,
-        port,
-        global_proxy,
-        ..
-    } = route;
+    let proxy = route.proxy.clone();
+    let host = route.host.clone();
+    let port = route.port;
+    let global_proxy = route.global_proxy.take();
+    let proxy_password = route.proxy_password.take();
     if proxy.kind.uses_stdio() {
         use std::process::Stdio;
-        let mut temp_proxy_file = None;
+        let mut _temp_proxy_guard: Option<TempRouteFile> = None;
         let mut extra_proxy_option = None;
         if proxy.kind.is_ssh() {
             if let Some(global) = global_proxy.as_ref() {
@@ -564,22 +640,14 @@ pub fn run_stdio(token: &str) -> Result<()> {
                     proxy.port,
                 )?;
                 extra_proxy_option = Some(option);
-                temp_proxy_file = Some(path);
+                _temp_proxy_guard = Some(TempRouteFile::new(path));
             }
         }
         let extra_args: Vec<&str> = match extra_proxy_option.as_deref() {
             Some(option) => vec!["-o", "ProxyUseFdpass=no", "-o", option],
             None => Vec::new(),
         };
-        let mut command = match proxy.stdio_command_with_ssh_options(&host, port, &extra_args) {
-            Ok(cmd) => cmd,
-            Err(err) => {
-                if let Some(path) = temp_proxy_file {
-                    let _ = std::fs::remove_file(path);
-                }
-                return Err(err);
-            }
-        };
+        let mut command = proxy.stdio_command_with_ssh_options(&host, port, &extra_args)?;
         command
             .stdin(Stdio::inherit())
             .stdout(Stdio::inherit())
@@ -593,20 +661,11 @@ pub fn run_stdio(token: &str) -> Result<()> {
         {
             use std::os::unix::process::CommandExt;
             let err = command.exec();
-            if let Some(path) = temp_proxy_file {
-                let _ = std::fs::remove_file(path);
-            }
             return Err(err).context(ProxyFailure::Phrase("msg.b3a267650b82c173"));
         }
         #[cfg(not(unix))]
         {
-            let res = crate::process_tree::run_stdio_child(command);
-            if res.is_err() {
-                if let Some(path) = temp_proxy_file {
-                    let _ = std::fs::remove_file(path);
-                }
-            }
-            return res;
+            return crate::process_tree::run_stdio_child(command);
         }
     }
     let proxy_host = validate_host(&proxy.host)?;
@@ -621,7 +680,7 @@ pub fn run_stdio(token: &str) -> Result<()> {
     } else {
         crate::network_proxy::connect_gateway(proxy_host, proxy.port, Duration::from_secs(8))?
     };
-    proxy.negotiate(&mut stream, &host, port)?;
+    proxy.negotiate_with_credentials(&mut stream, &host, port, proxy_password.as_deref())?;
     let _ = crate::sftp::enable_tcp_keepalive(&stream, crate::session::DEFAULT_KEEPALIVE_SECONDS);
     crate::network_proxy::relay_stdio(stream)
 }

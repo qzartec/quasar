@@ -3,6 +3,7 @@ use crate::session::Session;
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::mpsc::{self, Receiver, TryRecvError},
     thread,
@@ -11,7 +12,33 @@ use std::{
 
 const FILE: &str = "shared-sessions.json";
 const REFRESH: Duration = Duration::from_secs(30);
+const WORKER_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_ENTRIES: usize = 4096;
+
+type LocationId = PathBuf;
+
+struct CachedCatalog {
+    label: String,
+    entries: Vec<Session>,
+    #[allow(dead_code)]
+    last_ok_at: Instant,
+    stale_error: Option<String>,
+}
+
+struct LocationLoadResult {
+    id: LocationId,
+    label: String,
+    outcome: Result<Vec<Session>, String>,
+}
+
+struct Loaded {
+    results: Vec<LocationLoadResult>,
+}
+
+struct PendingRefresh {
+    receiver: Receiver<Loaded>,
+    started_at: Instant,
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -50,18 +77,14 @@ struct File {
     locations: Vec<Location>,
 }
 
-struct Loaded {
-    entries: Vec<(String, Session)>,
-    errors: Vec<String>,
-}
-
 #[derive(Default)]
 pub struct Manager {
     pub visible: bool,
     locations: Vec<Location>,
+    cache: HashMap<LocationId, CachedCatalog>,
     entries: Vec<(String, Session)>,
     errors: Vec<String>,
-    pending: Option<Receiver<Loaded>>,
+    pending: Option<PendingRefresh>,
     last_refresh: Option<Instant>,
     refresh_again: bool,
     message: String,
@@ -120,6 +143,7 @@ impl Manager {
             .map(|location| (location.display_label(), location.path.clone()))
             .collect();
         if locations.is_empty() {
+            self.cache.clear();
             self.entries.clear();
             self.errors.clear();
             self.last_refresh = Some(Instant::now());
@@ -131,31 +155,80 @@ impl Manager {
         match thread::Builder::new()
             .name("codebase-shared-sessions".into())
             .spawn(move || {
-                let mut loaded = Loaded {
-                    entries: Vec::new(),
-                    errors: Vec::new(),
-                };
-                for (label, path) in locations {
-                    match crate::session_catalog::read_catalog(&path) {
-                        Ok(profiles) => {
-                            for profile in profiles {
-                                if loaded.entries.len() >= MAX_ENTRIES {
-                                    loaded.errors.push(crate::tr_format!(
-                                        "msg.ba81e73740cb3cc4",
-                                        MAX_ENTRIES = MAX_ENTRIES,
-                                        label = label
-                                    ));
-                                    break;
-                                }
-                                loaded.entries.push((label.clone(), profile));
-                            }
-                        }
-                        Err(error) => loaded.errors.push(format!("{label}: {error:#}")),
+                let deadline = Instant::now() + WORKER_TIMEOUT;
+                let total = locations.len();
+                let (loc_tx, loc_rx) = mpsc::channel();
+                let mut slots: Vec<Option<LocationLoadResult>> = (0..total).map(|_| None).collect();
+                let mut meta: Vec<(LocationId, String)> = Vec::with_capacity(total);
+                for (index, (label, path)) in locations.into_iter().enumerate() {
+                    meta.push((path.clone(), label.clone()));
+                    let tx = loc_tx.clone();
+                    let worker_label = label.clone();
+                    let worker_path = path.clone();
+                    if thread::Builder::new()
+                        .name("codebase-shared-catalog".into())
+                        .spawn(move || {
+                            let outcome = crate::session_catalog::read_catalog(&worker_path)
+                                .map_err(|error| format!("{worker_label}: {error:#}"));
+                            let _ = tx.send((
+                                index,
+                                LocationLoadResult {
+                                    id: worker_path,
+                                    label: worker_label,
+                                    outcome,
+                                },
+                            ));
+                        })
+                        .is_err()
+                    {
+                        slots[index] = Some(LocationLoadResult {
+                            id: path,
+                            label: label.clone(),
+                            outcome: Err(format!("{label}: worker spawn failed")),
+                        });
                     }
                 }
-                let _ = send.send(loaded);
+                drop(loc_tx);
+                let mut remaining = slots.iter().filter(|slot| slot.is_none()).count();
+                while remaining > 0 {
+                    let wait = deadline.saturating_duration_since(Instant::now());
+                    if wait.is_zero() {
+                        break;
+                    }
+                    match loc_rx.recv_timeout(wait) {
+                        Ok((index, result)) => {
+                            if let Some(slot) = slots.get_mut(index) {
+                                if slot.is_none() {
+                                    *slot = Some(result);
+                                    remaining -= 1;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let mut results = Vec::with_capacity(total);
+                for (slot, (id, label)) in slots.into_iter().zip(meta) {
+                    match slot {
+                        Some(result) => results.push(result),
+                        None => results.push(LocationLoadResult {
+                            id,
+                            label: label.clone(),
+                            outcome: Err(format!(
+                                "{label}: catalog read timed out ({}s)",
+                                WORKER_TIMEOUT.as_secs()
+                            )),
+                        }),
+                    }
+                }
+                let _ = send.send(Loaded { results });
             }) {
-            Ok(_) => self.pending = Some(receive),
+            Ok(_) => {
+                self.pending = Some(PendingRefresh {
+                    receiver: receive,
+                    started_at: Instant::now(),
+                });
+            }
             Err(error) => {
                 self.error = crate::tr_format!("msg.890841e4f6f33ace", error = error);
                 self.last_refresh = Some(Instant::now());
@@ -163,13 +236,76 @@ impl Manager {
         }
     }
 
+    fn rebuild_entries(&mut self, mut errors: Vec<String>) {
+        let mut entries = Vec::new();
+        for location in &self.locations {
+            if !location.enabled || location.path.as_os_str().is_empty() {
+                continue;
+            }
+            let Some(cached) = self.cache.get(&location.path) else {
+                continue;
+            };
+            for profile in &cached.entries {
+                if entries.len() >= MAX_ENTRIES {
+                    errors.push(crate::tr_format!(
+                        "msg.ba81e73740cb3cc4",
+                        MAX_ENTRIES = MAX_ENTRIES,
+                        label = cached.label
+                    ));
+                    break;
+                }
+                entries.push((cached.label.clone(), profile.clone()));
+            }
+        }
+        self.entries = entries;
+        self.errors = errors;
+    }
+
+    fn apply_loaded(&mut self, loaded: Loaded) {
+        let active_ids: HashSet<LocationId> = self
+            .locations
+            .iter()
+            .filter(|location| location.enabled && !location.path.as_os_str().is_empty())
+            .map(|location| location.path.clone())
+            .collect();
+        self.cache.retain(|id, _| active_ids.contains(id));
+
+        let now = Instant::now();
+        let mut errors = Vec::new();
+        for result in loaded.results {
+            if !active_ids.contains(&result.id) {
+                continue;
+            }
+            match result.outcome {
+                Ok(profiles) => {
+                    self.cache.insert(
+                        result.id,
+                        CachedCatalog {
+                            label: result.label,
+                            entries: profiles,
+                            last_ok_at: now,
+                            stale_error: None,
+                        },
+                    );
+                }
+                Err(err) => {
+                    errors.push(err.clone());
+                    if let Some(cached) = self.cache.get_mut(&result.id) {
+                        cached.label = result.label;
+                        cached.stale_error = Some(err);
+                    }
+                }
+            }
+        }
+        self.rebuild_entries(errors);
+    }
+
     pub fn poll(&mut self) {
-        if let Some(receiver) = &self.pending {
-            match receiver.try_recv() {
+        if let Some(pending) = &self.pending {
+            match pending.receiver.try_recv() {
                 Ok(loaded) => {
                     self.pending = None;
-                    self.entries = loaded.entries;
-                    self.errors = loaded.errors;
+                    self.apply_loaded(loaded);
                     self.last_refresh = Some(Instant::now());
                     self.message = crate::tr_format!("msg.7ad493a252937d2e", self.entries.len());
                     if self.refresh_again {
@@ -177,7 +313,25 @@ impl Manager {
                         self.refresh();
                     }
                 }
-                Err(TryRecvError::Empty) => {}
+                Err(TryRecvError::Empty) => {
+                    if pending.started_at.elapsed() >= WORKER_TIMEOUT {
+                        self.pending = None;
+                        self.last_refresh = Some(Instant::now());
+                        let timeout_msg = format!(
+                            "Shared catalog refresh timed out ({}s)",
+                            WORKER_TIMEOUT.as_secs()
+                        );
+                        for cached in self.cache.values_mut() {
+                            cached.stale_error = Some(timeout_msg.clone());
+                        }
+                        self.error = timeout_msg;
+                        if self.refresh_again {
+                            self.refresh_again = false;
+                            self.refresh();
+                        }
+                        return;
+                    }
+                }
                 Err(TryRecvError::Disconnected) => {
                     self.pending = None;
                     self.last_refresh = Some(Instant::now());

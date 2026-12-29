@@ -1976,6 +1976,7 @@ impl Manager {
         self.ping_monitor.stop();
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn ping_menu_item(&mut self, ui: &mut egui::Ui) {
         let policy = crate::enterprise_policy::current();
         if !policy.allow_ping && policy.hide_disabled_ui {
@@ -2022,6 +2023,7 @@ impl Manager {
         self.snapshot_dirty = true;
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn trace_menu_item(&mut self, ui: &mut egui::Ui, map: bool) {
         let policy = crate::enterprise_policy::current();
         let allowed = policy.allow_traceroute && (!map || policy.allow_online_maps);
@@ -2248,14 +2250,14 @@ impl Manager {
                         ip,
                         hop_limit,
                         &stop,
-                        |ttl| network_probe::echo(ip, ttl, 1000),
+                        |ttl| network_probe::echo_with_stop(ip, ttl, 1000, &stop),
                         |echo| send.send(Event::Echo(Ok(echo))).is_ok(),
                     );
                     let _ = send.send(Event::Finished(result));
                     return;
                 }
                 while !stop.load(Ordering::Relaxed) {
-                    let result = network_probe::echo(ip, 64, 1000);
+                    let result = network_probe::echo_with_stop(ip, 64, 1000, &stop);
                     let failed = result.is_err();
                     if send.send(Event::Echo(result)).is_err() || failed {
                         break;
@@ -2337,6 +2339,11 @@ impl Manager {
             self.snapshot_dirty = false;
             self.snapshot_language = Some(current_language);
         }
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn on_network_change(&mut self) {
+        self.ping_monitor.on_network_change();
     }
 
     pub(crate) fn poll(&mut self, scanner: &mut crate::network_scan::Manager) {
@@ -3096,7 +3103,13 @@ impl Manager {
                                 self.start_echo(true);
                             }
                         }
-                        self.address_input(ui, true);
+                        let addr_resp = self.address_input(ui, true);
+                        if !active
+                            && addr_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        {
+                            self.start_echo(true);
+                        }
                     });
                 });
                 if self.hop_limit == 0 {
@@ -3196,6 +3209,8 @@ impl Manager {
             || self.trace_job.is_some()
             || self.geo.is_some()
             || self.export_job.is_some()
+            || self.export_requested
+            || self.export_task.is_some()
         {
             ctx.request_repaint_after(Duration::from_millis(50));
         }

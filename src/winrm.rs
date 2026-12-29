@@ -1,12 +1,20 @@
 use eframe::egui;
 use portable_pty::CommandBuilder;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Target {
+    pub host: String,
+    pub user: String,
+    pub https: bool,
+}
+
 pub struct Dialog {
     pub open: bool,
     host: String,
     user: String,
     https: bool,
     error: String,
+    last_target: Option<Target>,
 }
 
 impl Default for Dialog {
@@ -17,8 +25,15 @@ impl Default for Dialog {
             user: String::new(),
             https: true,
             error: String::new(),
+            last_target: None,
         }
     }
+}
+
+pub fn connect(target: &Target) -> anyhow::Result<crate::terminal::Terminal> {
+    let ep = endpoint(&target.host, target.https)
+        .ok_or_else(|| anyhow::anyhow!(crate::i18n::text("msg.d3965a29ac061db4")))?;
+    spawn(ep, target.host.trim(), target.user.trim())
 }
 
 fn endpoint(host: &str, https: bool) -> Option<String> {
@@ -104,6 +119,11 @@ fn host_for_proxy(raw: &str) -> &str {
 }
 
 impl Dialog {
+    #[allow(dead_code)]
+    pub fn take_last_target(&mut self) -> Option<Target> {
+        self.last_target.take()
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
@@ -181,7 +201,18 @@ impl Dialog {
                 if connect_clicked
                     || (!cancel && can_connect && crate::ui_widgets::modal_enter_pressed(ui))
                 {
-                    launch = endpoint.map(|endpoint| spawn(endpoint, self.host.trim(), user));
+                    let target = Target {
+                        host: self.host.trim().to_owned(),
+                        user: user.to_owned(),
+                        https: self.https,
+                    };
+                    launch = endpoint.map(|endpoint| {
+                        let res = spawn(endpoint, &target.host, &target.user);
+                        if res.is_ok() {
+                            self.last_target = Some(target);
+                        }
+                        res
+                    });
                 }
             });
         if cancel {
@@ -255,14 +286,13 @@ fn build_pwsh_command(
 ) -> CommandBuilder {
     let mut command = CommandBuilder::new(pwsh);
     command.arg("-NoLogo");
-    command.arg("-NoExit");
     command.arg("-Command");
     command.env("QUASAR_WINRM_URI", endpoint);
     let script = if user.is_empty() {
-        "$u=$env:QUASAR_WINRM_URI; Remove-Item Env:QUASAR_WINRM_URI -ErrorAction SilentlyContinue; Enter-PSSession -ConnectionUri $u"
+        "$ErrorActionPreference='Stop'; $u=$env:QUASAR_WINRM_URI; Remove-Item Env:QUASAR_WINRM_URI -ErrorAction SilentlyContinue; try { Enter-PSSession -ConnectionUri $u } catch { Write-Error $_; exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }"
     } else {
         command.env("QUASAR_WINRM_USER", user);
-        "$u=$env:QUASAR_WINRM_URI; $c=$env:QUASAR_WINRM_USER; Remove-Item Env:QUASAR_WINRM_URI,Env:QUASAR_WINRM_USER -ErrorAction SilentlyContinue; Enter-PSSession -ConnectionUri $u -Credential $c"
+        "$ErrorActionPreference='Stop'; $u=$env:QUASAR_WINRM_URI; $c=$env:QUASAR_WINRM_USER; Remove-Item Env:QUASAR_WINRM_URI,Env:QUASAR_WINRM_USER -ErrorAction SilentlyContinue; try { Enter-PSSession -ConnectionUri $u -Credential $c } catch { Write-Error $_; exit 1 }; if ($LASTEXITCODE) { exit $LASTEXITCODE }"
     };
     command.arg(script);
     command

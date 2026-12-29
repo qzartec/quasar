@@ -92,7 +92,7 @@ pub(super) struct Protection {
 }
 
 fn read_bytes(path: &Path) -> Result<Zeroizing<Vec<u8>>> {
-    let file = File::open(path)?;
+    let file = storage::retry_fs_sharing(|| File::open(path))?;
     anyhow::ensure!(file.metadata()?.is_file());
     let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_FACTOR_FILE as usize + 1));
     file.take(MAX_FACTOR_FILE + 1).read_to_end(&mut bytes)?;
@@ -274,7 +274,7 @@ fn publish_factor_file(stage: &Path, path: &Path) -> Result<()> {
                 !path.try_exists()?,
                 crate::i18n::text("msg.265b520da0456145")
             );
-            std::fs::rename(stage, path)?;
+            storage::retry_fs_sharing(|| std::fs::rename(stage, path))?;
             Ok(())
         }
         Err(error) => Err(error.into()),
@@ -286,30 +286,9 @@ fn publish_factor_file(stage: &Path, path: &Path) -> Result<()> {
 
 
 
-fn retry_fs_op<T>(mut op: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
-    let mut attempt = 0;
-    loop {
-        match op() {
-            Ok(value) => return Ok(value),
-            Err(error) => {
-                #[cfg(windows)]
-                let transient = matches!(error.raw_os_error(), Some(5 | 32));
-                #[cfg(not(windows))]
-                let transient = false;
-                if transient && attempt < 8 {
-                    attempt += 1;
-                    thread::sleep(Duration::from_millis(25 * attempt));
-                    continue;
-                }
-                return Err(error);
-            }
-        }
-    }
-}
-
 fn file_sha256(path: &Path) -> Result<[u8; 32]> {
     let mut bytes = Vec::new();
-    File::open(path)?
+    storage::retry_fs_sharing(|| File::open(path))?
         .take(MAX_BYTES + 1)
         .read_to_end(&mut bytes)?;
     anyhow::ensure!(bytes.len() as u64 <= MAX_BYTES);
@@ -318,7 +297,7 @@ fn file_sha256(path: &Path) -> Result<[u8; 32]> {
 
 fn remove_rollback_file(backup: &Path) -> Result<()> {
     
-    match retry_fs_op(|| std::fs::remove_file(backup)) {
+    match storage::retry_fs_sharing(|| std::fs::remove_file(backup)) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error.into()),
@@ -335,7 +314,7 @@ pub(super) fn restore_pending_envelope() -> Result<()> {
     }
     validate_envelope(&read_envelope_json(&backup)?)?;
     let live = storage::path(FILE)?;
-    retry_fs_op(|| std::fs::rename(&backup, &live))
+    storage::retry_fs_sharing(|| std::fs::rename(&backup, &live))
         .context(crate::i18n::text("msg.3a249e48ab4c90e7"))
 }
 
@@ -404,7 +383,9 @@ fn prepare_protection(
     check_cancelled()?;
     let mut stages = Vec::with_capacity(paths.len());
     for (index, path) in paths.iter().enumerate() {
-        let parent = path.parent().expect("resolved factor path");
+        let parent = path
+            .parent()
+            .context(crate::i18n::text("msg.265b520da0456145"))?;
         let stage = if index == 0 {
             crate::ssh_server::private_factor_temporary(parent)?
         } else {
@@ -483,7 +464,9 @@ fn commit_prepared(
         let live = storage::path(FILE)?;
         let backup = storage::path(ROLLBACK_FILE)?;
         let mut previous = Vec::new();
-        File::open(&live)?.take(MAX_BYTES + 1).read_to_end(&mut previous)?;
+        storage::retry_fs_sharing(|| File::open(&live))?
+            .take(MAX_BYTES + 1)
+            .read_to_end(&mut previous)?;
         anyhow::ensure!(
             previous.len() as u64 <= MAX_BYTES,
             crate::i18n::text("msg.87c1f75f6d0bf4b8")

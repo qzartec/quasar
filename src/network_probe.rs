@@ -1078,23 +1078,66 @@ fn echo_v6(ip: Ipv6Addr, ttl: u8, timeout: u32) -> Result<Echo> {
     })
 }
 
-pub(crate) fn echo_replied(ip: IpAddr) -> bool {
+#[cfg(target_os = "linux")]
+fn linux_ping_program() -> &'static str {
+    if std::path::Path::new("/usr/bin/ping").exists() {
+        "/usr/bin/ping"
+    } else {
+        "ping"
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn wait_child_with_stop(
+    child: &mut std::process::Child,
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> Result<Option<std::process::ExitStatus>> {
+    loop {
+        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Ok(None);
+        }
+        match child.try_wait()? {
+            Some(status) => return Ok(Some(status)),
+            None => std::thread::sleep(Duration::from_millis(15)),
+        }
+    }
+}
+
+pub(crate) fn echo_replied_with_stop(ip: IpAddr, stop: &AtomicBool) -> bool {
+    if stop.load(Ordering::Relaxed) {
+        return false;
+    }
     #[cfg(target_os = "linux")]
     {
         let family = if ip.is_ipv6() { "-6" } else { "-4" };
-        std::process::Command::new("ping")
+        let Ok(mut child) = std::process::Command::new(linux_ping_program())
             .args([family, "-n", "-q", "-c", "1", "-W", "1", "-w", "2", "--"])
             .arg(ip.to_string())
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok_and(|status| status.success())
+            .spawn()
+        else {
+            return false;
+        };
+        let deadline = Instant::now() + Duration::from_millis(2500);
+        wait_child_with_stop(&mut child, deadline, stop)
+            .ok()
+            .flatten()
+            .is_some_and(|status| status.success())
     }
     #[cfg(not(target_os = "linux"))]
     {
-        echo(ip, 64, 1000).is_ok_and(|reply| reply.status == 0)
+        echo_with_stop(ip, 64, 1000, stop).is_ok_and(|reply| reply.status == 0)
     }
+}
+
+pub(crate) fn echo_replied(ip: IpAddr) -> bool {
+    let never = AtomicBool::new(false);
+    echo_replied_with_stop(ip, &never)
 }
 #[allow(dead_code)]
 fn parse_hop_ip_token(tok: &str) -> Option<IpAddr> {
@@ -1214,14 +1257,22 @@ fn finalize_linux_ping_echo(mut echo: Echo, ttl: u8, elapsed_ms: u32) -> Echo {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
+pub(crate) fn echo_with_stop(
+    ip: IpAddr,
+    ttl: u8,
+    timeout: u32,
+    stop: &AtomicBool,
+) -> Result<Echo> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(linux_ping_timeout_echo(ttl));
+    }
     let family = if ip.is_ipv6() { "-6" } else { "-4" };
     let wait_num = ((timeout.max(1000) + 999) / 1000).clamp(1, 30);
     let wait_secs = wait_num.to_string();
     let deadline_secs = (wait_num + 1).min(31).to_string();
     let ttl_arg = ttl.max(1).to_string();
     let started = std::time::Instant::now();
-    let output = std::process::Command::new("ping")
+    let mut child = std::process::Command::new(linux_ping_program())
         .env("LC_ALL", "C")
         .args([
             family,
@@ -1238,16 +1289,30 @@ pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
         ])
         .arg(ip.to_string())
         .stdin(std::process::Stdio::null())
-        .output()?;
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()?;
+    let hard_deadline = started + Duration::from_millis(u64::from(wait_num) * 1000 + 1500);
+    let Some(status) = wait_child_with_stop(&mut child, hard_deadline, stop)? else {
+        return Ok(linux_ping_timeout_echo(ttl));
+    };
     let elapsed_ms = started.elapsed().as_millis().min(u32::MAX as u128) as u32;
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
+    let mut stdout_bytes = Vec::new();
+    if let Some(mut out) = child.stdout.take() {
+        let _ = out.take(64 * 1024).read_to_end(&mut stdout_bytes);
+    }
+    let mut stderr_bytes = Vec::new();
+    if let Some(mut err) = child.stderr.take() {
+        let _ = err.take(64 * 1024).read_to_end(&mut stderr_bytes);
+    }
+    let stdout = String::from_utf8_lossy(&stdout_bytes);
+    let stderr = String::from_utf8_lossy(&stderr_bytes);
     if let Some(echo) =
         parse_linux_ping_output(ip, &stdout).or_else(|| parse_linux_ping_output(ip, &stderr))
     {
         return Ok(finalize_linux_ping_echo(echo, ttl, elapsed_ms));
     }
-    if output.status.success()
+    if status.success()
         && (stdout.contains("1 received") || stdout.contains("1 packets received"))
     {
         return Ok(Echo {
@@ -1258,6 +1323,43 @@ pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
         });
     }
     Ok(linux_ping_timeout_echo(ttl))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn echo(ip: IpAddr, ttl: u8, timeout: u32) -> Result<Echo> {
+    let never = AtomicBool::new(false);
+    echo_with_stop(ip, ttl, timeout, &never)
+}
+
+#[cfg(windows)]
+pub(crate) fn echo_with_stop(
+    ip: IpAddr,
+    ttl: u8,
+    timeout: u32,
+    stop: &AtomicBool,
+) -> Result<Echo> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(Echo {
+            ip: String::new(),
+            status: 11010,
+            rtt_ms: None,
+            ttl,
+        });
+    }
+    echo(ip, ttl, timeout)
+}
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub(crate) fn echo_with_stop(
+    ip: IpAddr,
+    ttl: u8,
+    timeout: u32,
+    stop: &AtomicBool,
+) -> Result<Echo> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(linux_ping_timeout_echo(ttl));
+    }
+    echo(ip, ttl, timeout)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]

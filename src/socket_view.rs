@@ -78,7 +78,9 @@ impl SortColumn {
     ];
 }
 
-#[derive(Default)]
+const DEFAULT_COLUMN_RATIOS: [f32; 5] = [0.12, 0.27, 0.27, 0.23, 0.11];
+const MIN_COLUMN_RATIO: f32 = 0.06;
+
 pub struct Manager {
     pub visible: bool,
     rows: Vec<Row>,
@@ -87,10 +89,30 @@ pub struct Manager {
     state_filter: crate::ui_widgets::ValueFilter,
     sort_column: SortColumn,
     sort_descending: bool,
+    column_ratios: [f32; 5],
     pending: Option<Receiver<Result<Vec<Row>>>>,
     error: SocketError,
     updated: Option<Instant>,
     export: Option<crate::network_xlsx::ExportTask>,
+}
+
+impl Default for Manager {
+    fn default() -> Self {
+        Self {
+            visible: false,
+            rows: Vec::new(),
+            filter: String::new(),
+            protocol_filter: crate::ui_widgets::ValueFilter::default(),
+            state_filter: crate::ui_widgets::ValueFilter::default(),
+            sort_column: SortColumn::default(),
+            sort_descending: false,
+            column_ratios: DEFAULT_COLUMN_RATIOS,
+            pending: None,
+            error: SocketError::default(),
+            updated: None,
+            export: None,
+        }
+    }
 }
 
 impl Manager {
@@ -334,6 +356,7 @@ impl Manager {
             ],
             self.sort_column,
             self.sort_descending,
+            &mut self.column_ratios,
         ) {
             self.toggle_sort(clicked_col);
         }
@@ -358,6 +381,7 @@ impl Manager {
                             state_name(&row.state),
                             &pid,
                         ],
+                        self.column_ratios,
                     );
                 }
             });
@@ -402,39 +426,97 @@ impl Manager {
         let col = self.sort_column;
         let desc = self.sort_descending;
         matched.sort_by(|a, b| {
-            let ord = match col {
-                SortColumn::Protocol => a
-                    .protocol
-                    .cmp(&b.protocol)
-                    .then_with(|| a.local.cmp(&b.local)),
-                SortColumn::Local => endpoint_sort_key(&a.local)
-                    .cmp(&endpoint_sort_key(&b.local))
-                    .then_with(|| a.protocol.cmp(&b.protocol)),
-                SortColumn::Remote => endpoint_sort_key(&a.remote)
-                    .cmp(&endpoint_sort_key(&b.remote))
-                    .then_with(|| a.local.cmp(&b.local)),
-                SortColumn::State => state_name(&a.state)
-                    .cmp(state_name(&b.state))
-                    .then_with(|| a.local.cmp(&b.local)),
-                SortColumn::Pid => a.pid.cmp(&b.pid).then_with(|| a.local.cmp(&b.local)),
+            let primary = match col {
+                SortColumn::Protocol => {
+                    let ord = crate::file_picker::natural_cmp(&a.protocol, &b.protocol);
+                    if desc { ord.reverse() } else { ord }
+                }
+                SortColumn::Local => {
+                    let ord = cmp_endpoints(&a.local, &b.local);
+                    if desc { ord.reverse() } else { ord }
+                }
+                SortColumn::Remote => {
+                    let ord = cmp_endpoints(&a.remote, &b.remote);
+                    if desc { ord.reverse() } else { ord }
+                }
+                SortColumn::State => {
+                    let ord = crate::file_picker::natural_cmp(state_name(&a.state), state_name(&b.state));
+                    if desc { ord.reverse() } else { ord }
+                }
+                SortColumn::Pid => crate::file_picker::cmp_known_first(a.pid, b.pid, desc),
             };
-            if desc {
-                ord.reverse()
-            } else {
-                ord
-            }
+            primary
+                .then_with(|| cmp_endpoints(&a.local, &b.local))
+                .then_with(|| cmp_endpoints(&a.remote, &b.remote))
+                .then_with(|| a.protocol.cmp(&b.protocol))
+                .then_with(|| crate::file_picker::cmp_known_first(a.pid, b.pid, false))
         });
         matched
     }
 }
 
-fn endpoint_sort_key(endpoint: &str) -> (&str, u16) {
-    if let Some((host, port)) = endpoint.rsplit_once(':') {
-        if let Ok(port_num) = port.parse::<u16>() {
-            return (host, port_num);
+#[derive(Debug, PartialEq, Eq)]
+enum ParsedHost<'a> {
+    V4([u8; 4]),
+    V6([u8; 16]),
+    Name(&'a str),
+}
+
+fn split_endpoint(endpoint: &str) -> (&str, Option<u16>) {
+    let trimmed = endpoint.trim();
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        if let Some((host, tail)) = rest.split_once(']') {
+            let port = tail
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok());
+            return (host, port);
         }
     }
-    (endpoint, 0)
+    if let Some((host, port_str)) = trimmed.rsplit_once(':') {
+        if let Ok(port_num) = port_str.parse::<u16>() {
+            return (host, Some(port_num));
+        }
+    }
+    (trimmed, None)
+}
+
+fn parse_host(raw: &str) -> ParsedHost<'_> {
+    let stripped = raw.split('%').next().unwrap_or(raw);
+    match stripped.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => ParsedHost::V4(v4.octets()),
+        Ok(std::net::IpAddr::V6(v6)) => ParsedHost::V6(v6.octets()),
+        Err(_) => ParsedHost::Name(raw),
+    }
+}
+
+fn cmp_endpoints(a: &str, b: &str) -> std::cmp::Ordering {
+    let (a_host_raw, a_port) = split_endpoint(a);
+    let (b_host_raw, b_port) = split_endpoint(b);
+    let host_ord = match (parse_host(a_host_raw), parse_host(b_host_raw)) {
+        (ParsedHost::V4(x), ParsedHost::V4(y)) => x.cmp(&y),
+        (ParsedHost::V6(x), ParsedHost::V6(y)) => x.cmp(&y),
+        (ParsedHost::Name(x), ParsedHost::Name(y)) => crate::file_picker::natural_cmp(x, y),
+        (ParsedHost::V4(_), _) => std::cmp::Ordering::Less,
+        (_, ParsedHost::V4(_)) => std::cmp::Ordering::Greater,
+        (ParsedHost::V6(_), ParsedHost::Name(_)) => std::cmp::Ordering::Less,
+        (ParsedHost::Name(_), ParsedHost::V6(_)) => std::cmp::Ordering::Greater,
+    };
+    host_ord
+        .then_with(|| crate::file_picker::cmp_known_first(a_port, b_port, false))
+        .then_with(|| a.cmp(b))
+}
+
+fn adjust_column_ratios(ratios: &mut [f32; 5], divider_index: usize, delta_ratio: f32) {
+    if divider_index >= 4 || !delta_ratio.is_finite() {
+        return;
+    }
+    let left = ratios[divider_index];
+    let right = ratios[divider_index + 1];
+    let pair_sum = left + right;
+    let min_col = MIN_COLUMN_RATIO.min(pair_sum * 0.5);
+    let new_left = (left + delta_ratio).clamp(min_col, pair_sum - min_col);
+    ratios[divider_index] = new_left;
+    ratios[divider_index + 1] = pair_sum - new_left;
 }
 
 fn header_cells(
@@ -442,6 +524,7 @@ fn header_cells(
     values: [&str; 5],
     sort_column: SortColumn,
     sort_descending: bool,
+    ratios: &mut [f32; 5],
 ) -> Option<SortColumn> {
     let height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 8.;
     let (rect, _) = ui.allocate_exact_size(
@@ -452,22 +535,78 @@ fn header_cells(
         .rect_filled(rect, 0., ui.visuals().faint_bg_color);
     let mut clicked = None;
     let mut x = rect.left();
-    for ((value, part), col) in values
+    let total_w = rect.width().max(1.0);
+    let mut col_rects = [egui::Rect::NOTHING; 5];
+    for (idx, part) in ratios.iter().copied().enumerate() {
+        let right = if idx == 4 {
+            rect.right()
+        } else {
+            x + total_w * part
+        };
+        col_rects[idx] = egui::Rect::from_min_max(
+            egui::pos2(x, rect.top()),
+            egui::pos2(right, rect.bottom()),
+        );
+        x = right;
+    }
+    let mut divider_interacted = false;
+    for divider_idx in 0..4 {
+        let edge_x = col_rects[divider_idx].right();
+        let handle = egui::Rect::from_min_max(
+            egui::pos2(edge_x - 4.0, rect.top()),
+            egui::pos2(edge_x + 4.0, rect.bottom()),
+        );
+        let div_resp = ui.interact(
+            handle,
+            ui.scope_id().with(("socket-col-divider", divider_idx)),
+            egui::Sense::click_and_drag(),
+        );
+        if div_resp.hovered() || div_resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+            ui.painter().line_segment(
+                [
+                    egui::pos2(edge_x, rect.top()),
+                    egui::pos2(edge_x, rect.bottom()),
+                ],
+                egui::Stroke::new(2.0, ui.visuals().selection.bg_fill),
+            );
+        }
+        if div_resp.double_clicked() {
+            *ratios = DEFAULT_COLUMN_RATIOS;
+            divider_interacted = true;
+        } else if div_resp.dragged() {
+            let delta = div_resp.drag_delta().x / total_w;
+            adjust_column_ratios(ratios, divider_idx, delta);
+            divider_interacted = true;
+        } else if div_resp.clicked() {
+            divider_interacted = true;
+        }
+    }
+    for ((value, cell), col) in values
         .into_iter()
-        .zip([0.12, 0.27, 0.27, 0.23, 0.11])
+        .zip(col_rects)
         .zip(SortColumn::ALL)
     {
-        let cell = egui::Rect::from_min_max(
-            egui::pos2(x, rect.top()),
-            egui::pos2(x + rect.width() * part, rect.bottom()),
+        let click_rect = egui::Rect::from_min_max(
+            egui::pos2(
+                if col as usize > 0 { cell.left() + 4.0 } else { cell.left() },
+                cell.top(),
+            ),
+            egui::pos2(
+                if (col as usize) < 4 { cell.right() - 4.0 } else { cell.right() },
+                cell.bottom(),
+            ),
         );
-        x = cell.right();
-        let resp = ui.interact(cell, ui.scope_id().with(("socket-col-hdr", col as usize)), egui::Sense::click());
-        if resp.hovered() {
+        let resp = ui.interact(
+            click_rect,
+            ui.scope_id().with(("socket-col-hdr", col as usize)),
+            egui::Sense::click(),
+        );
+        if resp.hovered() && !divider_interacted {
             ui.painter()
                 .rect_filled(cell, 0., ui.visuals().widgets.hovered.weak_bg_fill);
         }
-        let inner = cell.shrink2(egui::vec2(4., 2.));
+        let inner = cell.shrink2(egui::vec2(5., 2.));
         let mut child = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(inner)
@@ -490,7 +629,7 @@ fn header_cells(
                     .weak(),
             );
         }
-        if resp.clicked() || label_resp.clicked() {
+        if !divider_interacted && (resp.clicked() || label_resp.clicked()) {
             clicked = Some(col);
         }
         ui.painter().line_segment(
@@ -505,19 +644,25 @@ fn header_cells(
     clicked
 }
 
-fn cells(ui: &mut egui::Ui, values: [&str; 5]) {
+fn cells(ui: &mut egui::Ui, values: [&str; 5], ratios: [f32; 5]) {
     let height = ui.text_style_height(&egui::TextStyle::Monospace).max(20.) + 8.;
     let (rect, _) = ui.allocate_exact_size(
         egui::vec2(ui.available_width().max(0.), height),
         egui::Sense::hover(),
     );
     let mut x = rect.left();
-    for (value, part) in values.into_iter().zip([0.12, 0.27, 0.27, 0.23, 0.11]) {
+    let total_w = rect.width().max(1.0);
+    for (idx, (value, part)) in values.into_iter().zip(ratios).enumerate() {
+        let right = if idx == 4 {
+            rect.right()
+        } else {
+            x + total_w * part
+        };
         let cell = egui::Rect::from_min_max(
             egui::pos2(x, rect.top()),
-            egui::pos2(x + rect.width() * part, rect.bottom()),
+            egui::pos2(right, rect.bottom()),
         );
-        x = cell.right();
+        x = right;
         let inner = cell.shrink2(egui::vec2(4., 2.));
         let mut child = ui.new_child(
             egui::UiBuilder::new()

@@ -1,17 +1,17 @@
-//! Shared vector symbols, motion and accessible controls.
-use crate::theme::{scale_alpha, to_color32};
-use egui::{
-    vec2, Align2, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke, StrokeKind,
-    Ui, Vec2,
-};
 use std::f32::consts::TAU;
+
+use egui::{
+    vec2, Align2, AsIdSalt, Color32, FontId, Painter, Pos2, Rect, Response, Sense, Shape, Stroke,
+    StrokeKind, Ui, Vec2,
+};
 use troy_model::ThemePalette;
+
+use crate::theme::{scale_alpha, to_color32};
 
 pub fn title(ui: &Ui, size: f32) -> FontId {
     FontId::new(size, egui::TextStyle::Heading.resolve(ui.style()).family)
 }
 
-/// Elide by measured glyph width, including paths with non-ASCII characters.
 pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: Color32) -> Rect {
     let mut job = egui::text::LayoutJob::simple_singleline(text.to_owned(), font, color);
     job.wrap = egui::text::TextWrapping::truncate_at_width(width.max(1.0));
@@ -21,7 +21,6 @@ pub fn line(p: &Painter, at: Pos2, width: f32, text: &str, font: FontId, color: 
     rect
 }
 
-/// Center-aligned single-line text truncated cleanly to `width`.
 pub fn centered_line(
     p: &Painter,
     center: Pos2,
@@ -189,6 +188,17 @@ pub enum Kind {
     Quiet,
 }
 
+fn display_label(label: &str, icon_only: bool) -> &str {
+    if icon_only {
+        ""
+    } else {
+        match label {
+            "v" | "<" | ">" => "",
+            _ => label,
+        }
+    }
+}
+
 pub fn measure_button_width(
     ui: &Ui,
     label: &str,
@@ -196,11 +206,7 @@ pub fn measure_button_width(
     height: f32,
     min_width: f32,
 ) -> f32 {
-    let display = match label {
-        "v" | "<" | ">" => "",
-        "+ Scan Folder…" => "Scan folder",
-        _ => label,
-    };
+    let display = display_label(label, false);
     let size = if height >= 38. { 15. } else { 14. };
     let text_w = if display.is_empty() {
         0.0
@@ -220,7 +226,6 @@ pub fn measure_button_width(
     (text_w + gap + 24.0).ceil().max(min_width)
 }
 
-/// Renders an icon-only button while preserving `accessible_label` for accessibility and tests.
 pub fn icon_button(
     ui: &mut Ui,
     pal: &ThemePalette,
@@ -229,7 +234,29 @@ pub fn icon_button(
     symbol: Icon,
     kind: Kind,
 ) -> Response {
-    button_impl(ui, pal, rect, accessible_label, Some(symbol), kind, true)
+    icon_button_with_id(ui, pal, rect, accessible_label, accessible_label, symbol, kind)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn icon_button_with_id(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    id_salt: impl AsIdSalt,
+    accessible_label: &str,
+    symbol: Icon,
+    kind: Kind,
+) -> Response {
+    button_impl(
+        ui,
+        pal,
+        rect,
+        ui.make_persistent_id(id_salt),
+        accessible_label,
+        Some(symbol),
+        kind,
+        true,
+    )
 }
 
 pub fn button(
@@ -240,24 +267,56 @@ pub fn button(
     symbol: Option<Icon>,
     kind: Kind,
 ) -> Response {
-    button_impl(ui, pal, rect, label, symbol, kind, false)
+    button_with_id(ui, pal, rect, label, label, symbol, kind)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub fn button_with_id(
+    ui: &mut Ui,
+    pal: &ThemePalette,
+    rect: Rect,
+    id_salt: impl AsIdSalt,
+    label: &str,
+    symbol: Option<Icon>,
+    kind: Kind,
+) -> Response {
+    button_impl(
+        ui,
+        pal,
+        rect,
+        ui.make_persistent_id(id_salt),
+        label,
+        symbol,
+        kind,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
 fn button_impl(
     ui: &mut Ui,
     pal: &ThemePalette,
     rect: Rect,
+    id: egui::Id,
     label: &str,
     symbol: Option<Icon>,
     kind: Kind,
     icon_only: bool,
 ) -> Response {
-    let resp = ui
-        .interact(rect, ui.make_persistent_id(label), Sense::click())
-        .on_hover_cursor(egui::CursorIcon::PointingHand);
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), label));
-    let k = hover(ui, resp.id, resp.hovered() || resp.has_focus());
-    let rect = rect.shrink(if resp.is_pointer_button_down_on() {
+    let enabled = ui.is_enabled();
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let resp = ui.interact(rect, id, sense).on_hover_cursor(if enabled {
+        egui::CursorIcon::PointingHand
+    } else {
+        egui::CursorIcon::Default
+    });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    let k = if enabled {
+        hover(ui, resp.id, resp.hovered() || resp.has_focus())
+    } else {
+        0.0
+    };
+    let rect = rect.shrink(if enabled && resp.is_pointer_button_down_on() {
         1.0
     } else {
         0.0
@@ -269,7 +328,7 @@ fn button_impl(
     } else {
         accent.lerp_to_gamma(to_color32(pal.text_primary), 0.23)
     };
-    let (bg, fg, edge) = match kind {
+    let (mut bg, mut fg, mut edge) = match kind {
         Kind::Primary => (
             ink.lerp_to_gamma(
                 Color32::WHITE,
@@ -293,13 +352,18 @@ fn button_impl(
             Color32::TRANSPARENT,
         ),
     };
+    if !enabled {
+        bg = scale_alpha(bg, 0.45);
+        fg = scale_alpha(fg, 0.45);
+        edge = scale_alpha(edge, 0.45);
+    }
     p.rect(
         rect,
         9,
         bg,
         Stroke::new(
             1.,
-            if resp.has_focus() {
+            if enabled && resp.has_focus() {
                 to_color32(pal.text_primary)
             } else {
                 edge
@@ -307,15 +371,7 @@ fn button_impl(
         ),
         StrokeKind::Inside,
     );
-    let display = if icon_only {
-        ""
-    } else {
-        match label {
-            "v" | "<" | ">" => "",
-            "+ Scan Folder…" => "Scan folder",
-            _ => label,
-        }
-    };
+    let display = display_label(label, icon_only);
     let size = if rect.height() >= 38. { 15. } else { 14. };
     let gap = if symbol.is_some() && !display.is_empty() {
         25.
@@ -343,9 +399,17 @@ fn button_impl(
     resp
 }
 
-/// A rounded arc with an interpolated color along the sweep.
 pub fn sweep(p: &Painter, c: Pos2, r: f32, start: f32, span: f32, w: f32, colors: [Color32; 2]) {
-    if span <= 0.001 || r <= 0. {
+    if !c.x.is_finite()
+        || !c.y.is_finite()
+        || !r.is_finite()
+        || !start.is_finite()
+        || !span.is_finite()
+        || !w.is_finite()
+        || span <= 0.001
+        || r <= 0.0
+        || w <= 0.0
+    {
         return;
     }
     let count = (span * r / 2.5).ceil().clamp(4., 360.) as usize;
@@ -375,5 +439,82 @@ pub fn sweep(p: &Painter, c: Pos2, r: f32, start: f32, span: f32, w: f32, colors
     p.add(Shape::mesh(mesh));
     for (angle, color) in [(start, colors[0]), (start + span, colors[1])] {
         p.circle_filled(c + Vec2::angled(angle) * r, w * 0.5, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn widgets_render_all_icons_buttons_and_sweep_guards() {
+        let ctx = egui::Context::default();
+        let dark = ThemePalette::obsidian_dark();
+        let light = ThemePalette::daylight_light();
+
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let p = ui.painter().clone();
+            let all_icons = [
+                Icon::Folder,
+                Icon::File,
+                Icon::More,
+                Icon::Left,
+                Icon::DoubleLeft,
+                Icon::Right,
+                Icon::Up,
+                Icon::Down,
+                Icon::Motion,
+                Icon::Theme,
+                Icon::Rescan,
+                Icon::Tray,
+                Icon::Check,
+                Icon::Plus,
+                Icon::Lock,
+                Icon::Link,
+                Icon::Scan,
+            ];
+            for (idx, ic) in all_icons.into_iter().enumerate() {
+                icon(&p, Pos2::new(20.0 + idx as f32 * 16.0, 20.0), ic, Color32::WHITE);
+            }
+
+            assert!(measure_button_width(ui, "Scan", true, 34.0, 40.0) >= 40.0);
+            assert!(measure_button_width(ui, "v", true, 40.0, 32.0) >= 32.0);
+            assert!(measure_button_width(ui, "Plain", false, 34.0, 20.0) >= 20.0);
+            assert_eq!(display_label("+ Scan Folder…", false), "+ Scan Folder…");
+            assert_eq!(display_label("v", false), "");
+            assert_eq!(display_label("Any", true), "");
+
+            line(&p, Pos2::new(10.0, 50.0), 80.0, "Hello", title(ui, 14.0), Color32::WHITE);
+            centered_line(&p, Pos2::new(50.0, 70.0), 80.0, "Center", title(ui, 14.0), Color32::WHITE);
+
+            ui.style_mut().animation_time = 0.0;
+            assert_eq!(hover(ui, egui::Id::unique("h0"), true), 1.0);
+            assert_eq!(hover(ui, egui::Id::unique("h0"), false), 0.0);
+            ui.style_mut().animation_time = 0.16;
+            let _ = hover(ui, egui::Id::unique("h1"), true);
+
+            let r1 = Rect::from_min_size(Pos2::new(10.0, 90.0), vec2(120.0, 34.0));
+            let r2 = Rect::from_min_size(Pos2::new(140.0, 90.0), vec2(120.0, 40.0));
+            let r3 = Rect::from_min_size(Pos2::new(270.0, 90.0), vec2(36.0, 34.0));
+            let _ = button(ui, &dark, r1, "Primary", Some(Icon::Scan), Kind::Primary);
+            let _ = button_with_id(ui, &light, r2, "custom_id", "Soft", None, Kind::Soft);
+            let _ = icon_button(ui, &dark, r3, "Back", Icon::Left, Kind::Quiet);
+
+            ui.scope(|ui| {
+                ui.disable();
+                let r4 = Rect::from_min_size(Pos2::new(10.0, 140.0), vec2(120.0, 34.0));
+                let resp = button_with_id(ui, &light, r4, "disabled_btn", "Disabled", Some(Icon::Lock), Kind::Primary);
+                assert!(!resp.clicked());
+            });
+
+            sweep(&p, Pos2::new(100.0, 200.0), f32::NAN, 0.0, 1.0, 4.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(100.0, 200.0), 30.0, f32::INFINITY, 1.0, 4.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(100.0, 200.0), 30.0, 0.0, f32::NAN, 4.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(100.0, 200.0), 30.0, 0.0, 1.0, -1.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(f32::NAN, 200.0), 30.0, 0.0, 1.0, 4.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(100.0, 200.0), 30.0, 0.0, 0.0, 4.0, [Color32::WHITE, Color32::BLACK]);
+            sweep(&p, Pos2::new(100.0, 200.0), 30.0, 0.0, 2.5, 4.0, [Color32::WHITE, Color32::BLACK]);
+        });
+        out.textures_delta.clear();
     }
 }

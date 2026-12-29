@@ -7,7 +7,9 @@ use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 const MAX_PPK_BYTES: usize = 1024 * 1024;
-const MAX_ARGON2_MEMORY_KIB: u32 = 1024 * 1024;
+const MAX_ARGON2_MEMORY_KIB: u32 = 256 * 1024;
+const MAX_ARGON2_PASSES: u32 = 64;
+const MAX_ARGON2_PARALLELISM: u32 = 16;
 
 fn gf_mul(mut a: u8, mut b: u8) -> u8 {
     let mut p = 0u8;
@@ -558,7 +560,14 @@ pub fn decode_ppk_to_openssh_pem(
                             memory > 0 && memory <= MAX_ARGON2_MEMORY_KIB,
                             "argon2 memory out of bounds"
                         );
-                        ensure!(passes > 0 && parallelism > 0, "invalid argon2 parameters");
+                        ensure!(
+                            passes > 0 && passes <= MAX_ARGON2_PASSES,
+                            "argon2 passes out of bounds"
+                        );
+                        ensure!(
+                            parallelism > 0 && parallelism <= MAX_ARGON2_PARALLELISM,
+                            "argon2 parallelism out of bounds"
+                        );
                         let params = argon2::Params::new(memory, passes, parallelism, Some(80))
                             .map_err(|e| anyhow::anyhow!("invalid argon2 params: {e}"))?;
                         let argon = argon2::Argon2::new(alg, argon2::Version::V0x13, params);

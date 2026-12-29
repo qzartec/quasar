@@ -1,12 +1,20 @@
-//! Deterministic thread-safe mocks for [`FsBackend`] and [`DeviceProbe`].
-
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, RwLock, RwLockReadGuard, RwLockWriteGuard};
+
+fn rw_read<T>(lock: &RwLock<T>) -> RwLockReadGuard<'_, T> {
+    lock.read().unwrap_or_else(|e| e.into_inner())
+}
+
+fn rw_write<T>(lock: &RwLock<T>) -> RwLockWriteGuard<'_, T> {
+    lock.write().unwrap_or_else(|e| e.into_inner())
+}
 
 use troy_model::DriveMediaType;
 
-use crate::traits::{DeviceProbe, DirEntryMeta, FileIdentity, FsBackend, ScanError, VolumeStats};
+use crate::traits::{
+    DeviceProbe, DirEntryMeta, FileIdentity, FsBackend, SameFsMatcher, ScanError, VolumeStats,
+};
 
 #[derive(Debug, Default)]
 struct MockFsState {
@@ -15,42 +23,51 @@ struct MockFsState {
     volume_stats: HashMap<PathBuf, VolumeStats>,
     default_volume_stats: VolumeStats,
     virtual_paths: HashSet<PathBuf>,
+    same_fs_paths: HashSet<PathBuf>,
+    same_fs_devs: HashSet<u64>,
     errors: HashMap<PathBuf, ScanError>,
+    root_errors: HashMap<PathBuf, ScanError>,
     default_dev_id: Option<u64>,
     read_dir_calls: HashMap<PathBuf, usize>,
 }
 
-/// Thread-safe in-memory mock implementing [`FsBackend`] for deterministic tests.
+struct MockSameFsMatcher {
+    allowed_paths: HashSet<PathBuf>,
+    allowed_devs: HashSet<u64>,
+}
+
+impl SameFsMatcher for MockSameFsMatcher {
+    fn is_same_fs_dir(&self, child_path: &Path, entry_dev: u64) -> bool {
+        self.allowed_paths.contains(child_path) || self.allowed_devs.contains(&entry_dev)
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct MockFs {
     state: Arc<RwLock<MockFsState>>,
 }
 
 impl MockFs {
-    /// Creates an empty mock filesystem.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Sets the default `dev_id` assigned to newly inserted entries.
     pub fn set_default_dev_id(&self, dev_id: u64) {
-        self.state.write().expect("lock poisoned").default_dev_id = Some(dev_id);
+        rw_write(&self.state).default_dev_id = Some(dev_id);
     }
 
-    /// Registers an explicit root metadata entry.
     pub fn set_root(&self, meta: DirEntryMeta) {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         let path = meta.path.clone();
         st.dirs.entry(path.clone()).or_default();
         st.roots.insert(path, meta);
     }
 
-    /// Ensures a directory exists as a child of `parent` and initializes its listing.
     pub fn add_dir(&self, parent: impl AsRef<Path>, name: impl Into<String>) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         let dev_id = st.default_dev_id;
         let mut meta = DirEntryMeta::dir(name, path.clone());
         meta.dev_id = dev_id;
@@ -62,9 +79,8 @@ impl MockFs {
         path
     }
 
-    /// Inserts an arbitrary [`DirEntryMeta`] under `parent`.
     pub fn add_entry(&self, parent: impl AsRef<Path>, entry: DirEntryMeta) {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         if entry.is_dir && !entry.is_symlink && !entry.is_reparse_point {
             st.dirs.entry(entry.path.clone()).or_default();
         }
@@ -74,7 +90,6 @@ impl MockFs {
             .push(entry);
     }
 
-    /// Adds a regular file under `parent`.
     pub fn add_file(
         &self,
         parent: impl AsRef<Path>,
@@ -84,14 +99,13 @@ impl MockFs {
     ) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
-        let dev_id = self.state.read().expect("lock poisoned").default_dev_id;
+        let dev_id = rw_read(&self.state).default_dev_id;
         let mut entry = DirEntryMeta::file(name, path.clone(), allocated_bytes, logical_bytes);
         entry.dev_id = dev_id;
         self.add_entry(parent, entry);
         path
     }
 
-    /// Adds a file with explicit hard-link metadata (`file_id` and `nlink`).
     pub fn add_hardlink(
         &self,
         parent: impl AsRef<Path>,
@@ -111,7 +125,6 @@ impl MockFs {
         path
     }
 
-    /// Adds a symbolic link entry under `parent`.
     pub fn add_symlink(&self, parent: impl AsRef<Path>, name: impl Into<String>) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
@@ -120,7 +133,6 @@ impl MockFs {
         path
     }
 
-    /// Adds a reparse point / junction directory entry under `parent`.
     pub fn add_reparse_dir(&self, parent: impl AsRef<Path>, name: impl Into<String>) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
@@ -130,7 +142,6 @@ impl MockFs {
         path
     }
 
-    /// Adds a cloud-only placeholder file (0 local allocated bytes).
     pub fn add_cloud_only_file(
         &self,
         parent: impl AsRef<Path>,
@@ -145,7 +156,6 @@ impl MockFs {
         path
     }
 
-    /// Adds a directory marked as access-denied whose `read_dir` returns [`ScanError::AccessDenied`].
     pub fn add_access_denied_dir(&self, parent: impl AsRef<Path>, name: impl Into<String>) -> PathBuf {
         let name = name.into();
         let path = parent.as_ref().join(&name);
@@ -156,7 +166,6 @@ impl MockFs {
         path
     }
 
-    /// Adds a directory located on a different filesystem (`dev_id`).
     pub fn add_mount_point(
         &self,
         parent: impl AsRef<Path>,
@@ -171,56 +180,43 @@ impl MockFs {
         path
     }
 
-    /// Marks `path` (and its descendants via prefix matching) as a virtual filesystem path.
     pub fn mark_virtual_fs(&self, path: impl Into<PathBuf>) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .virtual_paths
-            .insert(path.into());
+        rw_write(&self.state).virtual_paths.insert(path.into());
     }
 
-    /// Injects an error to be returned when `read_dir(path)` is called.
+    pub fn mark_same_fs_path(&self, path: impl Into<PathBuf>) {
+        rw_write(&self.state).same_fs_paths.insert(path.into());
+    }
+
+    pub fn mark_same_fs_dev(&self, dev_id: u64) {
+        rw_write(&self.state).same_fs_devs.insert(dev_id);
+    }
+
     pub fn inject_error(&self, path: impl Into<PathBuf>, error: ScanError) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .errors
-            .insert(path.into(), error);
+        rw_write(&self.state).errors.insert(path.into(), error);
     }
 
-    /// Replaces the direct entries of `dir` (useful for testing `rescan_node`).
+    pub fn inject_root_error(&self, path: impl Into<PathBuf>, error: ScanError) {
+        rw_write(&self.state).root_errors.insert(path.into(), error);
+    }
+
     pub fn replace_dir_entries(&self, dir: impl Into<PathBuf>, entries: Vec<DirEntryMeta>) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .dirs
-            .insert(dir.into(), entries);
+        rw_write(&self.state).dirs.insert(dir.into(), entries);
     }
 
-    /// Sets volume stats returned for a specific `path`.
     pub fn set_volume_stats(&self, path: impl Into<PathBuf>, stats: VolumeStats) {
-        self.state
-            .write()
-            .expect("lock poisoned")
+        rw_write(&self.state)
             .volume_stats
             .insert(path.into(), stats);
     }
 
-    /// Sets fallback volume stats returned when no path-specific override exists.
     pub fn set_default_volume_stats(&self, stats: VolumeStats) {
-        self.state
-            .write()
-            .expect("lock poisoned")
-            .default_volume_stats = stats;
+        rw_write(&self.state).default_volume_stats = stats;
     }
 
-    /// Returns how many times `read_dir` was invoked for `path`.
     #[must_use]
     pub fn read_dir_call_count(&self, path: impl AsRef<Path>) -> usize {
-        self.state
-            .read()
-            .expect("lock poisoned")
+        rw_read(&self.state)
             .read_dir_calls
             .get(path.as_ref())
             .copied()
@@ -230,7 +226,7 @@ impl MockFs {
 
 impl FsBackend for MockFs {
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntryMeta>, ScanError> {
-        let mut st = self.state.write().expect("lock poisoned");
+        let mut st = rw_write(&self.state);
         *st.read_dir_calls.entry(path.to_path_buf()).or_insert(0) += 1;
         if let Some(err) = st.errors.get(path) {
             return Err(err.clone());
@@ -244,7 +240,10 @@ impl FsBackend for MockFs {
     }
 
     fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
+        if let Some(err) = st.root_errors.get(path) {
+            return Err(err.clone());
+        }
         if let Some(root) = st.roots.get(path) {
             return Ok(root.clone());
         }
@@ -264,7 +263,7 @@ impl FsBackend for MockFs {
     }
 
     fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError> {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
         Ok(st
             .volume_stats
             .get(path)
@@ -273,39 +272,48 @@ impl FsBackend for MockFs {
     }
 
     fn is_virtual_fs_path(&self, path: &Path) -> bool {
-        let st = self.state.read().expect("lock poisoned");
+        let st = rw_read(&self.state);
         st.virtual_paths.iter().any(|vp| path.starts_with(vp))
+    }
+
+    fn same_fs_matcher(
+        &self,
+        _root_path: &Path,
+        _root_dev_id: Option<u64>,
+    ) -> Option<Box<dyn SameFsMatcher>> {
+        let st = rw_read(&self.state);
+        if st.same_fs_paths.is_empty() && st.same_fs_devs.is_empty() {
+            return None;
+        }
+        Some(Box::new(MockSameFsMatcher {
+            allowed_paths: st.same_fs_paths.clone(),
+            allowed_devs: st.same_fs_devs.clone(),
+        }))
     }
 }
 
-/// Thread-safe mock implementing [`DeviceProbe`] for deterministic scheduler tests.
 #[derive(Debug, Clone, Default)]
 pub struct MockDeviceProbe {
     mappings: Arc<RwLock<HashMap<PathBuf, (DriveMediaType, String)>>>,
 }
 
 impl MockDeviceProbe {
-    /// Creates an empty device probe mapping.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Maps `path` (and descendants matching prefix) to `(media_type, physical_disk_id)`.
     pub fn insert(
         &self,
         path: impl Into<PathBuf>,
         media_type: DriveMediaType,
         physical_disk_id: impl Into<String>,
     ) {
-        self.mappings
-            .write()
-            .expect("lock poisoned")
-            .insert(path.into(), (media_type, physical_disk_id.into()));
+        rw_write(&self.mappings).insert(path.into(), (media_type, physical_disk_id.into()));
     }
 
     fn resolve(&self, path: &Path) -> Option<(DriveMediaType, String)> {
-        let map = self.mappings.read().expect("lock poisoned");
+        let map = rw_read(&self.mappings);
         map.iter()
             .filter(|(prefix, _)| path.starts_with(prefix.as_path()))
             .max_by_key(|(prefix, _)| prefix.as_os_str().len())
@@ -379,6 +387,20 @@ mod tests {
         };
         fs.set_volume_stats(&root, stats);
         assert_eq!(fs.volume_stats(&root).unwrap(), stats);
+        fs.set_default_volume_stats(stats);
+        assert_eq!(fs.volume_stats(Path::new("/other")).unwrap(), stats);
+
+        fs.inject_root_error(
+            &root,
+            ScanError::DeviceDisconnected {
+                path: root.clone(),
+                message: "unplugged".to_string(),
+            },
+        );
+        assert!(matches!(
+            fs.stat_root(&root),
+            Err(ScanError::DeviceDisconnected { .. })
+        ));
 
         fs.replace_dir_entries(&sub, Vec::new());
         assert!(fs.read_dir(&sub).unwrap().is_empty());

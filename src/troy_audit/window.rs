@@ -94,8 +94,10 @@ pub fn quasar_troy_palette(ctx: &egui::Context, is_admin: bool) -> ThemePalette 
         )
     };
 
+    let canvas = Rgba8::rgb(bg[0], bg[1], bg[2]);
+
     ThemePalette {
-        canvas: Rgba8::rgb(bg[0], bg[1], bg[2]),
+        canvas,
         surface: lift(bg, 10),
         specular_rim: Rgba8::rgba(
             sel[0].saturating_add(28),
@@ -123,11 +125,7 @@ pub fn quasar_troy_palette(ctx: &egui::Context, is_admin: bool) -> ThemePalette 
         healthy: Rgba8::rgb(green[0], green[1], green[2]),
         warning: Rgba8::rgb(yellow[0], yellow[1], yellow[2]),
         critical: Rgba8::rgb(red[0], red[1], red[2]),
-        is_dark: (0.2126 * f32::from(bg[0])
-            + 0.7152 * f32::from(bg[1])
-            + 0.0722 * f32::from(bg[2]))
-            / 255.0
-            < 0.35,
+        is_dark: canvas.relative_luminance() < 0.35,
         is_admin,
     }
 }
@@ -386,6 +384,7 @@ enum HostUiCommand {
     NavigateRoot,
     StopAndShowPartial(u64),
     RequestIndexOwners,
+    RetryFailedDelete { paths: Vec<PathBuf> },
     RemoteBackupConfirm {
         request: BackupRequest,
         destination: RemoteDestinationSelection,
@@ -1333,7 +1332,12 @@ fn build_browse_hooks(
                                 }
                             })
                             .collect();
-                        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                        out.sort_by(|a, b| {
+                            b.is_dir
+                                .cmp(&a.is_dir)
+                                .then_with(|| crate::file_picker::natural_cmp(&a.name, &b.name))
+                                .then_with(|| a.full_path.cmp(&b.full_path))
+                        });
                         (RemoteBrowseOutcome::Entries(out), Some(Ok(free_bytes)))
                     }
                     Err(err) => (RemoteBrowseOutcome::Error(err.to_string()), None),
@@ -1563,6 +1567,42 @@ impl TroyAuditWindow {
         }
         {
             let q = Arc::clone(&commands);
+            ui_app.on_subtree_rescan_request =
+                Some(Box::new(move |_gen_id, _node_id, path, is_admin| {
+                    if let Ok(mut guard) = q.lock() {
+                        guard.push(HostUiCommand::RescanPath { path, is_admin });
+                    }
+                }));
+        }
+        {
+            let q = Arc::clone(&commands);
+            ui_app.on_retry_failed_items = Some(Box::new(move |operation, paths| {
+                if operation != "delete" {
+                    return Err(troy_model::RichError::new(
+                        troy_model::RichErrorCode::UnclassifiedIo,
+                        troy_model::ErrorSubsystem::DeletionEngine,
+                        troy_model::OperationStage::PreflightValidation,
+                        troy_model::FailureSide::Config,
+                        "err.retry_failed_unsupported",
+                        "Retry is only supported for failed delete operations",
+                    ));
+                }
+                let mut guard = q.lock().map_err(|_| {
+                    troy_model::RichError::new(
+                        troy_model::RichErrorCode::UnclassifiedIo,
+                        troy_model::ErrorSubsystem::DeletionEngine,
+                        troy_model::OperationStage::PreflightValidation,
+                        troy_model::FailureSide::InternalWorker,
+                        "err.retry_failed_queue_locked",
+                        "Failed to enqueue delete retry",
+                    )
+                })?;
+                guard.push(HostUiCommand::RetryFailedDelete { paths });
+                Ok(0)
+            }));
+        }
+        {
+            let q = Arc::clone(&commands);
             ui_app.on_navigate_parent = Some(Box::new(move || {
                 if let Ok(mut guard) = q.lock() {
                     guard.push(HostUiCommand::NavigateParent);
@@ -1596,12 +1636,21 @@ impl TroyAuditWindow {
         {
             let q = Arc::clone(&commands);
             ui_app.on_remote_backup_confirm = Some(Box::new(move |request, destination| {
-                if let Ok(mut guard) = q.lock() {
-                    guard.push(HostUiCommand::RemoteBackupConfirm {
-                        request,
-                        destination,
-                    });
-                }
+                let mut guard = q.lock().map_err(|_| {
+                    troy_model::RichError::new(
+                        troy_model::RichErrorCode::UnclassifiedIo,
+                        troy_model::ErrorSubsystem::BackupCopy,
+                        troy_model::OperationStage::PreflightValidation,
+                        troy_model::FailureSide::InternalWorker,
+                        "err.remote_backup_queue_locked",
+                        "Failed to enqueue remote backup",
+                    )
+                })?;
+                guard.push(HostUiCommand::RemoteBackupConfirm {
+                    request,
+                    destination,
+                });
+                Ok(0)
             }));
         }
         ui_app.pick_folder = Some(Box::new(|| {
@@ -2130,7 +2179,9 @@ impl TroyAuditWindow {
             // Save QUASAR's global style so `troy_ui::theme::apply_theme` never leaks out
             // into QUASAR's main window or other subwindows.
             let saved_style = vp_ctx.global_style();
+            self.ui_app.external_modal_active = intercepted_backup.is_some();
             schedule = self.ui_app.render_ui(ui, dt);
+            self.ui_app.external_modal_active = false;
 
             // If `render_ui` just opened a new backup dialog this frame, take it so we prefill
             // and render it through our unified handler immediately.
@@ -2142,6 +2193,9 @@ impl TroyAuditWindow {
                 if !self.backup_dialog_prefilled {
                     self.apply_backup_prefs_to_dialog(&mut dialog);
                     self.backup_dialog_prefilled = true;
+                }
+                if let Some(ref mgr) = self.ui_app.task_queue {
+                    dialog.set_active_tasks(&mgr.snapshot());
                 }
                 let res = show_backup_dialog_with_host(
                     &vp_ctx,
@@ -2176,9 +2230,10 @@ impl TroyAuditWindow {
                         if is_remote_source {
                             self.enqueue_cross_protocol_to_local(&vp_ctx, req);
                         } else {
+                            let backup_opts = dialog.to_options();
                             let task_id = self
                                 .ensure_task_queue_with_repaint(&vp_ctx)
-                                .enqueue_backup(req);
+                                .enqueue_backup_with_options(req, backup_opts);
                             self.ui_app.state.collector.lock_entries_for_task(task_id);
                             self.ui_app.state.clock.motion.set_rolling_bytes(0.0);
                             self.ui_app.task_queue_expanded = true;
@@ -2196,17 +2251,19 @@ impl TroyAuditWindow {
                         request,
                         destination,
                     } => {
-                        self.backup_dialog_prefilled = false;
-                        self.record_confirmed_remote_backup(
-                            &destination.profile_id,
-                            &destination.remote_path,
-                            Some(&vp_ctx),
-                        );
-                        if let Ok(mut q) = self.commands.lock() {
-                            q.push(HostUiCommand::RemoteBackupConfirm {
-                                request,
-                                destination,
-                            });
+                        match self.enqueue_remote_backup(&vp_ctx, request, destination.clone()) {
+                            Ok(()) => {
+                                self.backup_dialog_prefilled = false;
+                                self.record_confirmed_remote_backup(
+                                    &destination.profile_id,
+                                    &destination.remote_path,
+                                    Some(&vp_ctx),
+                                );
+                            }
+                            Err(_err) => {
+                                dialog.confirming = false;
+                                self.ui_app.backup_dialog = Some(dialog);
+                            }
                         }
                         schedule = schedule.merge(RepaintSchedule::Immediate);
                     }
@@ -2428,7 +2485,7 @@ impl TroyAuditWindow {
             repaint,
         ));
         self.ui_app.host_config.destination_picker =
-            Some(Box::new(SharedDestinationPicker(Arc::clone(&picker))));
+            Some(Arc::new(SharedDestinationPicker(Arc::clone(&picker))));
         self.picker = Some(picker);
     }
 
@@ -2507,18 +2564,17 @@ impl TroyAuditWindow {
         ctx: &egui::Context,
         mut request: BackupRequest,
         selection: RemoteDestinationSelection,
-    ) {
+    ) -> Result<(), String> {
         let Some(picker) = self.picker.as_ref() else {
-            self.ui_app
-                .state
-                .set_toast(ToastMessage::error("Destination picker is unavailable"));
-            return;
+            let err = "Destination picker is unavailable".to_string();
+            self.ui_app.state.set_toast(ToastMessage::error(err.clone()));
+            return Err(err);
         };
         let resolved: RemoteDestination = match picker.resolve_destination(&selection) {
             Ok(d) => d,
             Err(err) => {
-                self.ui_app.state.set_toast(ToastMessage::error(err));
-                return;
+                self.ui_app.state.set_toast(ToastMessage::error(err.clone()));
+                return Err(err);
             }
         };
 
@@ -2548,8 +2604,8 @@ impl TroyAuditWindow {
         ) {
             Ok(b) => b,
             Err(err) => {
-                self.ui_app.state.set_toast(ToastMessage::error(err));
-                return;
+                self.ui_app.state.set_toast(ToastMessage::error(err.clone()));
+                return Err(err);
             }
         };
 
@@ -2575,6 +2631,7 @@ impl TroyAuditWindow {
         self.ui_app.state.collector.lock_entries_for_task(task_id);
         self.ui_app.state.clock.motion.set_rolling_bytes(0.0);
         self.ui_app.task_queue_expanded = true;
+        Ok(())
     }
 
     fn process_host_commands(&mut self, ctx: &egui::Context) {
@@ -2632,11 +2689,46 @@ impl TroyAuditWindow {
                 HostUiCommand::RequestIndexOwners => {
                     self.start_deferred_owner_indexing(ctx);
                 }
+                HostUiCommand::RetryFailedDelete { paths } => {
+                    if !paths.is_empty() {
+                        let items: Vec<(PathBuf, u64)> = paths.into_iter().map(|p| (p, 0)).collect();
+                        let is_remote = self
+                            .active_target
+                            .as_ref()
+                            .is_some_and(|t| !matches!(t.endpoint, QuasarEndpoint::Local { .. }));
+                        let task_id = if is_remote {
+                            self.active_backend_slot.get().map(|backend| {
+                                let scope = Some(backend.backend_label().to_string());
+                                self.ensure_task_queue_with_repaint(ctx)
+                                    .enqueue_delete_with_backend(
+                                        items,
+                                        DeleteMode::Permanent,
+                                        scope,
+                                        backend,
+                                    )
+                            })
+                        } else {
+                            let mode = self.ui_app.delete_mode;
+                            let policy = Arc::clone(&self.ui_app.services.policy);
+                            let trash = Arc::clone(&self.ui_app.services.trash);
+                            Some(
+                                self.ensure_task_queue_with_repaint(ctx)
+                                    .enqueue_delete(items, mode, policy, trash),
+                            )
+                        };
+                        if let Some(task_id) = task_id {
+                            self.clear_preview_cache();
+                            self.ui_app.state.collector.lock_entries_for_task(task_id);
+                            self.ui_app.state.clock.motion.set_rolling_bytes(0.0);
+                            self.ui_app.task_queue_expanded = true;
+                        }
+                    }
+                }
                 HostUiCommand::RemoteBackupConfirm {
                     request,
                     destination,
                 } => {
-                    self.enqueue_remote_backup(ctx, request, destination);
+                    let _ = self.enqueue_remote_backup(ctx, request, destination);
                 }
             }
         }

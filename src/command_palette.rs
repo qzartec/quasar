@@ -782,14 +782,83 @@ impl Command {
         }
     }
 
+    fn category_key(self) -> &'static str {
+        match self {
+            Self::Terminal
+            | Self::Ssh
+            | Self::Ftp
+            | Self::Smb
+            | Self::Nfs
+            | Self::S3
+            | Self::Rdp
+            | Self::Vnc
+            | Self::WinRm
+            | Self::Serial
+            | Self::Servers
+            | Self::Catalog
+            | Self::Shared
+            | Self::Workspace
+            | Self::PortForwards
+            | Self::StandaloneTunnels
+            | Self::ReopenClosedTab => "msg.fe230e6f5b7db130",
+            Self::Explorer | Self::Files | Self::Editor | Self::Images => "msg.9088ca9c0de94ffd",
+            Self::Wake
+            | Self::Sockets
+            | Self::Scanner
+            | Self::Topology
+            | Self::Ping
+            | Self::Trace
+            | Self::TraceMap
+            | Self::HostTools => "msg.1744b96470b51bf3",
+            Self::Macros
+            | Self::Scheduler
+            | Self::Calculator
+            | Self::RunOnHosts
+            | Self::Snippets
+            | Self::AsciicastPlayer
+            | Self::CopyLastCommandOutput
+            | Self::StreamerMode
+            | Self::ExportDiagnosticZip
+            | Self::ToggleCopyMode
+            | Self::ZoomSplitPane
+            | Self::PasteWithPreview
+            | Self::LockVault => "msg.ef3f5a55db58ad74",
+            Self::Setting(_) | Self::DecisionTopic(_) => "msg.985b5e0f2ccf1ba0",
+        }
+    }
+
+    fn is_immediate_action(self) -> bool {
+        matches!(
+            self,
+            Self::Terminal
+                | Self::ReopenClosedTab
+                | Self::CopyLastCommandOutput
+                | Self::StreamerMode
+                | Self::ExportDiagnosticZip
+                | Self::ToggleCopyMode
+                | Self::ZoomSplitPane
+                | Self::PasteWithPreview
+                | Self::LockVault
+                | Self::Setting(Setting::CheckUpdates | Setting::ResetClosePrompt)
+        )
+    }
+
+    fn action_kind_key(self) -> &'static str {
+        if self.is_immediate_action() {
+            "msg.a7cf9b98dfcacaf8"
+        } else {
+            "msg.ed28c30f3a256bbc"
+        }
+    }
+
     fn synonyms(self) -> &'static str {
         match self {
             Self::Terminal => "shell bash powershell console локальный терминал",
-            Self::Ssh => "ssh connect host сервер подключение",
-            Self::Ftp => "ftp ftps sftp file transfer",
-            Self::Smb => "smb cifs samba share unc шара сетевая папка общий ресурс",
-            Self::Nfs => "nfs mount export сетевая папка общий ресурс монтирование",
-            Self::S3 => "aws s3 bucket object storage minio ceph облако корзина объектное хранилище",
+            Self::Ssh => "ssh connect host сервер подключение связь",
+            Self::Ftp => "ftp ftps sftp file transfer файлы",
+            Self::Smb => "smb cifs samba share unc шара сетевая папка общий ресурс файлы",
+            Self::Nfs => "nfs mount export сетевая папка общий ресурс монтирование файлы",
+            Self::S3 => "aws s3 bucket object storage minio ceph облако корзина объектное хранилище файлы",
             Self::Rdp => "rdp remote desktop рабочий стол windows",
             Self::Vnc => "vnc rfb remote screen",
             Self::WinRm => "winrm powershell remote",
@@ -804,11 +873,11 @@ impl Command {
             Self::Images => "image viewer png jpg изображения",
             Self::Wake => "wol wake on lan пробуждение",
             Self::Sockets => "netstat ports sockets сокеты порты",
-            Self::Scanner => "nmap scan network сканер сети",
+            Self::Scanner => "ip сканнер портов сканер портов port scanner nmap scan network сканер сети",
             Self::Topology => "topology map карта сети",
-            Self::Ping => "ping icmp reachability пинг",
-            Self::Trace => "traceroute tracert трассировка",
-            Self::TraceMap => "traceroute map geo карта трассировки",
+            Self::Ping => "ping icmp reachability пинг связь проверка связи",
+            Self::Trace => "traceroute tracert трассировка связь маршрут",
+            Self::TraceMap => "traceroute map geo карта трассировки связь",
             Self::Catalog => "import export catalog импорт экспорт",
             Self::Shared => "shared sessions общие сессии",
             Self::Workspace => "tabs workspace вкладки наборы",
@@ -825,12 +894,12 @@ impl Command {
             Self::ToggleCopyMode => "copy mode vi vim keyboard select yank режим копирования",
             Self::ZoomSplitPane => "zoom split pane maximize toggle увеличить развернуть панель",
             Self::PasteWithPreview => "paste preview multiline newline guard clipboard вставка предпросмотр перенос буфер einfügen vorschau pegar vista previa coller aperçu 粘贴 预览",
-            Self::LockVault => "lock vault password сейф заблокировать хранилище пароли",
+            Self::LockVault => "lock vault password сейф заблокировать хранилище пароли данные входа",
             Self::DecisionTopic(topic) => topic.synonyms(),
             Self::Setting(Setting::Appearance) => {
                 "appearance theme font color dpi ui оформление тема шрифт масштаб"
             }
-            Self::Setting(Setting::Vault) => "vault password master сейф пароли хранилище",
+            Self::Setting(Setting::Vault) => "vault password master сейф пароли хранилище данные входа credentials",
             Self::Setting(Setting::Keys) => "ssh key keygen ed25519 rsa ключи генератор",
             Self::Setting(Setting::KnownHosts) => "known_hosts host key fingerprint ключи хостов",
             Self::Setting(Setting::TrustedCerts) => {
@@ -848,7 +917,7 @@ impl Command {
             Self::Setting(Setting::AiAgentGuide) => {
                 "ai guide instructions mcp cli automation agent инструкция ии агент управление anleitung ki guía ia aide guide 指南 代理"
             }
-            Self::Setting(Setting::Log) => "log errors journal журнал ошибки логи",
+            Self::Setting(Setting::Log) => "лог сессий журнал сеансов session log log errors journal журнал ошибки логи",
             Self::Setting(Setting::Notices) => {
                 "notices licenses third party open source лицензии компоненты уведомления"
             }
@@ -933,7 +1002,10 @@ const COMMANDS: &[Command] = &[
     Command::Setting(Setting::X11),
     Command::Setting(Setting::Ai),
     Command::Setting(Setting::AiAgentGuide),
+    Command::Setting(Setting::OutputTriggers),
+    Command::Setting(Setting::SummonHotkey),
     Command::Setting(Setting::Log),
+    Command::Setting(Setting::IncidentReport),
     Command::Setting(Setting::Notices),
     Command::Setting(Setting::CheckUpdates),
     Command::Setting(Setting::ResetClosePrompt),
@@ -1411,6 +1483,11 @@ impl Palette {
                 PaletteRow::OpenTab(tab_idx) => open_tabs
                     .get(*tab_idx)
                     .map(|tab| PaletteAction::FocusTab(tab.target)),
+                PaletteRow::Command(cmd)
+                    if !command_allowed_by_policy(*cmd, &crate::enterprise_policy::current()) =>
+                {
+                    None
+                }
                 other => self.row_to_action(other, confirm_shift),
             }
         } else {
@@ -1567,10 +1644,15 @@ impl Palette {
                             } else {
                                 i18n::text("msg.7f4038cdff214ba3")
                             };
+                            let subtitle = format!(
+                                "{} · {}",
+                                i18n::text(command.category_key()),
+                                i18n::text(command.action_kind_key()),
+                            );
                             draw_palette_row_enabled(
                                 ui,
                                 command.label(),
-                                "",
+                                &subtitle,
                                 hint,
                                 false,
                                 &self.env_registry,
@@ -1588,6 +1670,14 @@ impl Palette {
                             PaletteRow::OpenTab(tab_idx) => open_tabs
                                 .get(*tab_idx)
                                 .map(|tab| PaletteAction::FocusTab(tab.target)),
+                            PaletteRow::Command(cmd)
+                                if !command_allowed_by_policy(
+                                    *cmd,
+                                    &crate::enterprise_policy::current(),
+                                ) =>
+                            {
+                                None
+                            }
                             other => self.row_to_action(other, shift_held),
                         };
                     }
@@ -1690,7 +1780,11 @@ fn draw_palette_row_enabled(
                     } else {
                         base_title_color.gamma_multiply(0.45)
                     };
-                    ui.add(egui::Label::new(RichText::new(title).color(title_color)).truncate());
+                    ui.add(
+                        egui::Label::new(RichText::new(title).color(title_color))
+                            .truncate()
+                            .selectable(false),
+                    );
                     if !subtitle.is_empty() {
                         let sub_color = if enabled {
                             ui.visuals().weak_text_color()
@@ -1699,7 +1793,8 @@ fn draw_palette_row_enabled(
                         };
                         ui.add(
                             egui::Label::new(RichText::new(subtitle).small().color(sub_color))
-                                .truncate(),
+                                .truncate()
+                                .selectable(false),
                         );
                     }
                 });
@@ -1709,7 +1804,11 @@ fn draw_palette_row_enabled(
     ui.interact(
         rendered.response.rect,
         rendered.response.id.with("palette-row-click"),
-        egui::Sense::click(),
+        if enabled {
+            egui::Sense::click()
+        } else {
+            egui::Sense::hover()
+        },
     )
 }
 
@@ -2470,6 +2569,10 @@ impl App {
                 .can_open(crate::network_shares::Protocol::Smb),
             Command::Nfs => self.network_shares.can_open_nfs(),
             Command::LockVault => self.vault.is_unlocked(),
+            Command::Setting(Setting::IncidentReport) => !self.tabs.is_empty(),
+            Command::Setting(Setting::PortForwards) => self
+                .attached_selected_terminal()
+                .is_some_and(|tab| tab.ssh_authenticated()),
             Command::Setting(Setting::Notices) => crate::find_third_party_notices().is_some(),
             Command::Setting(Setting::ResetClosePrompt) => self.close_preference.is_some(),
             _ => true,
@@ -2485,20 +2588,36 @@ impl App {
     }
 
     pub(crate) fn run_command(&mut self, ctx: &Context, command: Command) {
+        let _ = self.try_run_command(ctx, command);
+    }
+
+    pub(crate) fn try_run_command(
+        &mut self,
+        ctx: &Context,
+        command: Command,
+    ) -> Result<(), String> {
         let policy = crate::enterprise_policy::current();
         if !command_allowed_by_policy(command, &policy) {
-            self.error = crate::i18n::text(if command == Command::WinRm {
+            let err = crate::i18n::text(if command == Command::WinRm {
                 "msg.be603e8802af4e2c"
             } else {
                 "msg.596ebff47c93b467"
             })
-            .into();
-            return;
+            .to_owned();
+            self.error = err.clone();
+            return Err(err);
         }
         if !self.command_runtime_available(command) {
-            self.error = crate::i18n::text("msg.2c25291a9fd0d547").into();
-            return;
+            let err = crate::i18n::text("msg.2c25291a9fd0d547").to_owned();
+            self.error = err.clone();
+            return Err(err);
         }
+        self.execute_command(ctx, command);
+        Ok(())
+    }
+
+    fn execute_command(&mut self, ctx: &Context, command: Command) {
+        let policy = crate::enterprise_policy::current();
         use Command::*;
         let (visible, window) = match command {
             Terminal => return self.open(None),
@@ -2694,7 +2813,8 @@ impl App {
             Setting(setting) => {
                 let window = ui_dialogs::Window::new(setting.key());
                 match setting {
-                    crate::navigation_menu::Setting::Appearance => {
+                    crate::navigation_menu::Setting::Appearance
+                    | crate::navigation_menu::Setting::Language => {
                         self.appearance.open_setup();
                         if let Some(id) = self.appearance.setup_window_id() {
                             return window.id(egui::Id::unique(id)).focus_existing(ctx);
@@ -2723,10 +2843,22 @@ impl App {
                     crate::navigation_menu::Setting::Agent => (&mut self.ssh_agent.visible, window),
                     crate::navigation_menu::Setting::AgentControl => {
                         self.agent_settings_window.open(&self.agent_config);
-                        return;
+                        return ui_dialogs::Window::new(
+                            crate::agent_settings_ui::I18N_AGENT_WINDOW_TITLE,
+                        )
+                        .id(Id::unique(
+                            crate::agent_settings_ui::AGENT_SETTINGS_WINDOW_KEY,
+                        ))
+                        .focus_existing(ctx);
                     }
                     crate::navigation_menu::Setting::Proxy => {
                         (&mut self.network_proxy.open, window)
+                    }
+                    crate::navigation_menu::Setting::Tunnels => {
+                        return self.execute_command(ctx, StandaloneTunnels);
+                    }
+                    crate::navigation_menu::Setting::PortForwards => {
+                        return self.execute_command(ctx, PortForwards);
                     }
                     crate::navigation_menu::Setting::Storage => {
                         (&mut self.storage_settings.visible, window)
@@ -2749,8 +2881,35 @@ impl App {
                         .id(Id::unique(crate::agent_settings_ui::AI_AGENT_GUIDE_WINDOW_KEY))
                         .focus_existing(ctx);
                     }
+                    crate::navigation_menu::Setting::Snippets => {
+                        return self.execute_command(ctx, Snippets);
+                    }
+                    crate::navigation_menu::Setting::OutputTriggers => (
+                        &mut self.output_triggers_visible,
+                        window.id(Id::unique("output-triggers-window")),
+                    ),
+                    crate::navigation_menu::Setting::HostTools => {
+                        return self.execute_command(ctx, HostTools);
+                    }
+                    crate::navigation_menu::Setting::AsciicastPlayer => {
+                        return self.execute_command(ctx, AsciicastPlayer);
+                    }
+                    crate::navigation_menu::Setting::SummonHotkey => (
+                        &mut self.summon_hotkey_visible,
+                        window.id(Id::unique("summon-hotkey-window")),
+                    ),
+                    crate::navigation_menu::Setting::StreamerMode => {
+                        return self.execute_command(ctx, StreamerMode);
+                    }
                     crate::navigation_menu::Setting::Log => {
                         (&mut self.connection_error_log.visible, window)
+                    }
+                    crate::navigation_menu::Setting::IncidentReport => {
+                        self.build_and_open_incident_report(ctx);
+                        return;
+                    }
+                    crate::navigation_menu::Setting::DiagnosticBundle => {
+                        return self.execute_command(ctx, ExportDiagnosticZip);
                     }
                     crate::navigation_menu::Setting::Notices => {
                         if let Some(path) = crate::find_third_party_notices() {
@@ -2780,7 +2939,6 @@ impl App {
                         }
                         return;
                     }
-                    _ => return,
                 }
             }
         };

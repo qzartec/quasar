@@ -1,5 +1,3 @@
-//! Calm Sonar / Orbital Sweep scanning screen (≤ 30 Hz, no convulsing rings).
-
 use std::f32::consts::{FRAC_PI_2, TAU};
 
 use crate::host::{mask_path_for_streamer, TroyUiHostConfig};
@@ -12,21 +10,16 @@ use troy_state::{ActiveScanSession, AppState};
 
 use crate::theme::{scale_alpha, to_color32};
 
-/// User action emitted by [`show_scanning`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ScanningAction {
     Cancel(u64),
-    /// Stops collecting further entries and renders all items gathered so far.
     StopAndShowPartial(u64),
 }
 
-/// Renders active and HDD-queued scan sessions with calm orbital sweep indicators.
 pub fn show_scanning(ui: &mut Ui, state: &AppState, palette: &ThemePalette) -> Vec<ScanningAction> {
     show_scanning_with_config(ui, state, palette, &TroyUiHostConfig::default())
 }
 
-/// Renders active scan sessions honoring [`TroyUiHostConfig`] (embedded "Stop & Show Collected",
-/// protocol mode badge, Streamer Mode path masking, and localized labels).
 pub fn show_scanning_with_config(
     ui: &mut Ui,
     state: &AppState,
@@ -330,5 +323,45 @@ fn render_scan_card(
             title(ui, if compact_h { 18. } else { 22. }),
             fg,
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn scanning_screen_renders_single_multi_embedded_and_streamer_modes() {
+        let ctx = egui::Context::default();
+        let pal = ThemePalette::obsidian_dark();
+        let mut state = AppState::new(MotionPreset::FullMotion);
+        let id1 = state.start_scan(PathBuf::from(r"C:\Work\Secret"), "Secret", true, 0.0, false);
+        if let Some(s) = state.active_scans.iter_mut().find(|s| s.id == id1) {
+            s.progress.protocol_mode = Some("MFT".into());
+            s.progress.current_path = r"C:\Work\Secret\a.bin".into();
+        }
+        let mut raw = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(900.0, 500.0))),
+            ..egui::RawInput::default()
+        };
+        ctx.run_ui(raw.clone(), |ui| {
+            let _ = show_scanning(ui, &state, &pal);
+        })
+        .textures_delta
+        .clear();
+
+        let _ = state.start_scan(PathBuf::from(r"D:\Disk"), "Disk", false, 0.0, true);
+        let host = TroyUiHostConfig {
+            embedded_mode: true,
+            streamer_mode: true,
+            ..TroyUiHostConfig::default()
+        };
+        raw.screen_rect = Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(420.0, 230.0)));
+        ctx.run_ui(raw, |ui| {
+            let _ = show_scanning_with_config(ui, &state, &pal, &host);
+        })
+        .textures_delta
+        .clear();
     }
 }

@@ -1,6 +1,9 @@
 use anyhow::{bail, Result};
 use eframe::egui::{self, Color32, TextureHandle, TextureOptions};
 
+pub const MAX_PIXELS: usize = 64 * 1024 * 1024;
+pub const MAX_SIDE: usize = 16_384;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RgbaRegion {
     pub left: u16,
@@ -45,11 +48,20 @@ impl Surface {
         height: u16,
         pixels: &[u32],
     ) -> Result<()> {
-        if pixels.len() != usize::from(width) * usize::from(height) {
+        let Some(expected) = usize::from(width).checked_mul(usize::from(height)) else {
+            bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+        };
+        if pixels.len() != expected {
             bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
         }
         self.replace_pixels(ctx, width, height, |x, y| {
-            let pixel = pixels[y * usize::from(width) + x];
+            let Some(index) = y
+                .checked_mul(usize::from(width))
+                .and_then(|row| row.checked_add(x))
+            else {
+                return Color32::BLACK;
+            };
+            let pixel = pixels.get(index).copied().unwrap_or(0);
             Color32::from_rgb((pixel >> 16) as u8, (pixel >> 8) as u8, pixel as u8)
         })
     }
@@ -62,7 +74,10 @@ impl Surface {
         pixel: impl Fn(usize, usize) -> Color32,
     ) -> Result<()> {
         let (w, h) = (usize::from(width), usize::from(height));
-        if w == 0 || h == 0 || w * h > 64 * 1024 * 1024 {
+        let Some(total_pixels) = w.checked_mul(h) else {
+            bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+        };
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || total_pixels > MAX_PIXELS {
             bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
         }
         let side = ctx.input(|i| i.max_texture_side).min(4096);
@@ -70,7 +85,9 @@ impl Surface {
             bail!(crate::i18n::LocalizedError("msg.ed589740562ad5ab"));
         }
 
-        let count = w.div_ceil(side) * h.div_ceil(side);
+        let Some(count) = w.div_ceil(side).checked_mul(h.div_ceil(side)) else {
+            bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+        };
         let mut images = Vec::new();
         images.try_reserve_exact(count)?;
         self.tiles.try_reserve(count.saturating_sub(self.tiles.len()))?;
@@ -78,8 +95,11 @@ impl Surface {
             for x in (0..w).step_by(side) {
                 let tw = (w - x).min(side);
                 let th = (h - y).min(side);
+                let Some(tile_pixels) = tw.checked_mul(th) else {
+                    bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+                };
                 let mut pixels = Vec::new();
-                pixels.try_reserve_exact(tw * th)?;
+                pixels.try_reserve_exact(tile_pixels)?;
                 for row in y..y + th {
                     pixels.extend((x..x + tw).map(|column| pixel(column, row)));
                 }
@@ -129,10 +149,28 @@ impl Surface {
     pub fn update_rgba_region(
         &mut self,
         ctx: &egui::Context,
-        (width, height): (u16, u16),
+        dimensions: (u16, u16),
         region: RgbaRegion,
         data: &[u8],
     ) -> Result<()> {
+        self.update_rgba_region_with_fill(ctx, dimensions, region, data, Color32::TRANSPARENT)
+    }
+
+    pub fn update_rgba_region_with_fill(
+        &mut self,
+        ctx: &egui::Context,
+        (width, height): (u16, u16),
+        region: RgbaRegion,
+        data: &[u8],
+        fill: Color32,
+    ) -> Result<()> {
+        let (w, h) = (usize::from(width), usize::from(height));
+        let Some(total_pixels) = w.checked_mul(h) else {
+            bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+        };
+        if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || total_pixels > MAX_PIXELS {
+            bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+        }
         let (left, top, right, bottom) = (
             region.left as usize,
             region.top as usize,
@@ -141,8 +179,8 @@ impl Surface {
         );
         if left >= right
             || top >= bottom
-            || right > width as usize
-            || bottom > height as usize
+            || right > w
+            || bottom > h
             || (right - left)
                 .checked_mul(bottom - top)
                 .and_then(|n| n.checked_mul(4))
@@ -150,14 +188,27 @@ impl Surface {
         {
             bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
         }
+        let region_width = right - left;
         if self.width != width || self.height != height {
             return self.replace_pixels(ctx, width, height, |x, y| {
                 if x < left || x >= right || y < top || y >= bottom {
-                    return Color32::TRANSPARENT;
+                    return fill;
                 }
-                let offset = ((y - top) * (right - left) + x - left) * 4;
+                let Some(offset) = (y - top)
+                    .checked_mul(region_width)
+                    .and_then(|r| r.checked_add(x - left))
+                    .and_then(|p| p.checked_mul(4))
+                else {
+                    return fill;
+                };
+                if offset.checked_add(4).is_none_or(|end| end > data.len()) {
+                    return fill;
+                }
                 Color32::from_rgba_unmultiplied(
-                    data[offset], data[offset + 1], data[offset + 2], data[offset + 3],
+                    data[offset],
+                    data[offset + 1],
+                    data[offset + 2],
+                    data[offset + 3],
                 )
             });
         }
@@ -166,16 +217,39 @@ impl Surface {
         for (index, tile) in self.tiles.iter().enumerate() {
             let x0 = left.max(tile.x);
             let y0 = top.max(tile.y);
-            let x1 = right.min(tile.x + tile.width);
-            let y1 = bottom.min(tile.y + tile.height);
+            let Some(tile_right) = tile.x.checked_add(tile.width) else {
+                bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+            };
+            let Some(tile_bottom) = tile.y.checked_add(tile.height) else {
+                bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+            };
+            let x1 = right.min(tile_right);
+            let y1 = bottom.min(tile_bottom);
             if x0 >= x1 || y0 >= y1 {
                 continue;
             }
+            let Some(chunk_pixels) = (x1 - x0).checked_mul(y1 - y0) else {
+                bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+            };
             let mut pixels = Vec::new();
-            pixels.try_reserve_exact((x1 - x0) * (y1 - y0))?;
+            pixels.try_reserve_exact(chunk_pixels)?;
             for y in y0..y1 {
-                let row = ((y - top) * (right - left) + x0 - left) * 4;
-                let end = row + (x1 - x0) * 4;
+                let Some(row) = (y - top)
+                    .checked_mul(region_width)
+                    .and_then(|r| r.checked_add(x0 - left))
+                    .and_then(|p| p.checked_mul(4))
+                else {
+                    bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+                };
+                let Some(span) = (x1 - x0).checked_mul(4) else {
+                    bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+                };
+                let Some(end) = row.checked_add(span) else {
+                    bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+                };
+                if end > data.len() {
+                    bail!(crate::i18n::LocalizedError("msg.248ac87a33766e93"));
+                }
                 pixels.extend(data[row..end].chunks_exact(4).map(|rgba| {
                     Color32::from_rgba_unmultiplied(rgba[0], rgba[1], rgba[2], rgba[3])
                 }));
@@ -184,7 +258,9 @@ impl Surface {
             updates.push((index, [x0 - tile.x, y0 - tile.y], image));
         }
         for (index, origin, image) in updates {
-            self.tiles[index].texture.set_partial(origin, image, TextureOptions::LINEAR);
+            self.tiles[index]
+                .texture
+                .set_partial(origin, image, TextureOptions::LINEAR);
         }
         Ok(())
     }

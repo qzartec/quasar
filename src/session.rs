@@ -864,12 +864,14 @@ fn lock_saved_profiles() -> Result<std::fs::File> {
         path.parent()
             .context(crate::i18n::text("msg.a47b52aff8799e8e"))?,
     )?;
-    let lock = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
+    let lock = crate::storage::retry_fs_sharing(|| {
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+    })?;
     crate::storage::lock_exclusive_with_timeout(&lock, std::time::Duration::from_secs(2))?;
     Ok(lock)
 }
@@ -885,6 +887,23 @@ pub fn save(current: &[Session], sessions: &[Session]) -> Result<()> {
         bail!(crate::i18n::text("msg.f52d0530446cda13"));
     }
     crate::storage::save("sessions.json", sessions)
+}
+
+pub fn save_in_dir(dir: &std::path::Path, current: &[Session], sessions: &[Session]) -> Result<()> {
+    let lock_path = dir.join("sessions.json.lock");
+    let lock = crate::storage::open_lock_file(&lock_path)?;
+    fs2::FileExt::lock_exclusive(&lock)?;
+    let path = dir.join("sessions.json");
+    let on_disk: Vec<Session> = match crate::storage::read_profile_bytes(&path)? {
+        Some(bytes) => serde_json::from_slice(&bytes)?,
+        None => Vec::new(),
+    };
+    if on_disk != current {
+        bail!(crate::i18n::text("msg.f52d0530446cda13"));
+    }
+    let bytes = serde_json::to_vec_pretty(sessions)?;
+    let _ = crate::storage::save_valid_json_backup(&path);
+    crate::storage::write_atomic(&path, &bytes, false, || Ok(()))
 }
 
 

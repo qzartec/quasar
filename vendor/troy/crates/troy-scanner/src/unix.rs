@@ -1,17 +1,15 @@
-//! Unix / Fedora Linux filesystem backend, device probe, and portable sysfs/mountinfo parsers.
-
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use troy_model::DriveMediaType;
 
-/// Parsed entry from Linux `/proc/self/mountinfo`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MountEntry {
     pub mount_id: u64,
     pub parent_id: u64,
     pub major: u32,
     pub minor: u32,
+    pub mount_root: String,
     pub mount_point: String,
     pub fs_type: String,
     pub source: String,
@@ -37,7 +35,6 @@ fn unescape_mountinfo_field(raw: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Parses Linux `/proc/self/mountinfo` text into structured [`MountEntry`] items.
 #[must_use]
 pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     let mut entries = Vec::new();
@@ -72,6 +69,7 @@ pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
             parent_id,
             major,
             minor,
+            mount_root: unescape_mountinfo_field(left_fields[3]),
             mount_point: unescape_mountinfo_field(left_fields[4]),
             fs_type: right_fields[0].to_string(),
             source: unescape_mountinfo_field(right_fields[1]),
@@ -80,8 +78,57 @@ pub fn parse_mountinfo(content: &str) -> Vec<MountEntry> {
     entries
 }
 
-/// Returns `true` if `path` or `fs_type` corresponds to a Linux virtual/special filesystem
-/// that should be skipped by default when scanning local volumes.
+#[must_use]
+pub fn is_network_fs_type(fs_type: &str) -> bool {
+    let lower = fs_type.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb3"
+            | "smbfs"
+            | "fuse.sshfs"
+            | "fuse.rclone"
+            | "fuse.s3fs"
+            | "davfs"
+            | "9p"
+            | "afs"
+            | "ceph"
+            | "glusterfs"
+    )
+}
+
+#[must_use]
+pub fn find_mount_for_path<'a>(entries: &'a [MountEntry], path: &Path) -> Option<&'a MountEntry> {
+    let raw = path.to_string_lossy();
+    let p = raw.as_ref();
+    entries
+        .iter()
+        .filter(|entry| {
+            let mp = entry.mount_point.as_str();
+            if mp == "/" {
+                p.starts_with('/')
+            } else {
+                p == mp
+                    || (p.starts_with(mp)
+                        && p.as_bytes().get(mp.len()).copied() == Some(b'/'))
+            }
+        })
+        .max_by_key(|entry| entry.mount_point.len())
+}
+
+#[must_use]
+pub fn block_device_from_mount_source(source: &str) -> Option<String> {
+    let stripped = source.strip_prefix("/dev/")?;
+    let name = stripped.rsplit('/').next()?;
+    if name.is_empty() {
+        None
+    } else {
+        Some(name.to_string())
+    }
+}
+
 #[must_use]
 pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
     if let Some(fst) = fs_type {
@@ -130,7 +177,6 @@ pub fn is_linux_virtual_fs(path: &Path, fs_type: Option<&str>) -> bool {
     })
 }
 
-/// Converts the contents of `/sys/block/<dev>/queue/rotational` into a [`DriveMediaType`].
 #[must_use]
 pub fn parse_sysfs_rotational(content: &str) -> DriveMediaType {
     match content.trim() {
@@ -140,10 +186,6 @@ pub fn parse_sysfs_rotational(content: &str) -> DriveMediaType {
     }
 }
 
-/// Strips a partition suffix from a Linux block device name to find its parent disk.
-///
-/// Examples: `nvme0n1p3` → `nvme0n1`, `sda1` → `sda`, `mmcblk0p2` → `mmcblk0`,
-/// `dm-0` → `dm-0`.
 #[must_use]
 pub fn strip_partition_suffix(dev: &str) -> String {
     if dev.starts_with("dm-") || dev.starts_with("md") {
@@ -164,9 +206,6 @@ pub fn strip_partition_suffix(dev: &str) -> String {
     }
 }
 
-/// Recursively resolves device-mapper (`dm-*` LUKS/LVM) slaves down to physical block devices.
-///
-/// Guards against cycles using a visited set.
 pub fn resolve_dm_slaves(device_name: &str, read_slaves: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
     let mut visited = HashSet::new();
     let mut physical = Vec::new();
@@ -193,32 +232,173 @@ pub fn resolve_dm_slaves(device_name: &str, read_slaves: &dyn Fn(&str) -> Vec<St
     physical
 }
 
-/// Converts POSIX `st_blocks` (always measured in 512-byte units) to allocated bytes.
 #[must_use]
 pub const fn blocks_to_allocated_bytes(st_blocks: u64) -> u64 {
     st_blocks.saturating_mul(512)
 }
 
+#[must_use]
+pub const fn is_posix_special_mode(mode_type: u32) -> bool {
+    matches!(mode_type, 0o010_000 | 0o020_000 | 0o060_000 | 0o140_000)
+}
+
+#[must_use]
+pub const fn statvfs_block_unit(f_frsize: u64, f_bsize: u64) -> u64 {
+    if f_frsize > 0 {
+        f_frsize
+    } else {
+        f_bsize
+    }
+}
+
+fn trim_trailing_posix_slash(raw: &str) -> &str {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() && raw.starts_with('/') {
+        "/"
+    } else {
+        trimmed
+    }
+}
+
+fn is_strict_posix_subpath(root: &str, candidate: &str) -> bool {
+    let r = trim_trailing_posix_slash(root);
+    let c = trim_trailing_posix_slash(candidate);
+    if r == c {
+        return false;
+    }
+    if r == "/" {
+        return c.starts_with('/') && c.len() > 1;
+    }
+    c.starts_with(r) && c.as_bytes().get(r.len()).copied() == Some(b'/')
+}
+
+#[must_use]
+pub fn btrfs_effective_subvol_path(mount_point: &str, mount_root: &str, path: &Path) -> String {
+    let mp = trim_trailing_posix_slash(mount_point);
+    let mr = trim_trailing_posix_slash(mount_root);
+    let raw = path.to_string_lossy();
+    let p = trim_trailing_posix_slash(raw.as_ref());
+    let rel = if mp == "/" {
+        p.strip_prefix('/').unwrap_or("")
+    } else if let Some(rest) = p.strip_prefix(mp) {
+        rest.strip_prefix('/').unwrap_or("")
+    } else {
+        ""
+    };
+    if rel.is_empty() {
+        if mr.is_empty() {
+            "/".to_string()
+        } else {
+            mr.to_string()
+        }
+    } else if mr == "/" || mr.is_empty() {
+        format!("/{rel}")
+    } else {
+        format!("{mr}/{rel}")
+    }
+}
+
+#[must_use]
+pub fn fs_internal_path_overlaps(a: &str, b: &str) -> bool {
+    let a = trim_trailing_posix_slash(a);
+    let b = trim_trailing_posix_slash(b);
+    a == b || is_strict_posix_subpath(a, b) || is_strict_posix_subpath(b, a)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BtrfsSameFsPlan {
+    pub allowed_mount_points: HashSet<String>,
+    pub blocked_mount_points: HashSet<String>,
+}
+
+#[must_use]
+pub fn build_btrfs_same_fs_plan(
+    entries: &[MountEntry],
+    scan_root: &Path,
+) -> Option<BtrfsSameFsPlan> {
+    let root_mount = find_mount_for_path(entries, scan_root)?;
+    if !root_mount.fs_type.eq_ignore_ascii_case("btrfs") {
+        return None;
+    }
+
+    let root_str = scan_root.to_string_lossy();
+    let root_norm = trim_trailing_posix_slash(root_str.as_ref());
+    let root_internal =
+        btrfs_effective_subvol_path(&root_mount.mount_point, &root_mount.mount_root, scan_root);
+
+    let mut active_by_mount_point: HashMap<&str, &MountEntry> = HashMap::new();
+    for entry in entries {
+        let mp = trim_trailing_posix_slash(&entry.mount_point);
+        active_by_mount_point.insert(mp, entry);
+    }
+
+    let mut same_btrfs_candidates: Vec<(String, String)> = Vec::new();
+    let mut all_sub_mounts: Vec<String> = Vec::new();
+    for (mp, entry) in active_by_mount_point {
+        if !is_strict_posix_subpath(root_norm, mp) {
+            continue;
+        }
+        all_sub_mounts.push(mp.to_string());
+        if entry.fs_type.eq_ignore_ascii_case("btrfs") && entry.source == root_mount.source {
+            let mr = trim_trailing_posix_slash(&entry.mount_root).to_string();
+            same_btrfs_candidates.push((mp.to_string(), mr));
+        }
+    }
+
+    same_btrfs_candidates.sort_by(|a, b| a.0.len().cmp(&b.0.len()).then_with(|| a.0.cmp(&b.0)));
+
+    let mut covered_internal = vec![root_internal];
+    let mut allowed_mount_points = HashSet::new();
+    for (mp, mr) in same_btrfs_candidates {
+        if covered_internal
+            .iter()
+            .any(|existing| fs_internal_path_overlaps(existing, &mr))
+        {
+            continue;
+        }
+        covered_internal.push(mr);
+        allowed_mount_points.insert(mp);
+    }
+
+    let mut blocked_mount_points = HashSet::new();
+    for mp in all_sub_mounts {
+        if !allowed_mount_points.contains(&mp) {
+            blocked_mount_points.insert(mp);
+        }
+    }
+
+    Some(BtrfsSameFsPlan {
+        allowed_mount_points,
+        blocked_mount_points,
+    })
+}
+
 #[cfg(unix)]
 mod imp {
     use std::cell::RefCell;
+    use std::collections::HashSet;
     use std::ffi::CStr;
     use std::fs;
     use std::mem::MaybeUninit;
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
+    use std::sync::RwLock;
 
     use rayon::prelude::*;
-    use rustix::fs::{open, statat, statvfs, AtFlags, Mode, OFlags, RawDir};
-    use troy_model::DriveMediaType;
+    use rustix::fs::{open, statat, statvfs, AtFlags, FileType, Mode, OFlags, RawDir};
+    use troy_model::{DriveMediaType, RawOsName};
 
     use super::{
-        blocks_to_allocated_bytes, is_linux_virtual_fs, parse_sysfs_rotational, resolve_dm_slaves,
-        strip_partition_suffix,
+        block_device_from_mount_source, blocks_to_allocated_bytes, build_btrfs_same_fs_plan,
+        find_mount_for_path, is_linux_virtual_fs, is_network_fs_type, is_posix_special_mode,
+        parse_mountinfo, parse_sysfs_rotational, resolve_dm_slaves, statvfs_block_unit,
+        strip_partition_suffix, trim_trailing_posix_slash, BtrfsSameFsPlan, MountEntry,
     };
     use crate::traits::{
         CompactDirEntry, DeviceProbe, DirEntryMeta, DirListingBatch, DirReadOptions, FileIdentity,
-        FsBackend, MetadataOrder, ScanError, VolumeStats,
+        FsBackend, MetadataOrder, SameFsMatcher, ScanError, VolumeStats,
     };
+
+    const BTRFS_SUPER_MAGIC: u32 = 0x9123_683E;
 
     const S_IFMT: u32 = 0o170_000;
     const S_IFDIR: u32 = 0o040_000;
@@ -231,6 +411,36 @@ mod imp {
             RefCell::new(vec![MaybeUninit::uninit(); GETDENTS_BUF_LEN]);
     }
 
+    struct TlsBufGuard<'a> {
+        cell: &'a RefCell<Vec<MaybeUninit<u8>>>,
+        buf: Vec<MaybeUninit<u8>>,
+    }
+
+    impl<'a> TlsBufGuard<'a> {
+        fn acquire(cell: &'a RefCell<Vec<MaybeUninit<u8>>>) -> Self {
+            let mut buf = cell.take();
+            if buf.len() < GETDENTS_BUF_LEN {
+                buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
+            }
+            Self { cell, buf }
+        }
+    }
+
+    impl Drop for TlsBufGuard<'_> {
+        fn drop(&mut self) {
+            let buf = std::mem::take(&mut self.buf);
+            if !buf.is_empty() {
+                self.cell.replace(buf);
+            }
+        }
+    }
+
+    fn read_mountinfo_entries() -> Vec<MountEntry> {
+        fs::read_to_string("/proc/self/mountinfo")
+            .map(|content| parse_mountinfo(&content))
+            .unwrap_or_default()
+    }
+
     fn map_io_err(path: &Path, err: rustix::io::Errno) -> ScanError {
         if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM {
             ScanError::AccessDenied {
@@ -240,6 +450,11 @@ mod imp {
             ScanError::NotFound {
                 path: path.to_path_buf(),
             }
+        } else if err == rustix::io::Errno::NODEV || err == rustix::io::Errno::NXIO {
+            ScanError::DeviceDisconnected {
+                path: path.to_path_buf(),
+                message: err.to_string(),
+            }
         } else {
             ScanError::Io {
                 path: path.to_path_buf(),
@@ -248,21 +463,54 @@ mod imp {
         }
     }
 
-    fn append_stat(dir_fd: &rustix::fd::OwnedFd, raw_name: &CStr, batch: &mut DirListingBatch) {
+    fn push_unix_name(batch: &mut DirListingBatch, bytes: &[u8]) -> (u32, u16, bool) {
+        match std::str::from_utf8(bytes) {
+            Ok(valid) => {
+                let (off, len) = batch.push_name(valid);
+                (off, len, false)
+            }
+            Err(_) => {
+                let lossy = String::from_utf8_lossy(bytes);
+                let (off, len) = batch.push_name(&lossy);
+                (off, len, true)
+            }
+        }
+    }
+
+    fn append_stat(
+        dir_fd: &rustix::fd::OwnedFd,
+        raw_name: &CStr,
+        d_type: FileType,
+        batch: &mut DirListingBatch,
+    ) {
         let bytes = raw_name.to_bytes();
-        let name = String::from_utf8_lossy(bytes);
 
         let st = match statat(dir_fd, raw_name, AtFlags::SYMLINK_NOFOLLOW) {
             Ok(st) => st,
             Err(err) if err == rustix::io::Errno::ACCESS || err == rustix::io::Errno::PERM => {
-                let (name_offset, name_len) = batch.push_name(&name);
+                let entry_idx = batch.entries.len() as u32;
+                let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+                if non_utf8 {
+                    batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+                }
+                let is_dir = matches!(d_type, FileType::Directory);
+                let is_symlink = matches!(d_type, FileType::Symlink);
+                let is_special = matches!(
+                    d_type,
+                    FileType::Fifo
+                        | FileType::Socket
+                        | FileType::BlockDevice
+                        | FileType::CharacterDevice
+                );
                 batch.entries.push(CompactDirEntry {
                     name_offset,
                     name_len,
-                    is_dir: true,
-                    is_symlink: false,
+                    is_dir,
+                    is_symlink,
                     is_reparse_point: false,
                     is_cloud_only: false,
+                    is_special,
+                    io_error: false,
                     access_denied: true,
                     allocated_bytes: 0,
                     logical_bytes: 0,
@@ -272,21 +520,54 @@ mod imp {
                 });
                 return;
             }
-            Err(_) => return,
+            Err(err) if err == rustix::io::Errno::NOENT => return,
+            Err(_) => {
+                let entry_idx = batch.entries.len() as u32;
+                let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+                if non_utf8 {
+                    batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+                }
+                batch.entries.push(CompactDirEntry {
+                    name_offset,
+                    name_len,
+                    is_dir: matches!(d_type, FileType::Directory),
+                    is_symlink: matches!(d_type, FileType::Symlink),
+                    is_reparse_point: false,
+                    is_cloud_only: false,
+                    is_special: false,
+                    io_error: true,
+                    access_denied: false,
+                    allocated_bytes: 0,
+                    logical_bytes: 0,
+                    file_id: None,
+                    dev_id: None,
+                    nlink: 1,
+                });
+                return;
+            }
         };
 
         let mode_type = (st.st_mode as u32) & S_IFMT;
         let is_dir = mode_type == S_IFDIR;
         let is_symlink = mode_type == S_IFLNK;
-        let logical = st.st_size.max(0) as u64;
-        let allocated = if is_symlink {
+        let is_special = is_posix_special_mode(mode_type);
+        let logical = if is_special {
+            0
+        } else {
+            st.st_size.max(0) as u64
+        };
+        let allocated = if is_symlink || is_special {
             0
         } else {
             blocks_to_allocated_bytes(st.st_blocks.max(0) as u64)
         };
         let dev = st.st_dev as u64;
         let ino = st.st_ino as u128;
-        let (name_offset, name_len) = batch.push_name(&name);
+        let entry_idx = batch.entries.len() as u32;
+        let (name_offset, name_len, non_utf8) = push_unix_name(batch, bytes);
+        if non_utf8 {
+            batch.record_raw_os_name(entry_idx, RawOsName::UnixBytes(bytes.to_vec()));
+        }
 
         batch.entries.push(CompactDirEntry {
             name_offset,
@@ -295,16 +576,17 @@ mod imp {
             is_symlink,
             is_reparse_point: false,
             is_cloud_only: false,
+            is_special,
+            io_error: false,
             access_denied: false,
             allocated_bytes: allocated,
             logical_bytes: logical,
-            file_id: (ino != 0).then(|| FileIdentity::new(dev, ino)),
+            file_id: (!is_special && ino != 0).then(|| FileIdentity::new(dev, ino)),
             dev_id: Some(dev),
             nlink: st.st_nlink as u32,
         });
     }
 
-    /// Real Unix/Linux [`FsBackend`] implemented with `rustix` (`AT_SYMLINK_NOFOLLOW`).
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixFsBackend;
 
@@ -328,14 +610,9 @@ mod imp {
             .map_err(|e| map_io_err(path, e))?;
 
             RAW_DIR_BUF.with(|buf_cell| {
-                // While waiting for a parallel stat batch Rayon can run another
-                // directory on this thread. Don't hold a TLS borrow across it.
-                let mut buf = buf_cell.take();
-                buf.resize(GETDENTS_BUF_LEN, MaybeUninit::uninit());
+                let mut guard = TlsBufGuard::acquire(buf_cell);
                 let mut batch = DirListingBatch::new();
-                let mut raw_dir = RawDir::new(&dir_fd, buf.as_mut_slice());
-                // Keep the first chunk on the direct path for small SSD folders.
-                // On ext HDDs d_ino is a scheduling hint; statat is authoritative.
+                let mut raw_dir = RawDir::new(&dir_fd, guard.buf.as_mut_slice());
                 let mut parallel = false;
                 let mut names = Vec::new();
                 let mut pending = Vec::new();
@@ -349,52 +626,51 @@ mod imp {
                         if matches!(name.to_bytes(), b"." | b"..") {
                             continue;
                         }
+                        let d_type = entry.file_type();
                         if options.order == MetadataOrder::Inode || parallel {
                             let start = names.len();
                             names.extend_from_slice(name.to_bytes_with_nul());
-                            pending.push((entry.ino(), start..names.len()));
+                            pending.push((entry.ino(), d_type, start..names.len()));
                             if pending.len() < if parallel { CHUNK * 4 } else { CHUNK } {
                                 continue;
                             }
                         } else {
-                            append_stat(&dir_fd, name, &mut batch);
+                            append_stat(&dir_fd, name, d_type, &mut batch);
                         }
                     }
 
                     if parallel && pending.len() > CHUNK {
-                        // Use the current scanner pool, preserving directory
-                        // order and bounding the extra work to four chunks.
                         let chunks: Vec<_> = pending
                             .par_chunks(CHUNK)
                             .map(|group| {
                                 let mut part = DirListingBatch::with_capacity(group.len(), 0);
-                                for (_, range) in group {
-                                    let name = CStr::from_bytes_with_nul(&names[range.clone()])
-                                        .expect("copied CStr");
-                                    append_stat(&dir_fd, name, &mut part);
+                                for (_, d_type, range) in group {
+                                    if let Ok(name) = CStr::from_bytes_with_nul(&names[range.clone()]) {
+                                        append_stat(&dir_fd, name, *d_type, &mut part);
+                                    }
                                 }
                                 part
                             })
                             .collect();
-                        let send = on_chunk.as_mut().expect("parallel scan has a chunk sink");
-                        for part in chunks {
-                            send(part)?;
+                        if let Some(send) = on_chunk.as_mut() {
+                            for part in chunks {
+                                send(part)?;
+                            }
                         }
                         pending.clear();
                         names.clear();
                     } else if !pending.is_empty() {
                         if options.order == MetadataOrder::Inode {
-                            pending.sort_unstable_by_key(|(ino, _)| *ino);
+                            pending.sort_unstable_by_key(|(ino, _, _)| *ino);
                         }
-                        for (_, range) in pending.drain(..) {
-                            let name =
-                                CStr::from_bytes_with_nul(&names[range]).expect("copied CStr");
-                            append_stat(&dir_fd, name, &mut batch);
+                        for (_, d_type, range) in pending.drain(..) {
+                            if let Ok(name) = CStr::from_bytes_with_nul(&names[range]) {
+                                append_stat(&dir_fd, name, d_type, &mut batch);
+                            }
                         }
                         names.clear();
                     }
                     if next.is_none() {
-                        buf_cell.replace(buf);
                         return Ok(batch);
                     }
                     if batch.entries.len() >= CHUNK {
@@ -419,7 +695,6 @@ mod imp {
         }
 
         fn read_options(&self, root: &DirEntryMeta, media: DriveMediaType) -> DirReadOptions {
-            // ext2, ext3 and ext4 share this magic and use block-group inode tables.
             if media == DriveMediaType::Hdd
                 && rustix::fs::statfs(&root.path).is_ok_and(|fs| fs.f_type == 0xef53)
             {
@@ -430,6 +705,7 @@ mod imp {
             } else {
                 DirReadOptions {
                     parallel_stat: media == DriveMediaType::Ssd,
+                    is_network: media == DriveMediaType::Network,
                     ..DirReadOptions::default()
                 }
             }
@@ -445,7 +721,7 @@ mod imp {
         }
 
         fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError> {
-            let st = statat(rustix::fs::CWD, path, AtFlags::SYMLINK_NOFOLLOW)
+            let st = statat(rustix::fs::CWD, path, AtFlags::empty())
                 .map_err(|e| map_io_err(path, e))?;
             let mode_type = (st.st_mode as u32) & S_IFMT;
             let name = path
@@ -472,9 +748,9 @@ mod imp {
 
         fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError> {
             let vfs = statvfs(path).map_err(|e| map_io_err(path, e))?;
-            let frsize = vfs.f_frsize as u64;
-            let total_bytes = (vfs.f_blocks as u64).saturating_mul(frsize);
-            let free_bytes = (vfs.f_bfree as u64).saturating_mul(frsize);
+            let unit = statvfs_block_unit(vfs.f_frsize as u64, vfs.f_bsize as u64);
+            let total_bytes = (vfs.f_blocks as u64).saturating_mul(unit);
+            let free_bytes = (vfs.f_bfree as u64).saturating_mul(unit);
             let used_bytes = total_bytes.saturating_sub(free_bytes);
             Ok(VolumeStats {
                 total_bytes,
@@ -486,17 +762,113 @@ mod imp {
         }
 
         fn is_virtual_fs_path(&self, path: &Path) -> bool {
-            is_linux_virtual_fs(path, None)
+            let entries = read_mountinfo_entries();
+            let fs_type = find_mount_for_path(&entries, path).map(|m| m.fs_type.as_str());
+            if fs_type.is_some_and(is_network_fs_type) {
+                return false;
+            }
+            is_linux_virtual_fs(path, fs_type)
         }
 
         fn may_have_virtual_children(&self, dir: &Path) -> bool {
-            // The virtual prefixes are all directly under /. Outside them,
-            // no descendant can match, so avoid a PathBuf per ordinary file.
-            dir == Path::new("/") || is_linux_virtual_fs(dir, None)
+            if dir == Path::new("/") || is_linux_virtual_fs(dir, None) {
+                return true;
+            }
+            let dir_str = dir.to_string_lossy();
+            let entries = read_mountinfo_entries();
+            entries.iter().any(|m| {
+                !is_network_fs_type(&m.fs_type)
+                    && is_linux_virtual_fs(Path::new(&m.mount_point), Some(&m.fs_type))
+                    && m.mount_point.starts_with(dir_str.as_ref())
+            })
+        }
+
+        fn same_fs_matcher(
+            &self,
+            root_path: &Path,
+            _root_dev_id: Option<u64>,
+        ) -> Option<Box<dyn SameFsMatcher>> {
+            let canon_root =
+                fs::canonicalize(root_path).unwrap_or_else(|_| root_path.to_path_buf());
+            let entries = read_mountinfo_entries();
+            let plan = build_btrfs_same_fs_plan(&entries, &canon_root)?;
+            let mut allowed_devs = HashSet::with_capacity(plan.allowed_mount_points.len());
+            for mp in &plan.allowed_mount_points {
+                if let Ok(st) = statat(rustix::fs::CWD, Path::new(mp), AtFlags::empty()) {
+                    allowed_devs.insert(st.st_dev as u64);
+                }
+            }
+            let root_fsid = statvfs(&canon_root)
+                .ok()
+                .map(|vfs| vfs.f_fsid)
+                .filter(|&id| id != 0);
+            Some(Box::new(BtrfsSameFsMatcher {
+                plan,
+                allowed_devs,
+                dynamic_allowed_devs: RwLock::new(HashSet::new()),
+                root_fsid,
+                scan_root: root_path.to_path_buf(),
+                canon_root,
+            }))
         }
     }
 
-    /// Real Linux [`DeviceProbe`] inspecting `/sys/dev/block` and `dm-*/slaves/`.
+    struct BtrfsSameFsMatcher {
+        plan: BtrfsSameFsPlan,
+        allowed_devs: HashSet<u64>,
+        dynamic_allowed_devs: RwLock<HashSet<u64>>,
+        root_fsid: Option<u64>,
+        scan_root: PathBuf,
+        canon_root: PathBuf,
+    }
+
+    impl SameFsMatcher for BtrfsSameFsMatcher {
+        fn is_same_fs_dir(&self, child_path: &Path, entry_dev: u64) -> bool {
+            let lookup_owned;
+            let lookup_path = if self.canon_root != self.scan_root {
+                if let Ok(rel) = child_path.strip_prefix(&self.scan_root) {
+                    lookup_owned = self.canon_root.join(rel);
+                    lookup_owned.as_path()
+                } else {
+                    child_path
+                }
+            } else {
+                child_path
+            };
+            let raw = lookup_path.to_string_lossy();
+            let norm = trim_trailing_posix_slash(raw.as_ref());
+            if self.plan.blocked_mount_points.contains(norm) {
+                return false;
+            }
+            if self.plan.allowed_mount_points.contains(norm)
+                || self.allowed_devs.contains(&entry_dev)
+            {
+                return true;
+            }
+            if self
+                .dynamic_allowed_devs
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&entry_dev)
+            {
+                return true;
+            }
+            let Some(root_fsid) = self.root_fsid else {
+                return false;
+            };
+            let matched = rustix::fs::statfs(child_path)
+                .is_ok_and(|fs| (fs.f_type as u32) == BTRFS_SUPER_MAGIC)
+                && rustix::fs::statvfs(child_path).is_ok_and(|vfs| vfs.f_fsid == root_fsid);
+            if matched {
+                self.dynamic_allowed_devs
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .insert(entry_dev);
+            }
+            matched
+        }
+    }
+
     #[derive(Debug, Default, Clone, Copy)]
     pub struct UnixDeviceProbe;
 
@@ -506,17 +878,29 @@ mod imp {
             Self
         }
 
-        fn block_name_for_path(path: &Path) -> Option<String> {
+        fn block_name_for_path(path: &Path, mounts: &[MountEntry]) -> Option<String> {
             let st = statat(rustix::fs::CWD, path, AtFlags::empty()).ok()?;
             let major = rustix::fs::major(st.st_dev);
             let minor = rustix::fs::minor(st.st_dev);
-            let sys_link = format!("/sys/dev/block/{major}:{minor}");
-            let target = fs::read_link(sys_link).ok()?;
-            target.file_name().map(|s| s.to_string_lossy().into_owned())
+            if major != 0 {
+                let sys_link = format!("/sys/dev/block/{major}:{minor}");
+                if let Ok(target) = fs::read_link(sys_link) {
+                    if let Some(name) = target.file_name() {
+                        return Some(name.to_string_lossy().into_owned());
+                    }
+                }
+            }
+            let mount = find_mount_for_path(mounts, path)?;
+            if let Ok(canon) = fs::canonicalize(&mount.source) {
+                if let Some(name) = canon.file_name() {
+                    return Some(name.to_string_lossy().into_owned());
+                }
+            }
+            block_device_from_mount_source(&mount.source)
         }
 
-        fn physical_disks_for(path: &Path) -> Vec<String> {
-            let Some(dev) = Self::block_name_for_path(path) else {
+        fn physical_disks_for(path: &Path, mounts: &[MountEntry]) -> Vec<String> {
+            let Some(dev) = Self::block_name_for_path(path, mounts) else {
                 return Vec::new();
             };
             let base = strip_partition_suffix(&dev);
@@ -535,7 +919,13 @@ mod imp {
 
     impl DeviceProbe for UnixDeviceProbe {
         fn probe_media_type(&self, path: &Path) -> DriveMediaType {
-            let disks = Self::physical_disks_for(path);
+            let mounts = read_mountinfo_entries();
+            if let Some(mount) = find_mount_for_path(&mounts, path) {
+                if is_network_fs_type(&mount.fs_type) {
+                    return DriveMediaType::Network;
+                }
+            }
+            let disks = Self::physical_disks_for(path, &mounts);
             if disks.is_empty() {
                 return DriveMediaType::Unknown;
             }
@@ -558,11 +948,26 @@ mod imp {
         }
 
         fn physical_disk_id(&self, path: &Path) -> String {
-            let disks = Self::physical_disks_for(path);
-            disks
-                .into_iter()
-                .next()
-                .unwrap_or_else(|| "unknown".to_string())
+            let mounts = read_mountinfo_entries();
+            if let Some(mount) = find_mount_for_path(&mounts, path) {
+                if is_network_fs_type(&mount.fs_type) {
+                    return if mount.source.is_empty() {
+                        mount.mount_point.clone()
+                    } else {
+                        mount.source.clone()
+                    };
+                }
+            }
+            let disks = Self::physical_disks_for(path, &mounts);
+            if !disks.is_empty() {
+                return disks.join("+");
+            }
+            if let Ok(st) = statat(rustix::fs::CWD, path, AtFlags::empty()) {
+                let major = rustix::fs::major(st.st_dev);
+                let minor = rustix::fs::minor(st.st_dev);
+                return format!("dev-{major}:{minor}");
+            }
+            "unknown".to_string()
         }
     }
 }
@@ -580,6 +985,7 @@ mod tests {
 61 36 0:31 / /proc rw,nosuid,nodev,noexec,relatime - proc proc rw
 99 36 8:1 / /mnt/My\\040Drive\\xyz rw,relatime - btrfs /dev/sda1 rw,compress=zstd:1
 100 36 8:2 / /mnt/Документы\\0402 rw,relatime - ext4 /dev/sdb1 rw
+101 36 0:55 / /mnt/nas rw,relatime - cifs //nas/share rw
 bad line without separator
 1 2 3:4 / /short - onlyone
 abc 2 3:4 / /badid - ext4 /dev/x rw
@@ -588,7 +994,7 @@ abc 2 3:4 / /badid - ext4 /dev/x rw
 1 2 a:b / /badnum - ext4 /dev/x rw
 ";
         let entries = parse_mountinfo(sample);
-        assert_eq!(entries.len(), 4);
+        assert_eq!(entries.len(), 5);
         assert_eq!(entries[0].mount_point, "/");
         assert_eq!(entries[0].fs_type, "ext4");
         assert_eq!(entries[1].mount_point, "/proc");
@@ -598,10 +1004,26 @@ abc 2 3:4 / /badid - ext4 /dev/x rw
         assert_eq!(entries[2].fs_type, "btrfs");
         assert_eq!(entries[2].source, "/dev/sda1");
         assert_eq!(entries[3].mount_point, "/mnt/Документы 2");
+        assert_eq!(entries[4].fs_type, "cifs");
+
+        let found_nas = find_mount_for_path(&entries, Path::new("/mnt/nas/movies/a.mkv")).unwrap();
+        assert_eq!(found_nas.fs_type, "cifs");
+        assert!(is_network_fs_type(&found_nas.fs_type));
+
+        let found_btrfs =
+            find_mount_for_path(&entries, Path::new("/mnt/My Drive\\xyz/sub")).unwrap();
+        assert_eq!(found_btrfs.fs_type, "btrfs");
+        assert_eq!(
+            block_device_from_mount_source(&found_btrfs.source),
+            Some("sda1".to_string())
+        );
+
+        let found_root = find_mount_for_path(&entries, Path::new("/home/alice")).unwrap();
+        assert_eq!(found_root.mount_point, "/");
     }
 
     #[test]
-    fn is_linux_virtual_fs_filters_paths_and_types() {
+    fn is_linux_virtual_fs_and_network_fs_and_helpers() {
         assert!(is_linux_virtual_fs(Path::new("/proc"), None));
         assert!(is_linux_virtual_fs(Path::new("/proc/self/fd"), None));
         assert!(is_linux_virtual_fs(Path::new("/sys/block"), None));
@@ -615,6 +1037,26 @@ abc 2 3:4 / /badid - ext4 /dev/x rw
         assert!(is_linux_virtual_fs(Path::new("/sys/fs/bpf"), Some("bpf")));
         assert!(!is_linux_virtual_fs(Path::new("/home"), Some("btrfs")));
         assert!(!is_linux_virtual_fs(Path::new("/data"), Some("ext4")));
+
+        assert!(is_network_fs_type("nfs"));
+        assert!(is_network_fs_type("nfs4"));
+        assert!(is_network_fs_type("CIFS"));
+        assert!(is_network_fs_type("smb3"));
+        assert!(is_network_fs_type("fuse.sshfs"));
+        assert!(!is_network_fs_type("btrfs"));
+        assert!(!is_network_fs_type("ext4"));
+
+        assert!(is_posix_special_mode(0o010_000));
+        assert!(is_posix_special_mode(0o020_000));
+        assert!(is_posix_special_mode(0o060_000));
+        assert!(is_posix_special_mode(0o140_000));
+        assert!(!is_posix_special_mode(0o100_000));
+        assert!(!is_posix_special_mode(0o040_000));
+
+        assert_eq!(statvfs_block_unit(4096, 8192), 4096);
+        assert_eq!(statvfs_block_unit(0, 8192), 8192);
+        assert_eq!(block_device_from_mount_source("/dev/mapper/vg-root"), Some("vg-root".to_string()));
+        assert_eq!(block_device_from_mount_source("proc"), None);
     }
 
     #[test]
@@ -645,7 +1087,6 @@ abc 2 3:4 / /badid - ext4 /dev/x rw
         });
         assert_eq!(disks, vec!["nvme0n1".to_string(), "sda".to_string()]);
 
-        // Cycle protection must terminate cleanly.
         let cyclic = resolve_dm_slaves("dm-a", &|dev| match dev {
             "dm-a" => vec!["dm-b".to_string()],
             "dm-b" => vec!["dm-a".to_string()],
@@ -658,5 +1099,60 @@ abc 2 3:4 / /badid - ext4 /dev/x rw
     fn blocks_to_allocated_bytes_uses_512_byte_units() {
         assert_eq!(blocks_to_allocated_bytes(0), 0);
         assert_eq!(blocks_to_allocated_bytes(8), 4096);
+    }
+
+    #[test]
+    fn build_btrfs_same_fs_plan_allows_disjoint_subvolumes_and_blocks_cycles_and_foreign_mounts() {
+        let sample = "\
+30 1 0:28 /root / rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/root
+62 30 0:28 /home /home rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/home
+63 30 0:28 /var_log /var/log rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/var_log
+64 30 0:28 / /mnt/btrfs-top rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/
+65 30 0:28 /home /mnt/home-dup rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/home
+66 30 0:28 /home/alice/data /srv/data-bind rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/home
+67 30 0:28 /root /mnt/root-bind rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/root
+68 30 0:39 / /mnt/disk2 rw,relatime - btrfs /dev/sdb1 rw
+69 30 259:2 / /boot rw,relatime - ext4 /dev/nvme0n1p2 rw
+70 30 0:21 / /proc rw,nosuid - proc proc rw
+71 30 0:28 /over /mnt/overmounted rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/over
+72 71 0:45 / /mnt/overmounted rw,relatime - tmpfs tmpfs rw
+";
+        let entries = parse_mountinfo(sample);
+        assert_eq!(entries[0].mount_root, "/root");
+        assert_eq!(entries[1].mount_root, "/home");
+
+        let plan = build_btrfs_same_fs_plan(&entries, Path::new("/")).unwrap();
+        assert!(plan.allowed_mount_points.contains("/home"));
+        assert!(plan.allowed_mount_points.contains("/var/log"));
+        assert!(!plan.allowed_mount_points.contains("/mnt/btrfs-top"));
+        assert!(!plan.allowed_mount_points.contains("/mnt/home-dup"));
+        assert!(!plan.allowed_mount_points.contains("/srv/data-bind"));
+        assert!(!plan.allowed_mount_points.contains("/mnt/root-bind"));
+        assert!(!plan.allowed_mount_points.contains("/mnt/disk2"));
+        assert!(!plan.allowed_mount_points.contains("/boot"));
+        assert!(!plan.allowed_mount_points.contains("/proc"));
+        assert!(!plan.allowed_mount_points.contains("/mnt/overmounted"));
+
+        assert!(plan.blocked_mount_points.contains("/mnt/btrfs-top"));
+        assert!(plan.blocked_mount_points.contains("/mnt/home-dup"));
+        assert!(plan.blocked_mount_points.contains("/srv/data-bind"));
+        assert!(plan.blocked_mount_points.contains("/mnt/root-bind"));
+        assert!(plan.blocked_mount_points.contains("/mnt/disk2"));
+        assert!(plan.blocked_mount_points.contains("/boot"));
+        assert!(plan.blocked_mount_points.contains("/proc"));
+        assert!(plan.blocked_mount_points.contains("/mnt/overmounted"));
+
+        assert!(build_btrfs_same_fs_plan(&entries, Path::new("/boot")).is_none());
+
+        let subfolder_sample = "\
+62 30 0:28 /home /home rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/home
+73 62 0:28 /home /home/alice/loop rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/home
+74 62 0:28 /extra /home/alice/extra rw,relatime - btrfs /dev/nvme0n1p3 rw,subvol=/extra
+";
+        let sub_entries = parse_mountinfo(subfolder_sample);
+        let sub_plan = build_btrfs_same_fs_plan(&sub_entries, Path::new("/home/alice")).unwrap();
+        assert!(!sub_plan.allowed_mount_points.contains("/home/alice/loop"));
+        assert!(sub_plan.blocked_mount_points.contains("/home/alice/loop"));
+        assert!(sub_plan.allowed_mount_points.contains("/home/alice/extra"));
     }
 }

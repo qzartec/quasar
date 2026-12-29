@@ -1,25 +1,79 @@
-//! Geometry cache preventing redundant sunburst layout recomputation on hover or idle frames.
-
 use troy_model::NodeId;
 
-use crate::layout::SunburstLayout;
+use crate::layout::{Point2, SunburstConfig, SunburstLayout};
 
-/// Cache key identifying every input that affects the static sunburst wedge geometry.
+fn canonical_f32_bits(val: f32) -> u32 {
+    if val.is_nan() {
+        0x7FC0_0000
+    } else if val == 0.0 {
+        0
+    } else {
+        val.to_bits()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct GeometryCacheKey {
+    pub tree_generation_id: u64,
     pub tree_revision: u64,
     pub root_id: NodeId,
     pub viewport_w_px: u32,
     pub viewport_h_px: u32,
+    pub center_x_bits: u32,
+    pub center_y_bits: u32,
+    pub max_radius_bits: u32,
+    pub config_hash: u64,
     pub theme_hash: u64,
     pub is_admin: bool,
     pub anim_bucket: u16,
 }
 
-/// Single-slot layout cache tracking hits and misses.
-///
-/// Hover state is intentionally excluded from [`GeometryCacheKey`] so pointer movement
-/// never triggers geometry rebuilds.
+impl GeometryCacheKey {
+    #[must_use]
+    pub const fn new(
+        tree_revision: u64,
+        root_id: NodeId,
+        viewport_w_px: u32,
+        viewport_h_px: u32,
+        theme_hash: u64,
+        is_admin: bool,
+        anim_bucket: u16,
+    ) -> Self {
+        Self {
+            tree_generation_id: 0,
+            tree_revision,
+            root_id,
+            viewport_w_px,
+            viewport_h_px,
+            center_x_bits: 0,
+            center_y_bits: 0,
+            max_radius_bits: 0,
+            config_hash: 0,
+            theme_hash,
+            is_admin,
+            anim_bucket,
+        }
+    }
+
+    #[must_use]
+    pub fn with_geometry(
+        self,
+        center: Point2,
+        max_radius: f32,
+        config: &SunburstConfig,
+        tree_generation_id: u64,
+    ) -> Self {
+        Self {
+            tree_generation_id,
+            center_x_bits: canonical_f32_bits(center.x),
+            center_y_bits: canonical_f32_bits(center.y),
+            max_radius_bits: canonical_f32_bits(max_radius),
+            config_hash: config.config_hash(),
+            ..self
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct LayoutCache {
     last_key: Option<GeometryCacheKey>,
@@ -29,7 +83,6 @@ pub struct LayoutCache {
 }
 
 impl LayoutCache {
-    /// Creates an empty cache.
     #[must_use]
     pub const fn new() -> Self {
         Self {
@@ -40,31 +93,26 @@ impl LayoutCache {
         }
     }
 
-    /// Number of cache hits since creation.
     #[must_use]
     pub const fn hits(&self) -> u64 {
         self.hits
     }
 
-    /// Number of cache misses since creation.
     #[must_use]
     pub const fn misses(&self) -> u64 {
         self.misses
     }
 
-    /// Drops the cached layout while preserving hit/miss counters.
     pub fn invalidate(&mut self) {
         self.last_key = None;
         self.last_layout = None;
     }
 
-    /// Returns a reference to the cached layout if present.
     #[must_use]
     pub const fn cached_layout(&self) -> Option<&SunburstLayout> {
         self.last_layout.as_ref()
     }
 
-    /// Returns the cached layout for `key`, or invokes `compute` once and stores the result.
     pub fn get_or_compute(
         &mut self,
         key: GeometryCacheKey,
@@ -72,19 +120,19 @@ impl LayoutCache {
     ) -> &SunburstLayout {
         if self.last_key == Some(key) && self.last_layout.is_some() {
             self.hits += 1;
-        } else {
-            self.misses += 1;
-            self.last_layout = Some(compute());
-            self.last_key = Some(key);
+            if let Some(ref layout) = self.last_layout {
+                return layout;
+            }
         }
-        self.last_layout.as_ref().expect("layout populated above")
+        self.misses += 1;
+        self.last_key = Some(key);
+        self.last_layout.insert(compute())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::layout::Point2;
 
     fn dummy_layout(root_id: NodeId, bytes: u64) -> SunburstLayout {
         SunburstLayout {
@@ -98,15 +146,8 @@ mod tests {
     }
 
     fn base_key() -> GeometryCacheKey {
-        GeometryCacheKey {
-            tree_revision: 1,
-            root_id: NodeId::ROOT,
-            viewport_w_px: 1280,
-            viewport_h_px: 800,
-            theme_hash: 0xDEAD_BEEF,
-            is_admin: false,
-            anim_bucket: 0,
-        }
+        GeometryCacheKey::new(1, NodeId::ROOT, 1280, 800, 0xDEAD_BEEF, false, 0)
+            .with_geometry(Point2::new(640.0, 400.0), 300.0, &SunburstConfig::default(), 1)
     }
 
     #[test]
@@ -128,7 +169,6 @@ mod tests {
         assert_eq!(cache.hits(), 0);
         assert_eq!(calls, 1);
 
-        // Repeated calls (e.g. hover frames) hit the cache without recomputing.
         let l2 = cache.get_or_compute(key, || {
             calls += 1;
             dummy_layout(NodeId::ROOT, 9999)
@@ -138,7 +178,6 @@ mod tests {
         assert_eq!(cache.misses(), 1);
         assert_eq!(calls, 1);
 
-        // Mutating any key field causes a miss and recompute.
         let resized = GeometryCacheKey {
             viewport_w_px: 1920,
             ..key
@@ -151,7 +190,44 @@ mod tests {
         assert_eq!(cache.misses(), 2);
         assert_eq!(calls, 2);
 
-        // Invalidate forces a recompute on the same key.
+        let shifted_center = key.with_geometry(
+            Point2::new(640.25, 400.0),
+            300.0,
+            &SunburstConfig::default(),
+            1,
+        );
+        assert_ne!(shifted_center, key);
+        let _ = cache.get_or_compute(shifted_center, || {
+            calls += 1;
+            dummy_layout(NodeId::ROOT, 2500)
+        });
+        assert_eq!(cache.misses(), 3);
+
+        let different_gen = key.with_geometry(
+            Point2::new(640.0, 400.0),
+            300.0,
+            &SunburstConfig::default(),
+            2,
+        );
+        assert_ne!(different_gen, key);
+        let _ = cache.get_or_compute(different_gen, || {
+            calls += 1;
+            dummy_layout(NodeId::ROOT, 2750)
+        });
+        assert_eq!(cache.misses(), 4);
+
+        let cfg2 = SunburstConfig {
+            max_rings: 7,
+            ..SunburstConfig::default()
+        };
+        let different_cfg = key.with_geometry(Point2::new(640.0, 400.0), 300.0, &cfg2, 1);
+        assert_ne!(different_cfg, key);
+        let _ = cache.get_or_compute(different_cfg, || {
+            calls += 1;
+            dummy_layout(NodeId::ROOT, 2900)
+        });
+        assert_eq!(cache.misses(), 5);
+
         cache.invalidate();
         assert!(cache.cached_layout().is_none());
         let l4 = cache.get_or_compute(resized, || {
@@ -159,7 +235,25 @@ mod tests {
             dummy_layout(NodeId::ROOT, 3000)
         });
         assert_eq!(l4.total_bytes, 3000);
-        assert_eq!(cache.misses(), 3);
-        assert_eq!(calls, 3);
+        assert_eq!(cache.misses(), 6);
+        assert_eq!(calls, 6);
+    }
+
+    #[test]
+    fn canonicalizes_zero_and_nan_in_geometry_key() {
+        let base = GeometryCacheKey::new(1, NodeId::ROOT, 800, 600, 1, false, 0);
+        let cfg = SunburstConfig::default();
+        let neg_zero = base.with_geometry(Point2::new(-0.0, 0.0), -0.0, &cfg, 1);
+        let pos_zero = base.with_geometry(Point2::new(0.0, -0.0), 0.0, &cfg, 1);
+        assert_eq!(neg_zero, pos_zero);
+
+        let nan1 = base.with_geometry(Point2::new(f32::NAN, 1.0), f32::NAN, &cfg, 1);
+        let nan2 = base.with_geometry(
+            Point2::new(f32::from_bits(0x7FC0_0001), 1.0),
+            f32::from_bits(0x7FC0_0002),
+            &cfg,
+            1,
+        );
+        assert_eq!(nan1, nan2);
     }
 }

@@ -634,25 +634,29 @@ impl NFSFileSystem for FileSystem {
 
     async fn read(&self, id: u64, offset: u64, count: u32) -> Result<(Vec<u8>, bool), nfsstat3> {
         let mut file = self.lock()?.open_node(id)?;
-        let meta = file.metadata().map_err(io_error)?;
-        if meta.is_dir() {
-            return Err(nfsstat3::NFS3ERR_ISDIR);
-        }
-        if !meta.is_file() {
-            return Err(nfsstat3::NFS3ERR_INVAL);
-        }
-        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-        let mut data = vec![0; count.min(1024 * 1024) as usize];
-        let mut read = 0;
-        while read < data.len() {
-            let size = file.read(&mut data[read..]).map_err(io_error)?;
-            if size == 0 {
-                break;
+        tokio::task::spawn_blocking(move || {
+            let meta = file.metadata().map_err(io_error)?;
+            if meta.is_dir() {
+                return Err(nfsstat3::NFS3ERR_ISDIR);
             }
-            read += size;
-        }
-        data.truncate(read);
-        Ok((data, offset.saturating_add(read as u64) >= meta.len()))
+            if !meta.is_file() {
+                return Err(nfsstat3::NFS3ERR_INVAL);
+            }
+            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            let mut data = vec![0; count.min(1024 * 1024) as usize];
+            let mut read = 0;
+            while read < data.len() {
+                let size = file.read(&mut data[read..]).map_err(io_error)?;
+                if size == 0 {
+                    break;
+                }
+                read += size;
+            }
+            data.truncate(read);
+            Ok((data, offset.saturating_add(read as u64) >= meta.len()))
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
     }
 
     async fn write(&self, id: u64, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
@@ -660,12 +664,16 @@ impl NFSFileSystem for FileSystem {
         if data.len() > 1024 * 1024 || offset.checked_add(data.len() as u64).is_none() {
             return Err(nfsstat3::NFS3ERR_INVAL);
         }
-        let ns = self.lock()?;
-        let mut file = ns.writable_file(id)?;
-        file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
-        file.write_all(data).map_err(io_error)?;
-        file.sync_all().map_err(io_error)?;
-        attributes(&file, id, self.writable)
+        let mut file = self.lock()?.writable_file(id)?;
+        let payload = data.to_vec();
+        let writable = self.writable;
+        tokio::task::spawn_blocking(move || {
+            file.seek(SeekFrom::Start(offset)).map_err(io_error)?;
+            file.write_all(&payload).map_err(io_error)?;
+            attributes(&file, id, writable)
+        })
+        .await
+        .map_err(|_| nfsstat3::NFS3ERR_IO)?
     }
 
     async fn create(

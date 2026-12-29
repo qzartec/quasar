@@ -342,12 +342,24 @@ impl Manager {
         }
     }
 
+    pub fn next_reconnect_delay(&self, now: Instant) -> Option<Duration> {
+        self.entries
+            .iter()
+            .filter(|entry| entry.desired)
+            .filter_map(|entry| entry.reconnect_due)
+            .map(|due| due.saturating_duration_since(now))
+            .min()
+    }
+
     pub fn show(
         &mut self,
         ctx: &egui::Context,
         sessions: &[Session],
         agent_socket: Option<&std::path::Path>,
     ) {
+        if let Some(delay) = self.next_reconnect_delay(Instant::now()) {
+            ctx.request_repaint_after(delay.min(Duration::from_secs(1)));
+        }
         if !self.visible {
             return;
         }
@@ -520,7 +532,10 @@ impl Manager {
                                 &mut *entry.reply,
                             );
                             let submit = ui
-                                .button(crate::i18n::text("msg.ceb68a9287da00d8"))
+                                .add_enabled(
+                                    !process.ended,
+                                    egui::Button::new(crate::i18n::text("msg.ceb68a9287da00d8")),
+                                )
                                 .clicked()
                                 || (response.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter)));

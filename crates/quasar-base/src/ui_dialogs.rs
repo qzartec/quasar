@@ -478,8 +478,17 @@ static CURRENT_NATIVE_PARENT: std::sync::atomic::AtomicIsize =
     std::sync::atomic::AtomicIsize::new(0);
 static EXTERNAL_MODAL_COUNT: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
+static EXTERNAL_MODAL_SINCE_MS: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+pub const EXTERNAL_MODAL_STUCK_TIMEOUT_MS: u64 = 60_000;
 static WRAPPER_MODAL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+
+fn monotonic_now_ms() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = EPOCH.get_or_init(std::time::Instant::now);
+    start.elapsed().as_millis().min(u64::MAX as u128) as u64
+}
 
 pub fn register_main_window(cc: &eframe::CreationContext<'_>) {
     #[cfg(windows)]
@@ -953,22 +962,56 @@ fn apply_native_enabled() {
 }
 
 pub fn external_modal_active() -> bool {
-    EXTERNAL_MODAL_COUNT.load(std::sync::atomic::Ordering::Relaxed) != 0
+    let count = EXTERNAL_MODAL_COUNT.load(std::sync::atomic::Ordering::Relaxed);
+    if count == 0 {
+        return false;
+    }
+    let since = EXTERNAL_MODAL_SINCE_MS.load(std::sync::atomic::Ordering::Relaxed);
+    if since != 0 && monotonic_now_ms().saturating_sub(since) >= EXTERNAL_MODAL_STUCK_TIMEOUT_MS {
+        force_release_stuck_external_modals();
+        return false;
+    }
+    true
 }
+
+pub fn force_release_stuck_external_modals() -> bool {
+    let prev = EXTERNAL_MODAL_COUNT.swap(0, std::sync::atomic::Ordering::Relaxed);
+    EXTERNAL_MODAL_SINCE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+    if prev > 0 {
+        apply_native_enabled();
+        true
+    } else {
+        false
+    }
+}
+
 #[cfg_attr(not(test), allow(dead_code))]
 pub struct ExternalModal;
 #[cfg_attr(not(test), allow(dead_code))]
 impl ExternalModal {
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn acquire() -> Self {
-        EXTERNAL_MODAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let prev = EXTERNAL_MODAL_COUNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if prev == 0 {
+            let now = monotonic_now_ms().max(1);
+            EXTERNAL_MODAL_SINCE_MS.store(now, std::sync::atomic::Ordering::Relaxed);
+        }
         apply_native_enabled();
         Self
     }
 }
 impl Drop for ExternalModal {
     fn drop(&mut self) {
-        EXTERNAL_MODAL_COUNT.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        let prev = EXTERNAL_MODAL_COUNT
+            .try_update(
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+                |cur| Some(cur.saturating_sub(1)),
+            )
+            .unwrap_or(0);
+        if prev <= 1 {
+            EXTERNAL_MODAL_SINCE_MS.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
         apply_native_enabled();
     }
 }
@@ -1112,10 +1155,7 @@ fn register_owner(ctx: &Context, viewport: ViewportId) {
             .get(&viewport)
             .is_some_and(|(_, live)| *live)
         {
-            registry.next_generation = registry
-                .next_generation
-                .checked_add(1)
-                .expect("owner generation exhausted");
+            registry.next_generation = registry.next_generation.wrapping_add(1).max(1);
             registry
                 .windows
                 .insert(viewport, (registry.next_generation, true));
@@ -1399,6 +1439,17 @@ fn focus_tool_viewport(ctx: &Context, viewport: ViewportId) {
 
 pub fn focus_existing_dialog(ctx: &Context, id: Id) {
     focus_tool_viewport(ctx, ViewportId::from_hash_of(("codebase-dialog", id)));
+}
+
+pub fn is_viewport_focused(ctx: &Context, viewport: ViewportId) -> bool {
+    ctx.input(|input| {
+        input
+            .raw
+            .viewports
+            .get(&viewport)
+            .and_then(|info| info.focused)
+            .unwrap_or(false)
+    })
 }
 
 fn default_automation_key(id: Id) -> String {
@@ -1901,10 +1952,9 @@ fn claim_modal_with_owner(
             }
             data.insert_temp(Id::unique("modal-suspended"), suspended);
         }
-        let active = if active.is_none() || replacing {
-            viewport
-        } else {
-            active.unwrap()
+        let active = match active {
+            Some(existing) if !replacing => existing,
+            _ => viewport,
         };
         data.insert_temp(Id::unique("modal-next-seen"), seen);
         data.insert_temp(Id::unique("modal-next-viewport"), active);
@@ -2219,6 +2269,10 @@ impl<'a> Window<'a> {
         focus_existing_dialog(ctx, self.id);
     }
 
+    pub fn is_focused(&self, ctx: &Context) -> bool {
+        is_viewport_focused(ctx, self.viewport_id())
+    }
+
     pub fn request_modeless_close(&self, ctx: &Context) -> bool {
         let viewport = self.viewport_id();
         if ctx.embed_viewports() || !ctx.input(|input| input.raw.viewports.contains_key(&viewport)) {
@@ -2481,6 +2535,7 @@ impl<'a> Window<'a> {
             });
             if self.close_on_escape
                 && !escape_suppressed
+                && !egui::Popup::is_any_open(ctx)
                 && self.open.is_some()
                 && embedded_enabled
                 && ctx.input_mut(|input| {
@@ -2565,6 +2620,7 @@ impl<'a> Window<'a> {
                 });
                 if self.close_on_escape
                     && !escape_suppressed
+                    && !egui::Popup::is_any_open(ctx)
                     && self.open.is_some()
                     && embedded_enabled
                     && ctx.input_mut(|input| {
@@ -2734,6 +2790,7 @@ impl<'a> Window<'a> {
             }
             let escape_close = self.close_on_escape
                 && !escape_suppressed
+                && !egui::Popup::is_any_open(ctx)
                 && self.open.is_some()
                 && enabled
                 && ctx

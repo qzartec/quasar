@@ -143,7 +143,7 @@ impl Operation {
     pub fn is_transfer(&self) -> bool {
         matches!(self, Self::Upload { .. } | Self::Download { .. })
     }
-    fn can_retry(&self) -> bool {
+    pub(crate) fn can_retry(&self) -> bool {
         matches!(
             self,
             Self::List(_)
@@ -220,6 +220,7 @@ pub enum NoticeKind {
     ClearTransfer,
     FtpUploadCleanup,
     FtpDownloadCleanup,
+    #[allow(dead_code)]
     RetainedBackup,
 }
 impl NoticeKind {
@@ -234,6 +235,7 @@ impl NoticeKind {
         }
     }
 }
+#[allow(dead_code)]
 pub(crate) fn retained_backup_notice(send: &EventSender, path: &str) -> Result<()> {
     let error = Arc::new(anyhow::anyhow!(path.to_owned()));
     let kind = NoticeKind::RetainedBackup;
@@ -2006,7 +2008,7 @@ pub(crate) fn enable_tcp_keepalive(stream: &TcpStream, interval_seconds: u16) ->
     };
     if rc == 0 {
         const TCP_MAXRT: i32 = 5;
-        let max_rt_secs: u32 = 600;
+        let max_rt_secs: u32 = 25;
         // SAFETY: `sock` is a live WinSock socket owned by `stream`, and `max_rt_secs` is a valid 4-byte `u32` buffer for `TCP_MAXRT`.
         let _ = unsafe {
             setsockopt(
@@ -4861,7 +4863,7 @@ fn authenticate_session(
     }
     log_connect(log, "Authentication succeeded.");
     let keepalive = profile.effective_keepalive_seconds().max(2);
-    session.set_keepalive(false, u32::from(keepalive));
+    session.set_keepalive(true, u32::from(keepalive));
     Ok(AuthOutcome {
         session,
         authentication,
@@ -5344,11 +5346,12 @@ impl Worker<'_> {
         request: &Request,
         reconnected: &mut bool,
     ) -> Result<()> {
-        for attempt in 0..=2u8 {
+        const MAX_RETRIES: u8 = 5;
+        for attempt in 0..=MAX_RETRIES {
             check_cancel(self.stop, &request.cancel)?;
             if transport.is_none() {
-                if attempt > 0 {
-                    let seconds = 1 << (attempt - 1);
+                if attempt > 1 {
+                    let seconds = 1u8 << (attempt - 2).min(3);
                     self.send.send(Event::Retrying {
                         id: request.id,
                         attempt,
@@ -5359,13 +5362,19 @@ impl Worker<'_> {
                         check_cancel(self.stop, &request.cancel)?;
                         thread::sleep(Duration::from_millis(50));
                     }
+                } else if attempt == 1 {
+                    self.send.send(Event::Retrying {
+                        id: request.id,
+                        attempt,
+                        seconds: 0,
+                    })?;
                 }
                 match self.connect(true, true) {
                     Ok(connected) => {
                         *transport = Some(connected);
                         *reconnected = true;
                     }
-                    Err(error) if attempt < 2 && transient(&error) => continue,
+                    Err(error) if attempt < MAX_RETRIES && transient(&error) => continue,
                     Err(error) => {
                         return Err(error
                             .context(crate::file_ops::LocalizedFileError("msg.2fa21fc970a72302")))
@@ -5394,7 +5403,7 @@ impl Worker<'_> {
                     self.close_broken(transport);
                     if error.downcast_ref::<UnconfirmedRename>().is_none()
                         && request.operation.can_retry()
-                        && attempt < 2
+                        && attempt < MAX_RETRIES
                     {
                         continue;
                     }
@@ -5402,7 +5411,9 @@ impl Worker<'_> {
             }
             return result;
         }
-        unreachable!("retry loop returns on the last attempt")
+        Err(anyhow::anyhow!(crate::file_ops::LocalizedFileError(
+            "msg.2fa21fc970a72302"
+        )))
     }
 
     fn close_broken(&self, transport: &mut Option<Transport>) {
@@ -5432,11 +5443,12 @@ fn transient_ssh(error: &ssh2::Error) -> bool {
     )
 }
 
-fn transient(error: &anyhow::Error) -> bool {
+pub(crate) fn transient(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
-        cause
-            .downcast_ref::<ssh2::Error>()
-            .is_some_and(transient_ssh)
+        cause.downcast_ref::<StallTimeout>().is_some()
+            || cause
+                .downcast_ref::<ssh2::Error>()
+                .is_some_and(transient_ssh)
             || cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
                 use std::io::ErrorKind::*;
                 matches!(
@@ -5659,6 +5671,7 @@ fn privileged_write_inner(path: &str, use_pty: bool) -> String {
              fi; \
              if [ -n \"$mode\" ]; then chmod -- \"$mode\" \"$sibling\" 2>/dev/null || true; fi; \
              chcon --reference=\"$target\" \"$sibling\" 2>/dev/null || true; \
+             sync -- \"$sibling\" 2>/dev/null || sync 2>/dev/null || true; \
              cmp -s -- \"$work/expected\" \"$target\" || exit 73; \
              if mv -f -- \"$sibling\" \"$target\" 2>/dev/null; then \
                sibling=''; \
@@ -5669,7 +5682,12 @@ fn privileged_write_inner(path: &str, use_pty: bool) -> String {
            sibling=''; \
          fi; \
          cmp -s -- \"$work/expected\" \"$target\" || exit 73; \
-         cat -- \"$work/staged\" > \"$target\" || exit 74",
+         cp -p -- \"$target\" \"$work/orig\" || exit 74; \
+         if ! cat -- \"$work/staged\" > \"$target\"; then \
+           cat -- \"$work/orig\" > \"$target\" 2>/dev/null || true; \
+           exit 74; \
+         fi; \
+         sync -- \"$target\" 2>/dev/null || sync 2>/dev/null || true",
         stty_prefix = stty_prefix,
         target = shell_quote(path),
     )
@@ -5975,6 +5993,7 @@ fn atomic_write_text(
     result
 }
 
+#[allow(dead_code)]
 fn inplace_write_text(
     sftp: &Sftp,
     path: &str,
@@ -5987,24 +6006,60 @@ fn inplace_write_text(
     if read_text_cancellable(sftp, path, stop, cancel)? != original {
         bail!(crate::file_ops::LocalizedFileError("msg.402a437ce6a1ef86"));
     }
-    let mut file = sftp.open_mode(
-        Path::new(path),
-        OpenFlags::WRITE | OpenFlags::TRUNCATE,
-        0o644,
-        OpenType::File,
-    )?;
-    for chunk in text.as_bytes().chunks(65536) {
-        check_cancel(stop, cancel)?;
-        file.write_all(chunk)?;
-    }
-    let synced = file.fsync();
-    let closed = file.close();
-    if let Err(error) = synced {
-        if error.code() != ssh2::ErrorCode::SFTP(8) {
-            return Err(error.into());
+    let backup_dir = "/tmp/.qz-edit-backup";
+    let _ = sftp.mkdir(Path::new(backup_dir), 0o700);
+    let mut digest = Sha256::new();
+    digest.update(path.as_bytes());
+    let backup_path = format!("{backup_dir}/{:x}.bak", digest.finalize());
+    {
+        let mut bak = sftp.open_mode(
+            Path::new(&backup_path),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::TRUNCATE,
+            0o600,
+            OpenType::File,
+        )?;
+        for chunk in original.as_bytes().chunks(65536) {
+            check_cancel(stop, cancel)?;
+            bak.write_all(chunk)?;
         }
+        let _ = bak.fsync();
+        bak.close()?;
     }
-    closed?;
+    let write_res = (|| -> Result<()> {
+        let mut file = sftp.open_mode(
+            Path::new(path),
+            OpenFlags::WRITE | OpenFlags::TRUNCATE,
+            0o644,
+            OpenType::File,
+        )?;
+        for chunk in text.as_bytes().chunks(65536) {
+            check_cancel(stop, cancel)?;
+            file.write_all(chunk)?;
+        }
+        let synced = file.fsync();
+        let closed = file.close();
+        if let Err(error) = synced {
+            if error.code() != ssh2::ErrorCode::SFTP(8) {
+                return Err(error.into());
+            }
+        }
+        closed?;
+        Ok(())
+    })();
+    if write_res.is_err() {
+        if let Ok(mut restore) = sftp.open_mode(
+            Path::new(path),
+            OpenFlags::WRITE | OpenFlags::TRUNCATE,
+            0o644,
+            OpenType::File,
+        ) {
+            let _ = restore.write_all(original.as_bytes());
+            let _ = restore.fsync();
+            let _ = restore.close();
+        }
+        return write_res;
+    }
+    let _ = sftp.unlink(Path::new(&backup_path));
     Ok(())
 }
 
@@ -6855,7 +6910,10 @@ fn execute_write_text(
     }
 
     if try_sftp {
-        let sftp = transport.sftp.as_ref().expect("sftp checked");
+        let sftp = transport
+            .sftp
+            .as_ref()
+            .context(crate::file_ops::LocalizedFileError("msg.407c000658e77010"))?;
         match read_text_cancellable(sftp, &target_path, stop, cancel) {
             Ok(current) if current != original => {
                 bail!(crate::file_ops::LocalizedFileError("msg.402a437ce6a1ef86"));
@@ -6866,16 +6924,7 @@ fn execute_write_text(
                         send.send(Event::TextSaved(path.to_owned()))?;
                         return Ok(());
                     }
-                    Err(err) if is_sftp_permission_denied(&err) => {
-                        match inplace_write_text(sftp, &target_path, text, original, stop, cancel) {
-                            Ok(()) => {
-                                send.send(Event::TextSaved(path.to_owned()))?;
-                                return Ok(());
-                            }
-                            Err(inplace_err) if is_sftp_permission_denied(&inplace_err) => {}
-                            Err(inplace_err) => return Err(inplace_err),
-                        }
-                    }
+                    Err(err) if is_sftp_permission_denied(&err) => {}
                     Err(err) => return Err(err),
                 }
             }
@@ -7347,72 +7396,61 @@ fn execute(
             staged,
             directory,
         } => {
-            let temp = tempfile::tempdir()?;
-            let checked = temp.path().join("verified-source");
+            let sftp = transport
+                .sftp
+                .as_ref()
+                .context(crate::file_ops::LocalizedFileError("msg.407c000658e77010"))?;
             let token = Checkpoint::new(Stamp {
                 size: 0,
                 modified_ns: None,
             })?;
             let captured = format!("{}.move", token.remote_path(path));
-            {
-                let sftp = transport
-                    .sftp
-                    .as_ref()
-                    .context(crate::file_ops::LocalizedFileError("msg.407c000658e77010"))?;
-                sftp.rename(
-                    Path::new(path),
-                    Path::new(&captured),
-                    Some(RenameFlags::empty()),
-                )?;
-            }
-            let download = Request {
-                id: request.id,
-                cancel: request.cancel.clone(),
-                completion: None,
-                operation: Operation::Download {
-                    remote: captured.clone(),
-                    local: checked.clone(),
-                    directory: *directory,
-                    options: Options {
-                        preserve_time: false,
-                        resume: false,
-                        overwrite: false,
-                    },
-                    protocol: FileProtocol::Sftp,
-                },
+            let before_stamp = if !*directory {
+                let (_, staged_size) = crate::remote_external_edit::sha256_file_with_size(staged)?;
+                let before = remote_metadata(sftp, path)?
+                    .context(crate::file_ops::LocalizedFileError("msg.2c6f4c614124fbf5"))?;
+                if !before.is_file() || before.size != Some(staged_size) {
+                    bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+                }
+                Some(remote_stamp(&before)?)
+            } else {
+                None
             };
+            sftp.rename(
+                Path::new(path),
+                Path::new(&captured),
+                Some(RenameFlags::empty()),
+            )?;
             let result = (|| -> Result<()> {
-                execute(transport, identity, &download, send, stop)?;
-                crate::file_ops::verify_same_tree(&checked, staged, &request.cancel)?;
                 check_cancel(stop, &request.cancel)?;
-                let sftp = transport
-                    .sftp
-                    .as_ref()
-                    .context(crate::file_ops::LocalizedFileError("msg.407c000658e77010"))?;
                 if remote_metadata(sftp, path)?.is_some() {
                     bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
                 }
-                if *directory {
-                    tree::remove(sftp, &captured, request, send, stop)?;
-                } else {
+                if let Some(expected_stamp) = before_stamp {
+                    let after = remote_metadata(sftp, &captured)?
+                        .context(crate::file_ops::LocalizedFileError("msg.2c6f4c614124fbf5"))?;
+                    if !after.is_file() || remote_stamp(&after)? != expected_stamp {
+                        bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+                    }
                     remove_remote(sftp, &captured)?;
+                } else {
+                    verify_remote_tree_matches_local(sftp, &captured, staged, stop, &request.cancel, 0)?;
+                    tree::remove(sftp, &captured, request, send, stop)?;
                 }
                 Ok(())
             })();
             if result.is_err() {
-                if let Some(sftp) = transport.sftp.as_ref() {
-                    if sftp
-                        .rename(
-                            Path::new(&captured),
-                            Path::new(path),
-                            Some(RenameFlags::empty()),
-                        )
-                        .is_err()
-                    {
-                        return result.with_context(|| {
-                            crate::tr_format!("msg.0e772a52bcd66da9", path = captured)
-                        });
-                    }
+                if sftp
+                    .rename(
+                        Path::new(&captured),
+                        Path::new(path),
+                        Some(RenameFlags::empty()),
+                    )
+                    .is_err()
+                {
+                    return result.with_context(|| {
+                        crate::tr_format!("msg.0e772a52bcd66da9", path = captured)
+                    });
                 }
             }
             return result;
@@ -8037,6 +8075,144 @@ fn finish_slot(slot: &Slot, send: &EventSender) {
     }
 }
 
+pub(super) fn sftp_publish_part(
+    sftp: &Sftp,
+    part: &str,
+    remote: &str,
+    overwrite: bool,
+) -> Result<()> {
+    let target_exists = sftp.lstat(Path::new(remote)).is_ok();
+    let flags = if overwrite && target_exists {
+        RenameFlags::OVERWRITE | RenameFlags::ATOMIC | RenameFlags::NATIVE
+    } else {
+        RenameFlags::empty()
+    };
+    match sftp.rename(Path::new(part), Path::new(remote), Some(flags)) {
+        Ok(()) => Ok(()),
+        Err(err)
+            if overwrite
+                && target_exists
+                && matches!(err.code(), ssh2::ErrorCode::SFTP(4 | 8)) =>
+        {
+            let backup = short_sibling_path(remote, ".qz-old-")?;
+            sftp.rename(
+                Path::new(remote),
+                Path::new(&backup),
+                Some(RenameFlags::empty()),
+            )
+            .map_err(|error| {
+                if transient_ssh(&error) {
+                    anyhow::Error::new(error).context(UnconfirmedRename)
+                } else {
+                    error.into()
+                }
+            })?;
+            match sftp.rename(
+                Path::new(part),
+                Path::new(remote),
+                Some(RenameFlags::empty()),
+            ) {
+                Ok(()) => {
+                    let _ = sftp.unlink(Path::new(&backup));
+                    Ok(())
+                }
+                Err(error) => {
+                    let mapped: anyhow::Error = if transient_ssh(&error) {
+                        anyhow::Error::new(error).context(UnconfirmedRename)
+                    } else {
+                        error.into()
+                    };
+                    if sftp
+                        .rename(
+                            Path::new(&backup),
+                            Path::new(remote),
+                            Some(RenameFlags::empty()),
+                        )
+                        .is_err()
+                    {
+                        return Err(mapped.context(crate::tr_format!(
+                            "msg.0e772a52bcd66da9",
+                            path = backup
+                        )));
+                    }
+                    Err(mapped)
+                }
+            }
+        }
+        Err(error) => {
+            if transient_ssh(&error) {
+                Err(anyhow::Error::new(error).context(UnconfirmedRename))
+            } else {
+                Err(error.into())
+            }
+        }
+    }
+}
+
+fn verify_remote_tree_matches_local(
+    sftp: &Sftp,
+    remote: &str,
+    local: &Path,
+    stop: &AtomicBool,
+    cancel: &AtomicBool,
+    depth: usize,
+) -> Result<()> {
+    check_cancel(stop, cancel)?;
+    if depth >= 128 {
+        bail!(crate::i18n::text("msg.49988e9f7b545d2b"));
+    }
+    let local_meta = std::fs::symlink_metadata(local)?;
+    if local_link(&local_meta) {
+        bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+    }
+    let remote_meta = remote_metadata(sftp, remote)?
+        .context(crate::file_ops::LocalizedFileError("msg.2c6f4c614124fbf5"))?;
+    if local_meta.is_file() {
+        let (_, staged_size) = crate::remote_external_edit::sha256_file_with_size(local)?;
+        if !remote_meta.is_file() || remote_meta.size != Some(staged_size) {
+            bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+        }
+        return Ok(());
+    }
+    if !local_meta.is_dir() || !remote_meta.is_dir() {
+        bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+    }
+    let mut remote_names = std::collections::BTreeSet::new();
+    for (entry_path, _) in sftp.readdir(Path::new(remote))? {
+        check_cancel(stop, cancel)?;
+        let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if name == "." || name == ".." {
+            continue;
+        }
+        remote_names.insert(name.to_owned());
+    }
+    let mut local_names = std::collections::BTreeSet::new();
+    for entry in std::fs::read_dir(local)? {
+        check_cancel(stop, cancel)?;
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| anyhow::anyhow!(crate::file_ops::LocalizedFileError("msg.70777488b7259898")))?;
+        local_names.insert(name);
+    }
+    if remote_names != local_names {
+        bail!(crate::file_ops::LocalizedFileError("msg.70777488b7259898"));
+    }
+    for name in local_names {
+        let child_remote = if remote == "/" {
+            format!("/{name}")
+        } else {
+            format!("{}/{name}", remote.trim_end_matches('/'))
+        };
+        let child_local = local.join(&name);
+        verify_remote_tree_matches_local(sftp, &child_remote, &child_local, stop, cancel, depth + 1)?;
+    }
+    Ok(())
+}
+
 fn prepare_upload(
     sftp: &Sftp,
     slot: &Slot,
@@ -8044,35 +8220,35 @@ fn prepare_upload(
     stamp: Stamp,
     resume: bool,
 ) -> Result<(String, ssh2::File, u64)> {
-    if let Some(previous) = slot.load()? {
+    if let Some(previous) = slot.load_or_clear_corrupt()? {
         let part = previous.remote_path(remote);
-        if resume {
-            previous.verify_source(stamp)?;
+        if resume && previous.verify_source(stamp).is_ok() {
             if let Some(stat) = remote_metadata(sftp, &part)? {
-                if !stat.is_file() {
-                    bail!(crate::file_ops::LocalizedFileError("msg.d72fa44de9b6bccb"));
+                if stat.is_file() {
+                    if let Ok(mut file) = sftp.open_mode(
+                        Path::new(&part),
+                        OpenFlags::READ | OpenFlags::WRITE,
+                        0,
+                        OpenType::File,
+                    ) {
+                        if let Ok(opened) = file.stat() {
+                            if opened.is_file()
+                                && opened.size == stat.size
+                                && opened.size.is_some_and(|sz| sz <= stamp.size)
+                            {
+                                if let Some(sz) = opened.size {
+                                    return Ok((part, file, sz));
+                                }
+                            }
+                        }
+                    }
                 }
-                let mut file = sftp.open_mode(
-                    Path::new(&part),
-                    OpenFlags::READ | OpenFlags::WRITE,
-                    0,
-                    OpenType::File,
-                )?;
-                let opened = file.stat()?;
-                if !opened.is_file() || opened.size != stat.size {
-                    bail!(crate::file_ops::LocalizedFileError("msg.d20e2471ee5eeb0b"));
-                }
-                return Ok((
-                    part,
-                    file,
-                    opened
-                        .size
-                        .context(crate::file_ops::LocalizedFileError("msg.54d08310c2e4c15e"))?,
-                ));
             }
+            let _ = remove_remote(sftp, &part);
+            let _ = slot.clear();
         } else {
-            remove_remote(sftp, &part)?;
-            slot.clear()?;
+            let _ = remove_remote(sftp, &part);
+            let _ = slot.clear();
         }
     }
     let checkpoint = Checkpoint::new(stamp)?;
@@ -8175,20 +8351,7 @@ fn upload(
             id: request.id,
             label: Phase::SaveFile,
         })?;
-        let target_exists = sftp.lstat(Path::new(remote)).is_ok();
-        let flags = if options.overwrite && target_exists {
-            RenameFlags::OVERWRITE | RenameFlags::ATOMIC | RenameFlags::NATIVE
-        } else {
-            RenameFlags::empty()
-        };
-        sftp.rename(Path::new(&part), Path::new(remote), Some(flags))
-            .map_err(|error| {
-                if transient_ssh(&error) {
-                    anyhow::Error::new(error).context(UnconfirmedRename)
-                } else {
-                    error.into()
-                }
-            })
+        sftp_publish_part(sftp, &part, remote, options.overwrite)
     });
     match result {
         Ok(()) => {

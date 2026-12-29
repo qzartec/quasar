@@ -1,29 +1,31 @@
-//! SSD-parallel / HDD-FIFO scan task scheduler.
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
-use std::sync::{Condvar, Mutex};
+fn lock_unpoisoned<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
+}
 use std::time::{Duration, Instant};
 
 use rayon::prelude::*;
+use troy_model::path_norm::{classify_windows_path_bytes, WindowsPathKind};
 use troy_model::DriveMediaType;
 
+use crate::engine::CancellationToken;
 use crate::traits::DeviceProbe;
 
-/// Default bounded worker concurrency for [`DriveMediaType::Network`] (SMB/NAS/remote shares).
 pub const NETWORK_DEFAULT_CONCURRENCY: usize = 6;
-/// Minimum worker concurrency when [`NetworkThrottleController`] auto-throttles on stalls/errors.
 pub const NETWORK_MIN_CONCURRENCY: usize = 2;
-/// Maximum worker concurrency for [`DriveMediaType::Network`].
 pub const NETWORK_MAX_CONCURRENCY: usize = 6;
-/// Directory read latency above which a network share is treated as stalled.
 pub const NETWORK_STALL_THRESHOLD: Duration = Duration::from_millis(750);
 
-/// Adaptive concurrency limiter for [`DriveMediaType::Network`] scans.
-///
-/// Starts at `4..=6` concurrent directory queries (default `6`) to hide LAN/VPN RTT,
-/// automatically throttling down to `2` on stalls or transient errors, and gently
-/// recovering back upward after consecutive fast completions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PermitOutcome {
+    Success,
+    Error,
+    Abandoned,
+}
+
 pub struct NetworkThrottleController {
     min_concurrency: usize,
     max_concurrency: usize,
@@ -50,7 +52,6 @@ impl Default for NetworkThrottleController {
 }
 
 impl NetworkThrottleController {
-    /// Creates a new network throttle controller clamped to valid bounds.
     #[must_use]
     pub fn new(
         initial: usize,
@@ -74,25 +75,19 @@ impl NetworkThrottleController {
         }
     }
 
-    /// Returns the currently permitted concurrency level.
     #[must_use]
     pub fn current_limit(&self) -> usize {
-        self.state
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .limit
+        lock_unpoisoned(&self.state).limit
     }
 
-    /// Records a network stall or transient error, throttling concurrency down toward `min_concurrency`.
     pub fn record_stall_or_error(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         st.clean_streak = 0;
         st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
     }
 
-    /// Records a fast, error-free directory read, gradually restoring concurrency toward `max_concurrency`.
     pub fn record_fast_success(&self) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         st.clean_streak = st.clean_streak.saturating_add(1);
         if st.clean_streak >= 16 && st.limit < self.max_concurrency {
             st.limit += 1;
@@ -101,9 +96,8 @@ impl NetworkThrottleController {
         }
     }
 
-    /// Acquires a concurrency permit, blocking while at the active limit unless `is_stopping` returns `true`.
     pub fn acquire(&self, is_stopping: impl Fn() -> bool) -> Option<NetworkPermit<'_>> {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        let mut st = lock_unpoisoned(&self.state);
         while st.in_flight >= st.limit {
             if is_stopping() {
                 return None;
@@ -125,27 +119,37 @@ impl NetworkThrottleController {
         })
     }
 
-    fn release_inner(&self, elapsed: Duration, had_error: bool) {
-        let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+    fn release_inner(&self, elapsed: Duration, outcome: PermitOutcome) {
+        let mut st = lock_unpoisoned(&self.state);
         st.in_flight = st.in_flight.saturating_sub(1);
-        if had_error {
-            st.clean_streak = 0;
-            st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
-        } else if elapsed >= self.stall_threshold {
-            st.clean_streak = 0;
-            st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
-        } else {
-            st.clean_streak = st.clean_streak.saturating_add(1);
-            if st.clean_streak >= 16 && st.limit < self.max_concurrency {
-                st.limit += 1;
+        match outcome {
+            PermitOutcome::Error => {
                 st.clean_streak = 0;
+                st.limit = st.limit.saturating_sub(2).max(self.min_concurrency);
+            }
+            PermitOutcome::Abandoned => {
+                st.clean_streak = 0;
+                if elapsed >= self.stall_threshold {
+                    st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
+                }
+            }
+            PermitOutcome::Success => {
+                if elapsed >= self.stall_threshold {
+                    st.clean_streak = 0;
+                    st.limit = st.limit.saturating_sub(1).max(self.min_concurrency);
+                } else {
+                    st.clean_streak = st.clean_streak.saturating_add(1);
+                    if st.clean_streak >= 16 && st.limit < self.max_concurrency {
+                        st.limit += 1;
+                        st.clean_streak = 0;
+                    }
+                }
             }
         }
         self.cv.notify_all();
     }
 }
 
-/// RAII concurrency permit issued by [`NetworkThrottleController::acquire`].
 pub struct NetworkPermit<'a> {
     ctrl: &'a NetworkThrottleController,
     started: Instant,
@@ -153,10 +157,14 @@ pub struct NetworkPermit<'a> {
 }
 
 impl NetworkPermit<'_> {
-    /// Marks the network operation complete, updating the adaptive concurrency window.
     pub fn finish(mut self, had_error: bool) {
         self.released = true;
-        self.ctrl.release_inner(self.started.elapsed(), had_error);
+        let outcome = if had_error {
+            PermitOutcome::Error
+        } else {
+            PermitOutcome::Success
+        };
+        self.ctrl.release_inner(self.started.elapsed(), outcome);
     }
 }
 
@@ -164,12 +172,61 @@ impl Drop for NetworkPermit<'_> {
     fn drop(&mut self) {
         if !self.released {
             self.released = true;
-            self.ctrl.release_inner(self.started.elapsed(), false);
+            self.ctrl
+                .release_inner(self.started.elapsed(), PermitOutcome::Abandoned);
         }
     }
 }
 
-/// A unit of work targeting a filesystem path on a probed drive.
+#[must_use]
+pub fn network_host_key(path: &Path) -> String {
+    let raw = path.to_string_lossy();
+    match classify_windows_path_bytes(&raw) {
+        WindowsPathKind::ExtendedUnc {
+            server_and_share_tail,
+        }
+        | WindowsPathKind::StandardUnc {
+            server_and_share_tail,
+        } => {
+            if let Some(host) = server_and_share_tail
+                .split(['\\', '/'])
+                .find(|seg| !seg.is_empty())
+            {
+                return format!("unc:{}", host.to_ascii_lowercase());
+            }
+        }
+        WindowsPathKind::ExtendedDrive { drive_letter, .. } => {
+            return format!("drive:{}", (drive_letter as char).to_ascii_lowercase());
+        }
+        _ => {}
+    }
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        return format!("drive:{}", (bytes[0] as char).to_ascii_lowercase());
+    }
+    if let Some(scheme_pos) = raw.find("://") {
+        let tail = &raw[scheme_pos + 3..];
+        let host = tail.split(['/', '\\']).next().unwrap_or(tail);
+        if !host.is_empty() {
+            return format!("uri:{}", host.to_ascii_lowercase());
+        }
+    }
+    raw.to_ascii_lowercase()
+}
+
+pub fn network_throttle_for_path(path: &Path) -> Arc<NetworkThrottleController> {
+    static REGISTRY: OnceLock<Mutex<HashMap<String, Arc<NetworkThrottleController>>>> =
+        OnceLock::new();
+    let key = network_host_key(path);
+    let mut map = lock_unpoisoned(REGISTRY.get_or_init(|| Mutex::new(HashMap::new())));
+    if map.len() >= 128 && !map.contains_key(&key) {
+        map.retain(|_, v| Arc::strong_count(v) > 1);
+    }
+    map.entry(key)
+        .or_insert_with(|| Arc::new(NetworkThrottleController::default()))
+        .clone()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScanTask<T> {
     pub id: u64,
@@ -177,44 +234,31 @@ pub struct ScanTask<T> {
     pub payload: T,
 }
 
-/// Partitioned execution plan produced by [`ScanScheduler::plan`].
 #[derive(Debug)]
 pub struct ScheduledPlan<T> {
-    /// Tasks targeting SSD/NVMe, network, cloud, or unknown media; executed in parallel.
     pub parallel_tasks: Vec<ScanTask<T>>,
-    /// Per-physical-HDD FIFO queues keyed by `physical_disk_id`.
-    /// Different queues run in parallel, but tasks inside one queue run strictly in order.
     pub hdd_queues: BTreeMap<String, Vec<ScanTask<T>>>,
 }
 
-/// Media-aware scheduler that avoids seek thrashing on rotational HDDs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct ScanScheduler;
 
 impl ScanScheduler {
-    /// Creates a new [`ScanScheduler`].
     #[must_use]
     pub const fn new() -> Self {
         Self
     }
 
-    /// Returns `true` if `media_type` requires sequential FIFO scheduling per physical disk.
     #[must_use]
     pub const fn is_sequential_media(media_type: DriveMediaType) -> bool {
         matches!(media_type, DriveMediaType::Hdd)
     }
 
-    /// Returns `true` if `media_type` uses the bounded, auto-throttling network profile.
     #[must_use]
     pub const fn is_network_media(media_type: DriveMediaType) -> bool {
         matches!(media_type, DriveMediaType::Network)
     }
 
-    /// Recommended worker concurrency for a given [`DriveMediaType`].
-    ///
-    /// - `Hdd`: `1` (strict FIFO, zero seek thrashing)
-    /// - `Network`: `6` (bounded 4..=6 with auto-throttle down to 2)
-    /// - `Ssd` / `Cloud` / `Unknown`: host parallelism clamped to `4..=16`
     #[must_use]
     pub fn recommended_concurrency(media_type: DriveMediaType) -> usize {
         match media_type {
@@ -229,7 +273,6 @@ impl ScanScheduler {
         }
     }
 
-    /// Partitions `tasks` into parallel lanes and per-HDD FIFO queues using `probe`.
     #[must_use]
     pub fn plan<T>(tasks: Vec<ScanTask<T>>, probe: &dyn DeviceProbe) -> ScheduledPlan<T> {
         let mut parallel_tasks = Vec::new();
@@ -251,12 +294,6 @@ impl ScanScheduler {
         }
     }
 
-    /// Executes `tasks` according to their media classification and returns `(task_id, result)`.
-    ///
-    /// - Tasks on SSD/NVMe/non-HDD run in parallel via `rayon`.
-    /// - Different physical HDDs run in parallel with each other and with SSDs.
-    /// - Tasks sharing the same physical HDD (`DriveMediaType::Hdd` + same `physical_disk_id`)
-    ///   execute strictly sequentially in FIFO order.
     pub fn execute<T, R, F>(
         tasks: Vec<ScanTask<T>>,
         probe: &dyn DeviceProbe,
@@ -267,6 +304,24 @@ impl ScanScheduler {
         R: Send,
         F: Fn(ScanTask<T>) -> R + Send + Sync,
     {
+        let never_cancelled = CancellationToken::new();
+        Self::execute_cancellable(tasks, probe, &never_cancelled, f)
+    }
+
+    pub fn execute_cancellable<T, R, F>(
+        tasks: Vec<ScanTask<T>>,
+        probe: &dyn DeviceProbe,
+        cancel: &CancellationToken,
+        f: F,
+    ) -> Vec<(u64, R)>
+    where
+        T: Send,
+        R: Send,
+        F: Fn(ScanTask<T>) -> R + Send + Sync,
+    {
+        if cancel.is_stopping() {
+            return Vec::new();
+        }
         let plan = Self::plan(tasks, probe);
         let hdd_groups: Vec<Vec<ScanTask<T>>> = plan.hdd_queues.into_values().collect();
         let parallel_tasks = plan.parallel_tasks;
@@ -275,9 +330,12 @@ impl ScanScheduler {
             || {
                 parallel_tasks
                     .into_par_iter()
-                    .map(|task| {
+                    .filter_map(|task| {
+                        if cancel.is_stopping() {
+                            return None;
+                        }
                         let id = task.id;
-                        (id, f(task))
+                        Some((id, f(task)))
                     })
                     .collect::<Vec<_>>()
             },
@@ -287,6 +345,9 @@ impl ScanScheduler {
                     .flat_map(|queue| {
                         let mut out = Vec::with_capacity(queue.len());
                         for task in queue {
+                            if cancel.is_stopping() {
+                                break;
+                            }
                             let id = task.id;
                             out.push((id, f(task)));
                         }
@@ -419,7 +480,45 @@ mod tests {
     }
 
     #[test]
-    fn network_profile_concurrency_and_auto_throttle_down_to_two() {
+    fn execute_cancellable_stops_remaining_tasks() {
+        let probe = MockDeviceProbe::new();
+        probe.insert("/hdd", DriveMediaType::Hdd, "sda");
+        let cancel = CancellationToken::new();
+        let cancel_clone = cancel.clone();
+
+        let tasks: Vec<ScanTask<u64>> = (1..=6)
+            .map(|id| ScanTask {
+                id,
+                path: PathBuf::from(format!("/hdd/t{id}")),
+                payload: id,
+            })
+            .collect();
+
+        let results = ScanScheduler::execute_cancellable(tasks, &probe, &cancel, move |task| {
+            if task.id == 2 {
+                cancel_clone.cancel();
+            }
+            task.payload
+        });
+        assert_eq!(results.len(), 2);
+
+        let already_cancelled = CancellationToken::new();
+        already_cancelled.cancel();
+        let empty = ScanScheduler::execute_cancellable(
+            vec![ScanTask {
+                id: 1,
+                path: PathBuf::from("/ssd/a"),
+                payload: 1,
+            }],
+            &probe,
+            &already_cancelled,
+            |t| t.payload,
+        );
+        assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn network_profile_concurrency_and_abandoned_drop_never_ramps_up() {
         assert!(ScanScheduler::is_network_media(DriveMediaType::Network));
         assert!(!ScanScheduler::is_network_media(DriveMediaType::Ssd));
         assert_eq!(ScanScheduler::recommended_concurrency(DriveMediaType::Hdd), 1);
@@ -432,7 +531,6 @@ mod tests {
         let ctrl = NetworkThrottleController::new(6, 2, 6, Duration::from_millis(50));
         assert_eq!(ctrl.current_limit(), 6);
 
-        // Errors step concurrency down to 2 and never drop below min_concurrency (2).
         ctrl.record_stall_or_error();
         assert_eq!(ctrl.current_limit(), 4);
         ctrl.record_stall_or_error();
@@ -440,24 +538,70 @@ mod tests {
         ctrl.record_stall_or_error();
         assert_eq!(ctrl.current_limit(), 2);
 
-        // 16 consecutive fast completions gradually recover by +1.
+        for _ in 0..32 {
+            let p = ctrl.acquire(|| false).expect("permit");
+            drop(p);
+        }
+        assert_eq!(ctrl.current_limit(), 2);
+
         for _ in 0..16 {
             ctrl.record_fast_success();
         }
         assert_eq!(ctrl.current_limit(), 3);
 
-        // Permit acquisition + finish(true) throttles back down; cancelled acquire returns None.
         let permit = ctrl.acquire(|| false).expect("permit");
         permit.finish(true);
         assert_eq!(ctrl.current_limit(), 2);
         assert!(ctrl.acquire(|| true).is_none());
 
-        // Drop without calling finish still releases slot cleanly.
         {
             let _p1 = ctrl.acquire(|| false).expect("p1");
             let _p2 = ctrl.acquire(|| false).expect("p2");
             assert!(ctrl.acquire(|| true).is_none());
         }
         assert!(ctrl.acquire(|| false).is_some());
+    }
+
+    #[test]
+    fn per_host_network_throttle_isolates_distinct_servers() {
+        assert_eq!(
+            network_host_key(Path::new(r"\\NAS1\media\movies")),
+            "unc:nas1"
+        );
+        assert_eq!(
+            network_host_key(Path::new(r"\\?\UNC\NAS1\docs")),
+            "unc:nas1"
+        );
+        assert_eq!(
+            network_host_key(Path::new(r"\\?\Z:\folder")),
+            "drive:z"
+        );
+        assert_eq!(network_host_key(Path::new(r"Z:\folder")), "drive:z");
+        assert_eq!(
+            network_host_key(Path::new("s3://bucket-a/path")),
+            "uri:bucket-a"
+        );
+
+        let c1 = network_throttle_for_path(Path::new(r"\\isolated-a\share"));
+        let c1_same = network_throttle_for_path(Path::new(r"\\ISOLATED-A\other"));
+        let c2 = network_throttle_for_path(Path::new(r"\\isolated-b\share"));
+        assert!(Arc::ptr_eq(&c1, &c1_same));
+        assert!(!Arc::ptr_eq(&c1, &c2));
+
+        let _sched = ScanScheduler::new();
+        let def_ctrl = NetworkThrottleController::default();
+        assert_eq!(def_ctrl.current_limit(), NETWORK_DEFAULT_CONCURRENCY);
+        let stall_ctrl = NetworkThrottleController::new(6, 2, 6, Duration::from_millis(1));
+        {
+            let _p = stall_ctrl.acquire(|| false).unwrap();
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(stall_ctrl.current_limit(), 5);
+        {
+            let p = stall_ctrl.acquire(|| false).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            p.finish(false);
+        }
+        assert_eq!(stall_ctrl.current_limit(), 4);
     }
 }

@@ -195,6 +195,34 @@ pub fn editor_zoom_or_average(key: &str) -> Option<f32> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ZoomArea {
+    Interface,
+    Terminal,
+    FilePanel,
+    Editor,
+}
+
+pub fn reset_file_panel_zoom(key: &str, default_size: f32) -> f32 {
+    let size = if default_size.is_finite() {
+        default_size.clamp(8.0, 40.0)
+    } else {
+        14.0
+    };
+    record_file_panel_zoom(key, size);
+    size
+}
+
+pub fn reset_editor_zoom(key: &str, default_size: f32) -> f32 {
+    let size = if default_size.is_finite() {
+        default_size.clamp(8.0, 40.0)
+    } else {
+        14.0
+    };
+    record_editor_zoom(key, size);
+    size
+}
+
 pub fn record_editor_zoom(key: &str, size: f32) {
     if !size.is_finite() {
         return;

@@ -124,7 +124,7 @@ impl Manager {
                             ui.separator();
                         }
                         ui.heading(crate::i18n::text("msg.f66494379185ad46"));
-                        ui.label(crate::i18n::text("msg.018dd4d603076c29"));
+                        ui.label(crate::i18n::text("msg.dbc3d3c2648dfd3f"));
                         ui.label(crate::i18n::text("msg.062c42dcb8b66c07"));
                         ui.add_enabled_ui(prepared.plan.can_copy_key && cfg!(windows), |ui| {
                             ui.checkbox(
@@ -166,7 +166,7 @@ impl Manager {
             let mut confirm_open = true;
             let mut allow = false;
             let mut refuse = false;
-            crate::ui_dialogs::Window::new("msg.3d31252b9a80c446")
+            crate::ui_dialogs::Window::new("msg.7036f8d0de4699e8")
                 .id(egui::Id::unique("ai-legacy-migration-confirm"))
                 .owner(owner)
                 .open(&mut confirm_open)
@@ -181,9 +181,9 @@ impl Manager {
                         ));
                     }
                     ui.label(if self.copy_key {
-                        crate::i18n::text("msg.2280956f6bc9d59f")
+                        crate::i18n::text("msg.e70d19f3b846666f")
                     } else {
-                        crate::i18n::text("msg.2a22f89867f55f82")
+                        crate::i18n::text("msg.b3bef0b1103075f6")
                     });
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         refuse = ui
@@ -192,7 +192,7 @@ impl Manager {
 
                         allow = crate::ui_widgets::primary_action(
                             ui,
-                            crate::i18n::text("msg.3dca9f1c00ac664d"),
+                            crate::i18n::text("msg.1a803b4a4e1e0cc4"),
                         )
                         .clicked();
                     });

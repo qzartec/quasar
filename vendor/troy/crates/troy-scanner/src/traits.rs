@@ -1,14 +1,10 @@
-//! Core traits and value types abstracting filesystem traversal and drive probing.
-
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
-use troy_model::DriveMediaType;
+use troy_model::{DriveMediaType, RawOsName};
 
-/// Cross-platform unique file identifier used to deduplicate hard links.
-///
-/// On Windows this maps to `(VolumeSerialNumber, FileId)` from `FILE_ID_INFO`
-/// or `BY_HANDLE_FILE_INFORMATION`. On Unix it maps to `(st_dev, st_ino)`.
+use crate::engine::CancellationToken;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FileIdentity {
     pub dev: u64,
@@ -16,24 +12,17 @@ pub struct FileIdentity {
 }
 
 impl FileIdentity {
-    /// Creates a new file identity from a device/volume ID and inode/file index.
     #[must_use]
     pub const fn new(dev: u64, ino: u128) -> Self {
         Self { dev, ino }
     }
 
-    /// Returns `true` when this identity is valid for hard-link deduplication.
-    ///
-    /// Many Samba / NAS SMB implementations and virtual filesystems report
-    /// `FileId == 0` (or `st_ino == 0`) for every entry; deduplicating on `0`
-    /// would falsely zero out every file on the share after the first one.
     #[must_use]
     pub const fn is_valid_for_hardlink_dedup(self) -> bool {
         self.ino != 0
     }
 }
 
-/// Errors produced by [`FsBackend`] implementations and the scan engine.
 #[derive(Debug, Error, Clone, PartialEq, Eq)]
 pub enum ScanError {
     #[error("access denied: {path}")]
@@ -42,6 +31,10 @@ pub enum ScanError {
     NotFound { path: PathBuf },
     #[error("I/O error at {path}: {message}")]
     Io { path: PathBuf, message: String },
+    #[error("device disconnected at {path}: {message}")]
+    DeviceDisconnected { path: PathBuf, message: String },
+    #[error("scan capacity exceeded")]
+    CapacityExceeded,
     #[error("scan cancelled")]
     Cancelled,
     #[error("invalid node ID: {0}")]
@@ -50,7 +43,13 @@ pub enum ScanError {
     InvalidPath { path: PathBuf },
 }
 
-/// Platform-agnostic metadata describing a single directory entry.
+impl ScanError {
+    #[must_use]
+    pub const fn is_device_disconnect(&self) -> bool {
+        matches!(self, Self::DeviceDisconnected { .. })
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirEntryMeta {
     pub name: String,
@@ -68,7 +67,6 @@ pub struct DirEntryMeta {
 }
 
 impl DirEntryMeta {
-    /// Constructs metadata for a regular file.
     #[must_use]
     pub fn file(
         name: impl Into<String>,
@@ -92,7 +90,6 @@ impl DirEntryMeta {
         }
     }
 
-    /// Constructs metadata for a directory.
     #[must_use]
     pub fn dir(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
@@ -111,7 +108,6 @@ impl DirEntryMeta {
         }
     }
 
-    /// Constructs metadata for a symbolic link (not traversed recursively).
     #[must_use]
     pub fn symlink(name: impl Into<String>, path: impl Into<PathBuf>) -> Self {
         Self {
@@ -131,7 +127,6 @@ impl DirEntryMeta {
     }
 }
 
-/// Volume capacity and hidden-space accounting figures returned by the OS.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct VolumeStats {
     pub total_bytes: u64,
@@ -141,12 +136,6 @@ pub struct VolumeStats {
     pub other_volumes_bytes: u64,
 }
 
-/// Compact directory entry stored inside a [`DirListingBatch`].
-///
-/// Avoids per-entry heap allocations for `name` (`String`) and `path` (`PathBuf`):
-/// names are stored contiguously in [`DirListingBatch::names`], and full child
-/// paths are materialized lazily only when descending into subdirectories or
-/// reporting per-entry access errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CompactDirEntry {
     pub name_offset: u32,
@@ -155,59 +144,94 @@ pub struct CompactDirEntry {
     pub is_symlink: bool,
     pub is_reparse_point: bool,
     pub is_cloud_only: bool,
+    pub is_special: bool,
+    pub io_error: bool,
     pub access_denied: bool,
     pub allocated_bytes: u64,
     pub logical_bytes: u64,
     pub file_id: Option<FileIdentity>,
     pub dev_id: Option<u64>,
-    /// Link count when cheaply known (`>= 1`), or `0` when unknown and the
-    /// scan engine should deduplicate hard links lazily via `file_id`.
     pub nlink: u32,
 }
 
-/// Contiguous directory listing minimizing per-entry heap allocations.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DirListingBatch {
     pub names: String,
     pub entries: Vec<CompactDirEntry>,
+    pub raw_os_names: Vec<(u32, RawOsName)>,
 }
 
 impl DirListingBatch {
-    /// Creates an empty batch.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a batch with pre-allocated entry and name capacities.
     #[must_use]
     pub fn with_capacity(entry_cap: usize, name_bytes_cap: usize) -> Self {
         Self {
             names: String::with_capacity(name_bytes_cap),
             entries: Vec::with_capacity(entry_cap),
+            raw_os_names: Vec::new(),
         }
     }
 
-    /// Appends a UTF-8 entry name into the packed buffer and returns `(offset, len)`.
-    pub fn push_name(&mut self, name: &str) -> (u32, u16) {
+    pub fn try_push_name(&mut self, name: &str) -> Result<(u32, u16), ScanError> {
         let mut end = name.len().min(u16::MAX as usize);
         while end > 0 && !name.is_char_boundary(end) {
             end -= 1;
         }
-        let offset = u32::try_from(self.names.len()).expect("DirListingBatch names exceeded u32");
+        let offset = u32::try_from(self.names.len()).map_err(|_| ScanError::CapacityExceeded)?;
+        let new_len = self
+            .names
+            .len()
+            .checked_add(end)
+            .ok_or(ScanError::CapacityExceeded)?;
+        if u32::try_from(new_len).is_err() {
+            return Err(ScanError::CapacityExceeded);
+        }
         self.names.push_str(&name[..end]);
-        (offset, end as u16)
+        Ok((offset, end as u16))
     }
 
-    /// Returns the packed UTF-8 name slice for `entry`.
+    pub fn push_name(&mut self, name: &str) -> (u32, u16) {
+        self.try_push_name(name).unwrap_or((0, 0))
+    }
+
+    pub fn record_raw_os_name(&mut self, entry_index: u32, raw: RawOsName) {
+        self.raw_os_names.push((entry_index, raw));
+    }
+
+    #[must_use]
+    pub fn raw_os_name(&self, entry_index: u32) -> Option<&RawOsName> {
+        if self.raw_os_names.is_empty() {
+            return None;
+        }
+        self.raw_os_names
+            .iter()
+            .find(|(idx, _)| *idx == entry_index)
+            .map(|(_, raw)| raw)
+    }
+
     #[must_use]
     pub fn name(&self, entry: &CompactDirEntry) -> &str {
         let start = entry.name_offset as usize;
-        let end = start + entry.name_len as usize;
+        let Some(end) = start.checked_add(entry.name_len as usize) else {
+            return "";
+        };
         self.names.get(start..end).unwrap_or("")
     }
 
-    /// Packs a slice of [`DirEntryMeta`] into a [`DirListingBatch`].
+    #[must_use]
+    pub fn child_path(&self, parent_path: &Path, entry_index: u32, entry: &CompactDirEntry) -> PathBuf {
+        if let Some(raw) = self.raw_os_name(entry_index) {
+            if let Some(os_name) = raw_os_name_to_os_string(raw) {
+                return parent_path.join(os_name);
+            }
+        }
+        parent_path.join(self.name(entry))
+    }
+
     #[must_use]
     pub fn from_entries(entries: &[DirEntryMeta]) -> Self {
         let name_bytes: usize = entries.iter().map(|e| e.name.len()).sum();
@@ -221,6 +245,8 @@ impl DirListingBatch {
                 is_symlink: entry.is_symlink,
                 is_reparse_point: entry.is_reparse_point,
                 is_cloud_only: entry.is_cloud_only,
+                is_special: false,
+                io_error: false,
                 access_denied: entry.access_denied,
                 allocated_bytes: entry.allocated_bytes,
                 logical_bytes: entry.logical_bytes,
@@ -232,13 +258,12 @@ impl DirListingBatch {
         batch
     }
 
-    /// Expands this compact batch back into owned [`DirEntryMeta`] records under `parent_path`.
     #[must_use]
     pub fn into_dir_entries(self, parent_path: &Path) -> Vec<DirEntryMeta> {
         let mut out = Vec::with_capacity(self.entries.len());
-        for entry in &self.entries {
+        for (idx, entry) in self.entries.iter().enumerate() {
             let name = self.name(entry).to_owned();
-            let path = parent_path.join(&name);
+            let path = self.child_path(parent_path, idx as u32, entry);
             out.push(DirEntryMeta {
                 name,
                 path,
@@ -258,16 +283,39 @@ impl DirListingBatch {
     }
 }
 
-/// Locality hints for a scan confined to one filesystem.
+fn raw_os_name_to_os_string(raw: &RawOsName) -> Option<std::ffi::OsString> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        match raw {
+            RawOsName::UnixBytes(bytes) => Some(std::ffi::OsString::from_vec(bytes.clone())),
+            RawOsName::WindowsWide(_) => None,
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        match raw {
+            RawOsName::WindowsWide(wide) => Some(std::ffi::OsString::from_wide(wide)),
+            RawOsName::UnixBytes(_) => None,
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = raw;
+        None
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirReadOptions {
     pub volume_hint: Option<u64>,
     pub order: MetadataOrder,
     pub parallel_stat: bool,
     pub is_network: bool,
+    pub follow_reparse: bool,
 }
 
-/// Only use file identifiers for scheduling where the filesystem layout is known.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum MetadataOrder {
     #[default]
@@ -276,28 +324,22 @@ pub enum MetadataOrder {
     Inode,
 }
 
-/// Thread-safe filesystem backend used by the scan engine.
+pub trait SameFsMatcher: Send + Sync {
+    fn is_same_fs_dir(&self, child_path: &Path, entry_dev: u64) -> bool;
+}
+
 pub trait FsBackend: Send + Sync {
-    /// Lists direct children of directory `path`.
     fn read_dir(&self, path: &Path) -> Result<Vec<DirEntryMeta>, ScanError>;
 
-    /// Fast-path directory listing returning packed names and compact entries.
-    ///
-    /// Backends that do not override this method delegate to [`Self::read_dir`].
     fn read_dir_batch(&self, path: &Path) -> Result<DirListingBatch, ScanError> {
         let entries = self.read_dir(path)?;
         Ok(DirListingBatch::from_entries(&entries))
     }
 
-    /// Called once before a single-filesystem traversal.
     fn read_options(&self, _root: &DirEntryMeta, _media: DriveMediaType) -> DirReadOptions {
         DirReadOptions::default()
     }
 
-    /// Sends complete chunks of a large directory as they become available and
-    /// returns the last batch. Small directories only need the return value.
-    /// A backend may reuse the root device ID when it knows descent cannot
-    /// cross volumes. Stop enumeration on a callback error.
     fn read_dir_chunked(
         &self,
         path: &Path,
@@ -307,39 +349,51 @@ pub trait FsBackend: Send + Sync {
         self.read_dir_batch(path)
     }
 
-    /// Returns metadata for the scan root `path`.
+    fn read_dir_chunked_ctx(
+        &self,
+        path: &Path,
+        options: DirReadOptions,
+        _cancel: Option<&CancellationToken>,
+        _on_retry: Option<&dyn Fn()>,
+        on_chunk: &mut dyn FnMut(DirListingBatch) -> Result<(), ScanError>,
+    ) -> Result<DirListingBatch, ScanError> {
+        self.read_dir_chunked(path, options, on_chunk)
+    }
+
     fn stat_root(&self, path: &Path) -> Result<DirEntryMeta, ScanError>;
 
-    /// Queries OS volume capacity and usage statistics for the volume holding `path`.
+    fn stat_root_ctx(
+        &self,
+        path: &Path,
+        _cancel: Option<&CancellationToken>,
+    ) -> Result<DirEntryMeta, ScanError> {
+        self.stat_root(path)
+    }
+
     fn volume_stats(&self, path: &Path) -> Result<VolumeStats, ScanError>;
 
-    /// Returns `true` if `path` resides on a virtual or special filesystem that
-    /// should be skipped by default (e.g. `/proc`, `/sys`, `/dev`, `tmpfs`).
     fn is_virtual_fs_path(&self, path: &Path) -> bool;
 
-    /// Returns `true` if [`Self::is_virtual_fs_path`] can ever return `true`.
-    ///
-    /// Backends without virtual filesystem paths (e.g. Windows) return `false` so
-    /// the scan engine avoids constructing full child paths for regular files.
     fn has_virtual_fs_paths(&self) -> bool {
         true
     }
 
-    /// Whether a child of this particular directory needs a virtual-path check.
     fn may_have_virtual_children(&self, _dir: &Path) -> bool {
         self.has_virtual_fs_paths()
     }
+
+    fn same_fs_matcher(
+        &self,
+        _root_path: &Path,
+        _root_dev_id: Option<u64>,
+    ) -> Option<Box<dyn SameFsMatcher>> {
+        None
+    }
 }
 
-/// Thread-safe hardware probe classifying media type and physical disk identity.
 pub trait DeviceProbe: Send + Sync {
-    /// Returns the media type (SSD/NVMe, HDD, Network, Cloud, Unknown) for `path`.
     fn probe_media_type(&self, path: &Path) -> DriveMediaType;
 
-    /// Returns a stable identifier for the underlying physical disk holding `path`.
-    ///
-    /// Multiple partitions/volumes sharing the same physical HDD must return the
-    /// same identifier so [`crate::ScanScheduler`] serializes them in a single FIFO queue.
     fn physical_disk_id(&self, path: &Path) -> String;
 }
 
@@ -396,6 +450,17 @@ mod tests {
         }
         .to_string()
         .contains("boom"));
+        let disc = ScanError::DeviceDisconnected {
+            path: PathBuf::from("E:\\"),
+            message: "unplugged".into(),
+        };
+        assert!(disc.is_device_disconnect());
+        assert!(disc.to_string().contains("disconnected"));
+        assert!(!ScanError::Cancelled.is_device_disconnect());
+        assert_eq!(
+            ScanError::CapacityExceeded.to_string(),
+            "scan capacity exceeded"
+        );
         assert_eq!(ScanError::Cancelled.to_string(), "scan cancelled");
         assert!(ScanError::InvalidNode(42).to_string().contains("42"));
         assert!(ScanError::InvalidPath {
@@ -403,5 +468,55 @@ mod tests {
         }
         .to_string()
         .contains("/bad"));
+    }
+
+    #[test]
+    fn dir_listing_batch_raw_os_names_and_child_path() {
+        let mut batch = DirListingBatch::new();
+        let (off, len) = batch.try_push_name("valid.txt").unwrap();
+        batch.entries.push(CompactDirEntry {
+            name_offset: off,
+            name_len: len,
+            is_dir: false,
+            is_symlink: false,
+            is_reparse_point: false,
+            is_cloud_only: false,
+            is_special: false,
+            io_error: false,
+            access_denied: false,
+            allocated_bytes: 10,
+            logical_bytes: 10,
+            file_id: None,
+            dev_id: None,
+            nlink: 1,
+        });
+        assert!(batch.raw_os_name(0).is_none());
+        assert_eq!(
+            batch.child_path(Path::new("/root"), 0, &batch.entries[0]),
+            PathBuf::from("/root/valid.txt")
+        );
+
+        #[cfg(windows)]
+        {
+            let raw = RawOsName::WindowsWide(vec![0xD800, b'a' as u16]);
+            batch.record_raw_os_name(0, raw.clone());
+            assert_eq!(batch.raw_os_name(0), Some(&raw));
+            let cp = batch.child_path(Path::new("C:\\root"), 0, &batch.entries[0]);
+            assert!(cp.starts_with("C:\\root"));
+        }
+        #[cfg(unix)]
+        {
+            let raw = RawOsName::UnixBytes(vec![0xFF, b'a']);
+            batch.record_raw_os_name(0, raw.clone());
+            assert_eq!(batch.raw_os_name(0), Some(&raw));
+            let cp = batch.child_path(Path::new("/root"), 0, &batch.entries[0]);
+            assert!(cp.starts_with("/root"));
+        }
+
+        let expanded = batch.clone().into_dir_entries(Path::new("/root"));
+        assert_eq!(expanded.len(), 1);
+        let repacked = DirListingBatch::from_entries(&expanded);
+        assert_eq!(repacked.entries.len(), 1);
+        assert_eq!(repacked.name(&repacked.entries[0]), "valid.txt");
     }
 }

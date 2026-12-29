@@ -7,6 +7,7 @@ use std::{
 };
 
 const MAX_PIPE_CAPTURE: usize = 64 * 1024;
+const GIO_INFO_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Clone, PartialEq, Eq)]
 enum MountKind {
@@ -312,6 +313,8 @@ impl Lease {
     
 }
 
+pub(super) fn cancel_stale_connection(_candidate: &ReuseCandidate) {}
+
 pub(super) fn is_connection_alive(candidate: &ReuseCandidate, cancel: &AtomicBool) -> bool {
     if cancel.load(Ordering::Acquire) {
         return false;
@@ -321,7 +324,7 @@ pub(super) fn is_connection_alive(candidate: &ReuseCandidate, cancel: &AtomicBoo
             is_mounted(mountpoint) && candidate.path.is_dir()
         }
         Some(MountKind::Gio { uri }) => {
-            resolve_gvfs_path(uri).is_some() && candidate.path.is_dir()
+            resolve_gvfs_path(uri, cancel).is_some() && candidate.path.is_dir()
         }
         None => candidate.path.is_dir(),
     }
@@ -445,27 +448,41 @@ fn create_mountpoint(prefix: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn resolve_gvfs_path(uri: &str) -> Option<PathBuf> {
-    let output = Command::new("gio")
-        .env("LC_ALL", "C")
-        .args(["info", "--attributes=standard::file", uri])
-        .stdin(Stdio::null())
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    for line in stdout.lines() {
+fn parse_gvfs_local_path(stdout: &[u8]) -> Option<PathBuf> {
+    let text = String::from_utf8_lossy(stdout);
+    for line in text.lines() {
         let trimmed = line.trim();
         if let Some(rest) = trimmed.strip_prefix("local path:") {
             let candidate = PathBuf::from(rest.trim());
-            if candidate.is_dir() {
+            if !candidate.as_os_str().is_empty() {
                 return Some(candidate);
             }
         }
     }
     None
+}
+
+fn resolve_gvfs_path_with_command(
+    mut cmd: Command,
+    budget: Duration,
+    cancel: &AtomicBool,
+) -> Option<PathBuf> {
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = run_with_timeout_key(cmd, budget, cancel, "msg.2666fcef2984ebf0").ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let candidate = parse_gvfs_local_path(&output.stdout)?;
+    candidate.is_dir().then_some(candidate)
+}
+
+fn resolve_gvfs_path(uri: &str, cancel: &AtomicBool) -> Option<PathBuf> {
+    let mut cmd = Command::new("gio");
+    cmd.env("LC_ALL", "C")
+        .args(["info", "--attributes=standard::file", uri]);
+    resolve_gvfs_path_with_command(cmd, GIO_INFO_TIMEOUT, cancel)
 }
 
 fn percent_encode_uri_component(input: &str) -> String {
@@ -600,19 +617,25 @@ fn try_gio_smb(
     password: &Zeroizing<String>,
     cancel: &AtomicBool,
 ) -> Result<Option<(PathBuf, Lease)>> {
-    let gio_exists = Command::new("gio")
+    let mut version_cmd = Command::new("gio");
+    version_cmd
         .arg("version")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success());
+        .stderr(Stdio::null());
+    let gio_exists = run_with_timeout_key(
+        version_cmd,
+        GIO_INFO_TIMEOUT,
+        cancel,
+        "msg.2666fcef2984ebf0",
+    )
+    .is_ok_and(|out| out.status.success());
     if !gio_exists {
         return Ok(None);
     }
     let (uri, subdir) = build_smb_mount_target(profile);
 
-    if let Some(existing_root) = resolve_gvfs_path(&uri) {
+    if let Some(existing_root) = resolve_gvfs_path(&uri, cancel) {
         let final_path = match &subdir {
             Some(sub) => existing_root.join(sub),
             None => existing_root,
@@ -715,7 +738,7 @@ fn try_gio_smb(
                 .and_then(|h| h.join().ok())
                 .unwrap_or_default();
             if status.success() {
-                if let Some(local_root) = resolve_gvfs_path(&uri) {
+                if let Some(local_root) = resolve_gvfs_path(&uri, cancel) {
                     let final_path = match &subdir {
                         Some(sub) => local_root.join(sub),
                         None => local_root,

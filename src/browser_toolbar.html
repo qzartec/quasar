@@ -4,25 +4,27 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <style>
 * { box-sizing: border-box }
-body { margin: 0; padding: 7px 10px; background: #111a29; color: #d7e1f0; font: 14px "Segoe UI", sans-serif }
+body { margin: 0; padding: 7px 10px; background: #111613; color: #e2eae0; font: 14px "Segoe UI", sans-serif }
 form { display: flex; gap: 6px; height: 34px; align-items: center }
-button, input { height: 32px; border: 1px solid #334259; border-radius: 7px; background: #1a263a; color: inherit; font: inherit }
-button { padding: 0 10px; cursor: pointer }
-button:hover { border-color: #64dcf0 }
-button:focus-visible, input:focus-visible { outline: 2px solid #64dcf0; outline-offset: 1px }
-input { flex: 1; min-width: 40px; padding: 0 10px; background: #0a0e17 }
-#status { margin: 3px 0 0 2px; height: 16px; font-size: 11px; color: #aabbd0; white-space: nowrap; overflow: hidden }
+button, input { height: 32px; border: 1px solid #305b38; border-radius: 7px; background: #141a16; color: #e2eae0; font: inherit }
+button { padding: 0 10px; cursor: pointer; display: inline-flex; align-items: center; justify-content: center }
+button:hover { background: #1e2620; border-color: #3a6940 }
+button:focus-visible, input:focus-visible { outline: 2px solid #6ff2b7; outline-offset: 1px }
+button svg { width: 16px; height: 16px; stroke: currentColor; fill: none; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round }
+input { flex: 1; min-width: 40px; padding: 0 10px; background: #090d0a; border-color: #262e28 }
+#status { margin: 3px 0 0 2px; min-height: 16px; font-size: 12px; line-height: 1.3; color: #a8b6aa; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 </style>
 <form id="navigation">
-  <button type="button" data-kind="back" aria-label="__QZ_msg.1a9fb1f3cf8e189a__" title="__QZ_msg.1a9fb1f3cf8e189a__">←</button>
-  <button type="button" data-kind="forward" aria-label="__QZ_msg.fe23379de9dc0d92__" title="__QZ_msg.fe23379de9dc0d92__">→</button>
-  <button type="button" data-kind="reload" aria-label="__QZ_msg.603e460bf59cac0f__" title="__QZ_msg.603e460bf59cac0f__">↻</button>
+  <button type="button" data-kind="back" aria-label="__QZ_msg.1a9fb1f3cf8e189a__" title="__QZ_msg.1a9fb1f3cf8e189a__"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M10.5 3.5L6 8l4.5 4.5"/><path d="M6.5 8H13"/></svg></button>
+  <button type="button" data-kind="forward" aria-label="__QZ_msg.fe23379de9dc0d92__" title="__QZ_msg.fe23379de9dc0d92__"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5.5 3.5L10 8l-4.5 4.5"/><path d="M9.5 8H3"/></svg></button>
+  <button type="button" data-kind="reload" aria-label="__QZ_msg.603e460bf59cac0f__" title="__QZ_msg.603e460bf59cac0f__"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M12.5 8a4.5 4.5 0 1 1-1.32-3.18"/><path d="M12.5 2.5v2.75H9.75"/></svg></button>
   <input id="address" aria-label="__QZ_msg.4255586649442cc2__" placeholder="https://" spellcheck="false">
   <button type="submit">__QZ_msg.ae07e347148b0fbc__</button>
 </form>
-<p id="status" role="status" aria-live="polite"></p>
+<p id="status" role="status" aria-live="polite" title=""></p>
 <script>
 const address = document.getElementById("address");
+const statusEl = document.getElementById("status");
 const send = value => window.ipc.postMessage(JSON.stringify(value));
 document.querySelectorAll("[data-kind]").forEach(button =>
   button.addEventListener("click", () => send({ kind: button.dataset.kind })));
@@ -32,7 +34,9 @@ document.getElementById("navigation").addEventListener("submit", event => {
 });
 window.codebaseState = (url, message) => {
   if (document.activeElement !== address) address.value = url;
-  document.getElementById("status").textContent = message;
+  const text = message || "";
+  statusEl.textContent = text;
+  statusEl.title = text;
 };
 window.codebaseLanguage = labels => {
   document.documentElement.lang = labels.lang;

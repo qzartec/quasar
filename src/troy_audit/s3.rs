@@ -373,7 +373,7 @@ fn sdk_status<E>(err: &SdkError<E>) -> Option<u16> {
 }
 
 fn extract_redirect_region<E>(err: &SdkError<E>) -> Option<String> {
-    if !matches!(sdk_status(err), Some(301 | 400)) {
+    if !matches!(sdk_status(err), Some(301 | 307 | 400)) {
         return None;
     }
     err.raw_response()?
@@ -396,6 +396,56 @@ fn is_throttle_error<E: ProvideErrorMetadata>(err: &SdkError<E>) -> bool {
                 || code.eq_ignore_ascii_case("ThrottlingException")
                 || code.eq_ignore_ascii_case("RequestLimitExceeded")
         })
+}
+
+fn is_retryable_s3_error<E: ProvideErrorMetadata>(err: &SdkError<E>) -> bool {
+    if is_throttle_error(err) {
+        return true;
+    }
+    if matches!(sdk_status(err), Some(429 | 500 | 502 | 503 | 504)) {
+        return true;
+    }
+    matches!(
+        err,
+        SdkError::TimeoutError(_) | SdkError::DispatchFailure(_) | SdkError::ResponseError(_)
+    )
+}
+
+fn is_access_denied_error<E: ProvideErrorMetadata>(err: &SdkError<E>) -> bool {
+    sdk_status(err) == Some(403)
+        || err
+            .as_service_error()
+            .and_then(|s| s.code())
+            .is_some_and(|c| c.eq_ignore_ascii_case("AccessDenied"))
+}
+
+fn s3_retry_delay(attempt: usize) -> Duration {
+    const BASE_MS: [u64; 4] = [0, 300, 1_000, 3_000];
+    let base = BASE_MS[attempt.min(BASE_MS.len() - 1)];
+    if base == 0 {
+        return Duration::ZERO;
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0u128, |d| d.as_nanos()) as u64;
+    let jitter = nanos % (base / 4).max(1);
+    Duration::from_millis(base.saturating_add(jitter))
+}
+
+fn sdk_error_to_io_error<E: ProvideErrorMetadata + std::fmt::Display>(err: &SdkError<E>) -> io::Error {
+    let msg = format_sdk_error(err);
+    let kind = if is_not_found_error(err) {
+        io::ErrorKind::NotFound
+    } else if is_access_denied_error(err) {
+        io::ErrorKind::PermissionDenied
+    } else if matches!(err, SdkError::TimeoutError(_)) {
+        io::ErrorKind::TimedOut
+    } else if is_retryable_s3_error(err) {
+        io::ErrorKind::ConnectionReset
+    } else {
+        io::ErrorKind::Other
+    };
+    io::Error::new(kind, msg)
 }
 
 fn is_not_found_error<E: ProvideErrorMetadata>(err: &SdkError<E>) -> bool {
@@ -545,6 +595,46 @@ impl ManagedS3Client {
             }
         }
     }
+
+    async fn call_with_retry_and_redirect<T, E, F, Fut>(
+        &self,
+        mut op: F,
+    ) -> io::Result<Result<T, SdkError<E>>>
+    where
+        E: ProvideErrorMetadata,
+        F: FnMut(Client) -> Fut,
+        Fut: std::future::Future<Output = Result<T, SdkError<E>>>,
+    {
+        let mut redirected = false;
+        let mut attempt = 0usize;
+        loop {
+            let client = self
+                .client()
+                .map_err(|e| io::Error::other(e.to_string()))?;
+            match op(client).await {
+                Ok(out) => return Ok(Ok(out)),
+                Err(err) => {
+                    if self.config.allow_region_redirect && !redirected {
+                        if let Some(new_region) = extract_redirect_region(&err) {
+                            redirected = true;
+                            self.switch_region(&new_region)
+                                .map_err(|e| io::Error::other(e.to_string()))?;
+                            continue;
+                        }
+                    }
+                    if is_retryable_s3_error(&err) && attempt < 4 {
+                        let delay = s3_retry_delay(attempt);
+                        attempt += 1;
+                        if !delay.is_zero() {
+                            tokio::time::sleep(delay).await;
+                        }
+                        continue;
+                    }
+                    return Ok(Err(err));
+                }
+            }
+        }
+    }
 }
 
 /// Shared process-wide Tokio runtime for all Troy S3 scans, storage ops, and Backup browsing
@@ -680,11 +770,22 @@ async fn send_list_objects_v2(
                         continue;
                     }
                 }
-                if is_throttle_error(&err) && attempt < S3_MAX_THROTTLE_RETRIES {
-                    let delay = throttle.record_throttle(attempt);
+                if is_retryable_s3_error(&err) && attempt < S3_MAX_THROTTLE_RETRIES {
+                    let delay = if is_throttle_error(&err) {
+                        throttle.record_throttle(attempt)
+                    } else {
+                        s3_retry_delay(attempt)
+                    };
                     attempt += 1;
-                    tokio::time::sleep(delay).await;
+                    if !delay.is_zero() {
+                        tokio::time::sleep(delay).await;
+                    }
                     continue;
+                }
+                if is_access_denied_error(&err) {
+                    return Err(ScanError::AccessDenied {
+                        path: PathBuf::from(format!("s3://{bucket}/{prefix}")),
+                    });
                 }
                 return Err(ScanError::Io {
                     path: PathBuf::from(format!("s3://{bucket}/{prefix}")),
@@ -812,10 +913,14 @@ impl ScanDriver for S3ScanDriver {
             return Ok(());
         }
 
-        // Step 2: Fan out flat (no delimiter) `ListObjectsV2` streams across up to 4..=8
-        // concurrent Tokio workers, dynamically stepping down on `503 SlowDown` / `429`.
+        enum S3WorkerMsg {
+            Batch(Vec<StreamScanEntry>),
+            AccessDenied(PathBuf),
+            Fatal(ScanError),
+        }
+
         let queue = Arc::new(Mutex::new(VecDeque::from(common_prefixes)));
-        let (batch_tx, batch_rx) = mpsc::sync_channel::<Result<Vec<StreamScanEntry>, ScanError>>(32);
+        let (batch_tx, batch_rx) = mpsc::sync_channel::<S3WorkerMsg>(32);
         let worker_count = self.config.initial_concurrency.clamp(1, 8);
         let active_workers = Arc::new(AtomicUsize::new(0));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -897,7 +1002,7 @@ impl ScanDriver for S3ScanDriver {
                                         batch.push(entry);
                                     }
                                 }
-                                if !batch.is_empty() && tx.send(Ok(batch)).is_err() {
+                                if !batch.is_empty() && tx.send(S3WorkerMsg::Batch(batch)).is_err() {
                                     return Err(ScanError::Cancelled);
                                 }
 
@@ -917,11 +1022,20 @@ impl ScanDriver for S3ScanDriver {
                         active.fetch_sub(1, Ordering::AcqRel);
 
                         if let Err(err) = shard_res {
-                            if !matches!(err, ScanError::Cancelled) {
-                                let _ = tx.send(Err(err));
-                                stop.store(true, Ordering::Release);
+                            match err {
+                                ScanError::Cancelled => break,
+                                ScanError::AccessDenied { path } => {
+                                    if tx.send(S3WorkerMsg::AccessDenied(path)).is_err() {
+                                        break;
+                                    }
+                                    continue;
+                                }
+                                other => {
+                                    let _ = tx.send(S3WorkerMsg::Fatal(other));
+                                    stop.store(true, Ordering::Release);
+                                    break;
+                                }
                             }
-                            break;
                         }
                     }
                 }));
@@ -940,14 +1054,17 @@ impl ScanDriver for S3ScanDriver {
                 break;
             }
             match batch_rx.recv_timeout(Duration::from_millis(25)) {
-                Ok(Ok(batch)) => {
+                Ok(S3WorkerMsg::Batch(batch)) => {
                     if let Err(err) = sink.push_batch(&batch) {
                         stop_flag.store(true, Ordering::Release);
                         scan_err = Some(err);
                         break;
                     }
                 }
-                Ok(Err(err)) => {
+                Ok(S3WorkerMsg::AccessDenied(path)) => {
+                    sink.report_access_denied(path);
+                }
+                Ok(S3WorkerMsg::Fatal(err)) => {
                     stop_flag.store(true, Ordering::Release);
                     scan_err = Some(err);
                     break;
@@ -1003,7 +1120,7 @@ impl Read for S3ChannelReader {
                 self.offset += take;
                 return Ok(take);
             }
-            match self.rx.recv() {
+            match self.rx.recv_timeout(Duration::from_secs(30)) {
                 Ok(Ok(chunk)) => {
                     if chunk.is_empty() {
                         continue;
@@ -1015,7 +1132,14 @@ impl Read for S3ChannelReader {
                     self.eof = true;
                     return Err(err);
                 }
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => {
+                    self.eof = true;
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "S3 GetObject stream stalled for 30s",
+                    ));
+                }
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     self.eof = true;
                     return Ok(0);
                 }
@@ -1076,13 +1200,13 @@ impl S3MultipartWriteStream {
         let key = self.key.clone();
         let upload_id = self.runtime.block_on(async move {
             let out = managed
-                .call_with_region_redirect(|client| {
+                .call_with_retry_and_redirect(|client| {
                     let b = bucket.clone();
                     let k = key.clone();
                     async move { client.create_multipart_upload().bucket(&b).key(&k).send().await }
                 })
                 .await?
-                .map_err(|e| io::Error::other(format_sdk_error(&e)))?;
+                .map_err(|e| sdk_error_to_io_error(&e))?;
             out.upload_id()
                 .map(str::to_owned)
                 .ok_or_else(|| io::Error::other("S3 CreateMultipartUpload returned no UploadId"))
@@ -1099,32 +1223,38 @@ impl S3MultipartWriteStream {
             .checked_add(1)
             .ok_or_else(|| io::Error::other("S3 multipart part count overflow"))?;
 
-        // Reap any already-finished tasks before acquiring a permit so errors surface early.
         self.reap_finished_parts()?;
 
         let permit = self
             .runtime
             .block_on(Arc::clone(&self.concurrency_sem).acquire_owned())
             .map_err(|_| io::Error::other("S3 upload concurrency semaphore closed"))?;
-        let client = self
-            .managed
-            .client()
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let managed = Arc::clone(&self.managed);
         let bucket = self.bucket.clone();
         let key = self.key.clone();
 
         let handle = self.runtime.spawn(async move {
             let _permit = permit;
-            let res = client
-                .upload_part()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .part_number(part_number)
-                .body(ByteStream::from(bytes))
-                .send()
-                .await
-                .map_err(|e| io::Error::other(format_sdk_error(&e)))?;
+            let res = managed
+                .call_with_retry_and_redirect(|client| {
+                    let b = bucket.clone();
+                    let k = key.clone();
+                    let uid = upload_id.clone();
+                    let body = ByteStream::from(bytes.clone());
+                    async move {
+                        client
+                            .upload_part()
+                            .bucket(&b)
+                            .key(&k)
+                            .upload_id(&uid)
+                            .part_number(part_number)
+                            .body(body)
+                            .send()
+                            .await
+                    }
+                })
+                .await?
+                .map_err(|e| sdk_error_to_io_error(&e))?;
             let etag = res
                 .e_tag()
                 .map(str::to_owned)
@@ -1209,7 +1339,6 @@ impl StorageWriteStream for S3MultipartWriteStream {
         }
         self.finalized = true;
 
-        // Fast single-request `PutObject` path when total written size <= `part_size`.
         if self.upload_id.is_none() {
             let payload = std::mem::take(&mut self.buffer);
             let managed = Arc::clone(&self.managed);
@@ -1217,14 +1346,14 @@ impl StorageWriteStream for S3MultipartWriteStream {
             let key = self.key.clone();
             return self.runtime.block_on(async move {
                 managed
-                    .call_with_region_redirect(|client| {
+                    .call_with_retry_and_redirect(|client| {
                         let b = bucket.clone();
                         let k = key.clone();
                         let body = ByteStream::from(payload.clone());
                         async move { client.put_object().bucket(&b).key(&k).body(body).send().await }
                     })
                     .await?
-                    .map_err(|e| io::Error::other(format_sdk_error(&e)))?;
+                    .map_err(|e| sdk_error_to_io_error(&e))?;
                 Ok(())
             });
         }
@@ -1271,23 +1400,30 @@ impl StorageWriteStream for S3MultipartWriteStream {
         let completed = CompletedMultipartUpload::builder()
             .set_parts(Some(parts))
             .build();
-        let client = self
-            .managed
-            .client()
-            .map_err(|e| io::Error::other(e.to_string()))?;
+        let managed = Arc::clone(&self.managed);
         let bucket = self.bucket.clone();
         let key = self.key.clone();
 
         let res = self.runtime.block_on(async move {
-            client
-                .complete_multipart_upload()
-                .bucket(&bucket)
-                .key(&key)
-                .upload_id(&upload_id)
-                .multipart_upload(completed)
-                .send()
-                .await
-                .map_err(|e| io::Error::other(format_sdk_error(&e)))
+            managed
+                .call_with_retry_and_redirect(|client| {
+                    let b = bucket.clone();
+                    let k = key.clone();
+                    let uid = upload_id.clone();
+                    let comp = completed.clone();
+                    async move {
+                        client
+                            .complete_multipart_upload()
+                            .bucket(&b)
+                            .key(&k)
+                            .upload_id(&uid)
+                            .multipart_upload(comp)
+                            .send()
+                            .await
+                    }
+                })
+                .await?
+                .map_err(|e| sdk_error_to_io_error(&e))
         });
         match res {
             Ok(_) => {
@@ -1697,38 +1833,108 @@ impl StorageOpsBackend for S3StorageBackend {
         }
         let managed = Arc::clone(&self.managed);
         let bucket = self.config.bucket.clone();
+        let key_for_init = key.clone();
+        let managed_for_init = Arc::clone(&managed);
+        let bucket_for_init = bucket.clone();
 
-        // Issue GetObject immediately so NotFound/403 errors surface synchronously from open_read.
-        let mut body = self.runtime.block_on(async move {
-            let resp = managed
-                .call_with_region_redirect(|client| {
-                    let b = bucket.clone();
-                    let k = key.clone();
+        let (mut body, etag, content_length) = self.runtime.block_on(async move {
+            let resp = managed_for_init
+                .call_with_retry_and_redirect(|client| {
+                    let b = bucket_for_init.clone();
+                    let k = key_for_init.clone();
                     async move { client.get_object().bucket(&b).key(&k).send().await }
                 })
                 .await?
-                .map_err(|e| {
-                    if is_not_found_error(&e) {
-                        io::Error::new(io::ErrorKind::NotFound, format_sdk_error(&e))
-                    } else {
-                        io::Error::other(format_sdk_error(&e))
-                    }
-                })?;
-            Ok::<_, io::Error>(resp.body)
+                .map_err(|e| sdk_error_to_io_error(&e))?;
+            let etag = resp.e_tag().map(str::to_owned);
+            let content_length = resp.content_length().and_then(|n| u64::try_from(n).ok());
+            Ok::<_, io::Error>((resp.body, etag, content_length))
         })?;
 
         let (tx, rx) = mpsc::sync_channel::<io::Result<Vec<u8>>>(16);
         self.runtime.spawn(async move {
+            let mut bytes_sent: u64 = 0;
+            let mut resume_attempts: usize = 0;
             loop {
-                match body.try_next().await {
+                let drop_reason: Option<String> = match body.try_next().await {
                     Ok(Some(bytes)) => {
+                        bytes_sent = bytes_sent.saturating_add(bytes.len() as u64);
+                        resume_attempts = 0;
                         if tx.send(Ok(bytes.to_vec())).is_err() {
                             break;
                         }
+                        continue;
                     }
-                    Ok(None) => break,
-                    Err(err) => {
-                        let _ = tx.send(Err(io::Error::other(err.to_string())));
+                    Ok(None) => {
+                        if let Some(total) = content_length {
+                            if bytes_sent < total {
+                                Some(format!(
+                                    "premature EOF at {bytes_sent}/{total} bytes"
+                                ))
+                            } else {
+                                break;
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    Err(err) => Some(err.to_string()),
+                };
+
+                let Some(reason) = drop_reason else {
+                    break;
+                };
+                if resume_attempts >= 4 {
+                    let _ = tx.send(Err(io::Error::new(
+                        io::ErrorKind::ConnectionReset,
+                        format!("S3 GetObject stream interrupted after {bytes_sent} bytes: {reason}"),
+                    )));
+                    break;
+                }
+                let delay = s3_retry_delay(resume_attempts);
+                resume_attempts += 1;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+
+                let resume_res = managed
+                    .call_with_retry_and_redirect(|client| {
+                        let b = bucket.clone();
+                        let k = key.clone();
+                        let etag_c = etag.clone();
+                        async move {
+                            let mut req = client.get_object().bucket(&b).key(&k);
+                            if bytes_sent > 0 {
+                                req = req.range(format!("bytes={bytes_sent}-"));
+                                if let Some(ref e) = etag_c {
+                                    req = req.if_match(e);
+                                }
+                            }
+                            req.send().await
+                        }
+                    })
+                    .await;
+
+                match resume_res {
+                    Ok(Ok(resumed)) => {
+                        body = resumed.body;
+                    }
+                    Ok(Err(sdk_err)) => {
+                        if sdk_status(&sdk_err) == Some(412) {
+                            let _ = tx.send(Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                format!(
+                                    "S3 object changed during Range resume (ETag mismatch): {}",
+                                    format_sdk_error(&sdk_err)
+                                ),
+                            )));
+                        } else {
+                            let _ = tx.send(Err(sdk_error_to_io_error(&sdk_err)));
+                        }
+                        break;
+                    }
+                    Err(io_err) => {
+                        let _ = tx.send(Err(io_err));
                         break;
                     }
                 }

@@ -1,7 +1,6 @@
-//! Pure polar sunburst geometry, OKLCH jewel-tone coloring, hit-testing,
-//! and lineage spotlight calculation.
-
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::TAU;
+use std::f64::consts::{FRAC_PI_2 as FRAC_PI_2_F64, TAU as TAU_F64};
 
 use troy_model::{
     child_hue, folder_color, top_level_hue, FileCategory, NodeFlags, NodeId, OklchColor, Rgba8,
@@ -10,7 +9,24 @@ use troy_model::{
 
 const RESTRICTED_HUE: f32 = 290.0;
 
-/// 2D screen-space point in logical pixels.
+fn sanitize_f32(val: f32, fallback: f32) -> f32 {
+    if val.is_finite() {
+        val
+    } else {
+        fallback
+    }
+}
+
+fn canonical_f32_bits(val: f32) -> u32 {
+    if val.is_nan() {
+        0x7FC0_0000
+    } else if val == 0.0 {
+        0
+    } else {
+        val.to_bits()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct Point2 {
     pub x: f32,
@@ -18,33 +34,24 @@ pub struct Point2 {
 }
 
 impl Point2 {
-    /// Creates a new `Point2`.
     #[must_use]
     pub const fn new(x: f32, y: f32) -> Self {
         Self { x, y }
     }
 
-    /// Euclidean distance to `other`.
     #[must_use]
     pub fn distance_to(self, other: Self) -> f32 {
         (self.x - other.x).hypot(self.y - other.y)
     }
 }
 
-/// Geometry and culling configuration for [`SunburstLayout::compute`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SunburstConfig {
-    /// Maximum number of concentric rings rendered around the center hub (typically 5–7).
     pub max_rings: u8,
-    /// Center hub radius as a fraction of `max_radius`.
     pub inner_radius_ratio: f32,
-    /// Multiplicative ring width decay for each subsequent outer ring (`< 1.0` tapers outward).
     pub ring_width_decay: f32,
-    /// Minimum angular span (radians) before consolidating siblings into `SmallerObjects`.
     pub min_arc_angle_rad: f32,
-    /// Minimum arc length (pixels) at the ring's mid-radius before consolidating siblings.
     pub min_arc_px: f32,
-    /// Visual hairline gap hint (pixels) between adjacent sectors for the renderer.
     pub sector_gap_px: f32,
 }
 
@@ -61,7 +68,26 @@ impl Default for SunburstConfig {
     }
 }
 
-/// Semantic kind of a computed sunburst wedge.
+impl SunburstConfig {
+    #[must_use]
+    pub fn config_hash(&self) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |acc: &mut u64, bytes: &[u8]| {
+            for &b in bytes {
+                *acc ^= u64::from(b);
+                *acc = acc.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        };
+        mix(&mut h, &[self.max_rings]);
+        mix(&mut h, &canonical_f32_bits(self.inner_radius_ratio).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.ring_width_decay).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.min_arc_angle_rad).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.min_arc_px).to_le_bytes());
+        mix(&mut h, &canonical_f32_bits(self.sector_gap_px).to_le_bytes());
+        h
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SectorKind {
     Folder,
@@ -70,7 +96,6 @@ pub enum SectorKind {
     HiddenSpace,
 }
 
-/// A single laid-out sunburst sector wedge with precomputed OKLCH vertex gradient colors.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SunburstSector {
     pub node_id: Option<NodeId>,
@@ -91,25 +116,21 @@ pub struct SunburstSector {
 }
 
 impl SunburstSector {
-    /// Angular span of this sector in radians.
     #[must_use]
     pub fn angular_span(&self) -> f32 {
         (self.end_angle - self.start_angle).max(0.0)
     }
 
-    /// Midpoint angle of this sector in radians.
     #[must_use]
     pub fn mid_angle(&self) -> f32 {
         0.5 * (self.start_angle + self.end_angle)
     }
 
-    /// Midpoint radius of this sector in pixels.
     #[must_use]
     pub fn mid_radius(&self) -> f32 {
         0.5 * (self.inner_radius + self.outer_radius)
     }
 
-    /// Cartesian midpoint of this wedge relative to `center`.
     #[must_use]
     pub fn centroid(&self, center: Point2) -> Point2 {
         let r = self.mid_radius();
@@ -118,7 +139,6 @@ impl SunburstSector {
     }
 }
 
-/// Result of polar hit-testing a point against a [`SunburstLayout`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HitResult {
     CenterHub,
@@ -126,7 +146,6 @@ pub enum HitResult {
     Outside,
 }
 
-/// Complete geometry snapshot of the sunburst diagram for a given root node and viewport.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SunburstLayout {
     pub root_id: NodeId,
@@ -140,19 +159,12 @@ pub struct SunburstLayout {
 struct LayoutFrame {
     parent_id: NodeId,
     ring: u8,
-    start_angle: f32,
-    end_angle: f32,
+    start_angle: f64,
+    end_angle: f64,
     parent_hue: f32,
 }
 
 impl SunburstLayout {
-    /// Computes the sunburst layout clockwise starting at 12:00 (`-FRAC_PI_2`).
-    ///
-    /// Sectors are sorted descending by `allocated_bytes` (tie-broken by name via
-    /// [`ScanTree::sorted_children`]), strictly proportional in angle, with progressive
-    /// outward ring tapering, small-neighbor consolidation into [`SectorKind::SmallerObjects`],
-    /// inherited folder colors and extension-based file hues,
-    /// soft inner→outer vertex gradient stops, and a luminescent outer `rim_color`.
     #[must_use]
     pub fn compute(
         tree: &ScanTree,
@@ -168,9 +180,6 @@ impl SunburstLayout {
         )
     }
 
-    /// Computes the sunburst layout with optional per-node filtered byte weights
-    /// (e.g. from the Owner multi-filter). When `filtered_bytes` is `None`, uses
-    /// each node's full `allocated_bytes`.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn compute_filtered(
@@ -190,12 +199,22 @@ impl SunburstLayout {
                 tree.node(id).map_or(0, |n| n.allocated_bytes)
             }
         };
-        let max_radius = max_radius.max(0.0);
-        let inner_radius = max_radius * config.inner_radius_ratio.clamp(0.05, 0.8);
+        let center = Point2::new(
+            sanitize_f32(center.x, 0.0),
+            sanitize_f32(center.y, 0.0),
+        );
+        let default_cfg = SunburstConfig::default();
+        let max_radius = sanitize_f32(max_radius, 0.0).max(0.0);
+        let inner_ratio =
+            sanitize_f32(config.inner_radius_ratio, default_cfg.inner_radius_ratio)
+                .clamp(0.05, 0.8);
+        let inner_radius = max_radius * inner_ratio;
         let total_bytes = node_bytes(root_id);
 
         if config.max_rings == 0
             || max_radius <= inner_radius
+            || !inner_radius.is_finite()
+            || !max_radius.is_finite()
             || total_bytes == 0
             || tree.node(root_id).is_none()
         {
@@ -218,12 +237,14 @@ impl SunburstLayout {
 
         let root_hue = top_level_hue(0);
         let admin_mode = is_admin || palette.is_admin;
+        let min_arc_angle_rad = f64::from(sanitize_f32(config.min_arc_angle_rad, 0.0).max(0.0));
+        let min_arc_px = f64::from(sanitize_f32(config.min_arc_px, 0.0).max(0.0));
         let mut sectors = Vec::new();
         let mut stack = vec![LayoutFrame {
             parent_id: root_id,
             ring: 0,
-            start_angle: -FRAC_PI_2,
-            end_angle: -FRAC_PI_2 + TAU,
+            start_angle: -FRAC_PI_2_F64,
+            end_angle: -FRAC_PI_2_F64 + TAU_F64,
             parent_hue: root_hue,
         }];
 
@@ -233,9 +254,12 @@ impl SunburstLayout {
                 continue;
             }
             let (r_inner, r_outer) = ring_radii[ring_idx];
-            let mid_r = (0.5 * (r_inner + r_outer)).max(1.0);
+            if !r_inner.is_finite() || !r_outer.is_finite() || r_outer <= r_inner {
+                continue;
+            }
+            let mid_r = f64::from((0.5 * (r_inner + r_outer)).max(1.0));
             let parent_span = frame.end_angle - frame.start_angle;
-            if parent_span <= 1e-5 {
+            if !parent_span.is_finite() || parent_span <= 1e-5 {
                 continue;
             }
 
@@ -260,20 +284,24 @@ impl SunburstLayout {
                 continue;
             }
 
-            let folder_count = children.iter().filter(|&&id| tree.node(id).is_some_and(|n|
-                n.flags.is_dir() && !n.flags.is_hidden_space() && !n.flags.is_restricted()
-            )).count();
+            let folder_count = children
+                .iter()
+                .filter(|&&id| {
+                    tree.node(id).is_some_and(|n| {
+                        n.flags.is_dir() && !n.flags.is_hidden_space() && !n.flags.is_restricted()
+                    })
+                })
+                .count();
             let mut folder_rank = 0;
 
-            let angle_threshold = config
-                .min_arc_angle_rad
-                .max(0.0)
-                .max(config.min_arc_px.max(0.0) / mid_r);
+            let angle_threshold = min_arc_angle_rad.max(min_arc_px / mid_r);
 
-            let mut cursor_angle = frame.start_angle;
+            let frame_start_f32 = frame.start_angle as f32;
+            let frame_end_f32 = frame.end_angle as f32;
+            let mut cum_bytes = 0u64;
             let mut small_bytes = 0u64;
             let mut small_count = 0u32;
-            let mut small_start_angle = cursor_angle;
+            let mut small_start_angle = frame.start_angle;
             let mut child_frames_to_push = Vec::new();
 
             for (index, cid) in children.into_iter().enumerate() {
@@ -281,17 +309,24 @@ impl SunburstLayout {
                     continue;
                 };
                 let cid_bytes = node_bytes(cid);
-                let frac = cid_bytes as f64 / parent_total as f64;
-                let span = (parent_span as f64 * frac) as f32;
-                let end_angle = cursor_angle + span;
+                let start_f64 = (frame.start_angle
+                    + parent_span * (cum_bytes as f64 / parent_total as f64))
+                    .clamp(frame.start_angle, frame.end_angle);
+                cum_bytes = cum_bytes.saturating_add(cid_bytes);
+                let end_f64 = if cum_bytes >= parent_total {
+                    frame.end_angle
+                } else {
+                    (frame.start_angle + parent_span * (cum_bytes as f64 / parent_total as f64))
+                        .clamp(start_f64, frame.end_angle)
+                };
+                let span_f64 = (end_f64 - start_f64).max(0.0);
 
-                if span < angle_threshold {
+                if span_f64 < angle_threshold {
                     if small_count == 0 {
-                        small_start_angle = cursor_angle;
+                        small_start_angle = start_f64;
                     }
                     small_bytes = small_bytes.saturating_add(cid_bytes);
                     small_count = small_count.saturating_add(1);
-                    cursor_angle = end_angle;
                     continue;
                 }
 
@@ -338,13 +373,15 @@ impl SunburstLayout {
                         gradient_colors(base_oklch)
                     }
                 };
-                let share_of_root = (cid_bytes as f64 / total_bytes as f64) as f32;
+                let share_of_root = ((cid_bytes as f64 / total_bytes as f64) as f32).clamp(0.0, 1.0);
+                let start_angle = (start_f64 as f32).clamp(frame_start_f32, frame_end_f32);
+                let end_angle = (end_f64 as f32).clamp(start_angle, frame_end_f32);
 
                 sectors.push(SunburstSector {
                     node_id: Some(cid),
                     parent_id: frame.parent_id,
                     ring: frame.ring,
-                    start_angle: cursor_angle,
+                    start_angle,
                     end_angle,
                     inner_radius: r_inner,
                     outer_radius: r_outer,
@@ -362,28 +399,28 @@ impl SunburstLayout {
                     child_frames_to_push.push(LayoutFrame {
                         parent_id: cid,
                         ring: frame.ring + 1,
-                        start_angle: cursor_angle,
-                        end_angle,
+                        start_angle: start_f64,
+                        end_angle: end_f64,
                         parent_hue: hue,
                     });
                 }
-
-                cursor_angle = end_angle;
             }
 
             if small_count > 0 && small_bytes > 0 {
                 let base_small = palette.grouped_color(frame.parent_hue);
                 let (inner_color, outer_color, rim_color) = gradient_colors(base_small);
+                let start_angle = (small_start_angle as f32).clamp(frame_start_f32, frame_end_f32);
                 sectors.push(SunburstSector {
                     node_id: None,
                     parent_id: frame.parent_id,
                     ring: frame.ring,
-                    start_angle: small_start_angle,
-                    end_angle: frame.end_angle,
+                    start_angle,
+                    end_angle: frame_end_f32,
                     inner_radius: r_inner,
                     outer_radius: r_outer,
                     bytes: small_bytes,
-                    share_of_root: (small_bytes as f64 / total_bytes as f64) as f32,
+                    share_of_root: ((small_bytes as f64 / total_bytes as f64) as f32)
+                        .clamp(0.0, 1.0),
                     file_category: None,
                     kind: SectorKind::SmallerObjects {
                         count: small_count,
@@ -396,7 +433,6 @@ impl SunburstLayout {
                 });
             }
 
-            // Push in reverse so first-child subtrees expand first for deterministic ordering.
             for child_frame in child_frames_to_push.into_iter().rev() {
                 stack.push(child_frame);
             }
@@ -412,12 +448,17 @@ impl SunburstLayout {
         }
     }
 
-    /// Performs exact polar hit-testing, handling the `0 / 2π` seam cleanly.
     #[must_use]
     pub fn hit_test(&self, point: Point2) -> HitResult {
+        if !point.x.is_finite() || !point.y.is_finite() {
+            return HitResult::Outside;
+        }
         let dx = point.x - self.center.x;
         let dy = point.y - self.center.y;
         let r = dx.hypot(dy);
+        if !r.is_finite() {
+            return HitResult::Outside;
+        }
 
         if r < self.inner_radius {
             return HitResult::CenterHub;
@@ -439,11 +480,6 @@ impl SunburstLayout {
         HitResult::Outside
     }
 
-    /// Computes a **Lineage Spotlight** mask of length `self.sectors.len()`.
-    ///
-    /// Returns `true` for `sector_idx`, all its ancestor folder sectors up to the root,
-    /// and all its descendant sectors. Unrelated sectors are `false` and should be dimmed
-    /// to `SPOTLIGHT_DIM_FACTOR` (`0.72`).
     #[must_use]
     pub fn lineage_mask(&self, sector_idx: usize) -> Vec<bool> {
         let mut mask = vec![false; self.sectors.len()];
@@ -452,36 +488,46 @@ impl SunburstLayout {
         };
         mask[sector_idx] = true;
 
-        // Walk ancestors upward via parent_id matching node_id.
-        let mut cur_parent = selected.parent_id;
-        while cur_parent != self.root_id {
-            let mut found = None;
-            for (idx, sector) in self.sectors.iter().enumerate() {
-                if sector.node_id == Some(cur_parent) {
-                    mask[idx] = true;
-                    found = Some(sector.parent_id);
-                    break;
-                }
+        let mut node_to_sector = HashMap::with_capacity(self.sectors.len());
+        let mut by_parent: HashMap<NodeId, Vec<usize>> = HashMap::new();
+        for (idx, sector) in self.sectors.iter().enumerate() {
+            if let Some(nid) = sector.node_id {
+                node_to_sector.insert(nid, idx);
             }
-            match found {
-                Some(next_parent) if next_parent != cur_parent => cur_parent = next_parent,
-                _ => break,
-            }
+            by_parent.entry(sector.parent_id).or_default().push(idx);
         }
 
-        // Propagate downward to all descendants if the selected sector represents a node.
+        let mut cur_parent = selected.parent_id;
+        while cur_parent != self.root_id {
+            let Some(&idx) = node_to_sector.get(&cur_parent) else {
+                break;
+            };
+            if mask[idx] {
+                break;
+            }
+            mask[idx] = true;
+            let next_parent = self.sectors[idx].parent_id;
+            if next_parent == cur_parent {
+                break;
+            }
+            cur_parent = next_parent;
+        }
+
         if let Some(root_node) = selected.node_id {
-            let mut active_nodes = vec![root_node];
-            let mut changed = true;
-            while changed {
-                changed = false;
-                for (idx, sector) in self.sectors.iter().enumerate() {
-                    if !mask[idx] && active_nodes.contains(&sector.parent_id) {
-                        mask[idx] = true;
-                        if let Some(nid) = sector.node_id {
-                            active_nodes.push(nid);
+            let mut active_nodes = HashSet::new();
+            active_nodes.insert(root_node);
+            let mut stack = vec![root_node];
+            while let Some(parent) = stack.pop() {
+                if let Some(children) = by_parent.get(&parent) {
+                    for &idx in children {
+                        if !mask[idx] {
+                            mask[idx] = true;
+                            if let Some(nid) = self.sectors[idx].node_id {
+                                if active_nodes.insert(nid) {
+                                    stack.push(nid);
+                                }
+                            }
                         }
-                        changed = true;
                     }
                 }
             }
@@ -491,38 +537,43 @@ impl SunburstLayout {
     }
 }
 
-/// Computes progressively tapering ring radius pairs `(inner, outer)`.
 fn compute_ring_radii(
     inner_radius: f32,
     outer_radius: f32,
     max_rings: u8,
     decay: f32,
 ) -> Vec<(f32, f32)> {
-    let decay = decay.clamp(0.4, 1.0);
+    let default_decay = SunburstConfig::default().ring_width_decay;
+    let decay = sanitize_f32(decay, default_decay).clamp(0.4, 1.0);
+    let inner_radius = sanitize_f32(inner_radius, 0.0).max(0.0);
+    let outer_radius = sanitize_f32(outer_radius, inner_radius).max(inner_radius);
     let total_span = (outer_radius - inner_radius).max(0.0);
     let count = usize::from(max_rings);
+    if count == 0 || !total_span.is_finite() || total_span <= 0.0 {
+        return Vec::new();
+    }
     let mut weights = Vec::with_capacity(count);
-    let mut weight_sum = 0.0f32;
-    let mut w = 1.0f32;
+    let mut weight_sum = 0.0f64;
+    let mut w = 1.0f64;
+    let decay_f64 = f64::from(decay);
     for _ in 0..count {
         weights.push(w);
         weight_sum += w;
-        w *= decay;
+        w *= decay_f64;
     }
 
     let mut radii = Vec::with_capacity(count);
-    let mut cur = inner_radius;
+    let mut cur = f64::from(inner_radius);
+    let span_f64 = f64::from(total_span);
     for weight in weights {
-        let thickness = total_span * (weight / weight_sum);
-        let next = cur + thickness;
-        radii.push((cur, next));
+        let thickness = span_f64 * (weight / weight_sum);
+        let next = (cur + thickness).min(f64::from(outer_radius));
+        radii.push((cur as f32, next as f32));
         cur = next;
     }
     radii
 }
 
-/// Crisp uniform flat fill for folder and file wedges (folders are visually
-/// distinguished by a fine 45° cross-hatch pattern in the renderer).
 fn flat_sector_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     let flat = base.to_srgba8();
     let rim = base
@@ -532,8 +583,6 @@ fn flat_sector_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     (flat, flat, rim)
 }
 
-/// Produces soft inner/outer vertex gradient stops and a luminescent rim highlight
-/// for special consolidated sectors (`SmallerObjects`, `HiddenSpace`).
 fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     let inner = base.with_hue_shift(-5.0).with_lightness(base.l + 0.055).to_srgba8();
     let outer = base.with_hue_shift(5.0).with_lightness(base.l - 0.035).to_srgba8();
@@ -544,9 +593,10 @@ fn gradient_colors(base: OklchColor) -> (Rgba8, Rgba8, Rgba8) {
     (inner, outer, rim)
 }
 
-/// Checks whether `theta` falls within the clockwise arc `[start_angle, end_angle]`,
-/// robustly handling wrap-around across the `0 / 2π` seam.
 fn angle_in_arc(theta: f32, start_angle: f32, end_angle: f32) -> bool {
+    if !theta.is_finite() || !start_angle.is_finite() || !end_angle.is_finite() {
+        return false;
+    }
     let span = end_angle - start_angle;
     if span <= 0.0 {
         return false;
@@ -560,6 +610,8 @@ fn angle_in_arc(theta: f32, start_angle: f32, end_angle: f32) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::f32::consts::FRAC_PI_2;
+
     use super::*;
     use troy_model::SourceKind;
 
@@ -607,7 +659,6 @@ mod tests {
         assert_eq!(layout.hit_test(Point2::new(100.0, 100.0)), HitResult::CenterHub);
         assert_eq!(layout.hit_test(Point2::new(500.0, 500.0)), HitResult::Outside);
 
-        // Zero rings & zero radius guard.
         let (tree, ..) = sample_tree();
         let zero_rings = SunburstLayout::compute(
             &tree,
@@ -693,27 +744,22 @@ mod tests {
         assert_eq!(ring0[1].node_id, Some(other));
         assert_eq!(ring0[2].kind, SectorKind::File);
 
-        // Starts at 12:00 (-FRAC_PI_2) clockwise.
         assert!((ring0[0].start_angle - (-FRAC_PI_2)).abs() < 1e-5);
         assert!((ring0[0].angular_span() - TAU * 0.5).abs() < 1e-4);
         assert!((ring0[1].angular_span() - TAU * 0.3).abs() < 1e-4);
         assert!((ring0[2].angular_span() - TAU * 0.2).abs() < 1e-4);
 
-        // Verify contiguous angles & full 2π coverage.
         let sum_span: f32 = ring0.iter().map(|s| s.angular_span()).sum();
         assert!((sum_span - TAU).abs() < 1e-4);
 
-        // Verify outer rings progressively taper.
         let r0_width = ring0[0].outer_radius - ring0[0].inner_radius;
         let ring1 = layout.sectors.iter().find(|s| s.ring == 1).unwrap();
         let r1_width = ring1.outer_radius - ring1.inner_radius;
         assert!(r1_width < r0_width);
 
-        // Verify flat folder fill & brighter rim highlight (folders use 45° cross-hatching).
         assert_eq!(ring0[0].inner_color, ring0[0].outer_color);
         assert!(ring0[0].rim_color.relative_luminance() >= ring0[0].outer_color.relative_luminance());
 
-        // Verify centroid helper sits within sector bounds.
         let c = ring0[0].centroid(layout.center);
         assert_eq!(layout.hit_test(c), HitResult::Sector(0));
     }
@@ -772,7 +818,6 @@ mod tests {
         assert!(small.node_id.is_none());
         assert!(small.inner_color.a < 255 && small.inner_color.b > small.inner_color.r);
 
-        // Light theme + non-admin branch.
         let light = ThemePalette::daylight_light();
         let light_layout = SunburstLayout::compute(
             &tree,
@@ -804,13 +849,11 @@ mod tests {
         assert_eq!(layout.hit_test(center), HitResult::CenterHub);
         assert_eq!(layout.hit_test(Point2::new(100.0, 350.0)), HitResult::Outside);
 
-        // Right at 12:00 (-FRAC_PI_2) slightly clockwise hits sector 0.
         let r = layout.sectors[0].mid_radius();
         assert_eq!(
             layout.hit_test(Point2::new(center.x + 1.0, center.y - r)),
             HitResult::Sector(0)
         );
-        // Slightly counter-clockwise of 12:00 wraps around to the last ring-0 sector.
         let last_ring0_idx = layout
             .sectors
             .iter()
@@ -824,7 +867,6 @@ mod tests {
             HitResult::Sector(last_ring0_idx)
         );
 
-        // Full 2π single-sector arc matches every angle.
         assert!(angle_in_arc(0.0, -FRAC_PI_2, -FRAC_PI_2 + TAU));
         assert!(!angle_in_arc(0.0, 1.0, 1.0));
         assert!(angle_in_arc(0.1, TAU - 0.2, TAU + 0.3));
@@ -849,14 +891,12 @@ mod tests {
         let leaf_idx = layout.sectors.iter().position(|s| s.node_id == Some(leaf)).unwrap();
         let other_idx = layout.sectors.iter().position(|s| s.node_id == Some(other)).unwrap();
 
-        // Selecting middle node highlights parent (big), self (nested), and child (leaf).
         let mask = layout.lineage_mask(nested_idx);
         assert!(mask[big_idx]);
         assert!(mask[nested_idx]);
         assert!(mask[leaf_idx]);
         assert!(!mask[other_idx]);
 
-        // Out-of-bounds index yields all false.
         let empty_mask = layout.lineage_mask(999);
         assert!(empty_mask.iter().all(|&v| !v));
     }
@@ -893,5 +933,155 @@ mod tests {
         );
         assert!(layout.sectors.iter().any(|s| s.kind == SectorKind::File && s.flags.is_restricted()));
         assert!(layout.sectors.iter().any(|s| s.ring == 2));
+    }
+
+    #[test]
+    fn guards_against_nan_and_inf_inputs() {
+        let (tree, ..) = sample_tree();
+        let palette = ThemePalette::obsidian_dark();
+        let bad_cfg = SunburstConfig {
+            max_rings: 5,
+            inner_radius_ratio: f32::NAN,
+            ring_width_decay: f32::INFINITY,
+            min_arc_angle_rad: f32::NAN,
+            min_arc_px: f32::NEG_INFINITY,
+            sector_gap_px: f32::NAN,
+        };
+        let layout = SunburstLayout::compute(
+            &tree,
+            NodeId::ROOT,
+            Point2::new(f32::NAN, f32::INFINITY),
+            200.0,
+            &palette,
+            false,
+            bad_cfg,
+        );
+        assert_eq!(layout.center, Point2::new(0.0, 0.0));
+        assert!(!layout.sectors.is_empty());
+        for s in &layout.sectors {
+            assert!(s.start_angle.is_finite());
+            assert!(s.end_angle.is_finite());
+            assert!(s.inner_radius.is_finite());
+            assert!(s.outer_radius.is_finite());
+            assert!(s.outer_radius > s.inner_radius);
+            assert!((0.0..=1.0).contains(&s.share_of_root));
+        }
+        assert_eq!(
+            layout.hit_test(Point2::new(f32::NAN, 0.0)),
+            HitResult::Outside
+        );
+        assert_eq!(
+            layout.hit_test(Point2::new(f32::INFINITY, 10.0)),
+            HitResult::Outside
+        );
+        assert!(!angle_in_arc(f32::NAN, 0.0, 1.0));
+        assert!(!angle_in_arc(0.5, f32::INFINITY, 1.0));
+
+        let nan_radius = SunburstLayout::compute(
+            &tree,
+            NodeId::ROOT,
+            Point2::default(),
+            f32::NAN,
+            &palette,
+            false,
+            SunburstConfig::default(),
+        );
+        assert!(nan_radius.sectors.is_empty());
+        assert_eq!(nan_radius.outer_radius, 0.0);
+
+        let inf_radius = SunburstLayout::compute(
+            &tree,
+            NodeId::ROOT,
+            Point2::default(),
+            f32::INFINITY,
+            &palette,
+            false,
+            SunburstConfig::default(),
+        );
+        assert!(inf_radius.sectors.is_empty());
+    }
+
+    #[test]
+    fn cumulative_f64_angles_never_overshoot_tau_and_clamp_share() {
+        let mut tree = ScanTree::new("/many", SourceKind::Folder);
+        for i in 0..240 {
+            tree.add_child(NodeId::ROOT, &format!("f_{i:03}.bin"), NodeFlags::FILE, 100, 100)
+                .unwrap();
+        }
+        tree.recompute_aggregates();
+        let palette = ThemePalette::obsidian_dark();
+        let cfg = SunburstConfig {
+            min_arc_angle_rad: 0.0,
+            min_arc_px: 0.0,
+            ..SunburstConfig::default()
+        };
+        let layout = SunburstLayout::compute(
+            &tree,
+            NodeId::ROOT,
+            Point2::default(),
+            300.0,
+            &palette,
+            false,
+            cfg,
+        );
+        assert_eq!(layout.sectors.len(), 240);
+        let frame_start = -FRAC_PI_2;
+        let frame_end = -FRAC_PI_2 + TAU;
+        let mut prev_end = frame_start;
+        for sec in &layout.sectors {
+            assert!(sec.start_angle >= frame_start - 1e-6);
+            assert!(sec.end_angle <= frame_end + 1e-6);
+            assert!(sec.end_angle >= sec.start_angle);
+            assert!((sec.start_angle - prev_end).abs() < 1e-5);
+            assert!((0.0..=1.0).contains(&sec.share_of_root));
+            prev_end = sec.end_angle;
+        }
+        assert!((prev_end - frame_end).abs() < 1e-5);
+
+        let mut filtered = vec![0u64; tree.len()];
+        filtered[NodeId::ROOT.index()] = 100;
+        for cid in tree.children(NodeId::ROOT) {
+            filtered[cid.index()] = 200;
+        }
+        let clamped = SunburstLayout::compute_filtered(
+            &tree,
+            NodeId::ROOT,
+            Point2::default(),
+            200.0,
+            &palette,
+            false,
+            cfg,
+            Some(&filtered),
+        );
+        assert!(clamped.sectors.iter().all(|s| (0.0..=1.0).contains(&s.share_of_root)));
+    }
+
+    #[test]
+    fn config_hash_detects_changes_and_canonicalizes_special_floats() {
+        let a = SunburstConfig::default();
+        let mut b = a;
+        assert_eq!(a.config_hash(), b.config_hash());
+        b.max_rings = 7;
+        assert_ne!(a.config_hash(), b.config_hash());
+
+        let neg_zero = SunburstConfig {
+            sector_gap_px: -0.0,
+            ..a
+        };
+        let pos_zero = SunburstConfig {
+            sector_gap_px: 0.0,
+            ..a
+        };
+        assert_eq!(neg_zero.config_hash(), pos_zero.config_hash());
+
+        let nan_cfg_1 = SunburstConfig {
+            min_arc_px: f32::NAN,
+            ..a
+        };
+        let nan_cfg_2 = SunburstConfig {
+            min_arc_px: f32::from_bits(0x7FC0_1234),
+            ..a
+        };
+        assert_eq!(nan_cfg_1.config_hash(), nan_cfg_2.config_hash());
     }
 }

@@ -278,7 +278,8 @@ impl Server {
                         (|| -> Result<()> {
                             let filesystem = crate::nfs_fs::FileSystem::new(&root, writable)
                                 .context(NfsPhrase("msg.2c7c7876b0819936"))?;
-                            let runtime = tokio::runtime::Builder::new_current_thread()
+                            let runtime = tokio::runtime::Builder::new_multi_thread()
+                                .worker_threads(2)
                                 .enable_all()
                                 .build()?;
                             runtime.block_on(async {

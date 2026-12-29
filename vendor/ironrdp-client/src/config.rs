@@ -271,9 +271,12 @@ impl Config {
         self.input_keepalive_interval
     }
 
-    /// Idle anti-lock fake-events interval, if enabled.
     pub fn fake_events_interval(&self) -> Option<Duration> {
         self.fake_events_interval
+    }
+
+    pub fn uses_rail(&self) -> bool {
+        self.rail_initial_execute.is_some()
     }
 
     /// Maximum time a direct connection waits for one resolved server address to accept TCP.
@@ -2691,12 +2694,6 @@ impl ConfigBuilder {
             );
         }
 
-        // Resolve the granular transport selection into the bundled form, folding in the separately
-        // tracked secrets (gateway credentials, RDCleanPath token).
-        #[expect(
-            clippy::unwrap_used,
-            reason = "the transport secrets are guaranteed present by the missing() check above"
-        )]
         let transport = match self.transport {
             TransportKind::Direct => Transport::Direct,
             #[cfg(feature = "gateway")]
@@ -2715,13 +2712,19 @@ impl ConfigBuilder {
                 prefer_direct,
             } => Transport::GatewayRpch(GatewayConfig {
                 endpoint,
-                username: self.gateway_username.unwrap(),
-                password: self.gateway_password.unwrap(),
+                username: self
+                    .gateway_username
+                    .ok_or_else(|| anyhow::anyhow!("missing gateway username"))?,
+                password: self
+                    .gateway_password
+                    .ok_or_else(|| anyhow::anyhow!("missing gateway password"))?,
                 prefer_direct,
             }),
             TransportKind::RDCleanPath { url } => Transport::RDCleanPath(RDCleanPathConfig {
                 url,
-                auth_token: self.rdcleanpath_token.unwrap(),
+                auth_token: self
+                    .rdcleanpath_token
+                    .ok_or_else(|| anyhow::anyhow!("missing RDCleanPath auth token"))?,
             }),
             #[cfg(windows)]
             TransportKind::NamedPipe { path } => Transport::NamedPipe { path },

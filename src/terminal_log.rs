@@ -3,13 +3,14 @@ use chrono::{DateTime, Local, Utc};
 use eframe::egui;
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::VecDeque,
     fs::{File, OpenOptions},
     io::{BufWriter, ErrorKind, Write},
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
-        mpsc::{self, Receiver, SyncSender, TryRecvError, TrySendError},
-        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, TryRecvError},
+        Arc, Condvar, Mutex, PoisonError,
     },
     thread,
     time::{Duration, Instant},
@@ -17,6 +18,8 @@ use std::{
 
 pub const DEFAULT_TEMPLATE: &str = "{group}/{host}_{user}_{port}_{session}_{date}_{time}.log";
 pub const MAX_QUEUE_BYTES: usize = 8 * 1024 * 1024;
+const RING_DRAIN_CHUNK_BYTES: usize = 64 * 1024;
+const RETRY_BACKOFF_MS: [u64; 4] = [250, 1_000, 3_000, 10_000];
 const MAX_NUMBERED_ATTEMPTS: u32 = 10_000;
 
 #[allow(dead_code)]
@@ -463,6 +466,8 @@ pub fn resolve_template_path_at(
 
 enum Event {
     Opened(PathBuf),
+    Paused(LogFailureKind, String),
+    Resumed,
     Saved(PathBuf),
     Failed(LogFailureKind, anyhow::Error),
 }
@@ -476,11 +481,116 @@ impl std::fmt::Display for LogContext {
 }
 impl std::error::Error for LogContext {}
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RingPushError {
+    Full,
+    Disconnected,
+}
+
+enum RingPop {
+    Data(Vec<u8>),
+    Timeout,
+    Closed,
+}
+
+struct RingState {
+    bytes: VecDeque<u8>,
+    sender_closed: bool,
+    worker_closed: bool,
+}
+
+struct ByteRingQueue {
+    state: Mutex<RingState>,
+    notify: Condvar,
+    capacity: usize,
+}
+
+impl ByteRingQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(RingState {
+                bytes: VecDeque::new(),
+                sender_closed: false,
+                worker_closed: false,
+            }),
+            notify: Condvar::new(),
+            capacity,
+        })
+    }
+
+    fn push(&self, data: &[u8]) -> Result<(), RingPushError> {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.worker_closed {
+            return Err(RingPushError::Disconnected);
+        }
+        if guard.bytes.len().saturating_add(data.len()) > self.capacity {
+            return Err(RingPushError::Full);
+        }
+        guard.bytes.extend(data);
+        self.notify.notify_one();
+        Ok(())
+    }
+
+    fn close_sender(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.sender_closed = true;
+        self.notify.notify_all();
+    }
+
+    fn close_worker(&self) {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.worker_closed = true;
+        self.notify.notify_all();
+    }
+
+    fn is_sender_closed(&self) -> bool {
+        self.state
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .sender_closed
+    }
+
+    fn pop_timeout(&self, max_bytes: usize, timeout: Duration) -> RingPop {
+        let mut guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.bytes.is_empty() && !guard.sender_closed {
+            if !timeout.is_zero() {
+                let (next_guard, _) = self
+                    .notify
+                    .wait_timeout(guard, timeout)
+                    .unwrap_or_else(PoisonError::into_inner);
+                guard = next_guard;
+            }
+        }
+        if !guard.bytes.is_empty() {
+            let take = guard.bytes.len().min(max_bytes);
+            let mut out = Vec::with_capacity(take);
+            out.extend(guard.bytes.drain(..take));
+            return RingPop::Data(out);
+        }
+        if guard.sender_closed {
+            RingPop::Closed
+        } else {
+            RingPop::Timeout
+        }
+    }
+
+    fn wait_retry(&self, delay: Duration) -> bool {
+        let guard = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.sender_closed {
+            return true;
+        }
+        let (next_guard, _) = self
+            .notify
+            .wait_timeout(guard, delay)
+            .unwrap_or_else(PoisonError::into_inner);
+        next_guard.sender_closed
+    }
+}
+
 struct Worker {
-    sender: Option<SyncSender<Vec<u8>>>,
+    ring: Option<Arc<ByteRingQueue>>,
     events: Receiver<Event>,
     truncated: Arc<AtomicBool>,
-    queued_bytes: Arc<AtomicUsize>,
     raw: bool,
     #[allow(dead_code)]
     thread: thread::JoinHandle<()>,
@@ -704,13 +814,12 @@ impl Log {
             &destination,
             Destination::Session(spec) if spec.format == LogFormat::Raw
         );
-        let (sender, input) = mpsc::sync_channel(256);
+        let ring = ByteRingQueue::new(MAX_QUEUE_BYTES);
+        let worker_ring = ring.clone();
         let (output, events) = mpsc::channel();
         let sync_frequently = self.sync_frequently;
         let truncated = Arc::new(AtomicBool::new(false));
         let worker_truncated = truncated.clone();
-        let queued_bytes = Arc::new(AtomicUsize::new(0));
-        let worker_queued = queued_bytes.clone();
         match thread::Builder::new()
             .name("codebase-terminal-log".into())
             .spawn(move || {
@@ -720,24 +829,23 @@ impl Log {
                     }
                 };
                 let outcome = write_destination(
-                    input,
+                    worker_ring.clone(),
                     &output,
                     sync_frequently,
                     destination,
                     worker_truncated,
-                    worker_queued,
                     &repaint,
                 )
                 .unwrap_or_else(|(kind, error)| Event::Failed(kind, error));
+                worker_ring.close_worker();
                 let _ = output.send(outcome);
                 repaint();
             }) {
             Ok(thread) => {
                 self.worker = Some(Worker {
-                    sender: Some(sender),
+                    ring: Some(ring),
                     events,
                     truncated,
-                    queued_bytes,
                     raw,
                     thread,
                 })
@@ -779,6 +887,18 @@ impl Log {
                 Ok(Event::Opened(path)) => {
                     self.path = Some(path);
                 }
+                Ok(Event::Paused(kind, message)) => {
+                    self.failure = Some(LogFailure {
+                        kind,
+                        message: message.clone(),
+                        path: self.path.clone(),
+                    });
+                    self.error = LogError::External(anyhow::anyhow!(message));
+                }
+                Ok(Event::Resumed) => {
+                    self.failure = None;
+                    self.error.clear();
+                }
                 Ok(Event::Saved(path)) => {
                     self.worker = None;
                     self.path = Some(path);
@@ -817,26 +937,12 @@ impl Log {
         let Some(worker) = &self.worker else {
             return;
         };
-        let Some(sender) = worker.sender.as_ref() else {
+        let Some(ring) = worker.ring.as_ref() else {
             return;
         };
-        let prev = worker.queued_bytes.fetch_add(bytes.len(), Ordering::AcqRel);
-        if prev.saturating_add(bytes.len()) > MAX_QUEUE_BYTES {
-            worker.queued_bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
-            worker.truncated.store(true, Ordering::Release);
-            self.error = LogError::Phrase("msg.d161e6203e5ed8d3");
-            self.failure = Some(LogFailure {
-                kind: LogFailureKind::QueueOverflow,
-                message: crate::i18n::text(phrases::FAILURE_QUEUE_OVERFLOW).to_owned(),
-                path: self.path.clone(),
-            });
-            self.stop_worker();
-            return;
-        }
-        match sender.try_send(bytes.to_vec()) {
+        match ring.push(bytes) {
             Ok(()) => {}
-            Err(TrySendError::Full(_)) => {
-                worker.queued_bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+            Err(RingPushError::Full) => {
                 worker.truncated.store(true, Ordering::Release);
                 self.error = LogError::Phrase("msg.d161e6203e5ed8d3");
                 self.failure = Some(LogFailure {
@@ -846,8 +952,7 @@ impl Log {
                 });
                 self.stop_worker();
             }
-            Err(TrySendError::Disconnected(_)) => {
-                worker.queued_bytes.fetch_sub(bytes.len(), Ordering::AcqRel);
+            Err(RingPushError::Disconnected) => {
                 self.error = LogError::Phrase("msg.ef64077e2e8be1da");
                 self.failure = Some(LogFailure {
                     kind: LogFailureKind::IoError,
@@ -861,7 +966,9 @@ impl Log {
 
     fn stop_worker(&mut self) {
         if let Some(worker) = &mut self.worker {
-            worker.sender = None;
+            if let Some(ring) = worker.ring.take() {
+                ring.close_sender();
+            }
         }
     }
 
@@ -930,12 +1037,13 @@ impl Log {
         broker: Option<&mut crate::file_picker_broker::Broker>,
         terminal_id: u64,
     ) {
-        if self.worker.as_ref().is_some_and(|worker| worker.sender.is_some()) {
+        if self.worker.as_ref().is_some_and(|worker| worker.ring.is_some()) {
             if ui
                 .small_button(crate::i18n::text("msg.22b0484564a37bd9"))
                 .clicked()
             {
                 self.stop();
+                ui.close();
             }
         } else if self.worker.is_some() || self.picker.is_some() {
             ui.spinner();
@@ -952,15 +1060,27 @@ impl Log {
                 return;
             }
             ui.add_enabled_ui(!ended, |ui| {
-                ui.menu_button(crate::i18n::text("msg.97c459a6bb7c9174"), |ui| {
-                    crate::ui_widgets::configure_singleline_menu(ui);
-                    ui.checkbox(
-                        &mut self.sync_frequently,
-                        crate::i18n::text("msg.2f3b97163afe337d"),
-                    )
-                    .on_hover_text(crate::i18n::text("msg.6b6ff73f4bef9fb9"));
-                });
+                ui.checkbox(
+                    &mut self.sync_frequently,
+                    crate::i18n::text("msg.2f3b97163afe337d"),
+                )
+                .on_hover_text(crate::i18n::text("msg.6b6ff73f4bef9fb9"));
             });
+        }
+        if ui
+            .button(crate::i18n::text("msg.fddaa18e421a4eba"))
+            .clicked()
+        {
+            let dir = self
+                .path
+                .as_ref()
+                .and_then(|p| p.parent().map(Path::to_path_buf))
+                .or_else(|| crate::storage::path("logs").ok());
+            if let Some(dir) = dir {
+                let _ = std::fs::create_dir_all(&dir);
+                open_logs_folder(&dir);
+            }
+            ui.close();
         }
         if let Some(path) = &self.path {
             let name = path
@@ -970,6 +1090,21 @@ impl Log {
             ui.small(name.as_ref())
                 .on_hover_text(path.display().to_string());
         }
+    }
+}
+
+fn open_logs_folder(dir: &Path) {
+    #[cfg(windows)]
+    {
+        let _ = std::process::Command::new("explorer.exe").arg(dir).spawn();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open").arg(dir).spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open").arg(dir).spawn();
     }
 }
 
@@ -1040,15 +1175,14 @@ fn open_secure_file(path: &Path, append: bool, overwrite: bool) -> Result<File> 
     #[cfg(windows)]
     {
         use std::os::windows::fs::OpenOptionsExt;
-        options.share_mode(0).custom_flags(0x00200000);
+        options.share_mode(1).custom_flags(0x00200000);
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options
-        .open(path)
+    let file = crate::storage::retry_fs_sharing(|| options.open(path))
         .context(LogContext("msg.5cd6937e350cf867"))?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || crate::sftp::local_link(&metadata) {
@@ -1268,13 +1402,74 @@ fn write_timestamped_text(
 
 
 
+fn is_retryable_write_failure(kind: LogFailureKind, error: &anyhow::Error) -> bool {
+    if kind == LogFailureKind::DiskFull {
+        return true;
+    }
+    for cause in error.chain() {
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if matches!(io_err.kind(), ErrorKind::Interrupted | ErrorKind::WouldBlock) {
+                return true;
+            }
+            #[cfg(windows)]
+            if matches!(io_err.raw_os_error(), Some(5 | 32 | 39 | 112)) {
+                return true;
+            }
+            #[cfg(unix)]
+            if matches!(io_err.raw_os_error(), Some(28 | 122)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn run_with_pause_retry<F>(
+    ring: &ByteRingQueue,
+    output: &mpsc::Sender<Event>,
+    repaint: &dyn Fn(),
+    mut op: F,
+) -> Result<(), (LogFailureKind, anyhow::Error)>
+where
+    F: FnMut() -> Result<(), (LogFailureKind, anyhow::Error)>,
+{
+    let mut paused = false;
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(()) => {
+                if paused {
+                    let _ = output.send(Event::Resumed);
+                    repaint();
+                }
+                return Ok(());
+            }
+            Err((kind, error)) => {
+                if !is_retryable_write_failure(kind, &error) {
+                    return Err((kind, error));
+                }
+                if !paused {
+                    paused = true;
+                    let _ = output.send(Event::Paused(kind, format!("{error:#}")));
+                    repaint();
+                }
+                if ring.is_sender_closed() {
+                    return Err((kind, error));
+                }
+                let delay_ms = RETRY_BACKOFF_MS[attempt.min(RETRY_BACKOFF_MS.len() - 1)];
+                attempt = attempt.saturating_add(1);
+                let _ = ring.wait_retry(Duration::from_millis(delay_ms));
+            }
+        }
+    }
+}
+
 fn write_destination(
-    input: Receiver<Vec<u8>>,
+    input: Arc<ByteRingQueue>,
     output: &mpsc::Sender<Event>,
     sync_frequently: bool,
     destination: Destination,
     truncated: Arc<AtomicBool>,
-    queued_bytes: Arc<AtomicUsize>,
     repaint: &dyn Fn(),
 ) -> Result<Event, (LogFailureKind, anyhow::Error)> {
     let (
@@ -1404,63 +1599,78 @@ fn write_destination(
     let mut dirty = false;
 
     loop {
-        match input.recv_timeout(interval.saturating_sub(flushed.elapsed())) {
-            Ok(chunk) => {
-                let mut current = queued_bytes.load(Ordering::Acquire);
-                loop {
-                    let next = current.saturating_sub(chunk.len());
-                    match queued_bytes.compare_exchange_weak(
-                        current,
-                        next,
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        Ok(_) => break,
-                        Err(actual) => current = actual,
-                    }
+        match input.pop_timeout(
+            RING_DRAIN_CHUNK_BYTES,
+            interval.saturating_sub(flushed.elapsed()),
+        ) {
+            RingPop::Data(chunk) => match format {
+                LogFormat::Raw => {
+                    run_with_pause_retry(&input, output, repaint, || {
+                        writer.write_bytes(&chunk, output, repaint)
+                    })?;
+                    dirty = true;
                 }
-                match format {
-                    LogFormat::Raw => {
-                        writer.write_bytes(&chunk, output, repaint)?;
-                        dirty = true;
-                    }
-                    LogFormat::Plain => {
-                        parser.advance(&mut text, &chunk);
-                        if !text.buffer.is_empty() {
-                            if redact {
-                                write_profile_lines(
-                                    &mut writer,
-                                    &mut text.buffer,
-                                    &mut redactor,
-                                    &mut discard_line,
-                                    timestamps,
-                                    &mut at_line_start,
-                                    output,
-                                    repaint,
-                                    false,
-                                )?;
-                            } else {
+                LogFormat::Plain => {
+                    parser.advance(&mut text, &chunk);
+                    if !text.buffer.is_empty() {
+                        if redact {
+                            let mut pending_buf = std::mem::take(&mut text.buffer);
+                            let complete = pending_buf.rfind('\n').map_or(0, |end| end + 1);
+                            let mut rendered_batch = String::new();
+                            for line in pending_buf[..complete].split_inclusive('\n') {
+                                let rendered = zeroize::Zeroizing::new(redactor.redact_output_line(line));
+                                if !discard_line {
+                                    rendered_batch.push_str(&rendered);
+                                }
+                                discard_line = false;
+                            }
+                            let remainder = pending_buf.split_off(complete);
+                            zeroize::Zeroize::zeroize(&mut pending_buf);
+                            text.buffer = remainder;
+                            if text.buffer.len() > 64 * 1024 {
+                                drop(zeroize::Zeroizing::new(
+                                    redactor.redact_output_line(&text.buffer),
+                                ));
+                                zeroize::Zeroize::zeroize(&mut text.buffer);
+                                discard_line = true;
+                            }
+                            if !rendered_batch.is_empty() {
+                                run_with_pause_retry(&input, output, repaint, || {
+                                    write_timestamped_text(
+                                        &mut writer,
+                                        &rendered_batch,
+                                        timestamps,
+                                        &mut at_line_start,
+                                        output,
+                                        repaint,
+                                    )
+                                })?;
+                            }
+                        } else {
+                            let batch = std::mem::take(&mut text.buffer);
+                            run_with_pause_retry(&input, output, repaint, || {
                                 write_timestamped_text(
                                     &mut writer,
-                                    &text.buffer,
+                                    &batch,
                                     timestamps,
                                     &mut at_line_start,
                                     output,
                                     repaint,
-                                )?;
-                                text.buffer.clear();
-                            }
-                            dirty = true;
+                                )
+                            })?;
                         }
+                        dirty = true;
                     }
                 }
-            }
-            Err(mpsc::RecvTimeoutError::Timeout) => {}
-            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            },
+            RingPop::Timeout => {}
+            RingPop::Closed => break,
         }
         if flushed.elapsed() >= interval {
             if dirty {
-                writer.flush(sync_frequently)?;
+                run_with_pause_retry(&input, output, repaint, || {
+                    writer.flush(sync_frequently)
+                })?;
                 dirty = false;
             }
             flushed = Instant::now();

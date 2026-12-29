@@ -280,6 +280,7 @@ pub(crate) fn socket_pair() -> Result<(TcpStream, TcpStream)> {
     while Instant::now() < deadline {
         match listener.accept() {
             Ok((relay, peer)) if peer == expected => {
+                client.set_nodelay(true)?;
                 relay.set_nonblocking(true)?;
                 relay.set_nodelay(true)?;
                 return Ok((client, relay));
@@ -371,6 +372,60 @@ impl Pending {
             Err(error) => Err(error),
         }
     }
+}
+
+#[cfg(windows)]
+fn poll_relay_socket(socket: &TcpStream, want_read: bool, want_write: bool, timeout: Duration) {
+    use std::os::windows::io::AsRawSocket;
+    use windows_sys::Win32::Networking::WinSock::{select, FD_SET, TIMEVAL};
+
+    if !want_read && !want_write {
+        thread::sleep(timeout.min(Duration::from_millis(5)));
+        return;
+    }
+    let sock = socket.as_raw_socket() as usize;
+    let mut read_set: FD_SET = unsafe { std::mem::zeroed() };
+    let read_ptr = if want_read {
+        read_set.fd_array[0] = sock;
+        read_set.fd_count = 1;
+        &mut read_set as *mut FD_SET
+    } else {
+        std::ptr::null_mut()
+    };
+    let mut write_set: FD_SET = unsafe { std::mem::zeroed() };
+    let write_ptr = if want_write {
+        write_set.fd_array[0] = sock;
+        write_set.fd_count = 1;
+        &mut write_set as *mut FD_SET
+    } else {
+        std::ptr::null_mut()
+    };
+    let tv = TIMEVAL {
+        tv_sec: timeout.as_secs().min(i32::MAX as u64) as i32,
+        tv_usec: timeout.subsec_micros() as i32,
+    };
+    // SAFETY: `read_set`, `write_set`, and `tv` are valid initialized WinSock structs and `sock` is live for this call.
+    let _ = unsafe { select(0, read_ptr, write_ptr, std::ptr::null_mut(), &tv) };
+}
+
+#[cfg(unix)]
+fn poll_relay_socket(socket: &TcpStream, want_read: bool, want_write: bool, timeout: Duration) {
+    use std::os::unix::io::AsRawFd;
+
+    let events = (if want_read { libc::POLLIN } else { 0 })
+        | (if want_write { libc::POLLOUT } else { 0 });
+    if events == 0 {
+        thread::sleep(timeout.min(Duration::from_millis(5)));
+        return;
+    }
+    let mut pfd = libc::pollfd {
+        fd: socket.as_raw_fd(),
+        events,
+        revents: 0,
+    };
+    let timeout_ms = timeout.as_millis().clamp(1, i32::MAX as u128) as i32;
+    // SAFETY: `pfd` points to a single valid initialized `pollfd` struct for an open socket.
+    let _ = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
 }
 
 fn pending(error: &io::Error) -> bool {
@@ -482,7 +537,9 @@ fn relay_channel(
             break;
         }
         if !progress {
-            thread::sleep(Duration::from_millis(2));
+            let want_read = !to_server.eof && to_server.drained();
+            let want_write = !to_client.drained();
+            poll_relay_socket(&socket, want_read, want_write, Duration::from_millis(10));
         }
     }
     if diagnostics && !stop.load(Ordering::Relaxed) {
