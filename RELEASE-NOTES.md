@@ -1,28 +1,237 @@
 # QUASAR Terminal — Release Notes
 
-## 6.43.0-1.fc45
+## 6.44.0-1.fc45
 
-**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+Major reliability, self-healing, telemetry, and workspace ergonomics release featuring unified automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with 2×4 Braille charts, a tile-based Tools launcher with an active-tools taskbar, grouped split-tab framing, built-in Troy Disk Auditor `v0.12.0`, and broad interface responsiveness refinements.
 
-### Highlights
-- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup with descriptive naming, verified Move, or Delete across **Local, SMB, SSH, SFTP, FTP/FTPS, and S3** directly inside QUASAR. Launch it anytime via the full-color **Troy Disk Auditor** button on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
-- **[feat] Unified Appearance Setup Wizard & Interactive Glyph Swarm**: Replaces the legacy Appearance window with the unified interactive setup wizard directly from the Appearance menu, featuring a live language-selection glyph swarm that tracks the cursor and orbits hovered language cards.
+### Stability & Self-Healing
+- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
+- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks on Windows and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
+- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
+- **Vault, Shared Catalog & Updater Hardening**: Prevents transient sharing errors from locking an open Vault, adds a 4-second Linux keyring timeout, caches last-known-good shared connection catalogs, and adds sticky proxy/direct routing and transactional rollback protection for updates.
+- **VNC 2K/4K Performance**: Adds Tight Solid/JPEG incremental rendering and a non-blocking reconnect overlay.
+
+### Interface & Telemetry
+- **Processes & Telemetry Window**: Adds an independent native window (via the SSH toolbar **Monitoring** toggle or status-bar **Processes** shortcut) with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and distinct `SIGTERM` / `SIGKILL` confirmation actions.
+- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons; open tools appear as taskbar icons between Tools and Settings with active highlighting and `▲`/`▼` overflow stepping arrows.
+- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps united tabs in a dark-green grouping frame across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
+- **Streamlined SSH Terminal Toolbar, Session Logs & Permissions**: Refines toolbar icons and Session Log recording (with **Open logs folder** and TXT full-buffer export), adds a bidirectional octal/checkbox/symbolic Permissions dialog in SSH Explorer, adds WinRM reconnect, and opens the terminal highlight rules editor from the highlight button context menu.
+
+### Built-in Disk Auditor (`v0.12.0`)
+- **Sunburst & Legend Parity**: Adopts the complete sunburst donut palette, sector labels, callout cards, and 8-category file-type legend card across all six languages (`ru`, `en`, `de`, `es`, `fr`, `zh`) with accurate folded-tail file counts.
+- **Full Linux Btrfs Subvolume Scanning**: Traverses disjoint same-pool and nested Btrfs subvolumes during same-filesystem scans (both local and remote SSH) while continuing to block foreign filesystems, overmounts, and cyclic bind mounts.
+- **Full Interactive Remote Workflow**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing, modal blocking and option preservation in the Backup dialog, and automatic retry of failed remote destination browse requests.
+
+### Bug Fixes
+- **Navigation, Menus & Controls**: Excludes the active external-agent emergency revoke badge from the Windows titlebar drag region, keeps multi-select filter dropdowns and session log menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of split-group close, and restores foreground focus from the Windows system tray.
+- **Sessions, Commands & Tools**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs; adds a close button to detached SSH Explorer panels; opens the profile editor when duplicating non-SSH sidebar entries; wires all Command Palette settings commands with policy-disabled row guards; implements `Enter`, `Ctrl+D`, `F2`, and `Del` in the Macro Manager; syncs discarded Output Triggers; fixes overlapping cell context menus in the IP Port Scanner; targets the VNC child window on fullscreen exit; ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export; keeps S3 Download/Delete buttons visible for long keys; clamps root-row local navigation to mount roots; hides unsupported Pause/Restore controls on File Manager transfer cards; and wires external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
+- **Non-Fedora Linux Updates**: Enables GitHub release update checks with release notes on Ubuntu and other non-Fedora Linux distributions.
+- Synchronized with Windows `6.44.0.1` from the same source tree.
+
+## 6.44.0.1
+
+Major reliability, self-healing, telemetry, and workspace ergonomics release featuring unified automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with 2×4 Braille charts, a tile-based Tools launcher with an active-tools taskbar, grouped split-tab framing, built-in Troy Disk Auditor `v0.12.0`, and broad interface responsiveness refinements.
+
+### Stability & Self-Healing
+- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
+- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks on Windows and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
+- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
+- **Vault, Shared Catalog & Updater Hardening**: Prevents transient sharing errors from locking an open Vault, adds a 4-second Linux keyring timeout, caches last-known-good shared connection catalogs, and adds sticky proxy/direct routing and transactional rollback protection for updates.
+- **VNC 2K/4K Performance**: Adds Tight Solid/JPEG incremental rendering and a non-blocking reconnect overlay.
+
+### Interface & Telemetry
+- **Processes & Telemetry Window**: Adds an independent native window (via the SSH toolbar **Monitoring** toggle or status-bar **Processes** shortcut) with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and distinct `SIGTERM` / `SIGKILL` confirmation actions.
+- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons; open tools appear as taskbar icons between Tools and Settings with active highlighting and `▲`/`▼` overflow stepping arrows.
+- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps united tabs in a dark-green grouping frame across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
+- **Streamlined SSH Terminal Toolbar, Session Logs & Permissions**: Refines toolbar icons and Session Log recording (with **Open logs folder** and TXT full-buffer export), adds a bidirectional octal/checkbox/symbolic Permissions dialog in SSH Explorer, adds WinRM reconnect, and opens the terminal highlight rules editor from the highlight button context menu.
+
+### Built-in Disk Auditor (`v0.12.0`)
+- **Sunburst & Legend Parity**: Adopts the complete sunburst donut palette, sector labels, callout cards, and 8-category file-type legend card across all six languages (`ru`, `en`, `de`, `es`, `fr`, `zh`) with accurate folded-tail file counts.
+- **Full Linux Btrfs Subvolume Scanning**: Traverses disjoint same-pool and nested Btrfs subvolumes during same-filesystem scans (both local and remote SSH) while continuing to block foreign filesystems, overmounts, and cyclic bind mounts.
+- **Full Interactive Remote Workflow**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing, modal blocking and option preservation in the Backup dialog, and automatic retry of failed remote destination browse requests.
+
+### Bug Fixes
+- **Navigation, Menus & Controls**: Excludes the active external-agent emergency revoke badge from the Windows titlebar drag region, keeps multi-select filter dropdowns and session log menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of split-group close, and restores foreground focus from the Windows system tray.
+- **Sessions, Commands & Tools**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs; adds a close button to detached SSH Explorer panels; opens the profile editor when duplicating non-SSH sidebar entries; wires all Command Palette settings commands with policy-disabled row guards; implements `Enter`, `Ctrl+D`, `F2`, and `Del` in the Macro Manager; syncs discarded Output Triggers; fixes overlapping cell context menus in the IP Port Scanner; targets the VNC child window on fullscreen exit; ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export; keeps S3 Download/Delete buttons visible for long keys; clamps root-row local navigation to mount roots; hides unsupported Pause/Restore controls on File Manager transfer cards; and wires external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
+- **Non-Fedora Linux Updates**: Enables GitHub release update checks with release notes on Ubuntu and other non-Fedora Linux distributions.
+- Synchronized with Fedora `6.44.0-1.fc45` from the same source tree.
+
+## 6.43.4.1
+
+### Bug Fixes
+- **Navigation, Menus & Window Controls**: Fixes Windows titlebar hit-testing over the active external-agent emergency revoke badge, keeps multi-select filter dropdowns and session log option menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of the split-group close button, and restores proper foreground focus from the Windows system tray.
+- **Sessions, Tabs & Commands**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs, adds a close button to detached SSH Explorer panels, opens the profile editor instead of immediately launching when duplicating non-SSH entries in the sidebar, adds a context-menu entry to open the terminal highlight rules editor, fixes Settings window IDs for Output Triggers, Asciicast Player, and Summon Hotkey, and wires all Command Palette settings commands with policy-disabled row guards.
+- **Macros, Triggers & AI Assistant**: Implements `Enter`, `Ctrl+D`, `F2`, and `Del` shortcuts in the Macro Manager, prevents empty terminal macro dropdowns while busy, syncs discarded Output Triggers back to open tabs, and refines Stop/Send/Save/Retry states in the AI Assistant UI.
+- **Network Tools, Protocols & File Management**: Fixes overlapping cell context menus in the IP Port Scanner, targets the VNC child window when exiting fullscreen and enables Disconnect while connecting, separates `SIGTERM` from `SIGKILL` in the Remote Processes kill confirmation modal, ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export, enables `Enter` in Traceroute and disables Reply on ended SSH tunnels, prevents 3D topology dragging through the host details card, keeps S3 object Download/Delete buttons visible for long keys, clamps root-row local navigation to mount roots, hides unsupported Pause/Restore controls on File Manager transfer cards, and displays external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
+- **Built-in Disk Auditor (`v0.12.0`)**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing button, backup dialog modal blocking with options preservation and error retention, hides unavailable Restore buttons when no restore handler is registered, and retries failed remote destination browse requests without stale error caching.
+- Synchronized with Fedora `6.43.4-1.fc45` from the same source tree.
+
+## 6.43.4-1.fc45
+
+### Bug Fixes
+- **Navigation, Menus & Window Controls**: Fixes Windows titlebar hit-testing over the active external-agent emergency revoke badge, keeps multi-select filter dropdowns and session log option menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of the split-group close button, and restores proper foreground focus from the Windows system tray.
+- **Sessions, Tabs & Commands**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs, adds a close button to detached SSH Explorer panels, opens the profile editor instead of immediately launching when duplicating non-SSH entries in the sidebar, adds a context-menu entry to open the terminal highlight rules editor, fixes Settings window IDs for Output Triggers, Asciicast Player, and Summon Hotkey, and wires all Command Palette settings commands with policy-disabled row guards.
+- **Macros, Triggers & AI Assistant**: Implements `Enter`, `Ctrl+D`, `F2`, and `Del` shortcuts in the Macro Manager, prevents empty terminal macro dropdowns while busy, syncs discarded Output Triggers back to open tabs, and refines Stop/Send/Save/Retry states in the AI Assistant UI.
+- **Network Tools, Protocols & File Management**: Fixes overlapping cell context menus in the IP Port Scanner, targets the VNC child window when exiting fullscreen and enables Disconnect while connecting, separates `SIGTERM` from `SIGKILL` in the Remote Processes kill confirmation modal, ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export, enables `Enter` in Traceroute and disables Reply on ended SSH tunnels, prevents 3D topology dragging through the host details card, keeps S3 object Download/Delete buttons visible for long keys, clamps root-row local navigation to mount roots, hides unsupported Pause/Restore controls on File Manager transfer cards, and displays external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
+- **Built-in Disk Auditor (`v0.12.0`)**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing button, backup dialog modal blocking with options preservation and error retention, hides unavailable Restore buttons when no restore handler is registered, and retries failed remote destination browse requests without stale error caching.
+- Synchronized with Windows `6.43.4.1` from the same source tree.
+
+## 6.43.3.1
+
+### Tools
+- **Built-in Disk Auditor `v0.10.0` Sunburst & Legend Parity**: Synchronizes the embedded Disk Auditor crates with standalone `v0.10.0`, adopting the exact unmodified sunburst donut palette, sector labels, callout cards, and file-type breakdown legend card with full six-language localization (`ru`, `en`, `de`, `es`, `fr`, `zh`) and consistent luminance detection.
+- Synchronized with Fedora `6.43.3-1.fc45` from the same source tree.
+
+## 6.43.3-1.fc45
+
+### Tools
+- **Built-in Disk Auditor `v0.10.0` Sunburst & Legend Parity**: Synchronizes the embedded Disk Auditor crates with standalone `v0.10.0`, adopting the exact unmodified sunburst donut palette, sector labels, callout cards, and file-type breakdown legend card with full six-language localization (`ru`, `en`, `de`, `es`, `fr`, `zh`) and consistent luminance detection.
+- Synchronized with Windows `6.43.3.1` from the same source tree.
+
+## 6.43.2.4
+
+### Tools
+- **Built-in Disk Auditor `v0.10.0` Sunburst & Legend Parity**: Synchronizes the embedded Disk Auditor crates with standalone `v0.10.0`, adopting the exact unmodified sunburst donut palette, sector labels, callout cards, and file-type breakdown legend card with full six-language localization (`ru`, `en`, `de`, `es`, `fr`, `zh`) and consistent luminance detection.
+
+## 6.43.2.3
+
+### Bug Fixes
+- **Disk Auditor Full Btrfs Subvolume Scanning**: Fixes same-filesystem scans on Linux Btrfs volumes (such as scanning `/` when `/home` or other subvolumes live on separate Btrfs subvolumes of the same storage pool) silently skipping sibling and nested subvolumes; now traverses disjoint same-pool subvolumes and unmounted nested subvolumes while continuing to block foreign filesystems, overmounts, and cyclic bind mounts (in both local scans and remote SSH scans).
+- **Disk Auditor Aggregated Tail File Count**: Fixes sunburst legend file-count summaries counting folded tail buckets (`AGGREGATED_TAIL`) as a single file instead of summing their full `file_count` when `soft_node_cap` is reached.
+- Synchronized with Fedora `6.43.2-3.fc45` from the same source tree.
+
+## 6.43.2-3.fc45
+
+### Bug Fixes
+- **Disk Auditor Full Btrfs Subvolume Scanning**: Fixes same-filesystem scans on Linux Btrfs volumes (such as scanning `/` when `/home` or other subvolumes live on separate Btrfs subvolumes of the same storage pool) silently skipping sibling and nested subvolumes; now traverses disjoint same-pool subvolumes and unmounted nested subvolumes while continuing to block foreign filesystems, overmounts, and cyclic bind mounts (in both local scans and remote SSH scans).
+- **Disk Auditor Aggregated Tail File Count**: Fixes sunburst legend file-count summaries counting folded tail buckets (`AGGREGATED_TAIL`) as a single file instead of summing their full `file_count` when `soft_node_cap` is reached.
+- Synchronized with Windows `6.43.2.3` from the same source tree.
+
+## 6.43.2.2
+
+### Bug Fixes
+- **Update Check on Non-Fedora Linux Distributions**: Fixes Settings -> Check for updates falsely reporting that the latest version is installed on Ubuntu and other non-Fedora Linux distributions or source builds; now queries GitHub Releases, displays available updates with release notes, and opens the verified release page in the system browser.
+- Synchronized with Fedora `6.43.2-2.fc45` from the same source tree.
+
+## 6.43.2-2.fc45
+
+### Bug Fixes
+- **Update Check on Non-Fedora Linux Distributions**: Fixes Settings -> Check for updates falsely reporting that the latest version is installed on Ubuntu and other non-Fedora Linux distributions or source builds; now queries GitHub Releases, displays available updates with release notes, and opens the verified release page in the system browser.
+- Synchronized with Windows `6.43.2.2` from the same source tree.
+
+## 6.43.2.1
+
+Interface and workflow refinement release adding a tile-based Tools launcher with a left-rail active tools taskbar, grouped split-tab framing with one-click split cancellation, predefined Local Console card fixes, and an updated built-in Disk Auditor (`v0.9.0`).
 
 ### Interface
-- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
-- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes across all six interface languages.
-- **Single Batch Transfer Task & Green Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and displays a highlighted green **DONE. Close** button once all tasks finish cleanly.
-- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (Error Logs, Settings, Password Vault, forms) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can hide behind the main window and restore on re-click.
-- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog (preserving `[PROD]` safeguards).
-- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy while keeping secret-protection checks and automatic-mode restrictions enforced.
+- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons for all built-in tools; open tools appear as taskbar icons between Tools and Settings with white active highlighting, `▲`/`▼` active-selection stepping arrows on overflow, disabled arrow states at list boundaries, and pixel-accurate hitboxes across 75–175% DPI.
+- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps the united tabs in a dark-green grouping frame with zero edge clipping across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
+- **Predefined Local Console Card**: Fixes clicking the Local Console connection card to open a local console tab directly and removes Edit and Delete actions for this predefined entry.
 
-### Bug Fixes & Performance
-- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP password loops when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds a one-click **Connect without encryption (FTP)** retry button, and displays protocol-accurate **FTP/FTPS** or **SFTP** auth dialog titles.
-- **Immediate Secret-Free Error Logs**: Wires immediate connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all 10 connection types without leaking credentials.
-- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after authentication retries.
-- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals on `egui 0.38.1` and filters standalone modifier keys from terminal input.
-- **Engine Upgrade (`egui`/`eframe 0.38.1`) & GNOME Wayland CSD Stability**: Upgrades the full workspace GUI stack and eliminates Wayland CSD window shrink drift on reopen.
-- Synchronized with Windows `6.43.0.1` from the same source tree.
+### Tools
+- **Built-in Disk Auditor `v0.9.0`**: Updates the embedded disk auditor engine and remote backup adapters (SSH/SFTP, FTP/FTPS, S3, SMB/local) to `v0.9.0`.
+- Synchronized with Fedora `6.43.2-1.fc45` from the same source tree.
+
+## 6.43.2-1.fc45
+
+Interface and workflow refinement release adding a tile-based Tools launcher with a left-rail active tools taskbar, grouped split-tab framing with one-click split cancellation, predefined Local Console card fixes, and an updated built-in Disk Auditor (`v0.9.0`).
+
+### Interface
+- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons for all built-in tools; open tools appear as taskbar icons between Tools and Settings with white active highlighting, `▲`/`▼` active-selection stepping arrows on overflow, disabled arrow states at list boundaries, and pixel-accurate hitboxes across 75–175% DPI.
+- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps the united tabs in a dark-green grouping frame with zero edge clipping across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
+- **Predefined Local Console Card**: Fixes clicking the Local Console connection card to open a local console tab directly and removes Edit and Delete actions for this predefined entry.
+
+### Tools
+- **Built-in Disk Auditor `v0.9.0`**: Updates the embedded disk auditor engine and remote backup adapters (SSH/SFTP, FTP/FTPS, S3, SMB/local) to `v0.9.0`.
+- Synchronized with Windows `6.43.2.1` from the same source tree.
+
+## 6.43.1.3
+
+Major reliability, self-healing, and interface update featuring automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with Braille charts, and streamlined terminal toolbars.
+
+### Stability
+- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
+- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks on Windows and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
+- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
+- **Vault, Shared Catalog & Updater Hardening**: Prevents transient I/O sharing errors from locking an open Vault, caches last-known-good shared connection catalogs with parallel per-location timeouts, and adds sticky proxy/direct routing and transactional rollback protection for updates.
+
+### Interface
+- **Processes & Telemetry Window**: Adds a top-toolbar **Monitoring** toggle, status-bar **Processes** shortcut, and an independent native window with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and `SIGTERM`/`SIGKILL` confirmation.
+- **Streamlined SSH Terminal Toolbar & Session Logs**: Refines toolbar icons (segmented Disk Auditor donut, red Record icon, plug-and-arrow Reconnect, `UTF` badge, bidirectional Port Forward, search-only mode while searching, inline Snippets help, and AI settings prompt) and simplifies Session Log recording with **Open logs folder** and TXT full-buffer export.
+- **SSH Explorer, Permissions & Navigation**: Adds smooth Refresh, zipper Archive, open-box Extract, and shield-keyhole Permissions icons, a bidirectional octal/checkbox/symbolic Permissions dialog, and renames Error log to **Session log** across all six languages.
+
+### Terminal
+- **Safe SSH Reconnect Restoration**: Preserves working directory, scrollback tail markers, and desired port-forward rules across reconnect attempts while ensuring interrupted commands are never auto-replayed after reconnection.
+- **WinRM Reconnect & Recording Safety**: Adds one-click reconnect support for WinRM tabs and retains captured terminal recordings in the built-in player even if saving the file to disk fails.
+
+### Network
+- **Multi-Protocol Proxy & Tunnel Reliability**: Unifies proxy connection deadlines with cancellable DNS, multi-IP fallback, fast pre-tunnel retry, explicit SOCKS5/SOCKS4/HTTP error diagnostics, and automatic tunnel reconnect scheduling.
+- **VNC Wide-Rectangles & Seamless Reconnect**: Decodes 2K/4K Tight Solid Fill and JPEG rectangles, keeps the last VNC frame visible behind a non-blocking reconnect overlay (including fullscreen), and switches VNC TLS and SSH jump relays from busy sleep loops to native OS `poll`.
+
+### Performance
+- **Incremental VNC Rendering & Local Servers**: Updates VNC frames incrementally via partial texture uploads with reused cursor textures, moves local NFS reads/writes to a multi-threaded blocking pool without per-packet sync stalls, and adds write-progress stall timeouts to the local HTTP server.
+- **Non-Blocking Background I/O & Monitor Pooling**: Moves session saves and workspace force-replace off the UI thread, deduplicates remote monitor pollers per host, removes heavy `/proc/*/exe` scans from the 2-second loop, and wraps Linux keyring queries in a 4-second timeout.
+
+### Security
+- **Structured Secret-Free Diagnostics**: Upgrades connection error diagnostics with structured stage/category classification, eliminates false-positive TLS/NLA/gateway misclassifications, and caps/redacts CLI diagnostic output so secrets never leak.
+- **Bounded Cryptography & Process Isolation**: Caps Argon2 memory, passes, and parallelism when decoding PPK keys, guards DNS probes in air-gapped environments, and attaches CLI subprocesses cleanly to OS job objects without thread-enumeration heuristics.
+
+### Bug Fixes
+- **Port Forwards, Jump Hosts & Run-on-Hosts**: Wraps blocking SFTP/channel close calls in bounded timeouts, pumps active port forwards during oneshot commands, fixes UDP socket placeholder leaks, and reports immediate socket errors in Run-on-Hosts with hop context instead of waiting for a 600-second timeout.
+- **Clipboard, Modal Focus & Update Cleanup**: Prevents VNC Extended Clipboard notifications from wiping clipboard text, adds an automatic stuck-timeout guard for external modal overlays, and fixes agent IPC shutdown hangs on aborted pipes.
+- Synchronized with Fedora `6.43.1-3.fc45` from the same source tree.
+
+## 6.43.1-3.fc45
+
+Major reliability, self-healing, and interface update featuring automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with Braille charts, and streamlined terminal toolbars.
+
+### Stability
+- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
+- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
+- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
+- **Vault, Shared Catalog & Updater Hardening**: Prevents transient I/O sharing errors from locking an open Vault, caches last-known-good shared connection catalogs with parallel per-location timeouts, and adds sticky proxy/direct routing for updates.
+
+### Interface
+- **Processes & Telemetry Window**: Adds a top-toolbar **Monitoring** toggle, status-bar **Processes** shortcut, and an independent native window with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and `SIGTERM`/`SIGKILL` confirmation.
+- **Streamlined SSH Terminal Toolbar & Session Logs**: Refines toolbar icons (segmented Disk Auditor donut, red Record icon, plug-and-arrow Reconnect, `UTF` badge, bidirectional Port Forward, search-only mode while searching, inline Snippets help, and AI settings prompt) and simplifies Session Log recording with **Open logs folder** and TXT full-buffer export.
+- **SSH Explorer, Permissions & Navigation**: Adds smooth Refresh, zipper Archive, open-box Extract, and shield-keyhole Permissions icons, a bidirectional octal/checkbox/symbolic Permissions dialog, and renames Error log to **Session log** across all six languages.
+
+### Terminal
+- **Safe SSH Reconnect Restoration**: Preserves working directory, scrollback tail markers, and desired port-forward rules across reconnect attempts while ensuring interrupted commands are never auto-replayed after reconnection.
+- **WinRM Reconnect & Recording Safety**: Adds one-click reconnect support for WinRM tabs and retains captured terminal recordings in the built-in player even if saving the file to disk fails.
+
+### Network
+- **Multi-Protocol Proxy & Tunnel Reliability**: Unifies proxy connection deadlines with cancellable DNS, multi-IP fallback, fast pre-tunnel retry, explicit SOCKS5/SOCKS4/HTTP error diagnostics, and automatic tunnel reconnect scheduling.
+- **VNC Wide-Rectangles & Seamless Reconnect**: Decodes 2K/4K Tight Solid Fill and JPEG rectangles, keeps the last VNC frame visible behind a non-blocking reconnect overlay (including fullscreen), and switches VNC TLS and SSH jump relays from busy sleep loops to native OS `poll`.
+
+### Performance
+- **Incremental VNC Rendering & Local Servers**: Updates VNC frames incrementally via partial texture uploads with reused cursor textures, moves local NFS reads/writes to a multi-threaded blocking pool without per-packet sync stalls, and adds write-progress stall timeouts to the local HTTP server.
+- **Non-Blocking Background I/O & Linux Keyring Guard**: Moves session saves and workspace force-replace off the UI thread, deduplicates remote monitor pollers per host, removes heavy `/proc/*/exe` scans from the 2-second loop, and wraps Linux keyring and Wayland helper calls in bounded timeouts.
+
+### Security
+- **Structured Secret-Free Diagnostics**: Upgrades connection error diagnostics with structured stage/category classification, eliminates false-positive TLS/NLA/gateway misclassifications, and caps/redacts CLI diagnostic output so secrets never leak.
+- **Bounded Cryptography & Process Cleanup**: Caps Argon2 memory, passes, and parallelism when decoding PPK keys, guards DNS probes in air-gapped environments, and prevents post-reap `SIGKILL` signals on Unix process groups.
+
+### Bug Fixes
+- **Port Forwards, Jump Hosts & Run-on-Hosts**: Wraps blocking SFTP/channel close calls in bounded timeouts, pumps active port forwards during oneshot commands, fixes UDP socket placeholder leaks, and reports immediate socket errors in Run-on-Hosts with hop context instead of waiting for a 600-second timeout.
+- **Clipboard, Modal Focus & Agent IPC**: Prevents VNC Extended Clipboard notifications from wiping clipboard text, adds an automatic stuck-timeout guard for external modal overlays, and fixes agent IPC shutdown hangs on aborted pipes.
+- Synchronized with Windows `6.43.1.3` from the same source tree.
+
+## 6.43.1.1
+
+### Interface & Usability
+- **SSH Terminal Toolbar**: Segmented donut icon for Disk Auditor, red Record icon, removed Copy Mode and Highlight Rules Editor buttons, standard plug-and-arrow Reconnect icon, `UTF` Encoding badge, bidirectional Port Forward icon, non-animated History button, search-only toolbar mode while Search is open, **Add macro** tooltip, empty-state message with **Open macros window** button, inline Snippets help, and AI button opening Settings when unconfigured before enabling the AI pane.
+- **Session Log Menu**: Continuous recording phrasing, inline frequent-sync checkbox, **Open logs folder** action, and simplified TXT-only full-buffer export.
+- **Monitoring & Processes Window (`htop` + 2×4 Braille Dashboard)**: Top-toolbar **Monitoring** toggle icon, right-aligned close button and **Processes** hyperlink on the status bar, and an independent native Processes & Telemetry window with fixed-box 2×4 subpixel Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and `SIGTERM`/`SIGKILL` confirmation modal.
+- **SSH Explorer & Left Menu**: Smooth circular Refresh icon, removed **Open file panels** from SSH Explorer, zipper Archive / open-box Extract / shield-keyhole Permissions icons, bidirectional octal <-> checkbox <-> symbolic Permissions dialog, removed Scheduler from the left rail, and renamed Error log to **Session log** across all six languages.
+
+## 6.43.1-1.fc45
+
+### Interface & Usability
+- **SSH Terminal Toolbar**: Segmented donut icon for Disk Auditor, red Record icon, removed Copy Mode and Highlight Rules Editor buttons, standard plug-and-arrow Reconnect icon, `UTF` Encoding badge, bidirectional Port Forward icon, non-animated History button, search-only toolbar mode while Search is open, **Add macro** tooltip, empty-state message with **Open macros window** button, inline Snippets help, and AI button opening Settings when unconfigured before enabling the AI pane.
+- **Session Log Menu**: Continuous recording phrasing, inline frequent-sync checkbox, **Open logs folder** action, and simplified TXT-only full-buffer export.
+- **Monitoring & Processes Window (`htop` + 2×4 Braille Dashboard)**: Top-toolbar **Monitoring** toggle icon, right-aligned close button and **Processes** hyperlink on the status bar, and an independent native Processes & Telemetry window with fixed-box 2×4 subpixel Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and `SIGTERM`/`SIGKILL` confirmation modal.
+- **SSH Explorer & Left Menu**: Smooth circular Refresh icon, removed **Open file panels** from SSH Explorer, zipper Archive / open-box Extract / shield-keyhole Permissions icons, bidirectional octal <-> checkbox <-> symbolic Permissions dialog, removed Scheduler from the left rail, and renamed Error log to **Session log** across all six languages.
 
 ## 6.43.0.1
 
@@ -46,6 +255,30 @@
 - **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after authentication retries.
 - **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals on `egui 0.38.1` and filters standalone modifier keys from terminal input.
 - **Engine Upgrade (`egui`/`eframe 0.38.1`, `wgpu 30.0.2`)**: Upgrades the full workspace GUI stack and adds pooled remote transports and live SSH session scanning for Troy Disk Auditor.
+
+## 6.43.0-1.fc45
+
+**New in QUASAR Terminal — Built-in Troy Disk Auditor:** an interactive sunburst disk-space analyzer and cross-protocol backup/cleanup tool for Local drives, SMB, SSH, SFTP, FTP/FTPS, and S3. **How to launch:** click the full-color **Troy Disk Auditor** icon on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+
+### Highlights
+- **[feat] Built-in Troy Disk Auditor (How to Launch)**: Analyze local and remote storage visually with an interactive sunburst map and perform cross-protocol Copy, zero-temp streaming ZIP64 Backup with descriptive naming, verified Move, or Delete across **Local, SMB, SSH, SFTP, FTP/FTPS, and S3** directly inside QUASAR. Launch it anytime via the full-color **Troy Disk Auditor** button on the toolbar in the **Local Terminal**, **SSH Terminal / SSH Explorer**, **File Manager**, or **S3 Browser**.
+- **[feat] Unified Appearance Setup Wizard & Interactive Glyph Swarm**: Replaces the legacy Appearance window with the unified interactive setup wizard directly from the Appearance menu, featuring a live language-selection glyph swarm that tracks the cursor and orbits hovered language cards.
+
+### Interface
+- **Reachability Dots for All Saved Connection Types**: Extends the left-side reachability indicator dot and background monitoring in the Saved Connections list to FTP/FTPS/SFTP, AWS S3, VNC, Telnet/TCP, SMB, and NFS alongside SSH and RDP.
+- **File Type Column in SSH Explorer & File Manager**: Adds a resizable, sortable **Type** column before **Size** across SSH Explorer and both File Manager panes across all six interface languages.
+- **Single Batch Transfer Task & Green Completion Button**: Groups multi-file drag-and-drop transfers into a single aggregate task card and displays a highlighted green **DONE. Close** button once all tasks finish cleanly.
+- **Predictable Child Window Stacking**: Keeps short-lived utility and settings windows (Error Logs, Settings, Password Vault, forms) above the main window while making long-running workspace windows (PING, Port Scanner, File Manager, Troy Disk Auditor, Editor, RDP/VNC, detached tabs) independent taskbar windows that can hide behind the main window and restore on re-click.
+- **SSH Clipboard Paste Default Action**: Makes **As is** the default `Enter` action in the SSH clipboard paste confirmation dialog (preserving `[PROD]` safeguards).
+- **Explicit Script Approval in AI Assistant**: Adds an inline **Allow** button on the right side of AI Assistant commands blocked by the script/interpreter policy while keeping secret-protection checks and automatic-mode restrictions enforced.
+
+### Bug Fixes & Performance
+- **Plain FTP Connection & Protocol-Aware Auth Prompts**: Fixes plain FTP password loops when a server rejects Explicit FTPS (`AUTH TLS`) with `530`, adds a one-click **Connect without encryption (FTP)** retry button, and displays protocol-accurate **FTP/FTPS** or **SFTP** auth dialog titles.
+- **Immediate Secret-Free Error Logs**: Wires immediate connection lifecycle and error logging into **Settings -> Data & Diagnostics -> Error Logs** across all 10 connection types without leaking credentials.
+- **Password Vault Update After Auth Retry**: Fixes saving an updated password to the encrypted Password Vault after authentication retries.
+- **SSH Quick Menus (`Shift` / `Alt` Hold & Double-Tap)**: Restores Shift and Alt hold and double-tap quick menus in SSH terminals on `egui 0.38.1` and filters standalone modifier keys from terminal input.
+- **Engine Upgrade (`egui`/`eframe 0.38.1`) & GNOME Wayland CSD Stability**: Upgrades the full workspace GUI stack and eliminates Wayland CSD window shrink drift on reopen.
+- Synchronized with Windows `6.43.0.1` from the same source tree.
 
 ## 6.42.1.9
 
