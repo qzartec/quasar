@@ -1,32 +1,38 @@
 # QUASAR Terminal — Release Notes
 
-## 6.44.0-1.fc45
+## 6.45.0-1.fc45
 
-Major reliability, self-healing, telemetry, and workspace ergonomics release featuring unified automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with 2×4 Braille charts, a tile-based Tools launcher with an active-tools taskbar, grouped split-tab framing, built-in Troy Disk Auditor `v0.12.0`, and broad interface responsiveness refinements.
+Terminal toolbar reorganization with two-way SSH settings synchronization, unified iconography across all command bars, a redesigned SSH Tunnels list manager, OS accessibility adaptation, and unified cross-platform auto-update support.
 
-### Stability & Self-Healing
-- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
-- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks on Windows and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
-- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
-- **Vault, Shared Catalog & Updater Hardening**: Prevents transient sharing errors from locking an open Vault, adds a 4-second Linux keyring timeout, caches last-known-good shared connection catalogs, and adds sticky proxy/direct routing and transactional rollback protection for updates.
-- **VNC 2K/4K Performance**: Adds Tight Solid/JPEG incremental rendering and a non-blocking reconnect overlay.
+### Interface
+- **Streamlined Terminal Toolbar & Settings Sync**: Moves text encoding and output highlighting controls into the terminal **Settings** menu, synchronizes terminal compatibility, encoding, and highlight preferences two-way with the SSH connection profile card, places **Session Log** right next to **Command History**, and moves **Add Macro** inside the **Macros** menu.
+- **Unified Vector Iconography**: Unifies icons across all application toolbars—matching the file-list **Edit** button in SSH Explorer and Dual-Pane File Manager to the **Text Editor** icon—adds color accents to the **AI Assistant** icon, and refreshes **Reconnect**, **SSH Tunnels**, **Ports & Services**, **Command Palette**, **Vault**, **Select All**, **Paste**, and **Image Viewer** icons.
+- **Quick Commands Naming**: Renames snippet menus, buttons, and search keywords to **Quick commands** across all six interface languages (`en`, `ru`, `de`, `es`, `fr`, `zh`) while preserving all saved items and workflows.
+- **OS Accessibility Support**: Detects system reduced-motion and high-contrast preferences on Windows and Linux to improve visual contrast, focus visibility, and motion comfort across dialogs and panels.
 
-### Interface & Telemetry
-- **Processes & Telemetry Window**: Adds an independent native window (via the SSH toolbar **Monitoring** toggle or status-bar **Processes** shortcut) with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and distinct `SIGTERM` / `SIGKILL` confirmation actions.
-- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons; open tools appear as taskbar icons between Tools and Settings with active highlighting and `▲`/`▼` overflow stepping arrows.
-- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps united tabs in a dark-green grouping frame across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
-- **Streamlined SSH Terminal Toolbar, Session Logs & Permissions**: Refines toolbar icons and Session Log recording (with **Open logs folder** and TXT full-buffer export), adds a bidirectional octal/checkbox/symbolic Permissions dialog in SSH Explorer, adds WinRM reconnect, and opens the terminal highlight rules editor from the highlight button context menu.
+### Terminal
+- **SSH Tunnels List & Management Window**: Replaces the single-tunnel popup with a dedicated **SSH Tunnels** window displaying active and saved port forwards in a scrollable list with **Add**, **Delete**, per-row removal, empty-state guidance, and an inline creation form.
 
-### Built-in Disk Auditor (`v0.12.0`)
-- **Sunburst & Legend Parity**: Adopts the complete sunburst donut palette, sector labels, callout cards, and 8-category file-type legend card across all six languages (`ru`, `en`, `de`, `es`, `fr`, `zh`) with accurate folded-tail file counts.
-- **Full Linux Btrfs Subvolume Scanning**: Traverses disjoint same-pool and nested Btrfs subvolumes during same-filesystem scans (both local and remote SSH) while continuing to block foreign filesystems, overmounts, and cyclic bind mounts.
-- **Full Interactive Remote Workflow**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing, modal blocking and option preservation in the Backup dialog, and automatic retry of failed remote destination browse requests.
+### Updates & Platform
+- **Unified Multi-Platform Release Auto-Update**: Prepares the built-in updater on Windows, Fedora, and generic Linux/Ubuntu to discover and install updates from both legacy per-platform releases and upcoming unified `vX.Y.Z` cross-platform GitHub Releases starting in the next release.
+- Synchronized with Windows `6.45.0.1` from the same source tree.
 
-### Bug Fixes
-- **Navigation, Menus & Controls**: Excludes the active external-agent emergency revoke badge from the Windows titlebar drag region, keeps multi-select filter dropdowns and session log menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of split-group close, and restores foreground focus from the Windows system tray.
-- **Sessions, Commands & Tools**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs; adds a close button to detached SSH Explorer panels; opens the profile editor when duplicating non-SSH sidebar entries; wires all Command Palette settings commands with policy-disabled row guards; implements `Enter`, `Ctrl+D`, `F2`, and `Del` in the Macro Manager; syncs discarded Output Triggers; fixes overlapping cell context menus in the IP Port Scanner; targets the VNC child window on fullscreen exit; ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export; keeps S3 Download/Delete buttons visible for long keys; clamps root-row local navigation to mount roots; hides unsupported Pause/Restore controls on File Manager transfer cards; and wires external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
-- **Non-Fedora Linux Updates**: Enables GitHub release update checks with release notes on Ubuntu and other non-Fedora Linux distributions.
-- Synchronized with Windows `6.44.0.1` from the same source tree.
+## 6.45.0.1
+
+Terminal toolbar reorganization with two-way SSH settings synchronization, unified iconography across all command bars, a redesigned SSH Tunnels list manager, OS accessibility adaptation, and unified cross-platform auto-update support.
+
+### Interface
+- **Streamlined Terminal Toolbar & Settings Sync**: Moves text encoding and output highlighting controls into the terminal **Settings** menu, synchronizes terminal compatibility, encoding, and highlight preferences two-way with the SSH connection profile card, places **Session Log** right next to **Command History**, and moves **Add Macro** inside the **Macros** menu.
+- **Unified Vector Iconography**: Unifies icons across all application toolbars—matching the file-list **Edit** button in SSH Explorer and Dual-Pane File Manager to the **Text Editor** icon—adds color accents to the **AI Assistant** icon, and refreshes **Reconnect**, **SSH Tunnels**, **Ports & Services**, **Command Palette**, **Vault**, **Select All**, **Paste**, and **Image Viewer** icons.
+- **Quick Commands Naming**: Renames snippet menus, buttons, and search keywords to **Quick commands** across all six interface languages (`en`, `ru`, `de`, `es`, `fr`, `zh`) while preserving all saved items and workflows.
+- **OS Accessibility Support**: Detects system reduced-motion and high-contrast preferences on Windows and Linux to improve visual contrast, focus visibility, and motion comfort across dialogs and panels.
+
+### Terminal
+- **SSH Tunnels List & Management Window**: Replaces the single-tunnel popup with a dedicated **SSH Tunnels** window displaying active and saved port forwards in a scrollable list with **Add**, **Delete**, per-row removal, empty-state guidance, and an inline creation form.
+
+### Updates & Platform
+- **Unified Multi-Platform Release Auto-Update**: Prepares the built-in updater on Windows, Fedora, and generic Linux/Ubuntu to discover and install updates from both legacy per-platform releases and upcoming unified `vX.Y.Z` cross-platform GitHub Releases starting in the next release.
+- Synchronized with Fedora `6.45.0-1.fc45` from the same source tree.
 
 ## 6.44.0.1
 
@@ -55,6 +61,34 @@ Major reliability, self-healing, telemetry, and workspace ergonomics release fea
 - **Sessions, Commands & Tools**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs; adds a close button to detached SSH Explorer panels; opens the profile editor when duplicating non-SSH sidebar entries; wires all Command Palette settings commands with policy-disabled row guards; implements `Enter`, `Ctrl+D`, `F2`, and `Del` in the Macro Manager; syncs discarded Output Triggers; fixes overlapping cell context menus in the IP Port Scanner; targets the VNC child window on fullscreen exit; ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export; keeps S3 Download/Delete buttons visible for long keys; clamps root-row local navigation to mount roots; hides unsupported Pause/Restore controls on File Manager transfer cards; and wires external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
 - **Non-Fedora Linux Updates**: Enables GitHub release update checks with release notes on Ubuntu and other non-Fedora Linux distributions.
 - Synchronized with Fedora `6.44.0-1.fc45` from the same source tree.
+
+## 6.44.0-1.fc45
+
+Major reliability, self-healing, telemetry, and workspace ergonomics release featuring unified automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with 2×4 Braille charts, a tile-based Tools launcher with an active-tools taskbar, grouped split-tab framing, built-in Troy Disk Auditor `v0.12.0`, and broad interface responsiveness refinements.
+
+### Stability & Self-Healing
+- **Unified Auto-Reconnect & Dead-Peer Detection**: Adds immediate retry with jittered exponential backoff, separate offline and post-authentication flap guards, and OS-level TCP keepalive across SSH, VNC, RDP, and remote file sessions.
+- **Resilient Profile Storage & Automatic Backups**: Retries transient file-sharing locks on Windows and automatically saves `.bak` snapshots before overwriting valid JSON profiles, with safe quarantine recovery for damaged files.
+- **Self-Healing FTP/FTPS & S3 Transfers**: Transparently reconnects on `421` or mid-transfer disconnects, resumes streams via `REST`/`MDTM` or `Range`/`If-Match`, isolates single-file S3 upload errors, and adds in-place STS token refresh without losing the active directory.
+- **Vault, Shared Catalog & Updater Hardening**: Prevents transient sharing errors from locking an open Vault, adds a 4-second Linux keyring timeout, caches last-known-good shared connection catalogs, and adds sticky proxy/direct routing and transactional rollback protection for updates.
+- **VNC 2K/4K Performance**: Adds Tight Solid/JPEG incremental rendering and a non-blocking reconnect overlay.
+
+### Interface & Telemetry
+- **Processes & Telemetry Window**: Adds an independent native window (via the SSH toolbar **Monitoring** toggle or status-bar **Processes** shortcut) with 2×4 Braille charts (CPU, RAM/SWAP, mirrored Disk R/W, mirrored Net/Tunnel RX/TX), sortable/filterable process table, and distinct `SIGTERM` / `SIGKILL` confirmation actions.
+- **Tile-Based Tools Menu & Active Tools Taskbar**: Opens a square-tile Tools launcher to the right of the left navigation rail with dedicated vector icons; open tools appear as taskbar icons between Tools and Settings with active highlighting and `▲`/`▼` overflow stepping arrows.
+- **Grouped Split Tabs & One-Click Cancel**: Automatically reorders non-adjacent tabs into a contiguous block when united into a split layout, wraps united tabs in a dark-green grouping frame across 75–175% DPI, and places a top-right close button on the frame to cancel the split while keeping all tabs open.
+- **Streamlined SSH Terminal Toolbar, Session Logs & Permissions**: Refines toolbar icons and Session Log recording (with **Open logs folder** and TXT full-buffer export), adds a bidirectional octal/checkbox/symbolic Permissions dialog in SSH Explorer, adds WinRM reconnect, and opens the terminal highlight rules editor from the highlight button context menu.
+
+### Built-in Disk Auditor (`v0.12.0`)
+- **Sunburst & Legend Parity**: Adopts the complete sunburst donut palette, sector labels, callout cards, and 8-category file-type legend card across all six languages (`ru`, `en`, `de`, `es`, `fr`, `zh`) with accurate folded-tail file counts.
+- **Full Linux Btrfs Subvolume Scanning**: Traverses disjoint same-pool and nested Btrfs subvolumes during same-filesystem scans (both local and remote SSH) while continuing to block foreign filesystems, overmounts, and cyclic bind mounts.
+- **Full Interactive Remote Workflow**: Wires subfolder rescan (`F5` / Rescan Folder), remote delete retry through the active remote backend, deferred owner indexing, modal blocking and option preservation in the Backup dialog, and automatic retry of failed remote destination browse requests.
+
+### Bug Fixes
+- **Navigation, Menus & Controls**: Excludes the active external-agent emergency revoke badge from the Windows titlebar drag region, keeps multi-select filter dropdowns and session log menus open on checkbox clicks, prevents `Escape` from closing dialogs while an inner popup or combo box is open, preserves explicitly opened upward submenus across pointer motion, fixes keyboard/automation activation of split-group close, and restores foreground focus from the Windows system tray.
+- **Sessions, Commands & Tools**: Automatically switches to the Sessions view when opening, reopening, restoring, or focusing tabs without clearing active RDP selection; fixes Reconnect for live local/serial/WinRM tabs; adds a close button to detached SSH Explorer panels; opens the profile editor when duplicating non-SSH sidebar entries; wires all Command Palette settings commands with policy-disabled row guards; implements `Enter`, `Ctrl+D`, `F2`, and `Del` in the Macro Manager; syncs discarded Output Triggers; fixes overlapping cell context menus in the IP Port Scanner; targets the VNC child window on fullscreen exit; ensures idle repainting for Topology XLSX export and Ping Monitor CSV import/export; keeps S3 Download/Delete buttons visible for long keys; clamps root-row local navigation to mount roots; hides unsupported Pause/Restore controls on File Manager transfer cards; and wires external-edit conflict and smartcard touch dialogs for independent SSH file-manager panes.
+- **Non-Fedora Linux Updates**: Enables GitHub release update checks with release notes on Ubuntu and other non-Fedora Linux distributions.
+- Synchronized with Windows `6.44.0.1` from the same source tree.
 
 ## 6.43.4.1
 
