@@ -641,6 +641,7 @@ impl TableViewState {
                         let mut hovered_row_node: Option<NodeId> = None;
 
                         let is_searching = !self.search_query.trim().is_empty();
+                        let root_bytes = state.effective_node_bytes(state.current_root).max(1);
 
                         ScrollArea::vertical()
                             .id_salt("troy_table_rows_scroll")
@@ -811,10 +812,26 @@ impl TableViewState {
                                         pos2(x + 4.0, rect.top()),
                                         vec2((cols.size - 10.0).max(0.0), ROW_HEIGHT),
                                     );
-                                    let size_str = format_size(
-                                        state.effective_node_bytes(node_id),
-                                        state.size_unit,
-                                    );
+                                    let node_bytes = state.effective_node_bytes(node_id);
+                                    let size_str = format_size(node_bytes, state.size_unit);
+                                    let pct_str =
+                                        troy_model::format_percent(node_bytes, root_bytes);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::selected(
+                                            egui::Role::Button,
+                                            true,
+                                            is_selected,
+                                            format!("{shown_name}, {size_str} ({pct_str})"),
+                                        )
+                                    });
+                                    if response.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            rect.shrink(1.0),
+                                            CornerRadius::same(4),
+                                            Stroke::new(2.0, accent),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                     paint_clipped_text(
                                         ui,
                                         size_rect,
@@ -915,6 +932,17 @@ impl TableViewState {
                                         pos2(rect.right() - 8.0, rect.bottom()),
                                     );
                                     let hint = strings.table_deeper_levels_hint(hidden_count);
+                                    response.widget_info(|| {
+                                        egui::WidgetInfo::labeled(egui::Role::Button, true, &hint)
+                                    });
+                                    if response.has_focus() {
+                                        ui.painter().rect_stroke(
+                                            rect.shrink(1.0),
+                                            CornerRadius::same(4),
+                                            Stroke::new(2.0, accent),
+                                            StrokeKind::Inside,
+                                        );
+                                    }
                                     paint_clipped_text(
                                         ui,
                                         label_rect,
@@ -1099,6 +1127,22 @@ impl TableViewState {
                     for (idx, col, label, width, align) in specs {
                         let active = self.sort_column == col;
                         let (rect, resp) = ui.allocate_exact_size(vec2(width, 26.0), Sense::click());
+                        let a11y_label = if active {
+                            format!(
+                                "{}, {}",
+                                label.as_ref(),
+                                if self.sort_ascending {
+                                    "ascending"
+                                } else {
+                                    "descending"
+                                }
+                            )
+                        } else {
+                            label.as_ref().to_owned()
+                        };
+                        resp.widget_info(|| {
+                            egui::WidgetInfo::labeled(egui::Role::Button, true, &a11y_label)
+                        });
                         let handle_rect = Rect::from_min_max(
                             pos2(rect.right() - 4.0, rect.top()),
                             pos2(rect.right() + 4.0, rect.bottom()),
@@ -1131,6 +1175,14 @@ impl TableViewState {
                                 rect,
                                 CornerRadius::same(4),
                                 scale_alpha(accent, if palette.is_dark { 0.14 } else { 0.10 }),
+                            );
+                        }
+                        if resp.has_focus() {
+                            ui.painter().rect_stroke(
+                                rect.shrink(1.0),
+                                CornerRadius::same(4),
+                                Stroke::new(2.0, accent),
+                                StrokeKind::Inside,
                             );
                         }
                         let text_rect = Rect::from_min_max(

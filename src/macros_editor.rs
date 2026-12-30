@@ -88,7 +88,7 @@ impl Manager {
             .clicked();
             import_clipboard = icon_button(
                 ui,
-                Icon::Download,
+                Icon::Paste,
                 crate::i18n::text("msg.9cc0682cc5f2b498"),
                 false,
                 idle,

@@ -113,6 +113,8 @@ pub struct PortForwardsPanelState {
     pub draft: PortForwardRule,
     pub error: String,
     pub pending_scan: bool,
+    pub selected_rule_id: Option<String>,
+    pub add_form_open: bool,
     pub cached_active_forwards: Vec<PortForwardRule>,
     pub cached_detected_ports: Vec<DetectedRemotePort>,
 }
@@ -126,6 +128,8 @@ impl Default for PortForwardsPanelState {
             draft: PortForwardRule::default(),
             error: String::new(),
             pending_scan: false,
+            selected_rule_id: None,
+            add_form_open: false,
             cached_active_forwards: Vec::new(),
             cached_detected_ports: Vec::new(),
         }
@@ -149,6 +153,8 @@ impl PortForwardsPanelState {
     pub fn clear_cached_state(&mut self) {
         self.error.clear();
         self.pending_scan = false;
+        self.selected_rule_id = None;
+        self.add_form_open = false;
         self.cached_active_forwards.clear();
         self.cached_detected_ports.clear();
         self.draft.allow_lan_bind = false;

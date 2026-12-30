@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       release_tag:
-        description: "Optional GitHub release tag to attach the AppImage to (e.g. v6.29.0-1.fc45)"
+        description: "Optional GitHub release tag to attach the AppImage to (e.g. v6.46.0 or v6.45.0-1.fc45)"
         required: false
         default: ""
 
@@ -89,4 +89,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag }}
         run: |
-          gh release upload "$TAG" dist/QUASAR-Terminal-*-x86_64.AppImage dist/QUASAR-Terminal-*-x86_64.AppImage.sha256 --clobber
+          set -euo pipefail
+          if ! gh release upload "$TAG" dist/QUASAR-Terminal-*-x86_64.AppImage dist/QUASAR-Terminal-*-x86_64.AppImage.sha256 --clobber; then
+            rel_json=$(gh api "/repos/${GITHUB_REPOSITORY}/releases?per_page=40" --jq ".[] | select(.tag_name == \"${TAG}\")" | head -n1)
+            upload_url=$(printf '%s' "$rel_json" | jq -r '.upload_url' | sed 's/{.*//')
+            for f in dist/QUASAR-Terminal-*-x86_64.AppImage dist/QUASAR-Terminal-*-x86_64.AppImage.sha256; do
+              name=$(basename "$f")
+              existing_id=$(printf '%s' "$rel_json" | jq -r ".assets[] | select(.name == \"${name}\") | .id" | head -n1)
+              if [ -n "${existing_id:-}" ]; then
+                gh api -X DELETE "/repos/${GITHUB_REPOSITORY}/releases/assets/${existing_id}" >/dev/null || true
+              fi
+              curl -fsSL -X POST \
+                -H "Authorization: Bearer ${GH_TOKEN}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "Content-Type: application/octet-stream" \
+                --data-binary "@${f}" \
+                "${upload_url}?name=${name}" >/dev/null
+            done
+          fi

@@ -6,10 +6,76 @@ use eframe::egui::{self, Color32, FontId, Pos2, RichText, Stroke};
 
 pub(crate) fn style_scrollbars(style: &mut egui::Style) {
     style.spacing.scroll.foreground_color = false;
-    style.visuals.extreme_bg_color = Color32::from_gray(18);
-    style.visuals.widgets.inactive.bg_fill = Color32::from_gray(60);
-    style.visuals.widgets.hovered.bg_fill = Color32::from_gray(70);
-    style.visuals.widgets.active.bg_fill = Color32::from_gray(55);
+    style.visuals.extreme_bg_color = Color32::from_gray(14);
+    style.visuals.widgets.inactive.bg_fill = Color32::from_gray(98);
+    style.visuals.widgets.hovered.bg_fill = Color32::from_gray(118);
+    style.visuals.widgets.active.bg_fill = Color32::from_gray(106);
+}
+
+pub fn detect_os_reduced_motion() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+        const SPI_GETCLIENTAREAANIMATION: u32 = 0x1042;
+        let mut enabled: i32 = 1;
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                (&mut enabled as *mut i32).cast(),
+                0,
+            )
+        };
+        ok != 0 && enabled == 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("GTK_ENABLE_ANIMATIONS").is_ok_and(|v| v.trim() == "0")
+            || std::env::var("QUASAR_REDUCED_MOTION").is_ok_and(|v| v.trim() == "1")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
+pub fn detect_os_high_contrast() -> bool {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::WindowsAndMessaging::SystemParametersInfoW;
+        const SPI_GETHIGHCONTRAST: u32 = 0x0042;
+        const HCF_HIGHCONTRASTON: u32 = 0x0000_0001;
+        #[repr(C)]
+        struct HighContrastW {
+            cb_size: u32,
+            dw_flags: u32,
+            lpsz_default_scheme: *mut u16,
+        }
+        let mut hc = HighContrastW {
+            cb_size: std::mem::size_of::<HighContrastW>() as u32,
+            dw_flags: 0,
+            lpsz_default_scheme: std::ptr::null_mut(),
+        };
+        let ok = unsafe {
+            SystemParametersInfoW(
+                SPI_GETHIGHCONTRAST,
+                hc.cb_size,
+                (&mut hc as *mut HighContrastW).cast(),
+                0,
+            )
+        };
+        ok != 0 && (hc.dw_flags & HCF_HIGHCONTRASTON) != 0
+    }
+    #[cfg(target_os = "linux")]
+    {
+        std::env::var("GTK_THEME")
+            .is_ok_and(|v| v.to_ascii_lowercase().contains("highcontrast"))
+            || std::env::var("QUASAR_HIGH_CONTRAST").is_ok_and(|v| v.trim() == "1")
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
 }
 use serde::{Deserialize, Serialize};
 
@@ -260,6 +326,8 @@ pub struct Appearance {
     matrix: crate::matrix_servers::Scene,
     pending_save: bool,
     env_registry: crate::env_labels::Registry,
+    os_reduced_motion: bool,
+    os_high_contrast: bool,
 }
 
 fn sanitize_preferences(preferences: &mut Preferences) {
@@ -308,12 +376,31 @@ fn sanitize_preferences(preferences: &mut Preferences) {
 #[cfg_attr(not(test), allow(dead_code))]
 impl Appearance {
     pub fn new(ctx: &egui::Context) -> Self {
+        let has_saved_file = storage::path("appearance.json").is_ok_and(|p| p.exists());
         let (snapshot, loaded) = storage::JsonSnapshot::load::<Preferences>("appearance.json");
         let corrupt_on_disk = loaded.is_err();
         let (mut preferences, error) = match loaded {
             Ok(preferences) => (preferences, String::new()),
             Err(e) => (Preferences::default(), format!("{e:#}")),
         };
+        let os_reduced_motion = if cfg!(test) {
+            false
+        } else {
+            detect_os_reduced_motion()
+        };
+        let os_high_contrast = if cfg!(test) {
+            false
+        } else {
+            detect_os_high_contrast()
+        };
+        if !has_saved_file {
+            if os_reduced_motion {
+                preferences.reduced_motion = true;
+            }
+            if os_high_contrast {
+                preferences.wcag_min_contrast = preferences.wcag_min_contrast.max(4.5);
+            }
+        }
         sanitize_preferences(&mut preferences);
         let mut appearance = Self {
             wizard_step: None,
@@ -326,6 +413,8 @@ impl Appearance {
             matrix: Default::default(),
             pending_save: false,
             env_registry: crate::env_labels::Registry::load(),
+            os_reduced_motion,
+            os_high_contrast,
         };
         appearance
             .matrix
@@ -414,7 +503,12 @@ impl Appearance {
         self.preferences.terminal_font
     }
     pub fn reduced_motion(&self) -> bool {
-        self.preferences.reduced_motion || self.preferences.minimalist_mode
+        self.preferences.reduced_motion
+            || self.preferences.minimalist_mode
+            || self.os_reduced_motion
+    }
+    pub fn high_contrast_chrome(&self) -> bool {
+        self.preferences.wcag_min_contrast >= 4.5 || self.os_high_contrast
     }
     pub fn minimalist_mode(&self) -> bool {
         self.preferences.minimalist_mode
@@ -730,26 +824,51 @@ impl Appearance {
         ctx.set_theme(egui::ThemePreference::Dark);
         ctx.send_viewport_cmd(egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark));
         let mut style = (*ctx.global_style()).clone();
+        let high_contrast = self.high_contrast_chrome();
         style.visuals = egui::Visuals::dark();
+        // 3-level dark surface elevation:
+        // Level 0 (canvas/panels): pure black
+        // Level 1 (dialogs/popups/windows): rgb(18, 22, 19)
+        // Level 2 (alternating rows/raised cards): rgb(24, 30, 26)
         style.visuals.panel_fill = Color32::BLACK;
-        style.visuals.window_fill = Color32::BLACK;
+        style.visuals.window_fill = Color32::from_rgb(18, 22, 19);
         style_scrollbars(&mut style);
-        style.visuals.faint_bg_color = Color32::from_rgb(17, 22, 19);
-        style.visuals.override_text_color = Some(Color32::from_rgb(226, 234, 224));
+        style.visuals.faint_bg_color = Color32::from_rgb(24, 30, 26);
+        style.visuals.error_fg_color = Color32::from_rgb(255, 128, 128);
+        style.visuals.warn_fg_color = Color32::from_rgb(245, 178, 64);
         style.visuals.hyperlink_color = self.accent();
-        style.visuals.widgets.inactive.bg_stroke =
-            Stroke::new(1.0_f32, crate::ui_widgets::BUTTON_BORDER);
         style.visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(20, 26, 22);
         style.visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(30, 38, 32);
         style.visuals.widgets.active.weak_bg_fill = Color32::from_rgb(42, 54, 44);
-        style.visuals.widgets.noninteractive.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(38, 46, 40));
         style.visuals.selection.bg_fill = self.accent().gamma_multiply(0.22);
-        style.visuals.selection.stroke = Stroke::new(1.0_f32, self.accent());
-        style.visuals.widgets.hovered.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(48, 91, 56));
-        style.visuals.widgets.active.bg_stroke =
-            Stroke::new(1.0_f32, Color32::from_rgb(58, 105, 64));
+        if high_contrast {
+            style.visuals.override_text_color = Some(Color32::from_rgb(245, 250, 244));
+            style.visuals.window_stroke =
+                Stroke::new(1.5_f32, Color32::from_rgb(154, 178, 160));
+            style.visuals.widgets.inactive.bg_stroke =
+                Stroke::new(1.5_f32, Color32::from_rgb(132, 206, 144));
+            style.visuals.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.5_f32, Color32::from_rgb(142, 164, 148));
+            style.visuals.widgets.hovered.bg_stroke =
+                Stroke::new(1.5_f32, Color32::from_rgb(168, 236, 178));
+            style.visuals.widgets.active.bg_stroke =
+                Stroke::new(2.0_f32, Color32::from_rgb(210, 255, 196));
+            style.visuals.selection.stroke =
+                Stroke::new(2.0_f32, Color32::from_rgb(230, 255, 130));
+        } else {
+            style.visuals.override_text_color = Some(Color32::from_rgb(226, 234, 224));
+            style.visuals.window_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(86, 102, 90));
+            style.visuals.widgets.inactive.bg_stroke =
+                Stroke::new(1.0_f32, crate::ui_widgets::BUTTON_BORDER);
+            style.visuals.widgets.noninteractive.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(94, 110, 98));
+            style.visuals.widgets.hovered.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(88, 148, 98));
+            style.visuals.widgets.active.bg_stroke =
+                Stroke::new(1.0_f32, Color32::from_rgb(108, 174, 118));
+            style.visuals.selection.stroke = Stroke::new(1.0_f32, self.accent());
+        }
         style
             .text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(14.0));
@@ -778,12 +897,7 @@ impl Appearance {
         style.visuals.widgets.inactive.expansion = 0.0;
         style.visuals.widgets.hovered.expansion = 0.0;
         style.visuals.widgets.active.expansion = 0.0;
-        style.animation_time =
-            if self.preferences.reduced_motion || self.preferences.minimalist_mode {
-                0.0
-            } else {
-                0.18
-            };
+        style.animation_time = if self.reduced_motion() { 0.0 } else { 0.18 };
         ctx.set_global_style(style);
     }
 

@@ -1416,8 +1416,9 @@ impl Manager {
                             self.pending_delete = None;
                             self.delete_credentials = false;
                         }
-                        if crate::ui_widgets::primary_action(
+                        if crate::ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.038edde9e7beb6d5"),
                         )
                         .clicked()

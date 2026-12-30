@@ -1328,7 +1328,7 @@ impl Viewer {
             }
             let open_tip =
                 tooltip_with_shortcut(crate::i18n::text("msg.e07a01d59a9501cb"), "Enter");
-            let open = icon_button(ui, Icon::Eye, &open_tip, false, selected_file && !busy);
+            let open = icon_button(ui, Icon::ImageViewer, &open_tip, false, selected_file && !busy);
             #[cfg(all(any(test, feature = "test-support"), windows))]
             quasar_base::qa_hooks::probe_control(ui, "image-viewer", "open-selected", &open);
             
@@ -2168,20 +2168,30 @@ impl Viewer {
             if dimensions.is_some() {
                 let zoom_out_tip =
                     tooltip_with_shortcut(crate::i18n::text("msg.0b9ff60343ea45e1"), "-");
-                if ui
-                    .add(egui::Button::new("-").min_size(egui::vec2(26.0, 26.0)))
-                    .on_hover_text(zoom_out_tip)
-                    .clicked()
-                {
+                let zoom_out = ui
+                    .add(egui::Button::new("-").min_size(egui::vec2(
+                        crate::ui_widgets::CONTROL,
+                        crate::ui_widgets::CONTROL,
+                    )))
+                    .on_hover_text(&zoom_out_tip);
+                zoom_out.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, &zoom_out_tip)
+                });
+                if zoom_out.clicked() {
                     self.step_zoom(0.8, est_fit_scale);
                 }
                 let zoom_in_tip =
                     tooltip_with_shortcut(crate::i18n::text("msg.3acc44d6a1b1941c"), "+");
-                if ui
-                    .add(egui::Button::new("+").min_size(egui::vec2(26.0, 26.0)))
-                    .on_hover_text(zoom_in_tip)
-                    .clicked()
-                {
+                let zoom_in = ui
+                    .add(egui::Button::new("+").min_size(egui::vec2(
+                        crate::ui_widgets::CONTROL,
+                        crate::ui_widgets::CONTROL,
+                    )))
+                    .on_hover_text(&zoom_in_tip);
+                zoom_in.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, true, &zoom_in_tip)
+                });
+                if zoom_in.clicked() {
                     self.step_zoom(1.25, est_fit_scale);
                 }
                 let actual_tip =
@@ -2629,6 +2639,9 @@ fn entry_row(
         egui::vec2(ui.available_width(), crate::ui_widgets::CONTROL),
         egui::Sense::CLICK,
     );
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, true, selected, name)
+    });
     if !ui.is_rect_visible(rect) {
         return response;
     }
@@ -2644,6 +2657,9 @@ fn entry_row(
     } else if zebra {
         ui.painter()
             .rect_filled(rect.shrink(1.5), 2.0, ui.visuals().faint_bg_color);
+    }
+    if response.has_focus() {
+        crate::ui_widgets::paint_button_focus_ring(ui, rect.shrink(1.5), 4.0);
     }
     let icon_rect = egui::Rect::from_min_size(
         egui::pos2(rect.left() + 7.0, rect.center().y - 8.0),

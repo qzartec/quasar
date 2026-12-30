@@ -1367,7 +1367,11 @@ fn show_text_mode(
                         .min(ui.clip_rect().width()),
                 );
                 use crate::ui_widgets::{icon_button, Icon};
+                let before_doc = ui.cursor().left();
                 document_actions(ui);
+                if (ui.cursor().left() - before_doc).abs() > 1.0 {
+                    ui.separator();
+                }
                 let undo = icon_button(
                     ui,
                     Icon::Undo,
@@ -1445,7 +1449,7 @@ fn show_text_mode(
                 }
                 if icon_button(
                     ui,
-                    Icon::Tabs,
+                    Icon::SelectAll,
                     crate::i18n::text("msg.e1494ed013edfaf8"),
                     false,
                     true,
@@ -1514,6 +1518,7 @@ fn show_text_mode(
                         tools.pending_selection = Some(target..target);
                     }
                 }
+                ui.separator();
                 let comment_tip = crate::ui_widgets::tooltip_with_shortcut(
                     crate::i18n::text("msg.58caf49efa3f485c"),
                     "Ctrl+/",
@@ -1672,30 +1677,32 @@ fn show_text_mode(
                     }
                 }
                 ui.separator();
-                if icon_button(
-                    ui,
-                    Icon::Transfer,
-                    crate::i18n::text("msg.5f61bedad3cbe9a2"),
-                    tools.wrap,
-                    true,
-                )
-                .clicked()
-                    || shortcut(ui, egui::Modifiers::ALT, egui::Key::S)
-                {
-                    tools.wrap = !tools.wrap;
-                }
-                if ui
-                    .add_enabled(
-                        !tools.wrap,
-                        egui::Button::new(crate::i18n::text("msg.73bb069a0523a68c"))
-                            .selected(tools.line_numbers),
+                ui.horizontal(|ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Transfer,
+                        crate::i18n::text("msg.5f61bedad3cbe9a2"),
+                        tools.wrap,
+                        true,
                     )
-                    .on_hover_text(crate::i18n::text("msg.7beca2e20fccf87e"))
                     .clicked()
-                    || (!tools.wrap && shortcut(ui, egui::Modifiers::ALT, egui::Key::N))
-                {
-                    tools.line_numbers = !tools.line_numbers;
-                }
+                        || shortcut(ui, egui::Modifiers::ALT, egui::Key::S)
+                    {
+                        tools.wrap = !tools.wrap;
+                    }
+                    if ui
+                        .add_enabled(
+                            !tools.wrap,
+                            egui::Button::new(crate::i18n::text("msg.73bb069a0523a68c"))
+                                .selected(tools.line_numbers),
+                        )
+                        .on_hover_text(crate::i18n::text("msg.7beca2e20fccf87e"))
+                        .clicked()
+                        || (!tools.wrap && shortcut(ui, egui::Modifiers::ALT, egui::Key::N))
+                    {
+                        tools.line_numbers = !tools.line_numbers;
+                    }
+                });
                 if tools.wrap {
                     tools.line_numbers = false;
                 }
@@ -2271,52 +2278,46 @@ fn show_text_mode(
                                 let (above, below) = tools.directional_counts(current_matches);
                                 (above, below, current_matches.len())
                             };
-                            let paint_dir_badge = |ui: &egui::Ui, rect: egui::Rect, n: usize| {
+                            let dir_label = |arrow: &str, n: usize| -> String {
                                 if n == 0 {
-                                    return;
-                                }
-                                let badge = if n > 99 {
-                                    "99+".to_owned()
+                                    arrow.to_owned()
+                                } else if n > 99 {
+                                    format!("{arrow} 99+")
                                 } else {
-                                    n.to_string()
-                                };
-                                ui.painter().text(
-                                    egui::pos2(rect.right() - 2.0, rect.top() + 1.0),
-                                    egui::Align2::RIGHT_TOP,
-                                    badge,
-                                    egui::FontId::proportional(10.5),
-                                    egui::Color32::BLACK,
-                                );
+                                    format!("{arrow} {n}")
+                                }
                             };
                             let can_wrap_nav = interactive && total_matches > 0;
+                            let prev_text = dir_label("↑", above_count);
                             let find_prev = ui
                                 .add_enabled(
                                     can_wrap_nav && (above_count > 0 || total_matches > 1),
                                     if above_count > 0 {
-                                        crate::ui_widgets::primary_button(ui, "↑")
+                                        crate::ui_widgets::primary_button(ui, &prev_text)
                                             .min_size(egui::vec2(36.0, paste_h))
                                     } else {
-                                        egui::Button::new("↑").min_size(egui::vec2(36.0, paste_h))
+                                        egui::Button::new(prev_text)
+                                            .min_size(egui::vec2(36.0, paste_h))
                                     },
                                 )
                                 .on_hover_text(crate::i18n::text("msg.0f8d28be6789178e"));
-                            paint_dir_badge(ui, find_prev.rect, above_count);
                             if find_prev.clicked() {
                                 tools.navigate_wrap(text, true, true);
                                 bubble_mutated = true;
                             }
+                            let next_text = dir_label("↓", below_count);
                             let find_next = ui
                                 .add_enabled(
                                     can_wrap_nav && (below_count > 0 || total_matches > 1),
                                     if below_count > 0 {
-                                        crate::ui_widgets::primary_button(ui, "↓")
+                                        crate::ui_widgets::primary_button(ui, &next_text)
                                             .min_size(egui::vec2(36.0, paste_h))
                                     } else {
-                                        egui::Button::new("↓").min_size(egui::vec2(36.0, paste_h))
+                                        egui::Button::new(next_text)
+                                            .min_size(egui::vec2(36.0, paste_h))
                                     },
                                 )
                                 .on_hover_text(crate::i18n::text("msg.74d0adde062f3ecf"));
-                            paint_dir_badge(ui, find_next.rect, below_count);
                             
                             if find_next.clicked() {
                                 tools.navigate_wrap(text, false, true);
@@ -2380,6 +2381,62 @@ fn show_text_mode(
                                 bubble_mutated = true;
                             }
                             
+                            let match_status = if tools.replace_total > 0 {
+                                if tools.replace_done < tools.replace_total {
+                                    crate::tr_format!(
+                                        "msg.6b86e5720f6451cc",
+                                        done = tools.replace_done,
+                                        total = tools.replace_total
+                                    )
+                                } else {
+                                    crate::tr_format!(
+                                        "msg.6a441be043509be2",
+                                        total = tools.replace_total
+                                    )
+                                }
+                            } else {
+                                let count = tools.matches(text).len();
+                                crate::tr_format!(
+                                    "msg.1ca6ebdfd47d65b3",
+                                    count,
+                                    suffix = if count == MATCH_LIMIT { "+" } else { "" }
+                                )
+                            };
+                            if !match_status.is_empty() {
+                                let status_color = if tools.replace_total > 0 {
+                                    egui::Color32::from_rgb(122, 224, 152)
+                                } else {
+                                    ui.visuals().weak_text_color()
+                                };
+                                let status_w = ui
+                                    .painter()
+                                    .layout_no_wrap(
+                                        match_status.clone(),
+                                        egui::FontId::proportional(11.5),
+                                        status_color,
+                                    )
+                                    .size()
+                                    .x;
+                                if ui.available_width() >= status_w + 8.0 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&match_status)
+                                                    .size(11.5)
+                                                    .color(status_color),
+                                            );
+                                        },
+                                    );
+                                } else {
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&match_status)
+                                            .size(11.5)
+                                            .color(status_color),
+                                    );
+                                }
+                            }
                         });
                         if tools.regex && !tools.find.is_empty() {
                             if let Some(error) = tools.regex_error(text) {
@@ -2500,45 +2557,6 @@ fn show_text_mode(
                         });
                     });
                 let rect = frame_resp.response.rect;
-                let border_label = if tools.replace_total > 0 {
-                    if tools.replace_done < tools.replace_total {
-                        crate::tr_format!(
-                            "msg.6b86e5720f6451cc",
-                            done = tools.replace_done,
-                            total = tools.replace_total
-                        )
-                    } else {
-                        crate::tr_format!("msg.6a441be043509be2", total = tools.replace_total)
-                    }
-                } else {
-                    let count = tools.matches(text).len();
-                    crate::tr_format!(
-                        "msg.1ca6ebdfd47d65b3",
-                        count,
-                        suffix = if count == MATCH_LIMIT { "+" } else { "" }
-                    )
-                };
-                if !border_label.is_empty() {
-                    let font = egui::FontId::proportional(10.5);
-                    let color = if tools.replace_total > 0 {
-                        egui::Color32::from_rgb(122, 224, 152)
-                    } else {
-                        egui::Color32::from_rgb(200, 212, 220)
-                    };
-                    let galley =
-                        ui.painter()
-                            .layout_no_wrap(border_label, font, color);
-                    let g_size = galley.size();
-                    let gx = (rect.right() - g_size.x - 12.0).max(rect.left() + 8.0);
-                    let gy = rect.top() - g_size.y * 0.5;
-                    let notch = egui::Rect::from_min_size(
-                        egui::pos2(gx - 4.0, gy - 1.0),
-                        egui::vec2(g_size.x + 8.0, g_size.y + 2.0),
-                    );
-                    ui.painter()
-                        .rect_filled(notch, 2.0, ui.style().visuals.window_fill);
-                    ui.painter().galley(egui::pos2(gx, gy), galley, color);
-                }
                 tools.search_bubble_size = rect.size();
                 ui.ctx().data_mut(|d| d.insert_temp(prev_rect_id, rect));
             });

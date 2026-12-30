@@ -720,14 +720,15 @@ impl Group {
                         );
                     });
                     let add_id = ui.make_persistent_id(("saved-group-add", &group.key));
-                    let (add_rect, add_resp) = ui.allocate_exact_size(
-                        egui::vec2(20.0, 20.0),
-                        egui::Sense::click(),
+                    let add_label = crate::i18n::text("msg.19bb65cdf34ab271");
+                    let (add_rect, _) = ui.allocate_exact_size(
+                        egui::vec2(24.0, 24.0),
+                        egui::Sense::hover(),
                     );
-                    let add_resp = ui
-                        .interact(add_rect, add_id, egui::Sense::click())
-                        .union(add_resp)
-                        .on_hover_text(crate::i18n::text("msg.19bb65cdf34ab271"));
+                    let add_resp = ui.interact(add_rect, add_id, egui::Sense::click());
+                    add_resp.widget_info(|| {
+                        egui::WidgetInfo::labeled(egui::Role::Button, true, add_label)
+                    });
                     if add_resp.hovered() || add_resp.has_focus() {
                         ui.painter().rect_filled(
                             add_rect,
@@ -735,17 +736,21 @@ impl Group {
                             ui.visuals().widgets.hovered.weak_bg_fill,
                         );
                     }
-                    let plus_color = if add_resp.hovered() {
+                    let plus_color = if add_resp.hovered() || add_resp.has_focus() {
                         ui.visuals().strong_text_color()
                     } else {
                         ui.visuals().text_color()
                     };
                     crate::ui_widgets::paint_icon(
                         ui,
-                        add_rect.shrink(2.0),
+                        add_rect.shrink(4.0),
                         crate::ui_widgets::Icon::Plus,
                         egui::Stroke::new(1.5_f32, plus_color),
                     );
+                    if add_resp.has_focus() {
+                        crate::ui_widgets::paint_button_focus_ring(ui, add_rect, 4.0);
+                    }
+                    let add_resp = add_resp.on_hover_text(add_label);
                     if add_resp.clicked() {
                         actions.add_to_group = Some((group.key.clone(), add_rect));
                     }

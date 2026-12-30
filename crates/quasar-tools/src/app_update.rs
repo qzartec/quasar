@@ -664,6 +664,33 @@ fn parse_linux_generic_version(tag: &str) -> Option<Version> {
     version(tag)
 }
 
+fn is_unified_base_tag(tag: &str) -> Option<(String, [u16; 3])> {
+    let stripped = tag.strip_prefix('v').unwrap_or(tag);
+    let mut parts = stripped.split('.');
+    let mut base = [0u16; 3];
+    for slot in &mut base {
+        let part = parts.next()?;
+        if part.is_empty()
+            || (part.len() > 1 && part.starts_with('0'))
+            || !part.bytes().all(|b| b.is_ascii_digit())
+        {
+            return None;
+        }
+        *slot = part.parse().ok()?;
+    }
+    parts.next().is_none().then(|| (stripped.to_owned(), base))
+}
+
+fn parse_positive_build_number(s: &str) -> Option<u16> {
+    if s.is_empty()
+        || (s.len() > 1 && s.starts_with('0'))
+        || !s.bytes().all(|b| b.is_ascii_digit())
+    {
+        return None;
+    }
+    s.parse().ok()
+}
+
 impl Platform {
     fn number(self, tag: &str) -> Option<Version> {
         match self {
@@ -695,10 +722,120 @@ impl Platform {
 
     fn matches_release_branch(self, target_commitish: &str) -> bool {
         match self {
-            Self::Windows => target_commitish == "windows",
-            Self::Fedora(_) => target_commitish == "linux",
+            Self::Windows => matches!(target_commitish, "windows" | "main"),
+            Self::Fedora(_) => matches!(target_commitish, "linux" | "main"),
             Self::LinuxGeneric => matches!(target_commitish, "linux" | "main" | "windows"),
         }
+    }
+
+    fn resolve_asset<'a>(
+        self,
+        release: &'a GitHubRelease,
+    ) -> Option<(Version, String, String, String, &'a Asset)> {
+        let is_valid_asset = |asset: &Asset| -> bool {
+            let expected_url = format!("{DOWNLOADS}/{}/{}", release.tag_name, asset.name);
+            asset.browser_download_url == expected_url
+                && asset.state == "uploaded"
+                && (1..=MAX_ARCHIVE).contains(&asset.size)
+        };
+        if release.target_commitish == "main" {
+            let (base_str, base) = is_unified_base_tag(&release.tag_name)?;
+            match self {
+                Self::Windows => {
+                    let prefix = format!("QUASAR-{base_str}.");
+                    let best = release
+                        .assets
+                        .iter()
+                        .filter(|asset| is_valid_asset(asset))
+                        .filter_map(|asset| {
+                            let rest = asset.name.strip_prefix(&prefix)?;
+                            let (build_str, is_setup) =
+                                if let Some(b) = rest.strip_suffix("-win64-setup.exe") {
+                                    (b, 1u8)
+                                } else if let Some(b) = rest.strip_suffix("-win64.zip") {
+                                    (b, 0u8)
+                                } else {
+                                    return None;
+                                };
+                            let build_num = parse_positive_build_number(build_str)?;
+                            let num = [base[0], base[1], base[2], build_num];
+                            let ver = format!("{base_str}.{build_num}");
+                            Some((build_num, is_setup, num, ver, asset))
+                        })
+                        .max_by_key(|(build_num, is_setup, _, _, _)| (*build_num, *is_setup))?;
+                    let (_, _, num, ver, asset) = best;
+                    return Some((
+                        num,
+                        ver,
+                        asset.name.clone(),
+                        asset.browser_download_url.clone(),
+                        asset,
+                    ));
+                }
+                Self::Fedora(distro) => {
+                    let prefix = format!("quasar-terminal-{base_str}-");
+                    let suffix = format!(".fc{distro}.x86_64.rpm");
+                    let best = release
+                        .assets
+                        .iter()
+                        .filter(|asset| is_valid_asset(asset))
+                        .filter_map(|asset| {
+                            let build_str = asset
+                                .name
+                                .strip_prefix(&prefix)?
+                                .strip_suffix(&suffix)?;
+                            let build_num = parse_positive_build_number(build_str)?;
+                            let num = [base[0], base[1], base[2], build_num];
+                            let ver = format!("{base_str}-{build_num}.fc{distro}");
+                            Some((build_num, num, ver, asset))
+                        })
+                        .max_by_key(|(build_num, _, _, _)| *build_num)?;
+                    let (_, num, ver, asset) = best;
+                    return Some((
+                        num,
+                        ver,
+                        asset.name.clone(),
+                        asset.browser_download_url.clone(),
+                        asset,
+                    ));
+                }
+                Self::LinuxGeneric => return None,
+            }
+        }
+        let number = self.number(&release.tag_name)?;
+        let version_str = release.tag_name.trim_start_matches('v').to_owned();
+        let preferred_names: Vec<String> = match self {
+            Self::Windows => vec![
+                format!("QUASAR-{version_str}-win64-setup.exe"),
+                self.asset_name(&version_str),
+            ],
+            Self::Fedora(_) => vec![self.asset_name(&version_str)],
+            Self::LinuxGeneric => return None,
+        };
+        let (name, url, asset) = preferred_names.into_iter().find_map(|candidate_name| {
+            let candidate_url = format!("{DOWNLOADS}/{}/{candidate_name}", release.tag_name);
+            let found = release.assets.iter().find(|asset| {
+                asset.name == candidate_name
+                    && asset.browser_download_url == candidate_url
+                    && asset.state == "uploaded"
+                    && (1..=MAX_ARCHIVE).contains(&asset.size)
+            })?;
+            Some((candidate_name, candidate_url, found))
+        })?;
+        Some((number, version_str, name, url, asset))
+    }
+
+    fn release_version_for_notes(self, release: &GitHubRelease) -> Option<(Version, String)> {
+        if matches!(self, Self::LinuxGeneric) {
+            let number = self.number(&release.tag_name)?;
+            return Some((number, release.tag_name.trim_start_matches('v').to_owned()));
+        }
+        if release.target_commitish == "main" {
+            let (number, version_str, _, _, _) = self.resolve_asset(release)?;
+            return Some((number, version_str));
+        }
+        let number = self.number(&release.tag_name)?;
+        Some((number, release.tag_name.trim_start_matches('v').to_owned()))
     }
 
     fn asset_name(self, version: &str) -> String {
@@ -901,16 +1038,17 @@ fn collect_release_notes(
                 && platform.matches_release_branch(&release.target_commitish)
         })
         .filter_map(|release| {
-            let number = platform.number(&release.tag_name)?;
+            let (number, version) = platform.release_version_for_notes(release)?;
             if !eligible(number) {
                 return None;
             }
-            let priority = if release.target_commitish == platform.branch() {
+            let priority = if release.target_commitish == "main" {
                 0u8
-            } else {
+            } else if release.target_commitish == platform.branch() {
                 1u8
+            } else {
+                2u8
             };
-            let version = release.tag_name.trim_start_matches('v').to_owned();
             let cleaned = clean_release_notes(release.body.as_deref().unwrap_or_default());
             Some((number, priority, version, cleaned))
         })
@@ -992,17 +1130,19 @@ fn select_release_with_notes(
                 && platform.matches_release_branch(&release.target_commitish)
         })
         .filter_map(|release| {
-            let number = platform.number(&release.tag_name)?;
-            if !eligible(number) {
-                return None;
-            }
-            let version = release.tag_name.trim_start_matches('v');
-            let branch_rank: u8 = if release.target_commitish == platform.branch() {
+            let branch_rank: u8 = if release.target_commitish == "main" {
+                2
+            } else if release.target_commitish == platform.branch() {
                 1
             } else {
                 0
             };
             if matches!(platform, Platform::LinuxGeneric) {
+                let number = platform.number(&release.tag_name)?;
+                if !eligible(number) {
+                    return None;
+                }
+                let version = release.tag_name.trim_start_matches('v');
                 if release.tag_name.is_empty()
                     || !release
                         .tag_name
@@ -1031,24 +1171,10 @@ fn select_release_with_notes(
                     },
                 ));
             }
-            let preferred_names: Vec<String> = match platform {
-                Platform::Windows => vec![
-                    format!("QUASAR-{version}-win64-setup.exe"),
-                    platform.asset_name(version),
-                ],
-                Platform::Fedora(_) => vec![platform.asset_name(version)],
-                Platform::LinuxGeneric => unreachable!(),
-            };
-            let (name, url, asset) = preferred_names.into_iter().find_map(|candidate_name| {
-                let candidate_url = format!("{DOWNLOADS}/{}/{candidate_name}", release.tag_name);
-                let found = release.assets.iter().find(|asset| {
-                    asset.name == candidate_name
-                        && asset.browser_download_url == candidate_url
-                        && asset.state == "uploaded"
-                        && (1..=MAX_ARCHIVE).contains(&asset.size)
-                })?;
-                Some((candidate_name, candidate_url, found))
-            })?;
+            let (number, version, name, url, asset) = platform.resolve_asset(&release)?;
+            if !eligible(number) {
+                return None;
+            }
             let sha256 = asset
                 .digest
                 .as_deref()?
@@ -1086,7 +1212,7 @@ fn select_release_with_notes(
                 number,
                 branch_rank,
                 Release {
-                    version: version.into(),
+                    version,
                     notes,
                     url,
                     size: asset.size,

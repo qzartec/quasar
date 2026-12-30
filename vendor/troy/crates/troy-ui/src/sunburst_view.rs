@@ -313,6 +313,17 @@ impl SunburstRenderer {
         let painter = ui.painter_at(area);
 
         let Some(tree) = &state.tree else {
+            response.widget_info(|| {
+                egui::WidgetInfo::labeled(egui::Role::Canvas, true, strings.app_title().as_ref())
+            });
+            if response.has_focus() {
+                painter.rect_stroke(
+                    area.shrink(1.5),
+                    egui::CornerRadius::same(8),
+                    Stroke::new(2.0, to_color32(palette.accent_primary)),
+                    StrokeKind::Inside,
+                );
+            }
             self.reset_zoom();
             self.last_zoom_scope = (u64::MAX, NodeId::ROOT);
             self.callout = Default::default();
@@ -495,6 +506,38 @@ impl SunburstRenderer {
                 top_right_h,
                 legend_filter,
                 &self.folder_totals,
+            );
+        }
+
+        let focus_node = state
+            .hovered_node
+            .or(state.selected_node)
+            .unwrap_or(state.current_root);
+        let root_bytes = state.effective_node_bytes(state.current_root).max(1);
+        let focus_bytes = state.effective_node_bytes(focus_node);
+        let focus_name = if self.streamer_mode {
+            mask_path_for_streamer(
+                &tree.full_path(focus_node).to_string_lossy(),
+                strings.streamer_hidden_label().as_ref(),
+            )
+        } else {
+            tree.name(focus_node).to_owned()
+        };
+        let canvas_summary = format!(
+            "{}, {} ({})",
+            focus_name,
+            format_size(focus_bytes, state.size_unit),
+            format_percent(focus_bytes, root_bytes),
+        );
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Canvas, true, &canvas_summary)
+        });
+        if response.has_focus() {
+            painter.rect_stroke(
+                area.shrink(1.5),
+                egui::CornerRadius::same(8),
+                Stroke::new(2.0, to_color32(palette.accent_primary)),
+                StrokeKind::Inside,
             );
         }
 

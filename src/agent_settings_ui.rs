@@ -17,27 +17,82 @@ const DEFAULT_WINDOW_WIDTH: f32 = 680.0;
 const DEFAULT_WINDOW_HEIGHT: f32 = 640.0;
 const MIN_LABEL_WIDTH: f32 = 110.0;
 const MAX_LABEL_WIDTH: f32 = 240.0;
-const AUDIT_SCROLL_HEIGHT: f32 = 172.0;
 
-const CARD_FILL: Color32 = Color32::from_rgb(18, 22, 20);
-const CARD_BORDER: Color32 = Color32::from_rgb(44, 62, 48);
-const ROW_ALT_FILL: Color32 = Color32::from_rgb(22, 27, 24);
-const MUTED_TEXT: Color32 = Color32::from_rgb(148, 160, 152);
-const ACTIVE_GREEN: Color32 = Color32::from_rgb(80, 225, 115);
-const ACTIVE_GREEN_BG: Color32 = Color32::from_rgb(22, 54, 30);
-const WARN_AMBER: Color32 = Color32::from_rgb(245, 178, 72);
-const WARN_AMBER_BG: Color32 = Color32::from_rgb(66, 42, 16);
-const DENY_RED: Color32 = Color32::from_rgb(235, 108, 108);
-const DENY_RED_BG: Color32 = Color32::from_rgb(64, 24, 24);
-const BADGE_FILL: Color32 = Color32::from_rgb(92, 46, 16);
-const BADGE_FILL_HOVER: Color32 = Color32::from_rgb(122, 60, 20);
-const BADGE_BORDER: Color32 = Color32::from_rgb(235, 168, 62);
-const BADGE_TEXT: Color32 = Color32::from_rgb(255, 236, 198);
+#[derive(Clone, Copy, Debug)]
+struct AgentPalette {
+    card_fill: Color32,
+    card_border: Color32,
+    row_alt_fill: Color32,
+    muted_text: Color32,
+    strong_text: Color32,
+    active_fg: Color32,
+    active_bg: Color32,
+    warn_fg: Color32,
+    warn_bg: Color32,
+    deny_fg: Color32,
+    deny_bg: Color32,
+    badge_fill: Color32,
+    badge_fill_hover: Color32,
+    badge_border: Color32,
+    badge_text: Color32,
+}
+
+impl AgentPalette {
+    fn from_visuals(v: &egui::Visuals) -> Self {
+        let surface = v.window_fill;
+        let card_fill = v.faint_bg_color;
+        let card_border = v.widgets.noninteractive.bg_stroke.color;
+        let row_alt_fill = v.widgets.noninteractive.bg_fill;
+        let muted_text = v.weak_text_color();
+        let strong_text = v.strong_text_color();
+        let active_fg = v.selection.stroke.color;
+        let active_bg = blend_surface(surface, v.selection.bg_fill, 0.35);
+        let warn_fg = v.warn_fg_color;
+        let warn_bg = blend_surface(surface, warn_fg, 0.22);
+        let deny_fg = v.error_fg_color;
+        let deny_bg = blend_surface(surface, deny_fg, 0.22);
+        let badge_fill = blend_surface(surface, warn_fg, 0.32);
+        let badge_fill_hover = blend_surface(surface, warn_fg, 0.44);
+        let badge_border = warn_fg;
+        let badge_text = strong_text;
+        Self {
+            card_fill,
+            card_border,
+            row_alt_fill,
+            muted_text,
+            strong_text,
+            active_fg,
+            active_bg,
+            warn_fg,
+            warn_bg,
+            deny_fg,
+            deny_bg,
+            badge_fill,
+            badge_fill_hover,
+            badge_border,
+            badge_text,
+        }
+    }
+}
+
+fn blend_surface(base: Color32, accent: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgb(
+        (f32::from(base.r()) * inv + f32::from(accent.r()) * t).round() as u8,
+        (f32::from(base.g()) * inv + f32::from(accent.g()) * t).round() as u8,
+        (f32::from(base.b()) * inv + f32::from(accent.b()) * t).round() as u8,
+    )
+}
 
 pub const I18N_AGENT_WINDOW_TITLE: &str = "msg.e045da84e416c7bb";
 pub const I18N_AGENT_SECTION_ACCESS: &str = "msg.db3eff8f47d58475";
+pub const I18N_AGENT_TAB_MCP_GUIDE: &str = "msg.53d2d3e8d14b012c";
 pub const I18N_AGENT_SECTION_MCP: &str = "msg.1f55bf873a66f801";
 pub const I18N_AGENT_SECTION_AUDIT: &str = "msg.4b648c3d43a8c9d6";
+pub const I18N_AGENT_CONFIRM_REVOKE_BODY: &str = "msg.066eae07cb9f5c7f";
+pub const I18N_AGENT_CONFIRM_CLEAR_AUDIT_BODY: &str = "msg.cff76604f610d930";
+pub const I18N_AGENT_BTN_CANCEL: &str = "msg.8fbe9b75cbdfbfa6";
 pub const I18N_AGENT_STATUS_LABEL: &str = "msg.ca285db3dd751eb1";
 pub const I18N_AGENT_STATUS_OFF: &str = "msg.20494f41aba31c1b";
 pub const I18N_AGENT_STATUS_ACTIVE_IDLE: &str = "msg.ef158deb8dadfb0d";
@@ -142,6 +197,7 @@ impl AiAgentGuideWindow {
 
     pub fn render_contents(&mut self, ui: &mut egui::Ui, exe_path: &Path) -> AiAgentGuideAction {
         let mut action = AiAgentGuideAction::default();
+        let palette = AgentPalette::from_visuals(ui.visuals());
         let guide_text = crate::agent_mcp::generate_ai_quickstart_guide(Some(exe_path));
         let mut guide_buf = guide_text.clone();
 
@@ -149,7 +205,8 @@ impl AiAgentGuideWindow {
 
         let desc_resp = ui.add(
             egui::Label::new(
-                RichText::new(crate::i18n::text(I18N_AGENT_AI_GUIDE_DESC)).color(MUTED_TEXT),
+                RichText::new(crate::i18n::text(I18N_AGENT_AI_GUIDE_DESC))
+                    .color(palette.muted_text),
             )
             .wrap_mode(egui::TextWrapMode::Wrap),
         );
@@ -158,8 +215,8 @@ impl AiAgentGuideWindow {
         let footer_reserve = ui.spacing().interact_size.y + ui_widgets::GAP * 4.0 + 8.0;
         let scroll_height = (ui.available_height() - footer_reserve).max(120.0);
         let editor_resp = egui::Frame::NONE
-            .fill(CARD_FILL)
-            .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+            .fill(palette.card_fill)
+            .stroke(Stroke::new(1.0_f32, palette.card_border))
             .corner_radius(6.0)
             .inner_margin(egui::Margin::symmetric(10, 8))
             .show(ui, |ui| {
@@ -195,8 +252,11 @@ impl AiAgentGuideWindow {
         ui.add_space(ui_widgets::GAP);
 
         let footer = ui_widgets::bottom_actions(ui, |ui| {
-            let close_resp =
-                ui_widgets::primary_enabled(ui, crate::i18n::text(I18N_AGENT_BTN_CLOSE), true);
+            let close_resp = ui_widgets::button_enabled(
+                ui,
+                true,
+                crate::i18n::text(I18N_AGENT_BTN_CLOSE),
+            );
             let copy_resp = ui_widgets::button_enabled(
                 ui,
                 true,
@@ -247,11 +307,27 @@ pub struct AgentSettingsAction {
     pub clear_audit_log: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AgentSettingsTab {
+    #[default]
+    Access,
+    McpAndGuide,
+    AuditLog,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PendingAgentConfirm {
+    RevokeToken,
+    ClearAuditLog,
+}
+
 #[derive(Clone, Debug)]
 pub struct AgentSettingsWindow {
     pub visible: bool,
     draft: AgentControlConfig,
     synced: bool,
+    active_tab: AgentSettingsTab,
+    pending_confirm: Option<PendingAgentConfirm>,
     mcp_preview_expanded: bool,
     guide_preview_expanded: bool,
 }
@@ -268,6 +344,8 @@ impl AgentSettingsWindow {
             visible: false,
             draft: AgentControlConfig::default(),
             synced: false,
+            active_tab: AgentSettingsTab::Access,
+            pending_confirm: None,
             mcp_preview_expanded: false,
             guide_preview_expanded: false,
         }
@@ -275,12 +353,28 @@ impl AgentSettingsWindow {
 
     pub fn open(&mut self, current_config: &AgentControlConfig) {
         self.visible = true;
+        self.pending_confirm = None;
         self.sync_from(current_config);
     }
 
     pub fn sync_from(&mut self, current_config: &AgentControlConfig) {
         self.draft = current_config.normalized();
         self.synced = true;
+    }
+
+    #[allow(dead_code)]
+    pub fn active_tab(&self) -> AgentSettingsTab {
+        self.active_tab
+    }
+
+    #[allow(dead_code)]
+    pub fn set_active_tab(&mut self, tab: AgentSettingsTab) {
+        self.active_tab = tab;
+    }
+
+    #[allow(dead_code)]
+    pub fn pending_confirm(&self) -> Option<PendingAgentConfirm> {
+        self.pending_confirm
     }
 
     #[allow(dead_code)]
@@ -309,6 +403,7 @@ impl AgentSettingsWindow {
     ) -> AgentSettingsAction {
         if !self.visible {
             self.synced = false;
+            self.pending_confirm = None;
             return AgentSettingsAction::default();
         }
         let mut open = self.visible;
@@ -319,7 +414,7 @@ impl AgentSettingsWindow {
             .open(&mut open)
             .default_size(egui::vec2(DEFAULT_WINDOW_WIDTH, DEFAULT_WINDOW_HEIGHT))
             .resizable(true)
-            .body_scroll(true)
+            .body_scroll(false)
             .show(ctx, |ui| {
                 action = self.render_contents(
                     ui,
@@ -330,11 +425,70 @@ impl AgentSettingsWindow {
                     exe_path,
                 );
             });
+        self.show_confirm_modal(ctx, &mut action);
         if !open {
             self.visible = false;
             self.synced = false;
+            self.pending_confirm = None;
         }
         action
+    }
+
+    pub fn show_confirm_modal(
+        &mut self,
+        ctx: &egui::Context,
+        action: &mut AgentSettingsAction,
+    ) {
+        let Some(kind) = self.pending_confirm else {
+            return;
+        };
+        let (title_key, body_key, confirm_btn_key) = match kind {
+            PendingAgentConfirm::RevokeToken => (
+                I18N_AGENT_BTN_REVOKE_TOKEN,
+                I18N_AGENT_CONFIRM_REVOKE_BODY,
+                I18N_AGENT_BTN_REVOKE_TOKEN,
+            ),
+            PendingAgentConfirm::ClearAuditLog => (
+                I18N_AGENT_BTN_CLEAR_AUDIT,
+                I18N_AGENT_CONFIRM_CLEAR_AUDIT_BODY,
+                I18N_AGENT_BTN_CLEAR_AUDIT,
+            ),
+        };
+        let mut confirm_open = true;
+        let mut confirm_yes = false;
+        let mut confirm_cancel = false;
+        ui_dialogs::Window::new(title_key)
+            .id(egui::Id::unique(("agent-settings-confirm", kind as u8)))
+            .open(&mut confirm_open)
+            .modal(true)
+            .compact_modal()
+            .collapsible(false)
+            .show(ctx, |ui| {
+                ui.add(
+                    egui::Label::new(crate::i18n::text(body_key))
+                        .wrap_mode(egui::TextWrapMode::Wrap),
+                );
+                ui_widgets::dialog_actions(ui, |ui| {
+                    confirm_cancel = ui
+                        .button(crate::i18n::text(I18N_AGENT_BTN_CANCEL))
+                        .clicked();
+                    confirm_yes = ui_widgets::destructive_enabled(
+                        ui,
+                        true,
+                        crate::i18n::text(confirm_btn_key),
+                    )
+                    .clicked();
+                });
+            });
+        if confirm_yes {
+            self.pending_confirm = None;
+            match kind {
+                PendingAgentConfirm::RevokeToken => action.rotate_token = true,
+                PendingAgentConfirm::ClearAuditLog => action.clear_audit_log = true,
+            }
+        } else if confirm_cancel || !confirm_open {
+            self.pending_confirm = None;
+        }
     }
 
     pub fn render_contents(
@@ -350,6 +504,7 @@ impl AgentSettingsWindow {
             self.sync_from(current_config);
         }
 
+        let palette = AgentPalette::from_visuals(ui.visuals());
         let mut action = AgentSettingsAction::default();
         let mut config_dirty = false;
         let policy_reason = policy_block_reason(policy);
@@ -375,346 +530,462 @@ impl AgentSettingsWindow {
         ];
         let measured = ui_widgets::measure_caption_width(ui, &caption_labels);
 
-        section_card(ui, crate::i18n::text(I18N_AGENT_SECTION_ACCESS), |ui| {
-            let label_w = responsive_label_width(ui.available_width(), measured);
-
-            let (status_l, status_r) =
-                two_column_row(ui, label_w, crate::i18n::text(I18N_AGENT_STATUS_LABEL), |ui| {
-                    let (text, fg, bg, border) = if let Some(reason) = policy_reason {
-                        (reason, DENY_RED, DENY_RED_BG, DENY_RED.gamma_multiply(0.6))
-                    } else if effective_active && active_clients > 0 {
-                        (
-                            "",
-                            WARN_AMBER,
-                            WARN_AMBER_BG,
-                            WARN_AMBER.gamma_multiply(0.65),
-                        )
-                    } else if effective_active {
-                        (
-                            crate::i18n::text(I18N_AGENT_STATUS_ACTIVE_IDLE),
-                            ACTIVE_GREEN,
-                            ACTIVE_GREEN_BG,
-                            CARD_BORDER,
-                        )
-                    } else {
-                        (
-                            crate::i18n::text(I18N_AGENT_STATUS_OFF),
-                            MUTED_TEXT,
-                            ROW_ALT_FILL,
-                            CARD_BORDER,
-                        )
-                    };
-                    let display = if text.is_empty() {
-                        crate::tr_format!("msg.f423397f2151bd12", count = active_clients)
-                    } else {
-                        text.to_owned()
-                    };
-                    egui::Frame::NONE
-                        .fill(bg)
-                        .stroke(Stroke::new(1.0_f32, border))
-                        .corner_radius(4.0)
-                        .inner_margin(egui::Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.add(
-                                egui::Label::new(RichText::new(display).color(fg).strong())
-                                    .wrap_mode(egui::TextWrapMode::Wrap),
-                            )
-                        })
-                        .inner
-                });
-            
-            #[cfg(not(test))]
-            let _ = (status_l, status_r);
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.enabled;
-            let (l, r) =
-                two_column_row(ui, label_w, crate::i18n::text(I18N_AGENT_ENABLE_LABEL), |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        !policy_blocked,
-                        &mut self.draft.enabled,
-                        crate::i18n::text(I18N_AGENT_ENABLE_DESC),
-                    )
-                });
-            if !policy_blocked && (r.changed() || self.draft.enabled != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.read_only_mode;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_READ_ONLY_LABEL),
-                |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        session_enabled,
-                        &mut self.draft.read_only_mode,
-                        crate::i18n::text(I18N_AGENT_READ_ONLY_DESC),
-                    )
-                },
-            );
-            if session_enabled && (r.changed() || self.draft.read_only_mode != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.allow_terminal_read;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_TERM_READ_LABEL),
-                |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        session_enabled,
-                        &mut self.draft.allow_terminal_read,
-                        crate::i18n::text(I18N_AGENT_TERM_READ_DESC),
-                    )
-                },
-            );
-            if session_enabled && (r.changed() || self.draft.allow_terminal_read != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.allow_ui_invoke;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_UI_INVOKE_LABEL),
-                |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        mut_enabled,
-                        &mut self.draft.allow_ui_invoke,
-                        crate::i18n::text(I18N_AGENT_UI_INVOKE_DESC),
-                    )
-                },
-            );
-            if mut_enabled && (r.changed() || self.draft.allow_ui_invoke != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.allow_terminal_input;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_TERM_INPUT_LABEL),
-                |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        mut_enabled,
-                        &mut self.draft.allow_terminal_input,
-                        crate::i18n::text(I18N_AGENT_TERM_INPUT_DESC),
-                    )
-                },
-            );
-            if mut_enabled && (r.changed() || self.draft.allow_terminal_input != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let prev = self.draft.allow_screenshots;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_SCREENSHOTS_LABEL),
-                |ui| {
-                    ui_widgets::checkbox_enabled(
-                        ui,
-                        session_enabled,
-                        &mut self.draft.allow_screenshots,
-                        crate::i18n::text(I18N_AGENT_SCREENSHOTS_DESC),
-                    )
-                },
-            );
-            if session_enabled && (r.changed() || self.draft.allow_screenshots != prev) {
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = l;
-
-            ui.add_space(ui_widgets::GAP);
-
-            let mut rate = self.draft.effective_max_requests_per_sec();
-            let prev_rate = rate;
-            let (l, r) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_RATE_LIMIT_LABEL),
-                |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        let resp = ui_widgets::drag_value_enabled(
-                            ui,
-                            session_enabled,
-                            &mut rate,
-                            MIN_ALLOWED_REQUESTS_PER_SEC..=MAX_ALLOWED_REQUESTS_PER_SEC,
-                            Some(96.0),
-                        );
-                        let unit_color = if session_enabled {
-                            ui.visuals().text_color()
-                        } else {
-                            MUTED_TEXT
-                        };
-                        ui.label(
-                            RichText::new(crate::i18n::text(I18N_AGENT_RATE_LIMIT_UNIT))
-                                .color(unit_color),
-                        );
-                        resp
-                    })
-                    .inner
-                },
-            );
-            if session_enabled && rate != prev_rate {
-                self.draft.max_requests_per_sec =
-                    rate.clamp(MIN_ALLOWED_REQUESTS_PER_SEC, MAX_ALLOWED_REQUESTS_PER_SEC);
-                config_dirty = true;
-            }
-            
-            #[cfg(not(test))]
-            let _ = (l, r);
-        });
-
-        ui.add_space(ui_widgets::GAP * 1.5);
-
-        section_card(ui, crate::i18n::text(I18N_AGENT_SECTION_MCP), |ui| {
-            let label_w = responsive_label_width(ui.available_width(), measured);
-            let (l, toggle_resp) = two_column_row(
-                ui,
-                label_w,
-                crate::i18n::text(I18N_AGENT_MCP_PREVIEW_LABEL),
-                |ui| {
-                    let label = if self.mcp_preview_expanded {
-                        crate::i18n::text(I18N_AGENT_MCP_HIDE_PREVIEW)
-                    } else {
-                        crate::i18n::text(I18N_AGENT_MCP_SHOW_PREVIEW)
-                    };
-                    ui.horizontal_wrapped(|ui| {
-                        let toggle = ui_widgets::button_enabled(ui, can_copy_mcp, label);
-                        if can_copy_mcp && toggle.clicked() {
-                            self.mcp_preview_expanded = !self.mcp_preview_expanded;
-                        }
-                        toggle
-                    })
-                    .inner
-                },
-            );
-            
-            #[cfg(not(test))]
-            let _ = (l, toggle_resp);
-
-            if self.mcp_preview_expanded && can_copy_mcp {
-                ui.add_space(ui_widgets::GAP);
-                let mut snippet = crate::agent_mcp::generate_mcp_client_config_json(exe_path);
-                let width = ui.available_width().max(1.0);
-                ui.add_sized(
-                    [width, 96.0],
-                    egui::TextEdit::multiline(&mut snippet)
-                        .interactive(false)
-                        .font(egui::TextStyle::Monospace)
-                        .desired_width(f32::INFINITY),
-                );
+        ui.horizontal_wrapped(|ui| {
+            let tabs = [
+                (
+                    AgentSettingsTab::Access,
+                    "tab_access",
+                    crate::i18n::text(I18N_AGENT_SECTION_ACCESS),
+                ),
+                (
+                    AgentSettingsTab::McpAndGuide,
+                    "tab_mcp_guide",
+                    crate::i18n::text(I18N_AGENT_TAB_MCP_GUIDE),
+                ),
+                (
+                    AgentSettingsTab::AuditLog,
+                    "tab_audit",
+                    crate::i18n::text(I18N_AGENT_SECTION_AUDIT),
+                ),
+            ];
+            for (tab, probe_name, label) in tabs {
+                let selected = self.active_tab == tab;
+                let resp = ui.selectable_label(selected, label);
+                if resp.has_focus() {
+                    ui_widgets::paint_button_focus_ring(ui, resp.rect, 4.0);
+                }
+                if resp.clicked() {
+                    self.active_tab = tab;
+                }
+                
+                #[cfg(not(test))]
+                let _ = probe_name;
             }
         });
+        ui.separator();
+        ui.add_space(ui_widgets::GAP);
 
-        ui.add_space(ui_widgets::GAP * 1.5);
+        let footer_reserve = ui.spacing().interact_size.y + ui_widgets::GAP * 3.5 + 8.0;
+        let body_height = (ui.available_height() - footer_reserve).max(160.0);
 
-        section_card(ui, crate::i18n::text(I18N_AGENT_SECTION_AI_GUIDE), |ui| {
-            ui.add(
-                egui::Label::new(
-                    RichText::new(crate::i18n::text(I18N_AGENT_AI_GUIDE_DESC)).color(MUTED_TEXT),
-                )
-                .wrap_mode(egui::TextWrapMode::Wrap),
-            );
-            ui.add_space(ui_widgets::GAP);
-            let (toggle_resp, copy_resp) = ui
-                .horizontal_wrapped(|ui| {
-                    let toggle_label = if self.guide_preview_expanded {
-                        crate::i18n::text(I18N_AGENT_MCP_HIDE_PREVIEW)
-                    } else {
-                        crate::i18n::text(I18N_AGENT_MCP_SHOW_PREVIEW)
-                    };
-                    let toggle = ui_widgets::button_enabled(ui, true, toggle_label);
-                    if toggle.clicked() {
-                        self.guide_preview_expanded = !self.guide_preview_expanded;
-                    }
-                    let copy = ui_widgets::button_enabled(
-                        ui,
-                        true,
-                        crate::i18n::text(I18N_AGENT_BTN_COPY_AI_GUIDE),
-                    );
-                    if copy.clicked() {
-                        let guide = crate::agent_mcp::generate_ai_quickstart_guide(Some(exe_path));
-                        ui.ctx().copy_text(guide);
-                        ui_widgets::success_message(
-                            ui.ctx(),
-                            crate::i18n::text(I18N_AGENT_AI_GUIDE_COPIED).to_owned(),
-                        );
-                        action.copy_ai_guide = true;
-                    }
-                    (toggle, copy)
-                })
-                .inner;
-            
-            #[cfg(not(test))]
-            let _ = (toggle_resp, copy_resp);
-
-            if self.guide_preview_expanded {
-                ui.add_space(ui_widgets::GAP);
-                let mut guide = crate::agent_mcp::generate_ai_quickstart_guide(Some(exe_path));
+        match self.active_tab {
+            AgentSettingsTab::Access => {
                 egui::ScrollArea::vertical()
-                    .id_salt("agent-ai-guide-scroll")
-                    .auto_shrink([false, true])
-                    .max_height(148.0)
+                    .id_salt("agent-settings-access-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(body_height)
                     .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut guide)
-                                .interactive(false)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_width(f32::INFINITY),
+                        section_card(
+                            ui,
+                            &palette,
+                            crate::i18n::text(I18N_AGENT_SECTION_ACCESS),
+                            |ui| {
+                                let label_w = responsive_label_width(ui.available_width(), measured);
+
+                                let (status_l, status_r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_STATUS_LABEL),
+                                    |ui| {
+                                        let (text, fg, bg, border) =
+                                            if let Some(reason) = policy_reason {
+                                                (
+                                                    reason,
+                                                    palette.deny_fg,
+                                                    palette.deny_bg,
+                                                    palette.deny_fg.gamma_multiply(0.6),
+                                                )
+                                            } else if effective_active && active_clients > 0 {
+                                                (
+                                                    "",
+                                                    palette.warn_fg,
+                                                    palette.warn_bg,
+                                                    palette.warn_fg.gamma_multiply(0.65),
+                                                )
+                                            } else if effective_active {
+                                                (
+                                                    crate::i18n::text(I18N_AGENT_STATUS_ACTIVE_IDLE),
+                                                    palette.active_fg,
+                                                    palette.active_bg,
+                                                    palette.card_border,
+                                                )
+                                            } else {
+                                                (
+                                                    crate::i18n::text(I18N_AGENT_STATUS_OFF),
+                                                    palette.muted_text,
+                                                    palette.row_alt_fill,
+                                                    palette.card_border,
+                                                )
+                                            };
+                                        let display = if text.is_empty() {
+                                            crate::tr_format!(
+                                                "msg.f423397f2151bd12",
+                                                count = active_clients
+                                            )
+                                        } else {
+                                            text.to_owned()
+                                        };
+                                        egui::Frame::NONE
+                                            .fill(bg)
+                                            .stroke(Stroke::new(1.0_f32, border))
+                                            .corner_radius(4.0)
+                                            .inner_margin(egui::Margin::symmetric(8, 3))
+                                            .show(ui, |ui| {
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(display).color(fg).strong(),
+                                                    )
+                                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                                )
+                                            })
+                                            .inner
+                                    },
+                                );
+                                
+                                #[cfg(not(test))]
+                                let _ = (status_l, status_r);
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.enabled;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_ENABLE_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            !policy_blocked,
+                                            &mut self.draft.enabled,
+                                            crate::i18n::text(I18N_AGENT_ENABLE_DESC),
+                                        )
+                                    },
+                                );
+                                if !policy_blocked && (r.changed() || self.draft.enabled != prev) {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.read_only_mode;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_READ_ONLY_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            session_enabled,
+                                            &mut self.draft.read_only_mode,
+                                            crate::i18n::text(I18N_AGENT_READ_ONLY_DESC),
+                                        )
+                                    },
+                                );
+                                if session_enabled
+                                    && (r.changed() || self.draft.read_only_mode != prev)
+                                {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.allow_terminal_read;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_TERM_READ_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            session_enabled,
+                                            &mut self.draft.allow_terminal_read,
+                                            crate::i18n::text(I18N_AGENT_TERM_READ_DESC),
+                                        )
+                                    },
+                                );
+                                if session_enabled
+                                    && (r.changed() || self.draft.allow_terminal_read != prev)
+                                {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.allow_ui_invoke;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_UI_INVOKE_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            mut_enabled,
+                                            &mut self.draft.allow_ui_invoke,
+                                            crate::i18n::text(I18N_AGENT_UI_INVOKE_DESC),
+                                        )
+                                    },
+                                );
+                                if mut_enabled
+                                    && (r.changed() || self.draft.allow_ui_invoke != prev)
+                                {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.allow_terminal_input;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_TERM_INPUT_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            mut_enabled,
+                                            &mut self.draft.allow_terminal_input,
+                                            crate::i18n::text(I18N_AGENT_TERM_INPUT_DESC),
+                                        )
+                                    },
+                                );
+                                if mut_enabled
+                                    && (r.changed() || self.draft.allow_terminal_input != prev)
+                                {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let prev = self.draft.allow_screenshots;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_SCREENSHOTS_LABEL),
+                                    |ui| {
+                                        ui_widgets::checkbox_enabled(
+                                            ui,
+                                            session_enabled,
+                                            &mut self.draft.allow_screenshots,
+                                            crate::i18n::text(I18N_AGENT_SCREENSHOTS_DESC),
+                                        )
+                                    },
+                                );
+                                if session_enabled
+                                    && (r.changed() || self.draft.allow_screenshots != prev)
+                                {
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = l;
+
+                                ui.add_space(ui_widgets::GAP);
+
+                                let mut rate = self.draft.effective_max_requests_per_sec();
+                                let prev_rate = rate;
+                                let (l, r) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_RATE_LIMIT_LABEL),
+                                    |ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            let resp = ui_widgets::drag_value_enabled(
+                                                ui,
+                                                session_enabled,
+                                                &mut rate,
+                                                MIN_ALLOWED_REQUESTS_PER_SEC
+                                                    ..=MAX_ALLOWED_REQUESTS_PER_SEC,
+                                                Some(96.0),
+                                            );
+                                            let unit_color = if session_enabled {
+                                                ui.visuals().text_color()
+                                            } else {
+                                                palette.muted_text
+                                            };
+                                            ui.label(
+                                                RichText::new(crate::i18n::text(
+                                                    I18N_AGENT_RATE_LIMIT_UNIT,
+                                                ))
+                                                .color(unit_color),
+                                            );
+                                            resp
+                                        })
+                                        .inner
+                                    },
+                                );
+                                if session_enabled && rate != prev_rate {
+                                    self.draft.max_requests_per_sec = rate.clamp(
+                                        MIN_ALLOWED_REQUESTS_PER_SEC,
+                                        MAX_ALLOWED_REQUESTS_PER_SEC,
+                                    );
+                                    config_dirty = true;
+                                }
+                                
+                                #[cfg(not(test))]
+                                let _ = (l, r);
+                            },
                         );
                     });
             }
-        });
+            AgentSettingsTab::McpAndGuide => {
+                egui::ScrollArea::vertical()
+                    .id_salt("agent-settings-mcp-scroll")
+                    .auto_shrink([false, false])
+                    .max_height(body_height)
+                    .show(ui, |ui| {
+                        section_card(
+                            ui,
+                            &palette,
+                            crate::i18n::text(I18N_AGENT_SECTION_MCP),
+                            |ui| {
+                                let label_w =
+                                    responsive_label_width(ui.available_width(), measured);
+                                let (l, toggle_resp) = two_column_row(
+                                    ui,
+                                    label_w,
+                                    crate::i18n::text(I18N_AGENT_MCP_PREVIEW_LABEL),
+                                    |ui| {
+                                        let label = if self.mcp_preview_expanded {
+                                            crate::i18n::text(I18N_AGENT_MCP_HIDE_PREVIEW)
+                                        } else {
+                                            crate::i18n::text(I18N_AGENT_MCP_SHOW_PREVIEW)
+                                        };
+                                        ui.horizontal_wrapped(|ui| {
+                                            let toggle = ui_widgets::button_enabled(
+                                                ui,
+                                                can_copy_mcp,
+                                                label,
+                                            );
+                                            if can_copy_mcp && toggle.clicked() {
+                                                self.mcp_preview_expanded =
+                                                    !self.mcp_preview_expanded;
+                                            }
+                                            toggle
+                                        })
+                                        .inner
+                                    },
+                                );
+                                
+                                #[cfg(not(test))]
+                                let _ = (l, toggle_resp);
 
-        ui.add_space(ui_widgets::GAP * 1.5);
+                                if self.mcp_preview_expanded && can_copy_mcp {
+                                    ui.add_space(ui_widgets::GAP);
+                                    let mut snippet =
+                                        crate::agent_mcp::generate_mcp_client_config_json(exe_path);
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut snippet)
+                                            .interactive(false)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_rows(5)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                            },
+                        );
 
-        let clear_clicked = render_audit_section(ui, audit_log);
-        if clear_clicked {
-            action.clear_audit_log = true;
+                        ui.add_space(ui_widgets::GAP * 1.5);
+
+                        section_card(
+                            ui,
+                            &palette,
+                            crate::i18n::text(I18N_AGENT_SECTION_AI_GUIDE),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(crate::i18n::text(I18N_AGENT_AI_GUIDE_DESC))
+                                            .color(palette.muted_text),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Wrap),
+                                );
+                                ui.add_space(ui_widgets::GAP);
+                                let (toggle_resp, copy_resp) = ui
+                                    .horizontal_wrapped(|ui| {
+                                        let toggle_label = if self.guide_preview_expanded {
+                                            crate::i18n::text(I18N_AGENT_MCP_HIDE_PREVIEW)
+                                        } else {
+                                            crate::i18n::text(I18N_AGENT_MCP_SHOW_PREVIEW)
+                                        };
+                                        let toggle =
+                                            ui_widgets::button_enabled(ui, true, toggle_label);
+                                        if toggle.clicked() {
+                                            self.guide_preview_expanded =
+                                                !self.guide_preview_expanded;
+                                        }
+                                        let copy = ui_widgets::button_enabled(
+                                            ui,
+                                            true,
+                                            crate::i18n::text(I18N_AGENT_BTN_COPY_AI_GUIDE),
+                                        );
+                                        if copy.clicked() {
+                                            let guide =
+                                                crate::agent_mcp::generate_ai_quickstart_guide(
+                                                    Some(exe_path),
+                                                );
+                                            ui.ctx().copy_text(guide);
+                                            ui_widgets::success_message(
+                                                ui.ctx(),
+                                                crate::i18n::text(I18N_AGENT_AI_GUIDE_COPIED)
+                                                    .to_owned(),
+                                            );
+                                            action.copy_ai_guide = true;
+                                        }
+                                        (toggle, copy)
+                                    })
+                                    .inner;
+                                
+                                #[cfg(not(test))]
+                                let _ = (toggle_resp, copy_resp);
+
+                                if self.guide_preview_expanded {
+                                    ui.add_space(ui_widgets::GAP);
+                                    let mut guide =
+                                        crate::agent_mcp::generate_ai_quickstart_guide(Some(
+                                            exe_path,
+                                        ));
+                                    ui.add(
+                                        egui::TextEdit::multiline(&mut guide)
+                                            .interactive(false)
+                                            .font(egui::TextStyle::Monospace)
+                                            .desired_rows(8)
+                                            .desired_width(f32::INFINITY),
+                                    );
+                                }
+                            },
+                        );
+                    });
+            }
+            AgentSettingsTab::AuditLog => {
+                let clear_clicked =
+                    render_audit_section(ui, &palette, audit_log, (body_height - 72.0).max(120.0));
+                if clear_clicked {
+                    self.pending_confirm = Some(PendingAgentConfirm::ClearAuditLog);
+                }
+            }
         }
 
-        ui.add_space(ui_widgets::GAP * 1.5);
+        ui.add_space(ui_widgets::GAP);
 
         let footer = ui_widgets::bottom_actions(ui, |ui| {
-            let close_resp =
-                ui_widgets::primary_enabled(ui, crate::i18n::text(I18N_AGENT_BTN_CLOSE), true);
+            let close_resp = ui_widgets::button_enabled(
+                ui,
+                true,
+                crate::i18n::text(I18N_AGENT_BTN_CLOSE),
+            );
             let copy_resp = ui_widgets::button_enabled(
                 ui,
                 can_copy_mcp,
@@ -736,11 +1007,12 @@ impl AgentSettingsWindow {
             action.copy_mcp_config = true;
         }
         if can_revoke && revoke_resp.clicked() {
-            action.rotate_token = true;
+            self.pending_confirm = Some(PendingAgentConfirm::RevokeToken);
         }
         if close_resp.clicked() {
             self.visible = false;
             self.synced = false;
+            self.pending_confirm = None;
         }
 
         if config_dirty {
@@ -778,10 +1050,12 @@ pub fn render_active_agent_badge_response(
     if active_clients == 0 {
         return None;
     }
+    let palette = AgentPalette::from_visuals(ui.visuals());
     let text = format_active_agent_badge_text(active_clients);
     let padding = egui::vec2(7.0, 2.0);
-    let galley = egui::WidgetText::from(RichText::new(&text).small().strong().color(BADGE_TEXT))
-        .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Small);
+    let galley =
+        egui::WidgetText::from(RichText::new(&text).small().strong().color(palette.badge_text))
+            .into_galley(ui, None, f32::INFINITY, egui::TextStyle::Small);
     let size = galley.size() + padding * 2.0;
     let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
     let response = ui.interact(
@@ -790,17 +1064,25 @@ pub fn render_active_agent_badge_response(
         egui::Sense::click(),
     );
     let fill = if response.hovered() {
-        BADGE_FILL_HOVER
+        palette.badge_fill_hover
     } else {
-        BADGE_FILL
+        palette.badge_fill
     };
-    ui.painter()
-        .rect(rect, 4.0, fill, Stroke::new(1.0_f32, BADGE_BORDER), egui::StrokeKind::Inside);
+    ui.painter().rect(
+        rect,
+        4.0,
+        fill,
+        Stroke::new(1.0_f32, palette.badge_border),
+        egui::StrokeKind::Inside,
+    );
     let text_pos = egui::pos2(
         rect.left() + padding.x,
         rect.center().y - galley.size().y * 0.5,
     );
-    ui.painter().galley(text_pos, galley, BADGE_TEXT);
+    ui.painter().galley(text_pos, galley, palette.badge_text);
+    if response.has_focus() {
+        ui_widgets::paint_button_focus_ring(ui, rect, 4.0);
+    }
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &text));
     Some(response.on_hover_text(crate::i18n::text(I18N_AGENT_BADGE_TOOLTIP)))
 }
@@ -835,15 +1117,20 @@ fn responsive_label_width(available_width: f32, measured: f32) -> f32 {
     measured.clamp(MIN_LABEL_WIDTH, ceiling)
 }
 
-fn section_card<R>(ui: &mut egui::Ui, title: &str, contents: impl FnOnce(&mut egui::Ui) -> R) -> R {
+fn section_card<R>(
+    ui: &mut egui::Ui,
+    palette: &AgentPalette,
+    title: &str,
+    contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> R {
     egui::Frame::NONE
-        .fill(CARD_FILL)
-        .stroke(Stroke::new(1.0_f32, CARD_BORDER))
+        .fill(palette.card_fill)
+        .stroke(Stroke::new(1.0_f32, palette.card_border))
         .corner_radius(6.0)
         .inner_margin(egui::Margin::symmetric(12, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width().max(1.0));
-            ui.label(RichText::new(title).strong().color(Color32::WHITE));
+            ui.label(RichText::new(title).strong().color(palette.strong_text));
             ui.add_space(ui_widgets::GAP);
             contents(ui)
         })
@@ -896,12 +1183,17 @@ fn two_column_row<R>(
     .inner
 }
 
-fn render_audit_section(ui: &mut egui::Ui, audit_log: &AgentAuditLog) -> bool {
+fn render_audit_section(
+    ui: &mut egui::Ui,
+    palette: &AgentPalette,
+    audit_log: &AgentAuditLog,
+    scroll_height: f32,
+) -> bool {
     let mut clear_clicked = false;
-    section_card(ui, crate::i18n::text(I18N_AGENT_SECTION_AUDIT), |ui| {
+    section_card(ui, palette, crate::i18n::text(I18N_AGENT_SECTION_AUDIT), |ui| {
         ui.horizontal(|ui| {
             let count_text = crate::tr_format!("msg.495a5a6a70cf186d", count = audit_log.len());
-            ui.label(RichText::new(count_text).small().color(MUTED_TEXT));
+            ui.label(RichText::new(count_text).small().color(palette.muted_text));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let clear_btn = ui_widgets::button_enabled(
                     ui,
@@ -918,7 +1210,9 @@ fn render_audit_section(ui: &mut egui::Ui, audit_log: &AgentAuditLog) -> bool {
 
         let entries = audit_log.recent(AUDIT_VIEWER_MAX_ROWS);
         if entries.is_empty() {
-            ui.label(RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_EMPTY)).color(MUTED_TEXT));
+            ui.label(
+                RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_EMPTY)).color(palette.muted_text),
+            );
             return;
         }
 
@@ -926,7 +1220,7 @@ fn render_audit_section(ui: &mut egui::Ui, audit_log: &AgentAuditLog) -> bool {
         egui::ScrollArea::vertical()
             .id_salt("agent-audit-scroll")
             .auto_shrink([false, true])
-            .max_height(AUDIT_SCROLL_HEIGHT)
+            .max_height(scroll_height)
             .show(ui, |ui| {
                 ui.set_min_width(scroll_width);
                 egui::Grid::new("agent-audit-grid")
@@ -938,36 +1232,36 @@ fn render_audit_section(ui: &mut egui::Ui, audit_log: &AgentAuditLog) -> bool {
                             RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_COL_TIME))
                                 .small()
                                 .strong()
-                                .color(MUTED_TEXT),
+                                .color(palette.muted_text),
                         );
                         ui.label(
                             RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_COL_RESULT))
                                 .small()
                                 .strong()
-                                .color(MUTED_TEXT),
+                                .color(palette.muted_text),
                         );
                         ui.label(
                             RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_COL_METHOD))
                                 .small()
                                 .strong()
-                                .color(MUTED_TEXT),
+                                .color(palette.muted_text),
                         );
                         ui.label(
                             RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_COL_CLASS))
                                 .small()
                                 .strong()
-                                .color(MUTED_TEXT),
+                                .color(palette.muted_text),
                         );
                         ui.label(
                             RichText::new(crate::i18n::text(I18N_AGENT_AUDIT_COL_REASON))
                                 .small()
                                 .strong()
-                                .color(MUTED_TEXT),
+                                .color(palette.muted_text),
                         );
                         ui.end_row();
 
                         for entry in &entries {
-                            render_audit_row(ui, entry);
+                            render_audit_row(ui, palette, entry);
                         }
                     });
             });
@@ -975,21 +1269,21 @@ fn render_audit_section(ui: &mut egui::Ui, audit_log: &AgentAuditLog) -> bool {
     clear_clicked
 }
 
-fn render_audit_row(ui: &mut egui::Ui, entry: &AgentAuditEntry) {
+fn render_audit_row(ui: &mut egui::Ui, palette: &AgentPalette, entry: &AgentAuditEntry) {
     let time_text = format_audit_time(entry.unix_ms);
     let (status_text, status_color) = if entry.allowed {
-        (crate::i18n::text(I18N_AGENT_AUDIT_ALLOWED), ACTIVE_GREEN)
+        (crate::i18n::text(I18N_AGENT_AUDIT_ALLOWED), palette.active_fg)
     } else {
-        (crate::i18n::text(I18N_AGENT_AUDIT_DENIED), DENY_RED)
+        (crate::i18n::text(I18N_AGENT_AUDIT_DENIED), palette.deny_fg)
     };
     let safe_method = agent_security::sanitize_audit_field(&entry.method, 64);
     let safe_reason = agent_security::sanitize_audit_field(&entry.reason, 96);
-    ui.label(RichText::new(time_text).small().monospace().color(MUTED_TEXT));
+    ui.label(RichText::new(time_text).small().monospace().color(palette.muted_text));
     ui.label(RichText::new(status_text).small().strong().color(status_color));
     ui.label(RichText::new(safe_method).small().monospace());
     ui.label(RichText::new(action_class_label(entry.action_class)).small());
     ui.add(
-        egui::Label::new(RichText::new(safe_reason).small().color(MUTED_TEXT))
+        egui::Label::new(RichText::new(safe_reason).small().color(palette.muted_text))
             .wrap_mode(egui::TextWrapMode::Wrap),
     );
     ui.end_row();

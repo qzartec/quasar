@@ -565,7 +565,7 @@ fn show_ssh_cpu_indicator(
                         egui::pos2(text_x, plot.bottom() + 4.),
                         align,
                         time_label,
-                        egui::FontId::monospace(9.5),
+                        egui::FontId::monospace(10.5),
                         label_color,
                     );
                 }
@@ -1917,10 +1917,14 @@ impl App {
         ui.add_space(4.0);
         // Block 1: 3 mutually exclusive full-screen workspace views (42x42 icons).
         let connections_active = self.workspace_view == WorkspaceView::Connections;
+        let connections_tip = ui_widgets::tooltip_with_shortcut(
+            crate::i18n::text("msg.1c2864a6fbe0c097"),
+            "Ctrl+Alt+1",
+        );
         if ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::Connections,
-            crate::i18n::text("msg.1c2864a6fbe0c097"),
+            &connections_tip,
             connections_active,
             true,
         )
@@ -1931,28 +1935,32 @@ impl App {
         }
         let sessions_active = self.workspace_view == WorkspaceView::Sessions;
         let active_count = self.attached_terminal_indices().len() + self.attached_rdp_entries().len();
+        let sessions_tip = ui_widgets::tooltip_with_shortcut(
+            crate::i18n::text("msg.88c8a1d4339e4ffc"),
+            "Ctrl+Alt+2",
+        );
         let sessions_btn = ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::Tabs,
-            crate::i18n::text("msg.88c8a1d4339e4ffc"),
+            &sessions_tip,
             sessions_active,
             true,
         );
         if active_count > 0 {
             let badge_center = egui::pos2(
-                sessions_btn.rect.right() - 8.0,
-                sessions_btn.rect.top() + 8.0,
+                sessions_btn.rect.right() - 8.5,
+                sessions_btn.rect.top() + 8.5,
             );
             ui.painter().circle_filled(
                 badge_center,
-                7.5,
+                8.5,
                 crate::theme::rgb(crate::theme::active_colors(ui.ctx()).cursor),
             );
             ui.painter().text(
                 badge_center,
                 egui::Align2::CENTER_CENTER,
                 active_count.min(99).to_string(),
-                egui::FontId::proportional(9.0),
+                egui::FontId::proportional(10.5),
                 egui::Color32::from_rgb(10, 14, 12),
             );
         }
@@ -1961,10 +1969,14 @@ impl App {
             self.files.embedded_in_workspace = false;
         }
         let fm_active = self.workspace_view == WorkspaceView::FileManager;
+        let fm_tip = ui_widgets::tooltip_with_shortcut(
+            crate::i18n::text("msg.39f4cacf5bc9a21c"),
+            "Ctrl+Alt+3",
+        );
         if ui_widgets::rail_icon_button(
             ui,
             ui_widgets::Icon::DualPane,
-            crate::i18n::text("msg.39f4cacf5bc9a21c"),
+            &fm_tip,
             fm_active,
             true,
         )
@@ -2768,9 +2780,31 @@ impl App {
         let authenticated = self
             .attached_selected_terminal()
             .is_some_and(|tab| tab.ssh_authenticated());
-        let close = sidebar_panel_header(ui, "msg.f5490274fdd0011d", false);
+        let mut close = sidebar_panel_header(ui, "msg.f5490274fdd0011d", false);
         if ended {
             ui.label(crate::i18n::text("msg.09caf6618138041e"));
+            ui.add_space(6.0);
+            let reconnect_target = self.attached_selected_terminal().and_then(|tab| {
+                let mut profile = tab.ssh_profile_for_navigation()?.clone();
+                profile.encoding = tab.encoding();
+                Some((tab.id, profile))
+            });
+            ui.horizontal_wrapped(|ui| {
+                if let Some((tab_id, profile)) = reconnect_target {
+                    if ui
+                        .add(ui_widgets::primary_button(
+                            ui,
+                            crate::i18n::text("msg.f5f84b959a73999f"),
+                        ))
+                        .clicked()
+                    {
+                        self.reconnect_terminal_tab(tab_id, terminal::Reconnect::Ssh(profile));
+                    }
+                }
+                if ui.button(crate::i18n::text("msg.0a2a4b8377619b34")).clicked() {
+                    close = true;
+                }
+            });
         } else if !authenticated {
             ui.horizontal(|ui| {
                 ui.spinner();
@@ -7578,7 +7612,7 @@ impl App {
     pub(crate) fn open_port_forwards_for_tab(&mut self, ctx: &egui::Context, tab_id: Option<u64>) {
         let target = tab_id.and_then(|id| self.build_port_forwards_target(id));
         self.port_forwards_state.open_for_target(target);
-        ui_dialogs::Window::new("msg.2ff7e733d3b7c878")
+        ui_dialogs::Window::new("msg.234f173aaf851294")
             .id(egui::Id::unique("ssh-port-forwards-window"))
             .focus_existing(ctx);
     }
@@ -7948,9 +7982,14 @@ impl App {
         let mut save_to_profile = false;
         let mut chosen_target: Option<ssh_port_forward::PortForwardsTarget> = None;
         let streamer = self.streamer_mode;
-        ui_dialogs::Window::new("msg.2ff7e733d3b7c878")
+        if let Some(selected_id) = self.port_forwards_state.selected_rule_id.as_deref() {
+            if !active_forwards.iter().any(|rule| rule.id == selected_id) {
+                self.port_forwards_state.selected_rule_id = None;
+            }
+        }
+        ui_dialogs::Window::new("msg.234f173aaf851294")
             .id(egui::Id::unique("ssh-port-forwards-window"))
-            .default_width(580.0)
+            .default_width(600.0)
             .open(&mut open)
             .show(ctx, |ui| {
                 if let Some(picked) = ssh_port_forward::PortForwardsPanelState::show_target_picker(
@@ -7964,73 +8003,59 @@ impl App {
                 let has_target = tab_idx.is_some();
                 ui.add_enabled_ui(has_target, |ui| {
                     ui.horizontal_wrapped(|ui| {
-                        ui.selectable_value(
-                            &mut self.port_forwards_state.draft.kind,
-                            ssh_port_forward::ForwardKind::Local,
-                            format!("-L {}", crate::i18n::text("msg.6bb303b8e5556f8d")),
-                        );
-                        ui.selectable_value(
-                            &mut self.port_forwards_state.draft.kind,
-                            ssh_port_forward::ForwardKind::Remote,
-                            format!("-R {}", crate::i18n::text("msg.ad00771a8e13ebc7")),
-                        );
-                        ui.selectable_value(
-                            &mut self.port_forwards_state.draft.kind,
-                            ssh_port_forward::ForwardKind::DynamicMulti,
-                            format!("-D {}", crate::i18n::text("msg.b9acfe6c20b5cf5f")),
-                        );
+                        let add_open = self.port_forwards_state.add_form_open;
+                        let add_clicked = if add_open {
+                            ui.add_enabled(
+                                false,
+                                egui::Button::new(crate::i18n::text("msg.71038c53bbc48d3b")),
+                            )
+                            .clicked()
+                        } else {
+                            ui_widgets::primary_action(ui, crate::i18n::text("msg.71038c53bbc48d3b"))
+                                .clicked()
+                        };
+                        if add_clicked {
+                            self.port_forwards_state.add_form_open = true;
+                            if self.port_forwards_state.draft.bind_addr.trim().is_empty() {
+                                self.port_forwards_state.draft.bind_addr = "127.0.0.1".into();
+                            }
+                            if self.port_forwards_state.draft.remote_host.trim().is_empty() {
+                                self.port_forwards_state.draft.remote_host = "127.0.0.1".into();
+                            }
+                            if self.port_forwards_state.draft.remote_port == 0 {
+                                self.port_forwards_state.draft.remote_port = 80;
+                            }
+                        }
+                        let selected_id = self.port_forwards_state.selected_rule_id.clone();
+                        if ui
+                            .add_enabled(
+                                selected_id.is_some(),
+                                egui::Button::new(crate::i18n::text("msg.be99b13612015a48")),
+                            )
+                            .clicked()
+                        {
+                            if let Some(id) = selected_id {
+                                pending_cmds.push(ssh_port_forward::ForwardCommand::Remove(id));
+                                self.port_forwards_state.selected_rule_id = None;
+                            }
+                        }
+                        if ui
+                            .button(crate::i18n::text("msg.75168b402337248a"))
+                            .clicked()
+                        {
+                            self.port_forwards_state.pending_scan = true;
+                            pending_cmds.push(ssh_port_forward::ForwardCommand::ScanRemotePorts);
+                        }
+                        if ui
+                            .add_enabled(
+                                profile_for_save.is_some(),
+                                egui::Button::new(crate::i18n::text("msg.8c1b1ee782b216df")),
+                            )
+                            .clicked()
+                        {
+                            save_to_profile = true;
+                        }
                     });
-                    ui.horizontal(|ui| {
-                        ui_widgets::field_label(ui, crate::i18n::text("msg.645ba66046ed439c"));
-                        ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(&mut self.port_forwards_state.draft.bind_addr),
-                        );
-                    });
-                    ui.horizontal(|ui| {
-                        ui_widgets::field_label(ui, crate::i18n::text("msg.201a0d183c417d44"));
-                        ui.add(
-                            egui::DragValue::new(&mut self.port_forwards_state.draft.local_port)
-                                .range(0..=65535),
-                        );
-                    });
-                    if !matches!(
-                        self.port_forwards_state.draft.kind,
-                        ssh_port_forward::ForwardKind::DynamicMulti
-                    ) {
-                        ui.horizontal(|ui| {
-                            ui_widgets::field_label(ui, crate::i18n::text("msg.e78099fadd716223"));
-                            ui_widgets::pasteable_singleline(
-                                ui,
-                                egui::TextEdit::singleline(
-                                    &mut self.port_forwards_state.draft.remote_host,
-                                ),
-                            );
-                        });
-                        ui.horizontal(|ui| {
-                            ui_widgets::field_label(ui, crate::i18n::text("msg.bacf1985c055d7ea"));
-                            ui.add(
-                                egui::DragValue::new(&mut self.port_forwards_state.draft.remote_port)
-                                    .range(1..=65535),
-                            );
-                        });
-                    }
-                    ui.checkbox(
-                        &mut self.port_forwards_state.draft.auto_start,
-                        crate::i18n::text("msg.83aa7d3290f970ad"),
-                    );
-                    let lan_bind =
-                        ssh_port_forward::is_lan_bind_addr(&self.port_forwards_state.draft.bind_addr);
-                    if lan_bind {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 166, 35),
-                            crate::i18n::text("msg.8beee0b217fea698"),
-                        );
-                        ui.checkbox(
-                            &mut self.port_forwards_state.draft.allow_lan_bind,
-                            crate::i18n::text("msg.9db4cd7712f1add8"),
-                        );
-                    }
                     if !self.port_forwards_state.error.is_empty() {
                         ui.colored_label(
                             egui::Color32::from_rgb(230, 88, 88),
@@ -8043,38 +8068,245 @@ impl App {
                             streamer.mask_display(err),
                         );
                     }
-                    ui.separator();
-                    for rule in &active_forwards {
-                        ui.horizontal(|ui| {
-                            let flag = match rule.kind {
-                                ssh_port_forward::ForwardKind::Local => "-L",
-                                ssh_port_forward::ForwardKind::Remote => "-R",
-                                ssh_port_forward::ForwardKind::DynamicMulti => "-D",
-                            };
-                            let bind_disp = streamer.mask_display(&rule.bind_addr);
-                            let summary = if matches!(
-                                rule.kind,
+                    ui.add_space(4.0);
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(ui.available_width());
+                        egui::ScrollArea::vertical()
+                            .id_salt("ssh-port-forwards-list")
+                            .auto_shrink([false, true])
+                            .min_scrolled_height(100.0)
+                            .max_height(220.0)
+                            .show(ui, |ui| {
+                                if active_forwards.is_empty() {
+                                    ui.add_space(8.0);
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(crate::i18n::text(
+                                                "msg.684b777ffe0f6825",
+                                            ))
+                                            .color(ui.visuals().weak_text_color()),
+                                        )
+                                        .wrap(),
+                                    );
+                                    ui.add_space(8.0);
+                                } else {
+                                    for rule in &active_forwards {
+                                        let is_selected = self
+                                            .port_forwards_state
+                                            .selected_rule_id
+                                            .as_deref()
+                                            == Some(rule.id.as_str());
+                                        let flag = match rule.kind {
+                                            ssh_port_forward::ForwardKind::Local => "-L",
+                                            ssh_port_forward::ForwardKind::Remote => "-R",
+                                            ssh_port_forward::ForwardKind::DynamicMulti => "-D",
+                                        };
+                                        let bind_disp = streamer.mask_display(&rule.bind_addr);
+                                        let summary = if matches!(
+                                            rule.kind,
+                                            ssh_port_forward::ForwardKind::DynamicMulti
+                                        ) {
+                                            format!("{flag} {bind_disp}:{}", rule.local_port)
+                                        } else {
+                                            let remote_disp =
+                                                streamer.mask_display(&rule.remote_host);
+                                            format!(
+                                                "{flag} {bind_disp}:{} -> {remote_disp}:{}",
+                                                rule.local_port, rule.remote_port
+                                            )
+                                        };
+                                        ui.push_id(&rule.id, |ui| {
+                                            ui.allocate_ui_with_layout(
+                                                egui::vec2(ui.available_width(), 26.0),
+                                                egui::Layout::right_to_left(egui::Align::Center),
+                                                |ui| {
+                                                    if ui_widgets::sized_icon_button(
+                                                        ui,
+                                                        ui_widgets::Icon::Delete,
+                                                        crate::i18n::text("msg.be99b13612015a48"),
+                                                        false,
+                                                        true,
+                                                        24.0,
+                                                        0.0,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        pending_cmds.push(
+                                                            ssh_port_forward::ForwardCommand::Remove(
+                                                                rule.id.clone(),
+                                                            ),
+                                                        );
+                                                        if is_selected {
+                                                            self.port_forwards_state
+                                                                .selected_rule_id = None;
+                                                        }
+                                                    }
+                                                    ui.with_layout(
+                                                        egui::Layout::left_to_right(
+                                                            egui::Align::Center,
+                                                        ),
+                                                        |ui| {
+                                                            let row = ui.selectable_label(
+                                                                is_selected,
+                                                                egui::RichText::new(summary)
+                                                                    .monospace(),
+                                                            );
+                                                            if row.clicked() {
+                                                                self.port_forwards_state
+                                                                    .selected_rule_id =
+                                                                    Some(rule.id.clone());
+                                                            }
+                                                        },
+                                                    );
+                                                },
+                                            );
+                                        });
+                                    }
+                                }
+                            });
+                    });
+                    if self.port_forwards_state.add_form_open {
+                        ui.add_space(6.0);
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.set_min_width(ui.available_width());
+                            ui.strong(crate::i18n::text("msg.d405bde3b2715fe8"));
+                            ui.add_space(4.0);
+                            ui.horizontal_wrapped(|ui| {
+                                ui.selectable_value(
+                                    &mut self.port_forwards_state.draft.kind,
+                                    ssh_port_forward::ForwardKind::Local,
+                                    format!("-L {}", crate::i18n::text("msg.6bb303b8e5556f8d")),
+                                );
+                                ui.selectable_value(
+                                    &mut self.port_forwards_state.draft.kind,
+                                    ssh_port_forward::ForwardKind::Remote,
+                                    format!("-R {}", crate::i18n::text("msg.ad00771a8e13ebc7")),
+                                );
+                                ui.selectable_value(
+                                    &mut self.port_forwards_state.draft.kind,
+                                    ssh_port_forward::ForwardKind::DynamicMulti,
+                                    format!("-D {}", crate::i18n::text("msg.b9acfe6c20b5cf5f")),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui_widgets::field_label(
+                                    ui,
+                                    crate::i18n::text("msg.645ba66046ed439c"),
+                                );
+                                ui_widgets::pasteable_singleline(
+                                    ui,
+                                    egui::TextEdit::singleline(
+                                        &mut self.port_forwards_state.draft.bind_addr,
+                                    )
+                                    .desired_width(f32::INFINITY),
+                                );
+                            });
+                            ui.horizontal(|ui| {
+                                ui_widgets::field_label(
+                                    ui,
+                                    crate::i18n::text("msg.201a0d183c417d44"),
+                                );
+                                ui.add(
+                                    egui::DragValue::new(
+                                        &mut self.port_forwards_state.draft.local_port,
+                                    )
+                                    .range(0..=65535),
+                                );
+                            });
+                            if !matches!(
+                                self.port_forwards_state.draft.kind,
                                 ssh_port_forward::ForwardKind::DynamicMulti
                             ) {
-                                format!("{flag} {bind_disp}:{}", rule.local_port)
-                            } else {
-                                let remote_disp = streamer.mask_display(&rule.remote_host);
-                                format!(
-                                    "{flag} {bind_disp}:{} -> {remote_disp}:{}",
-                                    rule.local_port, rule.remote_port
-                                )
-                            };
-                            ui.monospace(summary);
-                            if ui
-                                .small_button(crate::i18n::text("msg.be99b13612015a48"))
-                                .clicked()
-                            {
-                                pending_cmds
-                                    .push(ssh_port_forward::ForwardCommand::Remove(rule.id.clone()));
+                                ui.horizontal(|ui| {
+                                    ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.e78099fadd716223"),
+                                    );
+                                    ui_widgets::pasteable_singleline(
+                                        ui,
+                                        egui::TextEdit::singleline(
+                                            &mut self.port_forwards_state.draft.remote_host,
+                                        )
+                                        .desired_width(f32::INFINITY),
+                                    );
+                                });
+                                ui.horizontal(|ui| {
+                                    ui_widgets::field_label(
+                                        ui,
+                                        crate::i18n::text("msg.bacf1985c055d7ea"),
+                                    );
+                                    ui.add(
+                                        egui::DragValue::new(
+                                            &mut self.port_forwards_state.draft.remote_port,
+                                        )
+                                        .range(1..=65535),
+                                    );
+                                });
                             }
+                            ui.checkbox(
+                                &mut self.port_forwards_state.draft.auto_start,
+                                crate::i18n::text("msg.83aa7d3290f970ad"),
+                            );
+                            let lan_bind = ssh_port_forward::is_lan_bind_addr(
+                                &self.port_forwards_state.draft.bind_addr,
+                            );
+                            if lan_bind {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(245, 166, 35),
+                                    crate::i18n::text("msg.8beee0b217fea698"),
+                                );
+                                ui.checkbox(
+                                    &mut self.port_forwards_state.draft.allow_lan_bind,
+                                    crate::i18n::text("msg.9db4cd7712f1add8"),
+                                );
+                            }
+                            ui_widgets::dialog_actions(ui, |ui| {
+                                if ui
+                                    .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                                    .clicked()
+                                {
+                                    self.port_forwards_state.add_form_open = false;
+                                    self.port_forwards_state.error.clear();
+                                }
+                                if ui_widgets::primary_action(
+                                    ui,
+                                    crate::i18n::text("msg.e2be34974ae4f610"),
+                                )
+                                .clicked()
+                                {
+                                    let mut rule = self.port_forwards_state.draft.clone();
+                                    if rule.id.trim().is_empty() {
+                                        let base = format!(
+                                            "fwd-{}-{}-{}",
+                                            rule.bind_addr.trim(),
+                                            rule.local_port,
+                                            rule.remote_port
+                                        );
+                                        let mut candidate = base.clone();
+                                        let mut suffix = 2u32;
+                                        while active_forwards.iter().any(|r| r.id == candidate) {
+                                            candidate = format!("{base}-{suffix}");
+                                            suffix = suffix.saturating_add(1);
+                                        }
+                                        rule.id = candidate;
+                                    }
+                                    match ssh_port_forward::validate_rule(&rule) {
+                                        Ok(()) => {
+                                            self.port_forwards_state.error.clear();
+                                            pending_cmds
+                                                .push(ssh_port_forward::ForwardCommand::Add(rule));
+                                            self.port_forwards_state.add_form_open = false;
+                                        }
+                                        Err(err) => {
+                                            self.port_forwards_state.error = err.to_string();
+                                        }
+                                    }
+                                }
+                            });
                         });
                     }
                     if !detected_ports.is_empty() {
+                        ui.add_space(6.0);
                         ui.separator();
                         for detected in &detected_ports {
                             ui.horizontal(|ui| {
@@ -8120,46 +8352,6 @@ impl App {
                             });
                         }
                     }
-                    ui_widgets::dialog_actions(ui, |ui| {
-                        if ui
-                            .button(crate::i18n::text("msg.75168b402337248a"))
-                            .clicked()
-                        {
-                            self.port_forwards_state.pending_scan = true;
-                            pending_cmds.push(ssh_port_forward::ForwardCommand::ScanRemotePorts);
-                        }
-                        if ui
-                            .add_enabled(
-                                profile_for_save.is_some(),
-                                egui::Button::new(crate::i18n::text("msg.8c1b1ee782b216df")),
-                            )
-                            .clicked()
-                        {
-                            save_to_profile = true;
-                        }
-                        if ui_widgets::primary_action(ui, crate::i18n::text("msg.71038c53bbc48d3b"))
-                            .clicked()
-                        {
-                            let mut rule = self.port_forwards_state.draft.clone();
-                            if rule.id.trim().is_empty() {
-                                rule.id = format!(
-                                    "fwd-{}-{}-{}",
-                                    rule.bind_addr.trim(),
-                                    rule.local_port,
-                                    rule.remote_port
-                                );
-                            }
-                            match ssh_port_forward::validate_rule(&rule) {
-                                Ok(()) => {
-                                    self.port_forwards_state.error.clear();
-                                    pending_cmds.push(ssh_port_forward::ForwardCommand::Add(rule));
-                                }
-                                Err(err) => {
-                                    self.port_forwards_state.error = err.to_string();
-                                }
-                            }
-                        }
-                    });
                 });
             });
         if !open {
@@ -10982,6 +11174,83 @@ impl App {
         }
     }
 
+    fn persist_synced_ssh_profile_settings(&mut self, synced: &Session) {
+        let origin_key = vault::profile_key(synced);
+        let matched_idx = self
+            .sessions
+            .iter()
+            .position(|saved| vault::profile_key(saved) == origin_key && saved.name == synced.name)
+            .or_else(|| {
+                self.sessions
+                    .iter()
+                    .position(|saved| vault::profile_key(saved) == origin_key)
+            });
+        let Some(idx) = matched_idx else {
+            return;
+        };
+        let sync_fields = |target: &mut Session| {
+            target.encoding = synced.encoding;
+            target.options.line_input = synced.options.line_input;
+            target.options.local_echo = synced.options.local_echo;
+            target.options.cr_before_lf = synced.options.cr_before_lf;
+            target.options.lf_after_cr = synced.options.lf_after_cr;
+            target.options.block_alternate = synced.options.block_alternate;
+            target.options.allow_history_clear = synced.options.allow_history_clear;
+            target.options.highlight = synced.options.highlight;
+        };
+        let changed = self.sessions[idx].encoding != synced.encoding
+            || self.sessions[idx].options.line_input != synced.options.line_input
+            || self.sessions[idx].options.local_echo != synced.options.local_echo
+            || self.sessions[idx].options.cr_before_lf != synced.options.cr_before_lf
+            || self.sessions[idx].options.lf_after_cr != synced.options.lf_after_cr
+            || self.sessions[idx].options.block_alternate != synced.options.block_alternate
+            || self.sessions[idx].options.allow_history_clear != synced.options.allow_history_clear
+            || self.sessions[idx].options.highlight != synced.options.highlight;
+        if changed {
+            let prev = self.sessions.clone();
+            let mut updated = prev.clone();
+            sync_fields(&mut updated[idx]);
+            self.sessions = updated.clone();
+            self.enqueue_session_save(prev, updated);
+        }
+        if self.editing_session == Some(idx) {
+            sync_fields(&mut self.draft);
+        }
+        let global_hl = self.highlight_config.enabled;
+        for tab in &mut self.tabs {
+            let matches_tab = tab.ssh_profile_for_navigation().is_some_and(|p| {
+                vault::profile_key(p) == origin_key && p.name == synced.name
+            });
+            if matches_tab {
+                tab.apply_ssh_profile_settings(&self.sessions[idx], global_hl);
+            }
+        }
+    }
+
+    fn sync_saved_ssh_profile_to_open_tabs(
+        &mut self,
+        previous: Option<&Session>,
+        updated: &Session,
+    ) {
+        let new_key = vault::profile_key(updated);
+        let old_key = previous.map(vault::profile_key);
+        let old_name = previous.map(|p| p.name.as_str());
+        let global_hl = self.highlight_config.enabled;
+        for tab in &mut self.tabs {
+            let matches = tab.ssh_profile_for_navigation().is_some_and(|p| {
+                let p_key = vault::profile_key(p);
+                (p_key == new_key && p.name == updated.name)
+                    || old_key
+                        .as_deref()
+                        .zip(old_name)
+                        .is_some_and(|(ok, on)| p_key == ok && p.name == on)
+            });
+            if matches {
+                tab.apply_ssh_profile_settings(updated, global_hl);
+            }
+        }
+    }
+
     fn enqueue_session_save(&self, prev: Vec<Session>, next: Vec<Session>) {
         let dir = storage::path("sessions.json")
             .ok()
@@ -11032,6 +11301,7 @@ impl App {
         let password = if self.draft_password_changed { password } else { Default::default() };
         self.draft_password_changed = false;
         self.sessions = updated;
+        self.sync_saved_ssh_profile_to_open_tabs(previous.as_ref(), &profile);
         self.register_known_streamer_identities();
         self.offer_profile_move(previous, profile, password);
         self.draft = Session::default();
@@ -11219,6 +11489,7 @@ impl App {
         terminal.set_inline_graphics_enabled(self.appearance.inline_graphics_enabled());
         terminal.sync_output_triggers(&self.output_triggers_manager.to_store());
         terminal.set_command_history(self.command_history.clone());
+        terminal.apply_ssh_profile_highlight_override();
         if !self.wsl_distros.is_empty() {
             terminal.set_wsl_distros(self.wsl_distros.clone());
         }
@@ -14293,6 +14564,7 @@ impl App {
                 .id(egui::Id::unique("saved-other-delete-confirmation"))
                 .open(&mut open)
                 .modal(true)
+                .compact_modal()
                 .show(ctx, |ui| {
                     if is_prod {
                         ui.ctx().input_mut(|input| {
@@ -14332,15 +14604,13 @@ impl App {
                         cancel = ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked();
-                        confirmed = ui_widgets::primary_action(
+                        confirmed = ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.038edde9e7beb6d5"),
                         )
                         .clicked();
                     });
-                    if !is_prod && !cancel && !confirmed && ui_widgets::modal_enter_pressed(ui) {
-                        confirmed = true;
-                    }
                 });
             if confirmed && open {
                 if let Err(error) = self.remove_other_saved(&entry) {
@@ -14360,6 +14630,7 @@ impl App {
                 .id(egui::Id::unique("saved-ssh-delete-confirmation"))
                 .open(&mut open)
                 .modal(true)
+                .compact_modal()
                 .show(ctx, |ui| {
                     if is_prod {
                         ui.ctx().input_mut(|input| {
@@ -14403,17 +14674,15 @@ impl App {
                     ui_widgets::dialog_actions(ui, |ui| {
                         let cancel_button =
                             ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"));
-                        let confirm_button = ui_widgets::primary_action(
+                        let confirm_button = ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.038edde9e7beb6d5"),
                         );
                         
                         cancel = cancel_button.clicked();
                         confirmed = confirm_button.clicked();
                     });
-                    if !is_prod && !cancel && !confirmed && ui_widgets::modal_enter_pressed(ui) {
-                        confirmed = true;
-                    }
                 });
             if confirmed {
                 let expected = serde_json::to_value(&profile).ok();
@@ -14827,54 +15096,12 @@ impl App {
                             {
                                 let id = tab.id;
                                 let shell_tag = tab.shell_tag();
-                                let tab_activity = tab.activity();
-                                let detected_agent = tab.detected_agent();
                                 focus_terminal |= self.terminal_layout_controls(ui, id);
                                 if !shell_tag.is_empty() {
                                     ui.small(
                                         egui::RichText::new(format!("[{shell_tag}]"))
                                             .monospace()
-                                            .color(egui::Color32::from_gray(170)),
-                                    );
-                                }
-                                if let Some(rgb) = self.tab_trigger_highlights.get(&id) {
-                                    ui.small(
-                                        egui::RichText::new("◆").color(
-                                            egui::Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
-                                        ),
-                                    );
-                                }
-                                match tab_activity {
-                                    terminal_activity::TabActivity::Idle => {}
-                                    terminal_activity::TabActivity::Running => {
-                                        ui.small(
-                                            egui::RichText::new("●")
-                                                .color(self.appearance.accent()),
-                                        );
-                                    }
-                                    terminal_activity::TabActivity::NeedsInput => {
-                                        ui.small(
-                                            egui::RichText::new("?")
-                                                .color(egui::Color32::from_rgb(245, 166, 35)),
-                                        );
-                                    }
-                                    terminal_activity::TabActivity::CompletedOk => {
-                                        ui.small(
-                                            egui::RichText::new("✓")
-                                                .color(egui::Color32::from_rgb(76, 195, 138)),
-                                        );
-                                    }
-                                    terminal_activity::TabActivity::CompletedFailed(_) => {
-                                        ui.small(
-                                            egui::RichText::new("✗")
-                                                .color(egui::Color32::from_rgb(230, 88, 88)),
-                                        );
-                                    }
-                                }
-                                if let Some(agent) = detected_agent {
-                                    ui.small(
-                                        egui::RichText::new(agent.badge_label())
-                                            .color(self.appearance.accent()),
+                                            .color(ui.visuals().weak_text_color()),
                                     );
                                 }
                             }
@@ -15580,11 +15807,16 @@ impl App {
                             empty_pane.painter().rect(
                                 rect.shrink(1.0),
                                 4.0,
-                                Color32::from_rgb(16, 19, 24),
-                                egui::Stroke::new(1.0_f32, Color32::from_rgb(48, 56, 66)), egui::StrokeKind::Inside,);
+                                ui.visuals().faint_bg_color,
+                                egui::Stroke::new(
+                                    1.0_f32,
+                                    ui.visuals().widgets.noninteractive.bg_stroke.color,
+                                ),
+                                egui::StrokeKind::Inside,
+                            );
                             empty_pane.vertical_centered(|ui| {
                                 let avail_h = ui.available_height();
-                                ui.add_space(((avail_h - 44.0) * 0.5).max(8.0));
+                                ui.add_space(((avail_h - 84.0) * 0.5).max(8.0));
                                 ui.label(
                                     RichText::new(crate::tr_format!(
                                         "msg.353b5d239cf6637f",
@@ -15602,6 +15834,26 @@ impl App {
                                     )
                                     .wrap(),
                                 );
+                                ui.add_space(8.0);
+                                if ui
+                                    .add(ui_widgets::primary_button(
+                                        ui,
+                                        crate::i18n::text("msg.25e6167fd50c87a3"),
+                                    ))
+                                    .clicked()
+                                {
+                                    self.open(None);
+                                    if let Some(new_id) = self.tabs.get(self.selected).map(|t| t.id)
+                                    {
+                                        if let Some(ms) = &mut self.multi_split {
+                                            if slot < ms.slot_tab_ids.len()
+                                                && ms.slot_tab_ids[slot].is_none()
+                                            {
+                                                ms.slot_tab_ids[slot] = Some(new_id);
+                                            }
+                                        }
+                                    }
+                                }
                             });
                         }
                     }
@@ -15731,7 +15983,7 @@ impl App {
                     );
                     if !short_terminal {
                         ui.colored_label(
-                            Color32::YELLOW,
+                            ui.visuals().warn_fg_color,
                             crate::i18n::text("msg.1c47eef7622a2f11"),
                         )
                         .on_hover_text(crate::i18n::text("msg.1c47eef7622a2f11"));
@@ -15740,7 +15992,7 @@ impl App {
                         if ui
                             .small_button(
                                 egui::RichText::new(crate::i18n::text("msg.66d650d014d411ab"))
-                                    .color(egui::Color32::from_rgb(255, 160, 160)),
+                                    .color(ui.visuals().error_fg_color),
                             )
                             .clicked()
                         {
@@ -15748,7 +16000,7 @@ impl App {
                         }
                     } else if has_live_prod && self.broadcast_include_prod {
                         ui.colored_label(
-                            egui::Color32::from_rgb(255, 120, 120),
+                            ui.visuals().error_fg_color,
                             crate::i18n::text("msg.5558521558504e15"),
                         );
                         if ui
@@ -15820,7 +16072,7 @@ impl App {
                 }
                 if self.macros.is_recording() {
                     ui.colored_label(
-                        Color32::LIGHT_RED,
+                        ui.visuals().error_fg_color,
                         if short_terminal {
                             "●"
                         } else {
@@ -15854,7 +16106,12 @@ impl App {
 
     fn terminal_layout_controls(&mut self, ui: &mut egui::Ui, active_id: u64) -> bool {
         let changed = false;
-        ui.menu_button("⋯", |ui| {
+        let active_group = self.broadcast_groups.group_of(active_id).map(str::to_owned);
+        let button_label = match active_group.as_deref() {
+            Some(group) => format!("⋯ {group}"),
+            None => "⋯".to_owned(),
+        };
+        let menu = ui.menu_button(button_label, |ui| {
             crate::ui_widgets::configure_singleline_menu(ui);
             let mut excluded = self.broadcast_groups.is_receive_excluded(active_id);
             if ui
@@ -15899,6 +16156,9 @@ impl App {
                 }
             });
         });
+        let _ = menu
+            .response
+            .on_hover_text(crate::i18n::text("msg.b64bf718c91bc0cd"));
 
         changed
     }
@@ -16154,7 +16414,7 @@ impl App {
         };
         let animate_motion =
             !self.appearance.minimalist_mode() && !self.appearance.reduced_motion();
-        let (open_search, toolbar_actions) = terminal_toolbar::show_with_extras(
+        let (open_search, toolbar_actions) = terminal_toolbar::show_with_extras_and_trailing(
             ui,
             tab,
             &mut self.error,
@@ -16180,41 +16440,21 @@ impl App {
                         *reconnect = Some((tab.id, terminal::Reconnect::Ssh(profile)));
                     }
                 }
-
-                let log_menu = ui_widgets::command_menu_keep_open(
-                    ui,
-                    Icon::Log,
-                    crate::i18n::text("msg.97c459a6bb7c9174"),
-                    |ui| {
-                        tab.log.show(ui, tab.ended, self.file_picker_broker.as_mut(), tab.id);
-                        ui.separator();
-                        if ui.button(crate::i18n::text("msg.d23cab316034de0d")).clicked() {
-                            requested_export = Some((tab.id, terminal_export::ExportKind::FullTxt));
-                            ui.close();
+                if !tab.ended && tab.can_break() {
+                    if command_button(
+                        ui,
+                        Icon::Break,
+                        crate::i18n::text("msg.485dfe8d43d07dea"),
+                        false,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        if let Err(failure) = tab.send_break() {
+                            *error = failure.to_string();
                         }
-                    },
-                );
-                if tab.log.is_active() {
-                    let dot = egui::pos2(
-                        log_menu.response.rect.right() - 6.0,
-                        log_menu.response.rect.top() + 6.0,
-                    );
-                    ui.painter()
-                        .circle_filled(dot, 3.5, egui::Color32::from_rgb(230, 68, 68));
+                    }
                 }
-                        if !tab.ended && tab.can_break() {
-                            if command_button(
-                                ui,
-                                Icon::Break,
-                                crate::i18n::text("msg.485dfe8d43d07dea"),
-                                false,
-                                true,
-                            ).clicked() {
-                                if let Err(failure) = tab.send_break() {
-                                    *error = failure.to_string();
-                                }
-                            }
-                        }
                 if enterprise_policy::current().allow_ai_assistant {
                     self.ai.toolbar(ui, tab);
                 }
@@ -16259,44 +16499,34 @@ impl App {
                         }
                     }
                 }
-                let hl_active = tab.highlight_enabled();
-                let hl_btn = command_button(
-                    ui,
-                    Icon::Compare,
-                    crate::i18n::text("msg.1471ad0bd54983fe"),
-                    hl_active,
-                    true,
-                );
-                if hl_btn.clicked() {
-                    tab.set_highlight_enabled(!hl_active);
-                }
-                hl_btn.context_menu(|ui| {
-                    ui_widgets::configure_singleline_menu(ui);
-                    if ui
-                        .button(crate::i18n::text("msg.8462cc50c43007c8"))
-                        .clicked()
-                    {
-                        self.highlight_editor_open = true;
-                        ui_dialogs::Window::new("msg.8462cc50c43007c8")
-                            .id(egui::Id::unique("terminal-highlight-rules-editor"))
-                            .focus_existing(ui.ctx());
-                        ui.close();
-                    }
-                });
                 let title = tab.tab_title();
                 self.macros.terminal_toolbar(
                     ui,
                     (!tab.ended && self.ssh_agent_tab != Some(tab.id))
                         .then_some((tab.id, title.as_ref())),
                 );
-                if command_button(
+            },
+            |ui, tab, _error| {
+                let log_menu = ui_widgets::command_menu_keep_open(
                     ui,
-                    Icon::Plus,
-                    crate::i18n::text("msg.6f59fe838f86f422"),
-                    false,
-                    true,
-                ).clicked() {
-                    self.macros.add_terminal_command();
+                    ui_widgets::Icon::Log,
+                    crate::i18n::text("msg.97c459a6bb7c9174"),
+                    |ui| {
+                        tab.log.show(ui, tab.ended, self.file_picker_broker.as_mut(), tab.id);
+                        ui.separator();
+                        if ui.button(crate::i18n::text("msg.d23cab316034de0d")).clicked() {
+                            requested_export = Some((tab.id, terminal_export::ExportKind::FullTxt));
+                            ui.close();
+                        }
+                    },
+                );
+                if tab.log.is_active() {
+                    let dot = egui::pos2(
+                        log_menu.response.rect.right() - 6.0,
+                        log_menu.response.rect.top() + 6.0,
+                    );
+                    ui.painter()
+                        .circle_filled(dot, 3.5, egui::Color32::from_rgb(230, 68, 68));
                 }
             },
         );
@@ -16323,6 +16553,7 @@ impl App {
         let mut toggle_host_tools_for_tab: Option<u64> = None;
         let mut open_disk_auditor_for_tab: Option<u64> = None;
         let mut open_explorer_for_tab: Option<u64> = None;
+        let mut synced_ssh_profile: Option<Session> = None;
         for toolbar_action in toolbar_actions {
             match toolbar_action {
                 terminal_toolbar::ToolbarAction::OpenExplorer => {
@@ -16353,6 +16584,17 @@ impl App {
                 }
                 terminal_toolbar::ToolbarAction::ToggleStreamerMode => {
                     self.streamer_mode.enabled = !self.streamer_mode.enabled;
+                }
+                terminal_toolbar::ToolbarAction::OpenHighlightEditor => {
+                    self.highlight_editor_open = true;
+                    ui_dialogs::Window::new("msg.8462cc50c43007c8")
+                        .id(egui::Id::unique("terminal-highlight-rules-editor"))
+                        .focus_existing(&ctx);
+                }
+                terminal_toolbar::ToolbarAction::SettingsChanged { highlight_changed } => {
+                    if let Some(profile) = tab.sync_settings_to_ssh_profile(highlight_changed) {
+                        synced_ssh_profile = Some(profile);
+                    }
                 }
             }
         }
@@ -17447,6 +17689,9 @@ impl App {
                 &ctx,
                 Some(remembered_decisions::DecisionTopic::MouseAndMenus),
             );
+        }
+        if let Some(profile) = synced_ssh_profile {
+            self.persist_synced_ssh_profile_settings(&profile);
         }
         if let Some(tab_id) = open_explorer_for_tab {
             self.ssh_explorer_visible.insert(tab_id, true);
@@ -20107,7 +20352,15 @@ impl App {
         }
         if !terminal_keyboard_active
             && !self.rdp_keyboard_active(ctx)
-            && ctx.input(|i| i.modifiers.ctrl && i.modifiers.shift && i.key_pressed(egui::Key::L))
+            && !ui_dialogs::modal_is_open(ctx)
+            && !self.command_palette.is_open()
+            && ctx.input_mut(|i| {
+                consume_key_exact(
+                    i,
+                    egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    egui::Key::L,
+                )
+            })
         {
             self.vault.lock();
         }
@@ -20436,10 +20689,47 @@ impl App {
                 _ => {}
             }
         }
+        let text_edit_focused = ctx
+            .memory(|m| m.focused())
+            .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some());
         if !terminal_keyboard_active
-            && ctx.input(|i| i.modifiers.ctrl && i.key_pressed(egui::Key::Space))
+            && !ui_dialogs::modal_is_open(ctx)
+            && !self.command_palette.is_open()
+            && !text_edit_focused
+            && !self.rdp_keyboard_active(ctx)
+            && self.vnc.focused_client().is_none()
         {
-            self.macros.open_editor(ctx);
+            if ctx.input_mut(|i| consume_key_exact(i, egui::Modifiers::CTRL, egui::Key::Space)) {
+                self.macros.open_editor(ctx);
+            } else if ctx.input_mut(|i| {
+                consume_key_exact(
+                    i,
+                    egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                    egui::Key::Num1,
+                )
+            }) {
+                self.workspace_view = WorkspaceView::Connections;
+                self.files.embedded_in_workspace = false;
+            } else if ctx.input_mut(|i| {
+                consume_key_exact(
+                    i,
+                    egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                    egui::Key::Num2,
+                )
+            }) {
+                self.workspace_view = WorkspaceView::Sessions;
+                self.files.embedded_in_workspace = false;
+            } else if ctx.input_mut(|i| {
+                consume_key_exact(
+                    i,
+                    egui::Modifiers::CTRL | egui::Modifiers::ALT,
+                    egui::Key::Num3,
+                )
+            }) {
+                self.workspace_view = WorkspaceView::FileManager;
+                self.files.visible = false;
+                self.files.embedded_in_workspace = true;
+            }
         }
         ui_widgets::register_repaint_context(ctx);
         let minimized = ctx.input(|i| i.viewport().minimized.unwrap_or(false));
@@ -23156,8 +23446,8 @@ fn show_ssh_quick_menu_with_options(
     hold_ms: u32,
     explicit_open: Option<SshQuickMenuKind>,
 ) -> SshQuickMenuResult {
-    const PWD_WIDTH: f32 = 264.0;
-    const HIST_WIDTH: f32 = 340.0;
+    const PWD_MIN_WIDTH: f32 = 264.0;
+    const HIST_MIN_WIDTH: f32 = 340.0;
     let hold_seconds = f64::from(hold_ms.clamp(0, 1500)) / 1000.0;
 
     let state_id = egui::Id::unique(("ssh-quick-menu", terminal_id));
@@ -23513,11 +23803,17 @@ fn show_ssh_quick_menu_with_options(
             } else {
                 0
             };
+            let pwd_width_id = egui::Id::unique(("ssh-quick-pwd-width", terminal_id));
+            let pwd_max_w = (screen.width() - 24.0).max(PWD_MIN_WIDTH);
+            let cached_pwd_width = ctx
+                .data(|d| d.get_temp::<f32>(pwd_width_id))
+                .unwrap_or(PWD_MIN_WIDTH)
+                .clamp(PWD_MIN_WIDTH, pwd_max_w);
             let (menu_pos, max_scroll_h) = compute_ssh_quick_menu_placement(
                 cursor_rect,
                 visible_rect,
                 screen,
-                PWD_WIDTH,
+                cached_pwd_width,
                 header_height,
                 list_rows,
                 row_h,
@@ -23528,15 +23824,31 @@ fn show_ssh_quick_menu_with_options(
                 .kind(egui::UiKind::Menu)
                 .order(egui::Order::Foreground)
                 .fixed_pos(menu_pos)
-                .default_width(PWD_WIDTH)
+                .default_width(cached_pwd_width)
                 .constrain_to(screen.shrink(8.0))
                 .sense(egui::Sense::hover())
                 .show(ctx, |ui| {
                     set_ssh_context_menu_style(ui.style_mut());
+                    let mut labels: Vec<(&str, &str)> = vec![
+                        (i18n::text("msg.be9411acdddb7b9c"), ""),
+                        (i18n::text("msg.e2be34974ae4f610"), ""),
+                        (i18n::text("msg.8e5148011dbe1960"), ""),
+                    ];
+                    for entry in saved_passwords.iter().take(24) {
+                        labels.push((entry.hint.as_str(), ""));
+                    }
+                    let pwd_width = ui_widgets::measure_menu_width(
+                        ui,
+                        &labels,
+                        56.0,
+                        PWD_MIN_WIDTH,
+                        pwd_max_w,
+                    );
+                    ctx.data_mut(|d| d.insert_temp(pwd_width_id, pwd_width));
                     egui::Frame::menu(ui.style())
                         .stroke(egui::Stroke::new(1.5_f32, accent))
                         .show(ui, |ui| {
-                            ui.set_width(PWD_WIDTH);
+                            ui.set_width(pwd_width);
                             ui.label(
                                 egui::RichText::new(i18n::text("msg.be9411acdddb7b9c"))
                                     .strong()
@@ -23588,7 +23900,7 @@ fn show_ssh_quick_menu_with_options(
                                                     .horizontal(|ui| {
                                                         let icon_size = 26.0;
                                                         let gap = ui.spacing().item_spacing.x;
-                                                        let name_width = (PWD_WIDTH
+                                                        let name_width = (pwd_width
                                                             - icon_size * 2.0
                                                             - gap * 2.0
                                                             - 12.0)
@@ -23753,11 +24065,17 @@ fn show_ssh_quick_menu_with_options(
             let show_badges = pure_alt || state.opened_via_chord;
             let row_h = 30.0_f32;
             let header_height = 36.0;
+            let hist_width_id = egui::Id::unique(("ssh-quick-hist-width", terminal_id));
+            let hist_max_w = (screen.width() - 24.0).max(HIST_MIN_WIDTH);
+            let cached_hist_width = ctx
+                .data(|d| d.get_temp::<f32>(hist_width_id))
+                .unwrap_or(HIST_MIN_WIDTH)
+                .clamp(HIST_MIN_WIDTH, hist_max_w);
             let (menu_pos, max_scroll_h) = compute_ssh_quick_menu_placement(
                 cursor_rect,
                 visible_rect,
                 screen,
-                HIST_WIDTH,
+                cached_hist_width,
                 header_height,
                 history_entries.len().max(1),
                 row_h,
@@ -23768,15 +24086,27 @@ fn show_ssh_quick_menu_with_options(
                 .kind(egui::UiKind::Menu)
                 .order(egui::Order::Foreground)
                 .fixed_pos(menu_pos)
-                .default_width(HIST_WIDTH)
+                .default_width(cached_hist_width)
                 .constrain_to(screen.shrink(8.0))
                 .sense(egui::Sense::hover())
                 .show(ctx, |ui| {
                     set_ssh_context_menu_style(ui.style_mut());
+                    let mut labels: Vec<(&str, &str)> = vec![(i18n::text("msg.9543fcb92e7c0b7f"), "")];
+                    for entry in history_entries.iter().take(24) {
+                        labels.push((entry.as_str(), ""));
+                    }
+                    let hist_width = ui_widgets::measure_menu_width(
+                        ui,
+                        &labels,
+                        56.0,
+                        HIST_MIN_WIDTH,
+                        hist_max_w.min(560.0),
+                    );
+                    ctx.data_mut(|d| d.insert_temp(hist_width_id, hist_width));
                     egui::Frame::menu(ui.style())
                         .stroke(egui::Stroke::new(1.5_f32, accent))
                         .show(ui, |ui| {
-                            ui.set_width(HIST_WIDTH);
+                            ui.set_width(hist_width);
                             ui.label(
                                 egui::RichText::new(i18n::text("msg.9543fcb92e7c0b7f"))
                                     .strong()
@@ -23798,7 +24128,7 @@ fn show_ssh_quick_menu_with_options(
                                                 .horizontal(|ui| {
                                                     let gap = ui.spacing().item_spacing.x;
                                                     let cmd_width =
-                                                        (HIST_WIDTH - btn_h - gap - 12.0).max(120.0);
+                                                        (hist_width - btn_h - gap - 12.0).max(120.0);
                                                     let display = if show_badges && idx < 9 {
                                                         format!("     {entry}")
                                                     } else {
@@ -25483,7 +25813,6 @@ fn render_main_window_header_full(
     };
     let actions = [
         (Icon::Close, "msg.db9cc7b22ffdf323", ViewportCommand::Close, true),
-        (Icon::FitScreen, fullscreen_tip, fullscreen_cmd, true),
         (icon, tip, ViewportCommand::Maximized(!maximized), !fullscreen || gnome_dock_safe),
         (
             Icon::Minimize,
@@ -25491,6 +25820,7 @@ fn render_main_window_header_full(
             ViewportCommand::Minimized(true),
             true,
         ),
+        (Icon::FitScreen, fullscreen_tip, fullscreen_cmd, true),
     ];
     ui.horizontal(|ui| {
         let mut heading = egui::text::LayoutJob::default();
@@ -25507,7 +25837,7 @@ fn render_main_window_header_full(
         let spacing = ui.spacing().item_spacing.x;
         RichText::new(env!("QUASAR_RELEASE_VERSION"))
             .size(if compact { 12. } else { 14. })
-            .color(egui::Color32::WHITE)
+            .color(ui.visuals().strong_text_color())
             .append_to(
                 &mut heading,
                 ui.style(),
@@ -25516,7 +25846,24 @@ fn render_main_window_header_full(
             );
         heading.sections[1].leading_space = spacing;
         let heading_width = ui.painter().layout_job(heading.clone()).size().x;
-        let actions_width = (actions.len() + 1) as f32 * (ui_widgets::CONTROL + spacing);
+        let mut badges_reserve = 0.0_f32;
+        if elevated {
+            badges_reserve += ui_widgets::measure_caption_width(
+                ui,
+                &[i18n::text("msg.65caeea4f25d2415")],
+            ) + 18.0 + spacing;
+        }
+        if streamer_active {
+            badges_reserve += ui_widgets::measure_caption_width(
+                ui,
+                &[i18n::text("msg.4c4eeedd863ca700")],
+            ) + 18.0 + spacing;
+        }
+        if active_agent_clients > 0 {
+            badges_reserve += 120.0 + spacing;
+        }
+        let actions_width =
+            (actions.len() + 1) as f32 * (ui_widgets::CONTROL + spacing) + badges_reserve;
         let available = (ui.available_width() - actions_width - 2.0).max(1.0);
         let scale = (available / heading_width).min(1.0);
         if scale < 1.0 {
@@ -25532,9 +25879,10 @@ fn render_main_window_header_full(
                 .sense(egui::Sense::click_and_drag()),
         );
         if elevated {
+            let err_fg = ui.visuals().error_fg_color;
             egui::Frame::NONE
-                .fill(Color32::from_rgb(120, 28, 28))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(235, 92, 92)))
+                .fill(err_fg.gamma_multiply(0.24))
+                .stroke(egui::Stroke::new(1.0_f32, err_fg))
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .corner_radius(4.0)
                 .show(ui, |ui| {
@@ -25542,14 +25890,15 @@ fn render_main_window_header_full(
                         RichText::new(i18n::text("msg.65caeea4f25d2415"))
                             .small()
                             .strong()
-                            .color(Color32::from_rgb(255, 224, 224)),
+                            .color(ui.visuals().strong_text_color()),
                     );
                 });
         }
         if streamer_active {
+            let accent_col = ui.visuals().hyperlink_color;
             egui::Frame::NONE
-                .fill(Color32::from_rgb(48, 36, 92))
-                .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(155, 128, 245)))
+                .fill(accent_col.gamma_multiply(0.22))
+                .stroke(egui::Stroke::new(1.0_f32, accent_col))
                 .inner_margin(egui::Margin::symmetric(6, 2))
                 .corner_radius(4.0)
                 .show(ui, |ui| {
@@ -25557,7 +25906,7 @@ fn render_main_window_header_full(
                         RichText::new(i18n::text("msg.4c4eeedd863ca700"))
                             .small()
                             .strong()
-                            .color(Color32::from_rgb(235, 225, 255)),
+                            .color(ui.visuals().strong_text_color()),
                     );
                 })
                 .response
@@ -25582,7 +25931,8 @@ fn render_main_window_header_full(
                 i18n::text(command_palette::TITLE),
                 "Ctrl+Shift+P",
             );
-            let palette_btn = ui_widgets::icon_button(ui, Icon::Search, &palette_tip, false, enabled);
+            let palette_btn =
+                ui_widgets::icon_button(ui, Icon::CommandPalette, &palette_tip, false, enabled);
             caption_right = caption_right.min(palette_btn.rect.left());
             if palette_btn.clicked() {
                 open_palette = true;
@@ -26017,7 +26367,7 @@ fn render_ssh_profile_fields(
             .changed();
             result.load_password = ui_widgets::icon_button(
                 ui,
-                ui_widgets::Icon::Connections,
+                ui_widgets::Icon::Vault,
                 crate::i18n::text("msg.14769554b90e5702"),
                 false,
                 true,

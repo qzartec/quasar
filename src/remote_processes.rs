@@ -1248,6 +1248,7 @@ impl RemoteProcessesWindow {
             ui_dialogs::Window::new("msg.302aef3a90cf5266")
                 .id(egui::Id::unique("remote-process-kill-confirm"))
                 .modal(true)
+                .compact_modal()
                 .default_width(390.0)
                 .open(&mut keep_open)
                 .show(ctx, |ui| {
@@ -1267,22 +1268,22 @@ impl RemoteProcessesWindow {
                         if ui.button(i18n::text("msg.8fbe9b75cbdfbfa6")).clicked() {
                             cancel_kill = true;
                         }
-                        if ui
-                            .add(egui::Button::new(
-                                egui::RichText::new(i18n::text("msg.efa925e2eecfa04f"))
-                                    .color(egui::Color32::from_rgb(248, 113, 113)),
-                            ))
-                            .clicked()
+                        if ui_widgets::destructive_enabled(
+                            ui,
+                            true,
+                            i18n::text("msg.efa925e2eecfa04f"),
+                        )
+                        .clicked()
                         {
                             do_signal = Some("KILL");
                         }
                         if pk.signal != "KILL"
-                            && ui
-                                .add(ui_widgets::primary_button(
-                                    ui,
-                                    i18n::text("msg.302aef3a90cf5266"),
-                                ))
-                                .clicked()
+                            && ui_widgets::button_enabled(
+                                ui,
+                                true,
+                                i18n::text("msg.302aef3a90cf5266"),
+                            )
+                            .clicked()
                         {
                             do_signal = Some("TERM");
                         }
@@ -1868,13 +1869,28 @@ impl RemoteProcessesWindow {
                                 egui::pos2(row_rect.left() + col_x[10], row_rect.top()),
                                 egui::vec2(ACTION_COL_WIDTH, row_h),
                             );
+                            let kill_tip = i18n::text("msg.302aef3a90cf5266");
                             let x_resp = ui
                                 .interact(
                                     action_rect,
                                     ui.scope_id().with(("proc-kill-x", row.pid)),
                                     egui::Sense::click(),
                                 )
-                                .on_hover_text(i18n::text("msg.302aef3a90cf5266"));
+                                .on_hover_text(kill_tip);
+                            x_resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    true,
+                                    format!("{kill_tip}: {} (PID {})", row.comm, row.pid),
+                                )
+                            });
+                            if x_resp.has_focus() {
+                                ui_widgets::paint_button_focus_ring(
+                                    ui,
+                                    action_rect.shrink(1.0),
+                                    4.0,
+                                );
+                            }
                             let icon_rect = egui::Rect::from_center_size(
                                 action_rect.center(),
                                 egui::vec2(12.0, 12.0),

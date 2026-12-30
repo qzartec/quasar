@@ -1777,6 +1777,19 @@ pub fn finish_frame(ctx: &Context) {
             refresh_own_window_cursor();
         }
     }
+    #[cfg(not(windows))]
+    if !external_modal_active() {
+        let owner_viewport = active
+            .or_else(|| {
+                ctx.data_mut(|data| {
+                    data.get_temp::<ViewportId>(Id::unique(("logical-window-owner", closed)))
+                })
+            })
+            .unwrap_or(ViewportId::ROOT);
+        let target = surviving_owner(ctx, owner_viewport);
+        ctx.send_viewport_cmd_to(target, egui::ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd_to(target, egui::ViewportCommand::Focus);
+    }
     let _ = closed;
 }
 pub fn begin_frame(ctx: &Context) {
@@ -2054,6 +2067,7 @@ fn qa_native_trace(title: &str, phase: &str) {
 }
 
 const MODAL_MIN_WIDTH: f32 = 680.;
+pub const MODAL_COMPACT_MIN_WIDTH: f32 = 440.0;
 
 pub struct Window<'a> {
     title: String,
@@ -2218,6 +2232,10 @@ impl<'a> Window<'a> {
     pub fn modal_min_width(mut self, width: f32) -> Self {
         self.modal_min_width = width.max(220.);
         self
+    }
+    pub fn compact_modal(mut self) -> Self {
+        self.modal_min_width = MODAL_COMPACT_MIN_WIDTH;
+        self.modal(true)
     }
     pub fn default_size(mut self, size: impl Into<Vec2>) -> Self {
         self.size = size.into();

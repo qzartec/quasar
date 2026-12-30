@@ -2565,10 +2565,10 @@ impl Browser {
                         {
                             skip_file = true;
                         }
-                        if crate::ui_widgets::primary_enabled(
+                        if crate::ui_widgets::destructive_enabled(
                             ui,
-                            crate::i18n::text("msg.3a988f18a490dccb"),
                             true,
+                            crate::i18n::text("msg.3a988f18a490dccb"),
                         )
                         .clicked()
                         {
@@ -2680,6 +2680,7 @@ impl Browser {
                 .open(&mut modal_open)
                 .owner(owner_viewport)
                 .owner_modal(true)
+                .compact_modal()
                 .resizable(false)
                 .default_width(440.0)
                 .show(ctx, |ui| {
@@ -2692,10 +2693,10 @@ impl Browser {
                         {
                             cancelled = true;
                         }
-                        if crate::ui_widgets::primary_enabled(
+                        if crate::ui_widgets::destructive_enabled(
                             ui,
-                            crate::i18n::text("msg.be99b13612015a48"),
                             true,
+                            crate::i18n::text("msg.be99b13612015a48"),
                         )
                         .clicked()
                         {
@@ -2811,10 +2812,10 @@ impl Browser {
                         {
                             cancelled = true;
                         }
-                        if crate::ui_widgets::primary_enabled(
+                        if crate::ui_widgets::destructive_enabled(
                             ui,
-                            crate::i18n::text("msg.ad9a55c3de21fc4d"),
                             true,
+                            crate::i18n::text("msg.ad9a55c3de21fc4d"),
                         )
                         .clicked()
                         {

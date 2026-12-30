@@ -1960,7 +1960,12 @@ impl Monitor {
                     let focused_row = self.focused == Some(index);
                     let target = &mut self.targets[index];
                     let mut frame = egui::Frame::NONE
-                        .inner_margin(egui::Margin::symmetric(4, 2))
+                        .inner_margin(egui::Margin {
+                            left: 10,
+                            right: 6,
+                            top: 2,
+                            bottom: 2,
+                        })
                         .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
                         .fill(if index % 2 == 0 {
                             ui.visuals().faint_bg_color
@@ -1970,7 +1975,7 @@ impl Monitor {
                     if self.selected.contains(&index) {
                         frame = frame.fill(ui.visuals().selection.bg_fill.gamma_multiply(0.3));
                     }
-                    let row_width = (ui.available_width() - 8.).max(0.);
+                    let row_width = (ui.available_width() - 16.).max(0.);
                     let row = frame.show(ui, |ui| {
                         ui.set_min_width(row_width);
                         ui.horizontal(|ui| {
@@ -2403,30 +2408,39 @@ impl Monitor {
         let name = self.view.target.clone();
         let compact = ui.available_width() < 340.;
         ui.horizontal_wrapped(|ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
             if !compact {
                 ui.colored_label(tint, name);
             }
-            let (sample, _) = ui.allocate_exact_size(egui::vec2(20., 6.), egui::Sense::hover());
-            ui.painter().line_segment(
-                [sample.left_center(), sample.right_center()],
-                egui::Stroke::new(3_f32, tint),
-            );
-            ui.label(crate::i18n::text(if compact {
-                KEY_RTT_SHORT
-            } else {
-                KEY_RTT
-            }));
-            let (sample, _) = ui.allocate_exact_size(egui::vec2(20., 6.), egui::Sense::hover());
-            ui.painter().line_segment(
-                [sample.left_center(), sample.right_center()],
-                egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.3)),
-            );
-            if compact {
-                ui.label("0 / 1")
-                    .on_hover_text(crate::i18n::text(KEY_PACKETS));
-            } else {
-                ui.label(crate::i18n::text(KEY_PACKETS));
-            }
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (sample, _) =
+                    ui.allocate_exact_size(egui::vec2(20., 6.), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [sample.left_center(), sample.right_center()],
+                    egui::Stroke::new(3_f32, tint),
+                );
+                ui.label(crate::i18n::text(if compact {
+                    KEY_RTT_SHORT
+                } else {
+                    KEY_RTT
+                }));
+            });
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (sample, _) =
+                    ui.allocate_exact_size(egui::vec2(20., 6.), egui::Sense::hover());
+                ui.painter().line_segment(
+                    [sample.left_center(), sample.right_center()],
+                    egui::Stroke::new(1.0_f32, tint.gamma_multiply(0.3)),
+                );
+                if compact {
+                    ui.label("0 / 1")
+                        .on_hover_text(crate::i18n::text(KEY_PACKETS));
+                } else {
+                    ui.label(crate::i18n::text(KEY_PACKETS));
+                }
+            });
         });
         let height = (ui.available_height() - 4.).max(60.);
         let (rect, response) = ui.allocate_exact_size(

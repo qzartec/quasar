@@ -40,49 +40,72 @@ pub fn classify_line_submission(line: String) -> LineSubmission {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CompatibilityMenuOutcome {
+    pub clear_history: bool,
+    pub changed: bool,
+}
+
 impl Compatibility {
+    #[allow(dead_code)]
     pub fn menu(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut clear_history = false;
-        ui.checkbox(
-            &mut self.newlines.cr_before_lf,
-            crate::i18n::text("msg.94a0d2480c0998fd"),
-        );
-        ui.checkbox(
-            &mut self.newlines.lf_after_cr,
-            crate::i18n::text("msg.ea09f0e04520b4e5"),
-        );
+        self.menu_detailed(ui).clear_history
+    }
+
+    pub fn menu_detailed(&mut self, ui: &mut egui::Ui) -> CompatibilityMenuOutcome {
+        let mut outcome = CompatibilityMenuOutcome::default();
+        outcome.changed |= ui
+            .checkbox(
+                &mut self.newlines.cr_before_lf,
+                crate::i18n::text("msg.94a0d2480c0998fd"),
+            )
+            .changed();
+        outcome.changed |= ui
+            .checkbox(
+                &mut self.newlines.lf_after_cr,
+                crate::i18n::text("msg.ea09f0e04520b4e5"),
+            )
+            .changed();
         ui.separator();
-        ui.checkbox(
-            &mut self.block_alternate,
-            crate::i18n::text("msg.2b2c2adfd05d8061"),
-        );
-        ui.checkbox(
-            &mut self.allow_history_clear,
-            crate::i18n::text("msg.40ed4e8b4b92b2b9"),
-        );
+        outcome.changed |= ui
+            .checkbox(
+                &mut self.block_alternate,
+                crate::i18n::text("msg.2b2c2adfd05d8061"),
+            )
+            .changed();
+        outcome.changed |= ui
+            .checkbox(
+                &mut self.allow_history_clear,
+                crate::i18n::text("msg.40ed4e8b4b92b2b9"),
+            )
+            .changed();
         if ui
             .button(crate::i18n::text("msg.ec4584d28521bbc9"))
             .clicked()
         {
-            clear_history = true;
+            outcome.clear_history = true;
         }
         ui.separator();
-        ui.checkbox(&mut self.echo, crate::i18n::text("msg.e2b655e6578325ac"))
-            .on_hover_text(crate::i18n::text("msg.2f1da92ab76eb31c"));
+        outcome.changed |= ui
+            .checkbox(&mut self.echo, crate::i18n::text("msg.e2b655e6578325ac"))
+            .on_hover_text(crate::i18n::text("msg.2f1da92ab76eb31c"))
+            .changed();
         if ui
             .checkbox(
                 &mut self.line_mode,
                 crate::i18n::text("msg.07a2825142b9e088"),
             )
             .changed()
-            && !self.line_mode
         {
-            self.line.clear();
+            outcome.changed = true;
+            if !self.line_mode {
+                self.line.clear();
+            }
         }
-        if clear_history {
+        if outcome.clear_history {
             ui.close();
         }
-        clear_history
+        outcome
     }
 
     pub(crate) fn replace_input_line(&mut self, command: String) {

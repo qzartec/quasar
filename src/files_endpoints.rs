@@ -1161,7 +1161,10 @@ impl Commander {
         ui.horizontal_wrapped(|ui| {
             let compare_active = self.workflows.compare.active;
             if ui
-                .selectable_label(compare_active, crate::i18n::text("msg.b28808f8ef685044"))
+                .add(
+                    egui::Button::new(crate::i18n::text("msg.b28808f8ef685044"))
+                        .selected(compare_active),
+                )
                 .clicked()
             {
                 self.workflows.compare.active = !compare_active;
@@ -1176,7 +1179,10 @@ impl Commander {
 
             let sync_enabled = self.workflows.sync_browsing.enabled;
             if ui
-                .selectable_label(sync_enabled, crate::i18n::text("msg.9994e71d358b63c8"))
+                .add(
+                    egui::Button::new(crate::i18n::text("msg.9994e71d358b63c8"))
+                        .selected(sync_enabled),
+                )
                 .clicked()
             {
                 let next = !sync_enabled;
@@ -2411,8 +2417,24 @@ impl Commander {
                 .resizable(false)
                 .show(&ctx, |ui| {
                     ui.label(crate::i18n::text("msg.bc2865e70abb3352"));
+                    ui.label(
+                        egui::RichText::new(crate::tr_format!(
+                            "msg.6e698153260426b5",
+                            count = pending.entries.len()
+                        ))
+                        .weak(),
+                    );
                     for entry in pending.entries.iter().take(6) {
                         ui.label(&entry.name);
+                    }
+                    if pending.entries.len() > 6 {
+                        ui.label(
+                            egui::RichText::new(crate::tr_format!(
+                                "msg.a1575e90e8e50e3b",
+                                pending.entries.len() - 6
+                            ))
+                            .weak(),
+                        );
                     }
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         if ui
@@ -2421,8 +2443,9 @@ impl Commander {
                         {
                             decision = Some(false);
                         }
-                        if crate::ui_widgets::primary_action(
+                        if crate::ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.c20163fda1931290"),
                         )
                         .clicked()

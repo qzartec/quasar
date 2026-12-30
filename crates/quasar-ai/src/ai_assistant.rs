@@ -1284,9 +1284,16 @@ fn permission_scope(config: &Config, ssh: &str) -> Option<String> {
     ))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PendingSettingsConfirm {
+    ClearApiKey,
+    ResetAllPermissions,
+}
+
 pub struct Manager {
     pending_enable_after_settings: Option<(u64, String)>,
     pub settings_visible: bool,
+    pending_settings_confirm: Option<PendingSettingsConfirm>,
     config: Config,
     draft: Config,
     key_draft: Zeroizing<String>,
@@ -1358,6 +1365,7 @@ impl Default for Manager {
             config,
             pending_enable_after_settings: None,
             settings_visible: false,
+            pending_settings_confirm: None,
             key_draft: Zeroizing::new(String::new()),
             save_key: true,
             memory_key: None,
@@ -2684,8 +2692,10 @@ impl Manager {
                 if session.draft.len() > CHAT_LIMIT && session.draft.chars().nth(CHAT_LIMIT).is_some() {
                     let warning = crate::i18n::text("msg.6b3d087153bf29ee");
                     let _response = ui.add(
-                        egui::Label::new(egui::RichText::new(warning).color(egui::Color32::YELLOW))
-                            .truncate(),
+                        egui::Label::new(
+                            egui::RichText::new(warning).color(ui.visuals().warn_fg_color),
+                        )
+                        .truncate(),
                     ).on_hover_text(warning);
                     #[cfg(any(test, feature = "test-support"))]
                     ui.ctx().data_mut(|data| {
@@ -3064,6 +3074,16 @@ impl Manager {
                                                         egui::Sense::hover()
                                                     },
                                                 );
+                                                let cancel_label = crate::i18n::text(
+                                                    "msg.d54d7eb94bdc8ae4",
+                                                );
+                                                response.widget_info(|| {
+                                                    egui::WidgetInfo::labeled(
+                                                        egui::Role::Button,
+                                                        cancel_enabled,
+                                                        cancel_label,
+                                                    )
+                                                });
                                                 ui.painter().rect(
                                                     rect,
                                                     3,
@@ -3077,9 +3097,12 @@ impl Manager {
                                                     crate::ui_widgets::Icon::Close,
                                                     egui::Stroke::new(1.6_f32, cancel_fg),
                                                 );
-                                                response.on_hover_text(crate::i18n::text(
-                                                    "msg.d54d7eb94bdc8ae4",
-                                                ))
+                                                if response.has_focus() {
+                                                    crate::ui_widgets::paint_button_focus_ring(
+                                                        ui, rect, 3.0,
+                                                    );
+                                                }
+                                                response.on_hover_text(cancel_label)
                                             } else {
                                                 ui.scope(|ui| {
                                                     let mono = egui::TextStyle::Monospace
@@ -3816,33 +3839,44 @@ impl Manager {
                         status_resp.response.rect,
                     );
                 });
-                let idle_for_glint = session.can_chat()
+                let input_id = egui::Id::unique(("ai-chat-input", id));
+                let input_focused = ui.memory(|memory| memory.has_focus(input_id));
+                let idle_for_glint = input_focused
+                    && ui.style().animation_time > 0.0
+                    && session.can_chat()
                     && session.job.is_none()
                     && session.auto.as_ref().is_none_or(|auto| auto.job.is_none())
                     && session.waiting.is_none()
                     && !session.awaiting_network
                     && !session.rows.iter().any(|r| r.state == RowState::Sent);
                 let composer_v_margin: i8 = if compact { 2 } else { 6 };
-                let composer_stroke = if compact { 1.5_f32 } else { 3.0_f32 };
+                let (composer_stroke_width, composer_stroke_color) = if input_focused {
+                    (
+                        if compact { 1.5_f32 } else { 2.0_f32 },
+                        ui.visuals().selection.stroke.color,
+                    )
+                } else {
+                    (
+                        1.0_f32,
+                        ui.visuals().widgets.noninteractive.bg_stroke.color,
+                    )
+                };
+                let composer_fill = ui.visuals().extreme_bg_color;
                 let composer_frame = egui::Frame::NONE
-                    .fill(egui::Color32::BLACK)
+                    .fill(composer_fill)
                     .stroke(egui::Stroke::new(
-                        composer_stroke,
-                        egui::Color32::from_rgb(214, 102, 18),
+                        composer_stroke_width,
+                        composer_stroke_color,
                     ))
                     .corner_radius(12)
                     .inner_margin(egui::Margin::symmetric(10, composer_v_margin))
                     .show(ui, |ui| {
-                        ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
-                        ui.visuals_mut().text_cursor.stroke.color = egui::Color32::WHITE;
-                        ui.visuals_mut().selection.bg_fill =
-                            egui::Color32::from_rgba_unmultiplied(214, 102, 18, 120);
-                        ui.visuals_mut().selection.stroke =
-                            egui::Stroke::new(1_f32, egui::Color32::WHITE);
+                        let text_fg = ui.visuals().strong_text_color();
+                        ui.visuals_mut().override_text_color = Some(text_fg);
+                        ui.visuals_mut().text_cursor.stroke.color = text_fg;
                         ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            let input_id = egui::Id::unique(("ai-chat-input", id));
-                            let focused = ui.memory(|memory| memory.has_focus(input_id));
+                            let focused = input_focused;
                             let submitted_input = focused && consume_plain_key(ui, egui::Key::Enter);
                             let cursor_index = egui::TextEdit::load_state(ui.ctx(), input_id)
                                 .and_then(|state| state.cursor.char_range())
@@ -6539,13 +6573,15 @@ impl Manager {
         let mut open = true;
         let mut save = false;
         let mut cancel = false;
+        let mut request_clear = false;
+        let mut request_reset_permissions = false;
         let mut clear = false;
         let mut reset_permissions = false;
         let mut selective_reset: Option<(String, AiPermissionKind)> = None;
         crate::ui_dialogs::Window::new("msg.de885e7fab91760a")
             .id(egui::Id::unique("ai-settings"))
             .open(&mut open)
-            .default_size([1440., 660.])
+            .default_size([980., 660.])
             .show(ctx, |ui| {
                 let render_provider = |this: &mut Self, ui: &mut egui::Ui, clear: &mut bool| {
                     egui::Frame::group(ui.style()).show(ui, |ui| {
@@ -6984,18 +7020,23 @@ impl Manager {
                 };
                 if ui.available_width() >= 600. {
                     crate::ui_widgets::resizable_columns(ui, "ai-settings", 2, |columns| {
-                        render_provider(self, &mut columns[0], &mut clear);
+                        render_provider(self, &mut columns[0], &mut request_clear);
                         render_security(
                             self,
                             &mut columns[1],
-                            &mut reset_permissions,
+                            &mut request_reset_permissions,
                             &mut selective_reset,
                         );
                     });
                 } else {
-                    render_provider(self, ui, &mut clear);
+                    render_provider(self, ui, &mut request_clear);
                     ui.add_space(6.);
-                    render_security(self, ui, &mut reset_permissions, &mut selective_reset);
+                    render_security(
+                        self,
+                        ui,
+                        &mut request_reset_permissions,
+                        &mut selective_reset,
+                    );
                 }
                 crate::ui_widgets::error_notification(ui, &self.settings_error);
                 crate::ui_widgets::bottom_actions(ui, |ui| {
@@ -7009,6 +7050,60 @@ impl Manager {
                     );
                 });
             });
+        if request_clear {
+            self.pending_settings_confirm = Some(PendingSettingsConfirm::ClearApiKey);
+        } else if request_reset_permissions {
+            self.pending_settings_confirm = Some(PendingSettingsConfirm::ResetAllPermissions);
+        }
+        if let Some(confirm_kind) = self.pending_settings_confirm {
+            let (title_key, body_key, confirm_btn_key) = match confirm_kind {
+                PendingSettingsConfirm::ClearApiKey => (
+                    "msg.43c89af66bce9705",
+                    "msg.2763f994a8a74699",
+                    "msg.43c89af66bce9705",
+                ),
+                PendingSettingsConfirm::ResetAllPermissions => (
+                    "msg.91543570b9e748ea",
+                    "msg.e2ad42fe243f19f0",
+                    "msg.91543570b9e748ea",
+                ),
+            };
+            let mut confirm_open = true;
+            let mut confirm_yes = false;
+            let mut confirm_cancel = false;
+            crate::ui_dialogs::Window::new(title_key)
+                .id(egui::Id::unique(("ai-settings-confirm", confirm_kind as u8)))
+                .open(&mut confirm_open)
+                .modal(true)
+                .compact_modal()
+                .collapsible(false)
+                .show(ctx, |ui| {
+                    ui.add(
+                        egui::Label::new(crate::i18n::text(body_key))
+                            .wrap_mode(egui::TextWrapMode::Wrap),
+                    );
+                    crate::ui_widgets::dialog_actions(ui, |ui| {
+                        confirm_cancel = ui
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
+                            .clicked();
+                        confirm_yes = crate::ui_widgets::destructive_enabled(
+                            ui,
+                            true,
+                            crate::i18n::text(confirm_btn_key),
+                        )
+                        .clicked();
+                    });
+                });
+            if confirm_yes {
+                self.pending_settings_confirm = None;
+                match confirm_kind {
+                    PendingSettingsConfirm::ClearApiKey => clear = true,
+                    PendingSettingsConfirm::ResetAllPermissions => reset_permissions = true,
+                }
+            } else if confirm_cancel || !confirm_open {
+                self.pending_settings_confirm = None;
+            }
+        }
         if let Some((scope, kind)) = selective_reset {
             match self.reset_permission(&scope, kind) {
                 Ok(_) => self.settings_error.clear(),
@@ -7148,6 +7243,7 @@ impl Manager {
         } else if cancel || !open {
             self.settings_visible = false;
             self.pending_enable_after_settings = None;
+            self.pending_settings_confirm = None;
             self.draft = self.config.clone();
             self.key_draft = Zeroizing::new(String::new());
             self.save_key = true;
@@ -7461,18 +7557,14 @@ impl Manager {
                     ui.checkbox(&mut remember, crate::i18n::text("msg.0142fc094d675d75"));
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         refuse = ui
-                            .add(egui::Button::new(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).small())
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked();
-                        allow = ui
-                            .add_enabled(
-                                accepted,
-                                crate::ui_widgets::primary_button(
-                                    ui,
-                                    crate::i18n::text("msg.061fb95e1d58576c"),
-                                )
-                                .small(),
-                            )
-                            .clicked();
+                        allow = crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.061fb95e1d58576c"),
+                            accepted,
+                        )
+                        .clicked();
                     });
                 });
             if allow {
@@ -7543,9 +7635,10 @@ impl Manager {
                         "msg.a3b7271094def3d7",
                         proposal.danger_rating
                     ));
-                    if self.config.needs_confirmation(proposal.danger_rating) {
+                    let high_danger = self.config.needs_confirmation(proposal.danger_rating);
+                    if high_danger {
                         ui.colored_label(
-                            egui::Color32::LIGHT_RED,
+                            ui.visuals().error_fg_color,
                             crate::i18n::text("msg.89f981b2a3e54dfb"),
                         );
                     } else {
@@ -7558,17 +7651,23 @@ impl Manager {
                     ui.label(crate::i18n::text("msg.f212ce5b192fcbfa"));
                     crate::ui_widgets::dialog_actions(ui, |ui| {
                         refuse = ui
-                            .add(egui::Button::new(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).small())
+                            .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked();
-                        allow = ui
-                            .add(
-                                crate::ui_widgets::primary_button(
-                                    ui,
-                                    crate::i18n::text("msg.ad24368ddefb05bb"),
-                                )
-                                .small(),
+                        allow = if high_danger {
+                            crate::ui_widgets::destructive_enabled(
+                                ui,
+                                true,
+                                crate::i18n::text("msg.ad24368ddefb05bb"),
                             )
-                            .clicked();
+                            .clicked()
+                        } else {
+                            crate::ui_widgets::primary_enabled(
+                                ui,
+                                crate::i18n::text("msg.ad24368ddefb05bb"),
+                                true,
+                            )
+                            .clicked()
+                        };
                     });
                 });
             if allow {

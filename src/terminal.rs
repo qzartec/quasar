@@ -1163,6 +1163,12 @@ impl Terminal {
         self.shell_tag = "ssh";
         self.startup = profile.startup_macro;
         self.is_prod_env = crate::env_labels::is_prod_environment(&profile.environment, None);
+        self.compatibility.line_mode = profile.options.line_input;
+        self.compatibility.echo = profile.options.local_echo;
+        self.compatibility.newlines.cr_before_lf = profile.options.cr_before_lf;
+        self.compatibility.newlines.lf_after_cr = profile.options.lf_after_cr;
+        self.compatibility.block_alternate = profile.options.block_alternate;
+        self.compatibility.allow_history_clear = profile.options.allow_history_clear;
         self.inline_images.set_user_enabled(
             self.inline_graphics_user_enabled,
             self.is_prod_env,
@@ -1176,6 +1182,100 @@ impl Terminal {
             ));
         }
         self.ssh_directory = Some(crate::terminal_directory::Directory::new(profile));
+        self.apply_ssh_profile_highlight_override();
+    }
+
+    pub fn apply_ssh_profile_highlight_override(&mut self) {
+        let Some(options) = self.ssh_options() else {
+            return;
+        };
+        match options.highlight {
+            crate::ssh_options::Highlight::Inherit => {}
+            crate::ssh_options::Highlight::Plain => self.set_highlight_enabled(false),
+            crate::ssh_options::Highlight::Standard | crate::ssh_options::Highlight::Custom => {
+                self.set_highlight_enabled(true);
+            }
+        }
+    }
+
+    pub fn apply_ssh_profile_settings(
+        &mut self,
+        profile: &crate::session::Session,
+        global_highlight_enabled: bool,
+    ) {
+        self.compatibility.line_mode = profile.options.line_input;
+        self.compatibility.echo = profile.options.local_echo;
+        self.compatibility.newlines.cr_before_lf = profile.options.cr_before_lf;
+        self.compatibility.newlines.lf_after_cr = profile.options.lf_after_cr;
+        self.compatibility.block_alternate = profile.options.block_alternate;
+        self.compatibility.allow_history_clear = profile.options.allow_history_clear;
+        if !self.requires_utf8() {
+            let _ = self.set_encoding(profile.encoding);
+        }
+        let hl_enabled = match profile.options.highlight {
+            crate::ssh_options::Highlight::Inherit => global_highlight_enabled,
+            crate::ssh_options::Highlight::Plain => false,
+            crate::ssh_options::Highlight::Standard | crate::ssh_options::Highlight::Custom => true,
+        };
+        self.set_highlight_enabled(hl_enabled);
+        if let Some(directory) = &mut self.ssh_directory {
+            directory.profile.encoding = profile.encoding;
+            directory.profile.options.line_input = profile.options.line_input;
+            directory.profile.options.local_echo = profile.options.local_echo;
+            directory.profile.options.cr_before_lf = profile.options.cr_before_lf;
+            directory.profile.options.lf_after_cr = profile.options.lf_after_cr;
+            directory.profile.options.block_alternate = profile.options.block_alternate;
+            directory.profile.options.allow_history_clear = profile.options.allow_history_clear;
+            directory.profile.options.highlight = profile.options.highlight;
+            directory.profile.options.keywords = profile.options.keywords.clone();
+        }
+        if let Some(origin) = &mut self.ssh_fallback_origin_profile {
+            origin.encoding = profile.encoding;
+            origin.options.line_input = profile.options.line_input;
+            origin.options.local_echo = profile.options.local_echo;
+            origin.options.cr_before_lf = profile.options.cr_before_lf;
+            origin.options.lf_after_cr = profile.options.lf_after_cr;
+            origin.options.block_alternate = profile.options.block_alternate;
+            origin.options.allow_history_clear = profile.options.allow_history_clear;
+            origin.options.highlight = profile.options.highlight;
+            origin.options.keywords = profile.options.keywords.clone();
+        }
+    }
+
+    pub fn sync_settings_to_ssh_profile(
+        &mut self,
+        highlight_changed: bool,
+    ) -> Option<crate::session::Session> {
+        let encoding = self.encoding();
+        let line_input = self.compatibility.line_mode;
+        let local_echo = self.compatibility.echo;
+        let cr_before_lf = self.compatibility.newlines.cr_before_lf;
+        let lf_after_cr = self.compatibility.newlines.lf_after_cr;
+        let block_alternate = self.compatibility.block_alternate;
+        let allow_history_clear = self.compatibility.allow_history_clear;
+        let highlight_enabled = self.highlight_enabled();
+        let apply = |profile: &mut crate::session::Session| {
+            profile.encoding = encoding;
+            profile.options.line_input = line_input;
+            profile.options.local_echo = local_echo;
+            profile.options.cr_before_lf = cr_before_lf;
+            profile.options.lf_after_cr = lf_after_cr;
+            profile.options.block_alternate = block_alternate;
+            profile.options.allow_history_clear = allow_history_clear;
+            if highlight_changed {
+                if !highlight_enabled {
+                    profile.options.highlight = crate::ssh_options::Highlight::Plain;
+                } else if profile.options.highlight == crate::ssh_options::Highlight::Plain {
+                    profile.options.highlight = crate::ssh_options::Highlight::Standard;
+                }
+            }
+        };
+        if let Some(origin) = &mut self.ssh_fallback_origin_profile {
+            apply(origin);
+        }
+        let directory = self.ssh_directory.as_mut()?;
+        apply(&mut directory.profile);
+        Some(directory.profile.clone())
     }
 
     pub fn set_ssh_session_nonce(&mut self, nonce: String) {
@@ -2336,6 +2436,8 @@ impl Terminal {
                             self.compatibility.echo = options.local_echo;
                             self.compatibility.newlines.cr_before_lf = options.cr_before_lf;
                             self.compatibility.newlines.lf_after_cr = options.lf_after_cr;
+                            self.compatibility.block_alternate = options.block_alternate;
+                            self.compatibility.allow_history_clear = options.allow_history_clear;
                             if !options.log_path.is_empty() {
                                 self.log
                                     .start_profile_log(std::path::PathBuf::from(&options.log_path));

@@ -1065,6 +1065,7 @@ impl Manager {
             crate::ui_dialogs::Window::new("msg.a53e03c0df86e072")
                 .id(egui::Id::unique("known-hosts-delete-confirm"))
                 .modal(true)
+                .compact_modal()
                 .collapsible(false)
                 .open(&mut modal_open)
                 .default_width(480.0)
@@ -1078,8 +1079,9 @@ impl Manager {
                         cancelled = ui
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked();
-                        confirmed = crate::ui_widgets::primary_action(
+                        confirmed = crate::ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.5f3a315499cbb8cf"),
                         )
                         .clicked();

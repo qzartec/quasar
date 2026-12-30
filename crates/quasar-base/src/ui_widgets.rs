@@ -5,7 +5,10 @@ pub const RAIL_CONTROL: f32 = 42.0;
 pub const GAP: f32 = 6.0;
 pub const PANEL_SPLITTER_PADDING: f32 = 5.0;
 pub const PANEL_SPLITTER_GAP: f32 = GAP + 2.0 * PANEL_SPLITTER_PADDING;
-pub const BUTTON_BORDER: egui::Color32 = egui::Color32::from_rgb(37, 69, 42);
+pub const BUTTON_BORDER: egui::Color32 = egui::Color32::from_rgb(68, 118, 76);
+pub const DESTRUCTIVE_FILL: egui::Color32 = egui::Color32::from_rgb(124, 30, 34);
+pub const DESTRUCTIVE_BORDER: egui::Color32 = egui::Color32::from_rgb(208, 78, 82);
+pub const DESTRUCTIVE_TEXT: egui::Color32 = egui::Color32::from_rgb(255, 240, 240);
 
 #[cfg(any(test, feature = "test-support"))]
 pub fn run_test_frame(
@@ -389,7 +392,9 @@ pub fn show_notifications(ctx: &egui::Context) {
                 item.message.as_str()
             };
             let remaining = (item.until - now).max(0.0);
-            let alpha = if item.fade {
+            let reduced_motion = ctx.global_style().animation_time <= 0.0;
+            let should_fade = item.fade && !reduced_motion;
+            let alpha = if should_fade {
                 let total = (item.until - item.started_at).max(0.1);
                 let hold = (total * 0.25).min(0.7);
                 let fade_window = (total - hold).max(0.1);
@@ -417,7 +422,7 @@ pub fn show_notifications(ctx: &egui::Context) {
                 .show(ctx, |ui| {
                     ui.set_max_width(max_w);
                     let mut frame = egui::Frame::popup(ui.style()).inner_margin(10.);
-                    if item.fade && alpha < 1.0 {
+                    if should_fade && alpha < 1.0 {
                         frame.fill = frame.fill.gamma_multiply(alpha);
                         frame.stroke.color = frame.stroke.color.gamma_multiply(alpha);
                         frame.shadow.color = frame.shadow.color.gamma_multiply(alpha);
@@ -431,7 +436,7 @@ pub fn show_notifications(ctx: &egui::Context) {
                         );
                     });
                 });
-            let next_delay = if item.fade {
+            let next_delay = if should_fade {
                 std::time::Duration::from_millis(33)
                     .min(std::time::Duration::from_secs_f64(remaining.max(0.001)))
             } else {
@@ -455,13 +460,20 @@ pub fn editor_save_badge(ui: &mut Ui, saving: bool, saved_at: Option<f64>) {
         if elapsed >= 3.0 {
             return;
         }
-        let alpha = if elapsed <= 1.5 {
+        let reduced_motion = ui.style().animation_time <= 0.0;
+        let alpha = if reduced_motion || elapsed <= 1.5 {
             1.0
         } else {
             ((3.0 - elapsed) / 1.5).clamp(0.0, 1.0) as f32
         };
-        ui.ctx()
-            .request_repaint_after(std::time::Duration::from_millis(33));
+        if reduced_motion {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(
+                (3.0 - elapsed).max(0.001),
+            ));
+        } else {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(33));
+        }
         (
             crate::i18n::text("msg.2fe8f2fd72439d26"),
             egui::Color32::from_rgb(80, 225, 115),
@@ -596,6 +608,7 @@ pub fn button_enabled(ui: &mut Ui, enabled: bool, label: impl Into<egui::WidgetT
     let label_text = wt.text().to_owned();
     let button = egui::Button::new(wt);
     let mut response = ui.add_enabled(effective, if effective { button } else { button.sense(Sense::hover()) });
+    paint_button_focus_ring_if_focused(ui, response.rect, 4.0, effective && response.has_focus());
     let auto_id = crate::ui_automation::register_node(
         ui.ctx(),
         None,
@@ -3279,15 +3292,18 @@ pub fn clamp_response_to_rect(ui: &Ui, rect: egui::Rect, response: &mut Response
     inside
 }
 
-fn paint_button_focus_ring(ui: &mut Ui, rect: egui::Rect, rounding: f32, has_focus: bool) {
-    if !has_focus {
-        return;
-    }
-    ui.scroll_to_rect(rect, None);
+pub fn paint_button_focus_ring(ui: &egui::Ui, rect: egui::Rect, corner_radius: f32) {
     let color = ui.visuals().selection.stroke.color;
+    let inner_sep = egui::Color32::from_rgba_unmultiplied(8, 12, 10, 230);
     ui.painter().rect_stroke(
         rect,
-        rounding,
+        corner_radius,
+        Stroke::new(1.0, inner_sep),
+        egui::StrokeKind::Outside,
+    );
+    ui.painter().rect_stroke(
+        rect.expand(1.0),
+        corner_radius + 1.0,
         Stroke::new(2.0, color),
         egui::StrokeKind::Outside,
     );
@@ -3295,6 +3311,19 @@ fn paint_button_focus_ring(ui: &mut Ui, rect: egui::Rect, rounding: f32, has_foc
     ui.ctx().data_mut(|data| {
         data.insert_temp(egui::Id::unique("b1-last-focus-ring-rect"), rect);
     });
+}
+
+fn paint_button_focus_ring_if_focused(
+    ui: &mut Ui,
+    rect: egui::Rect,
+    corner_radius: f32,
+    has_focus: bool,
+) {
+    if !has_focus {
+        return;
+    }
+    ui.scroll_to_rect(rect, None);
+    paint_button_focus_ring(ui, rect, corner_radius);
 }
 
 pub fn icon_button_with_disabled_reason(
@@ -3347,7 +3376,7 @@ pub fn rail_icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool, enable
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 16),
             );
         }
-        paint_button_focus_ring(ui, bg, 6.0, effective && response.has_focus());
+        paint_button_focus_ring_if_focused(ui, bg, 6.0, effective && response.has_focus());
         let color = if !effective {
             egui::Color32::from_rgb(82, 88, 96)
         } else if active {
@@ -3404,7 +3433,7 @@ pub fn rail_taskbar_icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             );
         }
-        paint_button_focus_ring(ui, bg, 5.0, effective && response.has_focus());
+        paint_button_focus_ring_if_focused(ui, bg, 5.0, effective && response.has_focus());
         let color = if !effective {
             egui::Color32::from_rgb(82, 88, 96)
         } else if active {
@@ -3429,9 +3458,9 @@ pub fn rail_taskbar_icon_button(ui: &mut Ui, icon: Icon, tip: &str, active: bool
 pub fn rail_scroll_arrow_button(ui: &mut Ui, up: bool, tip: &str, enabled: bool) -> Response {
     let effective = enabled && ui.is_enabled();
     let sense = if effective { Sense::click() } else { Sense::hover() };
-    let (id, allocated) = ui.allocate_space(egui::vec2(RAIL_CONTROL, 18.0));
-    let slot = egui::Rect::from_min_size(allocated.min, egui::vec2(RAIL_CONTROL, 18.0));
-    let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(CONTROL, 16.0));
+    let (id, allocated) = ui.allocate_space(egui::vec2(RAIL_CONTROL, 24.0));
+    let slot = egui::Rect::from_min_size(allocated.min, egui::vec2(RAIL_CONTROL, 24.0));
+    let rect = egui::Rect::from_center_size(slot.center(), egui::vec2(CONTROL, 24.0));
     let mut response = ui.interact(rect, id, sense);
     let inside = clamp_response_to_rect(ui, rect, &mut response);
     let hovered = effective && response.hovered() && inside;
@@ -3443,6 +3472,7 @@ pub fn rail_scroll_arrow_button(ui: &mut Ui, up: bool, tip: &str, enabled: bool)
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 18),
             );
         }
+        paint_button_focus_ring_if_focused(ui, rect, 4.0, effective && response.has_focus());
         let color = if !effective {
             egui::Color32::from_rgb(72, 78, 86)
         } else if hovered {
@@ -3482,7 +3512,8 @@ pub fn pulsing_icon_button(
     enabled: bool,
     animate: bool,
 ) -> Response {
-    let pulse = if animate {
+    let reduced_motion = ui.style().animation_time <= 0.0;
+    let pulse = if animate && !reduced_motion {
         ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
         let phase = ui.input(|input| input.time) * std::f64::consts::PI / 1.4;
         0.25 + 0.75 * phase.sin().powi(2) as f32
@@ -3663,7 +3694,7 @@ fn sized_icon_button_inner(
                 visuals.bg_stroke,
                 egui::StrokeKind::Inside,
             );
-            paint_button_focus_ring(ui, background, 5.0, effective && response.has_focus());
+            paint_button_focus_ring_if_focused(ui, background, 5.0, effective && response.has_focus());
             let icon_rect = rect
                 .shrink(size * (0.25 - 0.07 * pulse))
                 .translate(egui::vec2(
@@ -3737,7 +3768,7 @@ pub fn labeled_icon_button(
                 visuals.bg_stroke,
                 egui::StrokeKind::Inside,
             );
-            paint_button_focus_ring(ui, background, 5.0, effective && response.has_focus());
+            paint_button_focus_ring_if_focused(ui, background, 5.0, effective && response.has_focus());
             let icon_rect = egui::Rect::from_center_size(
                 egui::pos2(rect.left() + 1.5 + CONTROL / 2., rect.center().y),
                 egui::Vec2::splat(icon_size),
@@ -3934,11 +3965,17 @@ pub fn upward_submenu_with_width(
                 .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
         }
 
-        let amount = ui.ctx().animate_bool_with_time(
-            response.id.with("tree-dot"),
-            is_open || response.hovered(),
-            0.10,
-        );
+        let anim_time = ui.style().animation_time;
+        let active_dot = is_open || response.hovered();
+        let amount = if anim_time <= 0.0 {
+            if active_dot { 1.0 } else { 0.0 }
+        } else {
+            ui.ctx().animate_bool_with_time(
+                response.id.with("tree-dot"),
+                active_dot,
+                0.10_f32.min(anim_time),
+            )
+        };
         let x = rect.left() + 7.;
         let weak = ui.visuals().weak_text_color();
         ui.painter().line_segment(
@@ -5200,7 +5237,7 @@ pub fn tab_strip_with_split(
             .rposition(|(id, _)| s.tab_ids.contains(id))
     });
     let has_split_tabs = last_split_strip_idx.is_some();
-    const SPLIT_GROUP_CLOSE_SLOT_W: f32 = 20.0;
+    const SPLIT_GROUP_CLOSE_SLOT_W: f32 = 26.0;
     const SPLIT_GROUP_PAD_X: f32 = 4.0;
     const SPLIT_GROUP_PAD_Y: f32 = 3.0;
     let strip_h = if has_split_tabs {
@@ -5718,7 +5755,7 @@ pub fn tab_strip_with_split(
                                         Stroke::new(2.0_f32, SPLIT_GROUP_FRAME_COLOR),
                                         egui::StrokeKind::Inside,
                                     );
-                                    let close_size = 16.0_f32;
+                                    let close_size = 24.0_f32;
                                     let close_right = split_group_close_slot
                                         .map_or(frame_rect.right() - 2.0, |slot| slot.right());
                                     let split_close_rect = egui::Rect::from_min_size(
@@ -5787,9 +5824,15 @@ pub fn tab_strip_with_split(
                                         Stroke::new(1.0_f32, badge_border),
                                         egui::StrokeKind::Inside,
                                     );
+                                    paint_button_focus_ring_if_focused(
+                                        ui,
+                                        split_close_rect,
+                                        4.0,
+                                        split_close_resp.has_focus(),
+                                    );
                                     paint_icon(
                                         ui,
-                                        split_close_rect.shrink(3.5),
+                                        split_close_rect.shrink(6.0),
                                         Icon::Close,
                                         Stroke::new(1.5_f32, icon_color),
                                     );
@@ -6355,7 +6398,9 @@ pub fn primary_button(ui: &Ui, label: &str) -> egui::Button<'static> {
 
 pub fn primary_action(ui: &mut Ui, label: &str) -> Response {
     let button = primary_button(ui, label);
-    ui.add(button)
+    let response = ui.add(button);
+    paint_button_focus_ring_if_focused(ui, response.rect, 4.0, ui.is_enabled() && response.has_focus());
+    response
 }
 
 pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
@@ -6369,6 +6414,7 @@ pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
             button.sense(Sense::hover())
         },
     );
+    paint_button_focus_ring_if_focused(ui, response.rect, 4.0, effective && response.has_focus());
     let auto_id = crate::ui_automation::register_node(
         ui.ctx(),
         None,
@@ -6395,6 +6441,62 @@ pub fn primary_enabled(ui: &mut Ui, label: &str, enabled: bool) -> Response {
     if !effective || invoked {
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::Role::Button, effective, label)
+        });
+    }
+    response
+}
+
+pub fn destructive_button(label: impl Into<egui::WidgetText>) -> egui::Button<'static> {
+    let wt: egui::WidgetText = label.into();
+    egui::Button::new(egui::RichText::new(wt.text().to_owned()).color(DESTRUCTIVE_TEXT))
+        .fill(DESTRUCTIVE_FILL)
+        .stroke(Stroke::new(1.0_f32, DESTRUCTIVE_BORDER))
+}
+
+pub fn destructive_enabled(
+    ui: &mut egui::Ui,
+    enabled: bool,
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    let effective = enabled && ui.is_enabled();
+    let wt: egui::WidgetText = label.into();
+    let label_text = wt.text().to_owned();
+    let button = destructive_button(wt);
+    let mut response = ui.add_enabled(
+        effective,
+        if effective {
+            button
+        } else {
+            button.sense(Sense::hover())
+        },
+    );
+    paint_button_focus_ring_if_focused(ui, response.rect, 4.0, effective && response.has_focus());
+    let auto_id = crate::ui_automation::register_node(
+        ui.ctx(),
+        None,
+        None,
+        crate::ui_automation::UiRole::Button,
+        &label_text,
+        &response,
+        false,
+        None,
+        crate::ui_automation::UiNodeSecurityClass::Public,
+    );
+    let invoked = !auto_id.is_empty()
+        && crate::ui_automation::take_invoke_for(
+            ui.ctx(),
+            &auto_id,
+            crate::ui_automation::UiNodeSecurityClass::Public,
+            effective,
+        );
+    if invoked && effective {
+        response
+            .flags
+            .insert(egui::response::Flags::FAKE_PRIMARY_CLICKED);
+    }
+    if !effective || invoked {
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::Role::Button, effective, &label_text)
         });
     }
     response
@@ -6940,7 +7042,7 @@ pub fn table_header_row(
                 egui::Color32::from_rgba_unmultiplied(255, 255, 255, 14),
             );
         }
-        paint_button_focus_ring(ui, click_rect.shrink(1.0), 2.0, col.sortable && resp.has_focus());
+        paint_button_focus_ring_if_focused(ui, click_rect.shrink(1.0), 2.0, col.sortable && resp.has_focus());
 
         let is_sorted = active_sort.filter(|(idx, _)| *idx == col_idx);
         let label_text = match is_sorted {
@@ -7206,24 +7308,24 @@ fn plaque_with_env(
     let galley = ui
         .painter()
         .layout_no_wrap(title.to_owned(), font, ui.visuals().text_color());
-    let pin_reserve = if show_pin { 22.0_f32 } else { 0.0_f32 };
+    let pin_reserve = if show_pin { 26.0_f32 } else { 0.0_f32 };
     let env_reserve = env
         .filter(|e| !e.is_none())
         .map_or(0.0_f32, |e| {
             (crate::env_labels::badge_size(ui, e).x + 6.0_f32).min(86.0_f32)
         });
     let width = width
-        .unwrap_or_else(|| (galley.size().x + 46.0_f32 + pin_reserve + env_reserve).min(280.0_f32));
+        .unwrap_or_else(|| (galley.size().x + 48.0_f32 + pin_reserve + env_reserve).min(280.0_f32));
     let (rect, _) = ui.allocate_exact_size(egui::vec2(width, 36.0), Sense::hover());
     let pin_rect = show_pin.then(|| {
         egui::Rect::from_min_size(
-            egui::pos2(rect.left() + 4.0, rect.center().y - 10.0),
-            egui::vec2(20.0, 20.0),
+            egui::pos2(rect.left() + 4.0, rect.center().y - 12.0),
+            egui::vec2(24.0, 24.0),
         )
     });
     let close_rect = egui::Rect::from_min_size(
-        egui::pos2(rect.right() - 26.0, rect.top() + 3.0),
-        egui::vec2(22.0, 22.0),
+        egui::pos2(rect.right() - 28.0, rect.center().y - 12.0),
+        egui::vec2(24.0, 24.0),
     );
     let title_left = pin_rect.map_or(rect.left(), |r| r.right() + 2.0);
     let title_rect = egui::Rect::from_min_max(
@@ -7346,8 +7448,8 @@ fn plaque_with_env(
     });
     let close = close.on_hover_text(tip);
     let visuals = ui.style().interact_selectable(&response, selected);
-    let ended_fill = egui::Color32::from_rgb(58, 60, 64);
-    let ended_ink = egui::Color32::from_rgb(138, 142, 148);
+    let ended_fill = egui::Color32::from_rgb(46, 48, 52);
+    let ended_ink = egui::Color32::from_rgb(196, 200, 206);
     let pulse_green = reconnected && !selected && !ended;
     let (mut fill, mut stroke, text_color) = if pulse_green {
         let reduced_motion = ui.style().animation_time <= 0.0;
@@ -7373,7 +7475,7 @@ fn plaque_with_env(
     } else if ended {
         (
             ended_fill,
-            Stroke::new(1.0_f32, egui::Color32::from_rgb(96, 100, 106)),
+            Stroke::new(1.0_f32, egui::Color32::from_rgb(122, 126, 134)),
             ended_ink,
         )
     } else if env.is_some_and(|e| e.is_prod()) && selected {
@@ -7407,6 +7509,7 @@ fn plaque_with_env(
         stroke,
         egui::StrokeKind::Inside,
     );
+    paint_button_focus_ring_if_focused(ui, rect.shrink(1.0), 5.0, response.has_focus());
     if let (Some(r), Some(pr)) = (pin_rect, &pin_resp) {
         if pr.hovered() {
             let pvis = ui.style().interact(pr);
@@ -7418,6 +7521,7 @@ fn plaque_with_env(
                 egui::StrokeKind::Inside,
             );
         }
+        paint_button_focus_ring_if_focused(ui, r.shrink(1.0), 4.0, pr.has_focus());
         let pin_color = if pinned {
             egui::Color32::from_rgb(245, 168, 72)
         } else if pr.hovered() {
@@ -7425,7 +7529,7 @@ fn plaque_with_env(
         } else {
             ui.visuals().weak_text_color()
         };
-        paint_icon(ui, r.shrink(3.5), Icon::Pin, Stroke::new(1.4_f32, pin_color));
+        paint_icon(ui, r.shrink(5.5), Icon::Pin, Stroke::new(1.4_f32, pin_color));
     }
     let mut text_rect = title_rect.shrink2(egui::vec2(6.0, 0.0));
     if let Some(env_badge) = env.filter(|e| !e.is_none()) {
@@ -7459,12 +7563,18 @@ fn plaque_with_env(
             egui::StrokeKind::Inside,
         );
     }
+    paint_button_focus_ring_if_focused(
+        ui,
+        close_rect.shrink(1.0),
+        4.0,
+        !pinned && close.has_focus(),
+    );
     let close_stroke = if pinned {
         Stroke::new(1.2_f32, ui.visuals().weak_text_color().gamma_multiply(0.35))
     } else {
         ui.style().interact(&close).fg_stroke
     };
-    paint_icon(ui, close_rect.shrink(4.0), action, close_stroke);
+    paint_icon(ui, close_rect.shrink(5.0), action, close_stroke);
     (response.on_hover_text(title), close, pin_resp)
 }
 
@@ -7556,6 +7666,7 @@ pub fn icon_label_elided(
         galley,
         visuals.text_color(),
     );
+    paint_button_focus_ring_if_focused(ui, rect.shrink(1.5), 4.0, effective && response.has_focus());
     (response, elided)
 }
 
@@ -7819,20 +7930,43 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             ], stroke));
         }
         Icon::Ai => {
-            // Sparkle star silhouette without fixed "AI" letters.
-            line(&[
-                (8.0, 1.5),
-                (9.6, 6.4),
-                (14.5, 8.0),
-                (9.6, 9.6),
-                (8.0, 14.5),
-                (6.4, 9.6),
-                (1.5, 8.0),
-                (6.4, 6.4),
-                (8.0, 1.5),
-            ]);
-            line(&[(12.8, 1.8), (12.8, 4.2)]);
-            line(&[(11.6, 3.0), (14.0, 3.0)]);
+            let alpha = if ui.is_enabled() { 255 } else { 105 };
+            let fill_alpha = if ui.is_enabled() { 72 } else { 28 };
+            let primary = egui::Color32::from_rgba_unmultiplied(168, 118, 255, alpha);
+            let fill = egui::Color32::from_rgba_unmultiplied(148, 92, 255, fill_alpha);
+            let cyan = egui::Color32::from_rgba_unmultiplied(56, 189, 248, alpha);
+            let gold = egui::Color32::from_rgba_unmultiplied(250, 204, 21, alpha);
+            let star = vec![
+                p(7.6, 1.4),
+                p(9.2, 6.2),
+                p(13.8, 8.0),
+                p(9.2, 9.8),
+                p(7.6, 14.6),
+                p(6.0, 9.8),
+                p(1.4, 8.0),
+                p(6.0, 6.2),
+            ];
+            let center = p(7.6, 8.0);
+            for idx in 0..star.len() {
+                let next = (idx + 1) % star.len();
+                ui.painter().add(egui::Shape::convex_polygon(
+                    vec![center, star[idx], star[next]],
+                    fill,
+                    Stroke::NONE,
+                ));
+            }
+            ui.painter()
+                .add(egui::Shape::closed_line(star, Stroke::new(1.5_f32, primary)));
+            let cyan_stroke = Stroke::new(1.5_f32, cyan);
+            ui.painter()
+                .line_segment([p(13.0, 1.4), p(13.0, 4.6)], cyan_stroke);
+            ui.painter()
+                .line_segment([p(11.4, 3.0), p(14.6, 3.0)], cyan_stroke);
+            let gold_stroke = Stroke::new(1.4_f32, gold);
+            ui.painter()
+                .line_segment([p(12.8, 11.6), p(12.8, 14.2)], gold_stroke);
+            ui.painter()
+                .line_segment([p(11.5, 12.9), p(14.1, 12.9)], gold_stroke);
         }
         Icon::HistoryBubble => {
             // Clock with counter-clockwise history arrow (distinct from chat bubble).
@@ -7952,32 +8086,47 @@ pub fn paint_icon(ui: &Ui, rect: egui::Rect, icon: Icon, stroke: Stroke) {
             ]);
         }
         Icon::Reconnect => {
-            // Plug/socket at left-bottom.
-            line(&[(2.0, 9.0), (2.0, 13.2), (6.2, 13.2)]);
-            line(&[(1.8, 13.4), (0.8, 14.4)]);
-            line(&[(4.0, 7.6), (5.5, 9.1)]);
-            line(&[(6.0, 9.6), (7.5, 11.1)]);
-            // Circular arrow arcing around top-right.
-            let center = p(8.6, 7.8);
-            let radius = rect.width() * 0.34;
-            let a0 = -std::f32::consts::PI * 0.95;
-            let a1 = std::f32::consts::PI * 0.35;
-            let steps = 16usize;
-            let pts: Vec<egui::Pos2> = (0..=steps)
-                .map(|i| {
-                    let t = i as f32 / steps as f32;
-                    let a = a0 + (a1 - a0) * t;
-                    egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
-                })
-                .collect();
-            let tip = *pts.last().unwrap();
-            ui.painter().add(egui::Shape::line(pts, stroke));
-            let arrow_len = rect.width() * 0.2;
+            let center = p(8.0, 8.0);
+            let radius = rect.width() * 0.36;
+            let arrow_len = rect.width() * 0.21;
+            let draw_arc = |a0: f32, a1: f32| {
+                let steps = 14usize;
+                let pts: Vec<egui::Pos2> = (0..=steps)
+                    .map(|i| {
+                        let t = i as f32 / steps as f32;
+                        let a = a0 + (a1 - a0) * t;
+                        egui::pos2(center.x + a.cos() * radius, center.y + a.sin() * radius)
+                    })
+                    .collect();
+                ui.painter().add(egui::Shape::line(pts, stroke));
+            };
+            let top_start = -std::f32::consts::PI * 0.85;
+            let top_end = -std::f32::consts::PI * 0.10;
+            draw_arc(top_start, top_end);
+            let top_tip = egui::pos2(
+                center.x + top_end.cos() * radius,
+                center.y + top_end.sin() * radius,
+            );
             ui.painter().add(egui::Shape::line(
                 vec![
-                    egui::pos2(tip.x - arrow_len * 0.9, tip.y - arrow_len * 0.35),
-                    tip,
-                    egui::pos2(tip.x + arrow_len * 0.2, tip.y - arrow_len * 0.95),
+                    egui::pos2(top_tip.x - arrow_len * 0.95, top_tip.y - arrow_len * 0.15),
+                    top_tip,
+                    egui::pos2(top_tip.x + arrow_len * 0.15, top_tip.y - arrow_len * 0.95),
+                ],
+                stroke,
+            ));
+            let bot_start = std::f32::consts::PI * 0.15;
+            let bot_end = std::f32::consts::PI * 0.90;
+            draw_arc(bot_start, bot_end);
+            let bot_tip = egui::pos2(
+                center.x + bot_end.cos() * radius,
+                center.y + bot_end.sin() * radius,
+            );
+            ui.painter().add(egui::Shape::line(
+                vec![
+                    egui::pos2(bot_tip.x + arrow_len * 0.95, bot_tip.y + arrow_len * 0.15),
+                    bot_tip,
+                    egui::pos2(bot_tip.x - arrow_len * 0.15, bot_tip.y + arrow_len * 0.95),
                 ],
                 stroke,
             ));

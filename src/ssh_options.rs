@@ -114,6 +114,10 @@ pub struct Options {
     pub cr_before_lf: bool,
     pub lf_after_cr: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub block_alternate: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub allow_history_clear: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub allow_legacy_algorithms: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub shell_only: bool,
@@ -161,6 +165,8 @@ impl Default for Options {
             local_echo: false,
             cr_before_lf: false,
             lf_after_cr: false,
+            block_alternate: false,
+            allow_history_clear: false,
             allow_legacy_algorithms: false,
             shell_only: false,
         }
@@ -486,6 +492,11 @@ pub fn terminal_fields(ui: &mut eframe::egui::Ui, options: &mut Options) -> bool
                 ui.checkbox(&mut options.local_echo, text("msg.e2b655e6578325ac"));
                 ui.checkbox(&mut options.cr_before_lf, text("msg.94a0d2480c0998fd"));
                 ui.checkbox(&mut options.lf_after_cr, text("msg.ea09f0e04520b4e5"));
+                ui.checkbox(&mut options.block_alternate, text("msg.2b2c2adfd05d8061"));
+                ui.checkbox(
+                    &mut options.allow_history_clear,
+                    text("msg.40ed4e8b4b92b2b9"),
+                );
             });
         if let Err(error) = options.validate() {
             crate::ui_widgets::error_notification(ui, &error.to_string());

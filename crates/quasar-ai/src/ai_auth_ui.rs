@@ -1558,7 +1558,7 @@ impl Manager {
             return;
         }
         if let Some(reason) = restricted(profile) {
-            ui.colored_label(egui::Color32::YELLOW, reason);
+            ui.colored_label(ui.visuals().warn_fg_color, reason);
             return;
         }
         let cloud = matches!(
@@ -1846,8 +1846,9 @@ impl Manager {
                     {
                         self.delete_confirm = false;
                     }
-                    if crate::ui_widgets::primary_action(
+                    if crate::ui_widgets::destructive_enabled(
                         ui,
+                        true,
                         crate::i18n::text("msg.85d86dc7551b094d"),
                     )
                     .clicked()
@@ -1919,7 +1920,7 @@ impl Manager {
                 if let Some(previous) = review.profile.public_settings.get("account") {
                     if previous != &review.account.subject {
                         ui.colored_label(
-                            egui::Color32::YELLOW,
+                            ui.visuals().warn_fg_color,
                             crate::tr_format!("msg.e8110232e8bcc652", previous = previous),
                         );
                     }

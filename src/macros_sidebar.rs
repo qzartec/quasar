@@ -422,36 +422,32 @@ fn action_table(
     let mut move_down = None;
     let mut kind_change: Option<(usize, usize)> = None;
     let action_count = draft.actions.len();
-    egui::ScrollArea::horizontal()
-        .id_salt("macro-action-table")
-        .auto_shrink([false, true])
-        .show(ui, |ui| {
-            let table_width = ui.available_width().max(320.);
+    let table_width = ui.available_width().max(520.);
+    let mut scroll = egui::ScrollArea::both()
+        .id_salt("macro-action-rows")
+        .auto_shrink([false, false])
+        .max_height(height.max(48.));
+    if appended {
+        scroll = scroll.vertical_scroll_offset(
+            action_count.saturating_sub(1) as f32
+                * (crate::ui_widgets::CONTROL + ui.spacing().item_spacing.y),
+        );
+    }
+    ui.horizontal(|ui| {
+        ui.add_sized([36., 24.], egui::Label::new("№"));
+        ui.add_sized(
+            [145., 24.],
+            egui::Label::new(crate::i18n::text("msg.d4a6795c199fb461")),
+        );
+        ui.label(crate::i18n::text("msg.964f28c342ff5e58"));
+    });
+    scroll.show_rows(
+        ui,
+        crate::ui_widgets::CONTROL,
+        action_count,
+        |ui, range| {
             ui.set_min_width(table_width);
-            ui.horizontal(|ui| {
-                ui.add_sized([36., 24.], egui::Label::new("№"));
-                ui.add_sized(
-                    [145., 24.],
-                    egui::Label::new(crate::i18n::text("msg.d4a6795c199fb461")),
-                );
-                ui.label(crate::i18n::text("msg.964f28c342ff5e58"));
-            });
-            let mut scroll = egui::ScrollArea::vertical()
-                .id_salt("macro-action-rows")
-                .auto_shrink([false, false])
-                .max_height((height - 30.).max(32.));
-            if appended {
-                scroll = scroll.vertical_scroll_offset(
-                    action_count.saturating_sub(1) as f32
-                        * (crate::ui_widgets::CONTROL + ui.spacing().item_spacing.y),
-                );
-            }
-            scroll.show_rows(
-                ui,
-                crate::ui_widgets::CONTROL,
-                action_count,
-                |ui, range| {
-                    for index in range {
+            for index in range {
                         ui.push_id(index, |ui| {
                             if matches!(draft.actions[index], Action::Wait(_)) {
                                 let rect = egui::Rect::from_min_size(
@@ -576,7 +572,6 @@ fn action_table(
                     }
                 },
             );
-        });
     if let Some((index, selected)) = kind_change {
         draft.push_undo();
         draft.actions[index] = match selected {
@@ -621,6 +616,7 @@ impl Manager {
         let idle = self.available_for_startup();
         let mut execute = None;
         let mut open_editor = false;
+        let mut add_macro = false;
         crate::terminal_toolbar::command_menu(ui, crate::ui_widgets::Icon::Macros, crate::i18n::text("msg.29ae685bab4346fe"), |ui| {
             let eligible: Vec<(u64, String, Option<u8>)> = self
                 .library
@@ -634,13 +630,6 @@ impl Manager {
                     egui::RichText::new(crate::i18n::text("msg.fd1ef7e024446c28"))
                         .color(ui.visuals().weak_text_color()),
                 );
-                if ui
-                    .button(crate::i18n::text("msg.031ec2b747b56023"))
-                    .clicked()
-                {
-                    open_editor = true;
-                    ui.close();
-                }
             } else if let Some((terminal, title)) = target.filter(|_| idle) {
                 let row_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
                 let desired_height =
@@ -690,24 +679,36 @@ impl Manager {
                             let _ = ui.add_enabled(false, button);
                         }
                     });
+            }
+            if has_running {
                 ui.separator();
                 if ui
-                    .button(crate::i18n::text("msg.031ec2b747b56023"))
+                    .button(crate::i18n::text("msg.77d8f33b1e06148f"))
                     .clicked()
                 {
-                    open_editor = true;
+                    self.cancel(crate::i18n::text("msg.77d8f33b1e06148f").into());
                     ui.close();
                 }
             }
-            if has_running
-                && ui
-                    .button(crate::i18n::text("msg.77d8f33b1e06148f"))
-                    .clicked()
+            ui.separator();
+            if ui
+                .button(crate::i18n::text("msg.6f59fe838f86f422"))
+                .clicked()
             {
-                self.cancel(crate::i18n::text("msg.77d8f33b1e06148f").into());
+                add_macro = true;
+                ui.close();
+            }
+            if ui
+                .button(crate::i18n::text("msg.031ec2b747b56023"))
+                .clicked()
+            {
+                open_editor = true;
                 ui.close();
             }
         });
+        if add_macro {
+            self.add_terminal_command();
+        }
         if open_editor {
             self.open_editor(ui.ctx());
         }
@@ -963,103 +964,98 @@ impl Manager {
             ))
             .id(egui::Id::unique("macro-command-editor"))
             .open(&mut open)
-            .default_size([1000.0, 650.0])
+            .default_size([760.0, 520.0])
             .body_scroll(false)
             .show(ctx, |ui| {
                 let screen_focused = ui.input(|input| input.raw.focused);
-                let body_height =
-                    (ui.available_height() - crate::ui_widgets::CONTROL - 16.).max(40.);
-                egui::ScrollArea::vertical()
-                    .id_salt("macro-editor-body")
-                    .auto_shrink([false, false])
-                    .max_height(body_height)
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(if draft.modified() {
-                                crate::i18n::text("msg.b1364c3063013bef")
-                            } else {
-                                crate::i18n::text("msg.2fe8f2fd72439d26")
-                            });
-                        });
-                        let name_label = crate::i18n::text("msg.bab0bde172bb008b");
-                        let hotkey_label = crate::i18n::text("msg.383ac4908f3e272c");
-                        let name_label_w = crate::ui_widgets::measure_caption_width(ui, &[name_label]);
-                        let hotkey_label_w =
-                            crate::ui_widgets::measure_caption_width(ui, &[hotkey_label]);
-                        let spacing = ui.spacing().item_spacing.x;
-                        let available = ui.available_width();
-                        let combo_w = 170.0_f32.min((available - hotkey_label_w - spacing - 12.).max(90.));
-                        let hotkey_group_w = hotkey_label_w + combo_w + spacing * 2. + 12.;
-                        let remaining_for_name =
-                            available - name_label_w - hotkey_group_w - spacing * 2.;
-                        let mut render_name = |ui: &mut egui::Ui, width: f32| {
-                            crate::ui_widgets::field_label(ui, name_label);
-                            let name_id = ui.make_persistent_id(("macro-draft-name", draft.id));
-                            let name = crate::ui_widgets::pasteable_singleline_with_id(
-                                ui,
-                                name_id,
-                                egui::TextEdit::singleline(&mut draft.name).desired_width(width),
+                ui.horizontal(|ui| {
+                    ui.label(if draft.modified() {
+                        crate::i18n::text("msg.b1364c3063013bef")
+                    } else {
+                        crate::i18n::text("msg.2fe8f2fd72439d26")
+                    });
+                });
+                let name_label = crate::i18n::text("msg.bab0bde172bb008b");
+                let hotkey_label = crate::i18n::text("msg.383ac4908f3e272c");
+                let name_label_w = crate::ui_widgets::measure_caption_width(ui, &[name_label]);
+                let hotkey_label_w =
+                    crate::ui_widgets::measure_caption_width(ui, &[hotkey_label]);
+                let spacing = ui.spacing().item_spacing.x;
+                let available = ui.available_width();
+                let combo_w = 170.0_f32.min((available - hotkey_label_w - spacing - 12.).max(90.));
+                let hotkey_group_w = hotkey_label_w + combo_w + spacing * 2. + 12.;
+                let remaining_for_name =
+                    available - name_label_w - hotkey_group_w - spacing * 2.;
+                let mut render_name = |ui: &mut egui::Ui, width: f32| {
+                    crate::ui_widgets::field_label(ui, name_label);
+                    let name_id = ui.make_persistent_id(("macro-draft-name", draft.id));
+                    let name = crate::ui_widgets::pasteable_singleline_with_id(
+                        ui,
+                        name_id,
+                        egui::TextEdit::singleline(&mut draft.name).desired_width(width),
+                    );
+                    if screen_focused && *focus_name {
+                        *focus_name = false;
+                        name.request_focus();
+                        let mut state = egui::TextEdit::load_state(ui.ctx(), name.id)
+                            .unwrap_or_default();
+                        state.cursor.set_char_range(Some(
+                            egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(draft.name.chars().count()),
+                            ),
+                        ));
+                        egui::TextEdit::store_state(ui.ctx(), name.id, state);
+                    }
+                };
+                let mut render_hotkey = |ui: &mut egui::Ui, combo_w: f32| {
+                    crate::ui_widgets::field_label(ui, hotkey_label);
+                    egui::ComboBox::from_id_salt("macro-editor-hotkey")
+                        .width(combo_w)
+                        .truncate()
+                        .selected_text(super::hotkey_label(draft.hotkey))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(
+                                &mut draft.hotkey,
+                                None,
+                                crate::i18n::text("msg.ae6bef78e3c5ad94"),
                             );
-                            if screen_focused && *focus_name {
-                                *focus_name = false;
-                                name.request_focus();
-                                let mut state = egui::TextEdit::load_state(ui.ctx(), name.id)
-                                    .unwrap_or_default();
-                                state.cursor.set_char_range(Some(
-                                    egui::text::CCursorRange::two(
-                                        egui::text::CCursor::new(0),
-                                        egui::text::CCursor::new(draft.name.chars().count()),
-                                    ),
-                                ));
-                                egui::TextEdit::store_state(ui.ctx(), name.id, state);
-                            }
-                        };
-                        let mut render_hotkey = |ui: &mut egui::Ui, combo_w: f32| {
-                            crate::ui_widgets::field_label(ui, hotkey_label);
-                            egui::ComboBox::from_id_salt("macro-editor-hotkey")
-                                .width(combo_w)
-                                .truncate()
-                                .selected_text(super::hotkey_label(draft.hotkey))
-                                .show_ui(ui, |ui| {
+                            for key in 1..=12 {
+                                ui.add_enabled_ui(!assigned.contains(&key), |ui| {
                                     ui.selectable_value(
                                         &mut draft.hotkey,
-                                        None,
-                                        crate::i18n::text("msg.ae6bef78e3c5ad94"),
+                                        Some(key),
+                                        super::hotkey_label(Some(key)),
                                     );
-                                    for key in 1..=12 {
-                                        ui.add_enabled_ui(!assigned.contains(&key), |ui| {
-                                            ui.selectable_value(
-                                                &mut draft.hotkey,
-                                                Some(key),
-                                                super::hotkey_label(Some(key)),
-                                            );
-                                        });
-                                    }
                                 });
-                        };
-                        if remaining_for_name >= 140.0 {
-                            ui.horizontal(|ui| {
-                                render_name(ui, remaining_for_name);
-                                render_hotkey(ui, combo_w);
-                            });
-                        } else {
-                            ui.horizontal(|ui| {
-                                render_name(ui, f32::INFINITY);
-                            });
-                            ui.horizontal_wrapped(|ui| {
-                                render_hotkey(ui, combo_w);
-                            });
-                        }
-                        ui.separator();
-                        let table_height = (body_height - 110.0).max(64.0);
-                        action_table(ui, draft, &choices, table_height);
-                        if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
-                            && !draft.name.trim().is_empty()
-                        {
-                            save = true;
-                        }
-                        crate::ui_widgets::error_notification(ui, &editor_error);
+                            }
+                        });
+                };
+                if remaining_for_name >= 140.0 {
+                    ui.horizontal(|ui| {
+                        render_name(ui, remaining_for_name);
+                        render_hotkey(ui, combo_w);
                     });
+                } else {
+                    ui.horizontal(|ui| {
+                        render_name(ui, f32::INFINITY);
+                    });
+                    ui.horizontal_wrapped(|ui| {
+                        render_hotkey(ui, combo_w);
+                    });
+                }
+                ui.separator();
+                let error_reserve = if editor_error.is_empty() { 0.0 } else { 32.0 };
+                let table_height =
+                    (ui.available_height() - crate::ui_widgets::CONTROL * 2.0 - 48.0 - error_reserve)
+                        .max(64.0);
+                action_table(ui, draft, &choices, table_height);
+                if ui.input_mut(|i| i.consume_key(egui::Modifiers::CTRL, egui::Key::S))
+                    && !draft.name.trim().is_empty()
+                {
+                    save = true;
+                }
+                crate::ui_widgets::error_notification(ui, &editor_error);
                 crate::ui_widgets::bottom_actions(ui, |ui| {
                     let save_label = crate::i18n::text("msg.7b958971400fc05a");
                     save |= ui
@@ -1173,6 +1169,7 @@ impl Manager {
                 .open(&mut dialog_open)
                 .collapsible(false)
                 .modal(true)
+                .compact_modal()
                 .show(ctx, |ui| {
                     ui.label(crate::tr_format!("msg.ad810d8fd2f1ea26", name = name));
                     crate::ui_widgets::dialog_actions(ui, |ui| {
@@ -1180,8 +1177,9 @@ impl Manager {
                             .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                             .clicked();
 
-                        remove = crate::ui_widgets::primary_action(
+                        remove = crate::ui_widgets::destructive_enabled(
                             ui,
+                            true,
                             crate::i18n::text("msg.be99b13612015a48"),
                         )
                         .clicked();

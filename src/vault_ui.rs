@@ -857,9 +857,12 @@ impl Manager {
                 ui.label(crate::i18n::text(message));
                 crate::ui_widgets::dialog_actions(ui, |ui| {
                     cancel = ui.button(crate::i18n::text("msg.8fbe9b75cbdfbfa6")).clicked();
-                    confirm = crate::ui_widgets::primary_enabled(
-                        ui, crate::i18n::text(action), self.available(),
-                    ).clicked();
+                    confirm = crate::ui_widgets::destructive_enabled(
+                        ui,
+                        self.available(),
+                        crate::i18n::text(action),
+                    )
+                    .clicked();
                 });
             });
         if !open || cancel || (confirm && self.submit(command)) {
@@ -1832,10 +1835,10 @@ impl Manager {
                     cancel = ui
                         .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                         .clicked();
-                    confirm = crate::ui_widgets::primary_enabled(
+                    confirm = crate::ui_widgets::destructive_enabled(
                         ui,
-                        crate::i18n::text("msg.5f3a315499cbb8cf"),
                         self.available(),
+                        crate::i18n::text("msg.5f3a315499cbb8cf"),
                     )
                     .clicked();
                 });

@@ -1,5 +1,39 @@
 # QUASAR Terminal — Release Notes
 
+## 6.45.0.1
+
+Terminal toolbar reorganization with two-way SSH settings synchronization, unified iconography across all command bars, a redesigned SSH Tunnels list manager, OS accessibility adaptation, and unified cross-platform auto-update support.
+
+### Interface
+- **Streamlined Terminal Toolbar & Settings Sync**: Moves text encoding and output highlighting controls into the terminal **Settings** menu, synchronizes terminal compatibility, encoding, and highlight preferences two-way with the SSH connection profile card, places **Session Log** right next to **Command History**, and moves **Add Macro** inside the **Macros** menu.
+- **Unified Vector Iconography**: Unifies icons across all application toolbars—matching the file-list **Edit** button in SSH Explorer and Dual-Pane File Manager to the **Text Editor** icon—adds color accents to the **AI Assistant** icon, and refreshes **Reconnect**, **SSH Tunnels**, **Ports & Services**, **Command Palette**, **Vault**, **Select All**, **Paste**, and **Image Viewer** icons.
+- **Quick Commands Naming**: Renames snippet menus, buttons, and search keywords to **Quick commands** across all six interface languages (`en`, `ru`, `de`, `es`, `fr`, `zh`) while preserving all saved items and workflows.
+- **OS Accessibility Support**: Detects system reduced-motion and high-contrast preferences on Windows and Linux to improve visual contrast, focus visibility, and motion comfort across dialogs and panels.
+
+### Terminal
+- **SSH Tunnels List & Management Window**: Replaces the single-tunnel popup with a dedicated **SSH Tunnels** window displaying active and saved port forwards in a scrollable list with **Add**, **Delete**, per-row removal, empty-state guidance, and an inline creation form.
+
+### Updates & Platform
+- **Unified Multi-Platform Release Auto-Update**: Prepares the built-in updater on Windows, Fedora, and generic Linux/Ubuntu to discover and install updates from both legacy per-platform releases and upcoming unified `vX.Y.Z` cross-platform GitHub Releases starting in the next release.
+- Synchronized with Fedora `6.45.0-1.fc45` from the same source tree.
+
+## 6.45.0-1.fc45
+
+Terminal toolbar reorganization with two-way SSH settings synchronization, unified iconography across all command bars, a redesigned SSH Tunnels list manager, OS accessibility adaptation, and unified cross-platform auto-update support.
+
+### Interface
+- **Streamlined Terminal Toolbar & Settings Sync**: Moves text encoding and output highlighting controls into the terminal **Settings** menu, synchronizes terminal compatibility, encoding, and highlight preferences two-way with the SSH connection profile card, places **Session Log** right next to **Command History**, and moves **Add Macro** inside the **Macros** menu.
+- **Unified Vector Iconography**: Unifies icons across all application toolbars—matching the file-list **Edit** button in SSH Explorer and Dual-Pane File Manager to the **Text Editor** icon—adds color accents to the **AI Assistant** icon, and refreshes **Reconnect**, **SSH Tunnels**, **Ports & Services**, **Command Palette**, **Vault**, **Select All**, **Paste**, and **Image Viewer** icons.
+- **Quick Commands Naming**: Renames snippet menus, buttons, and search keywords to **Quick commands** across all six interface languages (`en`, `ru`, `de`, `es`, `fr`, `zh`) while preserving all saved items and workflows.
+- **OS Accessibility Support**: Detects system reduced-motion and high-contrast preferences on Windows and Linux to improve visual contrast, focus visibility, and motion comfort across dialogs and panels.
+
+### Terminal
+- **SSH Tunnels List & Management Window**: Replaces the single-tunnel popup with a dedicated **SSH Tunnels** window displaying active and saved port forwards in a scrollable list with **Add**, **Delete**, per-row removal, empty-state guidance, and an inline creation form.
+
+### Updates & Platform
+- **Unified Multi-Platform Release Auto-Update**: Prepares the built-in updater on Windows, Fedora, and generic Linux/Ubuntu to discover and install updates from both legacy per-platform releases and upcoming unified `vX.Y.Z` cross-platform GitHub Releases starting in the next release.
+- Synchronized with Windows `6.45.0.1` from the same source tree.
+
 ## 6.44.0.1
 
 Major reliability, self-healing, telemetry, and workspace ergonomics release featuring unified automatic session recovery across SSH, RDP, VNC, and file protocols, a dedicated Processes & Telemetry window with 2×4 Braille charts, a tile-based Tools launcher with an active-tools taskbar, grouped split-tab framing, built-in Troy Disk Auditor `v0.12.0`, and broad interface responsiveness refinements.

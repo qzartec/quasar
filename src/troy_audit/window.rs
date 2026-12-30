@@ -1507,6 +1507,8 @@ pub struct TroyAuditWindow {
     )>,
     backup_prefs: TroyBackupPrefs,
     backup_dialog_prefilled: bool,
+    quasar_reduced_motion: bool,
+    pre_reduced_motion_preset: Option<troy_model::MotionPreset>,
 }
 
 impl Default for TroyAuditWindow {
@@ -1695,6 +1697,8 @@ impl TroyAuditWindow {
             backup_prefs: crate::storage::load::<TroyBackupPrefs>(TROY_BACKUP_PREFS_FILE)
                 .unwrap_or_default(),
             backup_dialog_prefilled: false,
+            quasar_reduced_motion: false,
+            pre_reduced_motion_preset: None,
         }
     }
 
@@ -2179,6 +2183,27 @@ impl TroyAuditWindow {
             // Save QUASAR's global style so `troy_ui::theme::apply_theme` never leaks out
             // into QUASAR's main window or other subwindows.
             let saved_style = vp_ctx.global_style();
+            let reduced_motion = saved_style.animation_time <= 0.0;
+            if reduced_motion {
+                if !self.quasar_reduced_motion {
+                    let current = self.ui_app.state.clock.preset();
+                    if current != troy_model::MotionPreset::Reduced {
+                        self.pre_reduced_motion_preset = Some(current);
+                    }
+                    self.quasar_reduced_motion = true;
+                }
+                if self.ui_app.state.clock.preset() != troy_model::MotionPreset::Reduced {
+                    self.ui_app
+                        .state
+                        .clock
+                        .set_preset(troy_model::MotionPreset::Reduced);
+                }
+            } else if self.quasar_reduced_motion {
+                self.quasar_reduced_motion = false;
+                if let Some(prev) = self.pre_reduced_motion_preset.take() {
+                    self.ui_app.state.clock.set_preset(prev);
+                }
+            }
             self.ui_app.external_modal_active = intercepted_backup.is_some();
             schedule = self.ui_app.render_ui(ui, dt);
             self.ui_app.external_modal_active = false;

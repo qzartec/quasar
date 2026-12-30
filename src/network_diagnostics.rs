@@ -2727,15 +2727,11 @@ impl Manager {
                                 ui,
                                 crate::i18n::text("msg.24ee71c3e41eb1bb"),
                             );
-                            ui.scope(|ui| {
-                                ui.visuals_mut().weak_text_color =
-                                    Some(egui::Color32::from_rgb(92, 96, 98));
-                                crate::ui_widgets::pasteable_singleline_with_id(
-                                    ui,
-                                    ui.make_persistent_id("topology-cidr-input"),
-                                    topology_cidr_input(&mut self.cidr, ui.available_width()),
-                                );
-                            });
+                            crate::ui_widgets::pasteable_singleline_with_id(
+                                ui,
+                                ui.make_persistent_id("topology-cidr-input"),
+                                topology_cidr_input(&mut self.cidr, ui.available_width()),
+                            );
                         });
                         let render_interfaces = |this: &mut Self, ui: &mut egui::Ui| {
                             ui.add_enabled_ui(this.cidr.trim().is_empty(), |ui| {

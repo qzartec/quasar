@@ -270,11 +270,37 @@ pub(crate) struct ActiveToolEntry {
     pub active: bool,
 }
 
-pub(crate) const TOOL_TILE_SIZE: f32 = 92.0;
+pub(crate) const TOOL_TILE_SIZE: f32 = 108.0;
 pub(crate) const TOOL_TILE_GAP: f32 = 8.0;
 pub(crate) const TOOL_TILE_LABEL_FONT_SIZE: f32 = 12.0;
 pub(crate) const TOOL_TASKBAR_SCROLL_UP_KEY: &str = "msg.77a40f6ba4e4327f";
 pub(crate) const TOOL_TASKBAR_SCROLL_DOWN_KEY: &str = "msg.d7c51ca8263ec673";
+
+const TOOL_CATEGORY_ORDER: &[&str] = &[
+    "msg.ef3f5a55db58ad74", // Automation
+    "msg.9088ca9c0de94ffd", // Files
+    "msg.1744b96470b51bf3", // Net
+    "msg.fe230e6f5b7db130", // Connections
+    "msg.4e90074f740b0f43", // Tools (fallback)
+];
+
+fn tool_tile_category(id: &str) -> &'static str {
+    match id {
+        "command-palette" | "macros" | "run-on-hosts" | "session-log" => "msg.ef3f5a55db58ad74",
+        "text-editor" | "editor" | "image-viewer" | "calculator" => "msg.9088ca9c0de94ffd",
+        "wake-on-lan"
+        | "local-servers"
+        | "open-ports"
+        | "port-scanner"
+        | "scanner"
+        | "network-topology"
+        | "ping"
+        | "traceroute"
+        | "traceroute-map" => "msg.1744b96470b51bf3",
+        "known-hosts" | "save-workspace-set" | "workspace-sets" => "msg.fe230e6f5b7db130",
+        _ => "msg.4e90074f740b0f43",
+    }
+}
 
 pub(crate) fn show_tools_tile_menu(
     ctx: &egui::Context,
@@ -286,8 +312,13 @@ pub(crate) fn show_tools_tile_menu(
     if !*open {
         return None;
     }
+    let kb_id = egui::Id::unique("tools-tile-menu-kb-idx");
+    if opened_this_frame {
+        ctx.data_mut(|d| d.remove::<usize>(kb_id));
+    }
     if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         *open = false;
+        ctx.data_mut(|d| d.remove::<usize>(kb_id));
         return None;
     }
     let screen = ctx.content_rect();
@@ -301,17 +332,129 @@ pub(crate) fn show_tools_tile_menu(
     } else {
         2usize
     };
+    let mut groups: Vec<(&'static str, Vec<usize>)> = Vec::new();
+    for &cat_key in TOOL_CATEGORY_ORDER {
+        let indices: Vec<usize> = tiles
+            .iter()
+            .enumerate()
+            .filter_map(|(i, tile)| (tool_tile_category(tile.id) == cat_key).then_some(i))
+            .collect();
+        if !indices.is_empty() {
+            groups.push((cat_key, indices));
+        }
+    }
+    let show_group_headers = groups.len() > 1;
+    let mut visual_rows: Vec<Vec<usize>> = Vec::new();
+    for (_, indices) in &groups {
+        for chunk in indices.chunks(cols) {
+            visual_rows.push(chunk.to_vec());
+        }
+    }
+    let flat_order: Vec<usize> = visual_rows.iter().flatten().copied().collect();
+    let mut kb_selected = ctx.data(|d| d.get_temp::<usize>(kb_id)).filter(|&idx| idx < tiles.len());
+    let mut kb_moved = false;
+    let mut kb_activated: Option<&'static str> = None;
+    if !flat_order.is_empty() {
+        let (left, right, up, down, home, end, confirm) = ctx.input_mut(|input| {
+            let mut take = |key: egui::Key| {
+                !input.modifiers.ctrl
+                    && !input.modifiers.alt
+                    && !input.modifiers.shift
+                    && !input.modifiers.command
+                    && input.consume_key(egui::Modifiers::NONE, key)
+            };
+            (
+                take(egui::Key::ArrowLeft),
+                take(egui::Key::ArrowRight),
+                take(egui::Key::ArrowUp),
+                take(egui::Key::ArrowDown),
+                take(egui::Key::Home),
+                take(egui::Key::End),
+                take(egui::Key::Enter) || take(egui::Key::Space),
+            )
+        });
+        if confirm {
+            if let Some(idx) = kb_selected {
+                if tiles[idx].enabled {
+                    kb_activated = Some(tiles[idx].id);
+                }
+            }
+        } else if left || right || up || down || home || end {
+            let current_pos = kb_selected.and_then(|sel| {
+                visual_rows.iter().enumerate().find_map(|(r, row)| {
+                    row.iter()
+                        .position(|&idx| idx == sel)
+                        .map(|c| (r, c))
+                })
+            });
+            let next_idx = if home {
+                Some(flat_order[0])
+            } else if end {
+                flat_order.last().copied()
+            } else if right {
+                match kb_selected.and_then(|sel| flat_order.iter().position(|&x| x == sel)) {
+                    Some(pos) => Some(flat_order[(pos + 1).min(flat_order.len() - 1)]),
+                    None => Some(flat_order[0]),
+                }
+            } else if left {
+                match kb_selected.and_then(|sel| flat_order.iter().position(|&x| x == sel)) {
+                    Some(pos) => Some(flat_order[pos.saturating_sub(1)]),
+                    None => flat_order.last().copied(),
+                }
+            } else if down {
+                match current_pos {
+                    Some((r, c)) => {
+                        let next_r = (r + 1).min(visual_rows.len() - 1);
+                        let row = &visual_rows[next_r];
+                        Some(row[c.min(row.len() - 1)])
+                    }
+                    None => Some(flat_order[0]),
+                }
+            } else if up {
+                match current_pos {
+                    Some((r, c)) => {
+                        let next_r = r.saturating_sub(1);
+                        let row = &visual_rows[next_r];
+                        Some(row[c.min(row.len() - 1)])
+                    }
+                    None => flat_order.last().copied(),
+                }
+            } else {
+                kb_selected
+            };
+            if next_idx != kb_selected {
+                kb_selected = next_idx;
+                kb_moved = true;
+            }
+        }
+    }
+    if let Some(idx) = kb_selected {
+        ctx.data_mut(|d| d.insert_temp(kb_id, idx));
+    }
+    if let Some(chosen_id) = kb_activated {
+        *open = false;
+        ctx.data_mut(|d| d.remove::<usize>(kb_id));
+        return Some(chosen_id);
+    }
+
     let grid_w = cols as f32 * TOOL_TILE_SIZE + (cols.saturating_sub(1)) as f32 * TOOL_TILE_GAP;
-    let rows = tiles.len().div_ceil(cols).max(1);
-    let grid_h = rows as f32 * TOOL_TILE_SIZE + (rows.saturating_sub(1)) as f32 * TOOL_TILE_GAP;
-    let header_h = 28.0_f32;
+    let total_rows = visual_rows.len().max(1);
+    let group_header_h = if show_group_headers {
+        groups.len() as f32 * 30.0 + groups.len().saturating_sub(1) as f32 * 12.0
+    } else {
+        0.0
+    };
+    let grid_h = total_rows as f32 * TOOL_TILE_SIZE
+        + (total_rows.saturating_sub(1)) as f32 * TOOL_TILE_GAP
+        + group_header_h;
+    let header_h = 46.0_f32;
     let max_popup_h = (screen.height() - margin * 2.0).max(160.0);
-    let scroll_max_h = (max_popup_h - header_h - pad * 2.0 - 8.0).max(110.0);
+    let scroll_max_h = (max_popup_h - header_h - pad * 2.0 - 12.0).max(110.0);
     let needs_scroll = grid_h > scroll_max_h;
     let scroll_extra_w = if needs_scroll { 14.0_f32 } else { 0.0 };
     let content_w = grid_w + scroll_extra_w;
     let est_w = content_w + pad * 2.0;
-    let est_h = (grid_h + header_h + pad * 2.0).min(max_popup_h);
+    let est_h = (grid_h + header_h + pad * 2.0 + 12.0).min(max_popup_h);
     let min_x = (trigger_rect.right() + margin)
         .min((screen.right() - est_w - margin).max(screen.left() + margin));
     let min_y = trigger_rect
@@ -324,12 +467,13 @@ pub(crate) fn show_tools_tile_menu(
     let area_resp = egui::Area::new(egui::Id::unique("tools-tile-menu-popup"))
         .order(egui::Order::Foreground)
         .fixed_pos(egui::pos2(min_x, min_y))
+        .constrain_to(screen.shrink(margin))
         .interactable(true)
         .show(ctx, |ui| {
             let accent = crate::theme::rgb(crate::theme::active_colors(ui.ctx()).cursor);
             let frame = egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(20, 24, 28))
-                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(52, 62, 72)))
+                .fill(ui.visuals().window_fill)
+                .stroke(ui.visuals().window_stroke)
                 .corner_radius(8.0)
                 .inner_margin(egui::Margin::same(pad as i8))
                 .shadow(egui::Shadow {
@@ -345,7 +489,7 @@ pub(crate) fn show_tools_tile_menu(
                         egui::RichText::new(i18n::text("msg.4e90074f740b0f43"))
                             .strong()
                             .size(13.0)
-                            .color(egui::Color32::from_rgb(232, 238, 244)),
+                            .color(ui.visuals().strong_text_color()),
                     );
                 });
                 ui.add_space(4.0);
@@ -353,26 +497,44 @@ pub(crate) fn show_tools_tile_menu(
                 ui.add_space(6.0);
                 let mut draw_grid = |ui: &mut egui::Ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(TOOL_TILE_GAP, TOOL_TILE_GAP);
-                    for row_tiles in tiles.chunks(cols) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = TOOL_TILE_GAP;
-                            for tile in row_tiles {
-                                let resp = ui
-                                    .push_id(("tools-tile", tile.id), |ui| {
-                                        paint_tool_tile(ui, tile, accent)
-                                    })
-                                    .inner;
-                                
-                                
-                                if tile.enabled
-                                    && resp.clicked()
-                                    && (ui.rect_contains_pointer(resp.rect)
-                                        || ui.input(|i| i.pointer.interact_pos().is_none()))
-                                {
-                                    chosen = Some(tile.id);
-                                }
+                    for (group_idx, &(cat_key, ref indices)) in groups.iter().enumerate() {
+                        if show_group_headers {
+                            if group_idx > 0 {
+                                ui.add_space(4.0);
                             }
-                        });
+                            ui.label(
+                                egui::RichText::new(i18n::text(cat_key))
+                                    .small()
+                                    .strong()
+                                    .color(ui.visuals().weak_text_color()),
+                            );
+                        }
+                        for row_indices in indices.chunks(cols) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = TOOL_TILE_GAP;
+                                for &tile_idx in row_indices {
+                                    let tile = &tiles[tile_idx];
+                                    let is_kb = kb_selected == Some(tile_idx);
+                                    let resp = ui
+                                        .push_id(("tools-tile", tile.id), |ui| {
+                                            paint_tool_tile(ui, tile, accent, is_kb)
+                                        })
+                                        .inner;
+                                    if is_kb && kb_moved {
+                                        resp.scroll_to_me(Some(egui::Align::Center));
+                                    }
+                                    
+                                    
+                                    if tile.enabled
+                                        && resp.clicked()
+                                        && (ui.rect_contains_pointer(resp.rect)
+                                            || ui.input(|i| i.pointer.interact_pos().is_none()))
+                                    {
+                                        chosen = Some(tile.id);
+                                    }
+                                }
+                            });
+                        }
                     }
                 };
                 if needs_scroll {
@@ -389,6 +551,7 @@ pub(crate) fn show_tools_tile_menu(
 
     if chosen.is_some() {
         *open = false;
+        ctx.data_mut(|d| d.remove::<usize>(kb_id));
         return chosen;
     }
 
@@ -401,12 +564,18 @@ pub(crate) fn show_tools_tile_menu(
         });
         if clicked_outside {
             *open = false;
+            ctx.data_mut(|d| d.remove::<usize>(kb_id));
         }
     }
     None
 }
 
-fn paint_tool_tile(ui: &mut egui::Ui, tile: &ToolTile, accent: egui::Color32) -> egui::Response {
+fn paint_tool_tile(
+    ui: &mut egui::Ui,
+    tile: &ToolTile,
+    accent: egui::Color32,
+    kb_selected: bool,
+) -> egui::Response {
     let effective = tile.enabled && ui.is_enabled();
     let sense = if effective {
         egui::Sense::click()
@@ -416,45 +585,50 @@ fn paint_tool_tile(ui: &mut egui::Ui, tile: &ToolTile, accent: egui::Color32) ->
     let (rect, mut response) = ui.allocate_exact_size(egui::Vec2::splat(TOOL_TILE_SIZE), sense);
     let inside = ui_widgets::clamp_response_to_rect(ui, rect, &mut response);
     let hovered = effective && response.hovered() && inside;
+    let highlighted = hovered || (effective && kb_selected);
     if ui.is_rect_visible(rect) {
+        let visuals = ui.visuals();
         let fill = if !effective {
-            egui::Color32::from_rgb(24, 28, 32)
-        } else if hovered {
-            egui::Color32::from_rgb(40, 50, 60)
+            visuals.widgets.noninteractive.bg_fill
+        } else if highlighted {
+            visuals.widgets.hovered.bg_fill
         } else if tile.open {
-            egui::Color32::from_rgb(34, 42, 50)
+            visuals.selection.bg_fill
         } else {
-            egui::Color32::from_rgb(28, 34, 40)
+            visuals.widgets.inactive.bg_fill
         };
         let border = if !effective {
-            egui::Color32::from_rgb(40, 46, 54)
-        } else if hovered {
+            visuals.widgets.noninteractive.bg_stroke.color
+        } else if highlighted {
             accent
         } else if tile.open {
-            egui::Color32::from_rgb(92, 110, 126)
+            visuals.selection.stroke.color
         } else {
-            egui::Color32::from_rgb(48, 56, 66)
+            visuals.widgets.inactive.bg_stroke.color
         };
         ui.painter().rect(
             rect,
             4.0,
             fill,
-            egui::Stroke::new(if hovered || tile.open { 1.5 } else { 1.0 }, border),
+            egui::Stroke::new(if highlighted || tile.open { 1.5 } else { 1.0 }, border),
             egui::StrokeKind::Inside,
         );
+        if effective && (response.has_focus() || kb_selected) {
+            ui_widgets::paint_button_focus_ring(ui, rect, 4.0);
+        }
         if tile.open {
             ui.painter().circle_filled(
                 egui::pos2(rect.right() - 8.0, rect.top() + 8.0),
                 3.0,
-                egui::Color32::WHITE,
+                visuals.strong_text_color(),
             );
         }
         let icon_color = if !effective {
-            egui::Color32::from_rgb(86, 92, 102)
-        } else if hovered || tile.open {
-            egui::Color32::WHITE
+            visuals.weak_text_color().gamma_multiply(0.55)
+        } else if highlighted || tile.open {
+            visuals.strong_text_color()
         } else {
-            egui::Color32::from_rgb(206, 214, 222)
+            visuals.text_color()
         };
         let icon_center = egui::pos2(rect.center().x, rect.top() + rect.height() * 0.31);
         let icon_rect = egui::Rect::from_center_size(icon_center, egui::Vec2::splat(26.0));
@@ -466,14 +640,14 @@ fn paint_tool_tile(ui: &mut egui::Ui, tile: &ToolTile, accent: egui::Color32) ->
         );
 
         let text_color = if !effective {
-            egui::Color32::from_rgb(94, 100, 110)
-        } else if hovered {
-            egui::Color32::WHITE
+            visuals.weak_text_color().gamma_multiply(0.55)
+        } else if highlighted {
+            visuals.strong_text_color()
         } else {
-            egui::Color32::from_rgb(204, 210, 218)
+            visuals.text_color()
         };
-        let label_pad = 4.0_f32;
-        let label_top = rect.top() + rect.height() * 0.53;
+        let label_pad = 5.0_f32;
+        let label_top = rect.top() + rect.height() * 0.52;
         let label_rect = egui::Rect::from_min_max(
             egui::pos2(rect.left() + label_pad, label_top),
             egui::pos2(rect.right() - label_pad, rect.bottom() - 4.0),
@@ -487,6 +661,7 @@ fn paint_tool_tile(ui: &mut egui::Ui, tile: &ToolTile, accent: egui::Color32) ->
         job.halign = egui::Align::Center;
         job.wrap.max_rows = 2;
         job.wrap.break_anywhere = false;
+        job.wrap.overflow_character = Some('…');
         let galley = ui.painter().layout_job(job);
         let text_y = label_rect.top()
             + ((label_rect.height() - galley.size().y).max(0.0) * 0.5);
@@ -526,7 +701,7 @@ pub(crate) fn show_active_tools_taskbar(
     let item_h = ui_widgets::CONTROL;
     let gap = 4.0_f32;
     let step = item_h + gap;
-    let arrow_h = 18.0_f32;
+    let arrow_h = 24.0_f32;
     let total_tools_h = entries.len() as f32 * item_h
         + entries.len().saturating_sub(1) as f32 * gap;
     let overflow = entries.len() > 1 && total_tools_h > avail_h;

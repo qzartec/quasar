@@ -574,6 +574,32 @@ struct PanelCommandSpec {
     icon: Icon,
     tooltip: String,
     enabled: bool,
+    separator_before: bool,
+}
+
+fn paint_toolbar_group_separator(ui: &mut egui::Ui) {
+    if ui.cursor().left() <= ui.max_rect().left() + 2.0 {
+        return;
+    }
+    let height = (crate::ui_widgets::CONTROL - 8.0).max(16.0);
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(5.0, height), egui::Sense::hover());
+    if ui.is_rect_visible(rect) {
+        let x = rect.center().x;
+        let color = ui
+            .visuals()
+            .widgets
+            .noninteractive
+            .bg_stroke
+            .color
+            .gamma_multiply(0.65);
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, rect.top() + 2.0),
+                egui::pos2(x, rect.bottom() - 2.0),
+            ],
+            egui::Stroke::new(1.0, color),
+        );
+    }
 }
 
 struct PanelCommandContext<'a> {
@@ -679,14 +705,16 @@ impl PanelCommandContext<'_> {
 
     fn toolbar_specs(&self) -> Vec<PanelCommandSpec> {
         let mut specs = Vec::with_capacity(16);
-        let mut push = |command: PanelToolbarCommand, icon: Icon, tooltip: String| {
-            specs.push(PanelCommandSpec {
-                command,
-                icon,
-                tooltip,
-                enabled: self.command_enabled(command),
-            });
-        };
+        let mut push =
+            |command: PanelToolbarCommand, icon: Icon, tooltip: String, separator_before: bool| {
+                specs.push(PanelCommandSpec {
+                    command,
+                    icon,
+                    tooltip,
+                    enabled: self.command_enabled(command),
+                    separator_before,
+                });
+            };
         if self.sidebar {
             push(
                 PanelToolbarCommand::Up,
@@ -695,6 +723,7 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.1a1f22d264470370"),
                     "Backspace / Alt+Up",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::Refresh,
@@ -703,6 +732,7 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.603e460bf59cac0f"),
                     "F5",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::Search,
@@ -711,6 +741,7 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.d665c8fabc160c7f"),
                     "Ctrl+F",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::NewFolder,
@@ -719,29 +750,34 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.fcead30f269d035a"),
                     "Ctrl+Shift+N",
                 ),
+                true,
             );
             push(
                 PanelToolbarCommand::NewFile,
                 Icon::File,
                 crate::i18n::text("msg.590f13962f91d170").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::Import,
                 Icon::Upload,
                 crate::i18n::text("msg.9ad00ed07130dbfe").to_owned(),
+                true,
             );
             push(
                 PanelToolbarCommand::Export,
                 Icon::Download,
                 crate::i18n::text("msg.5fada1cf782d881c").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::Edit,
-                Icon::Edit,
+                Icon::TextEditor,
                 crate::ui_widgets::tooltip_with_shortcut(
                     crate::i18n::text("msg.59792556fd068248"),
                     "Enter / F4",
                 ),
+                true,
             );
             push(
                 PanelToolbarCommand::Rename,
@@ -750,6 +786,7 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.194306e20807e8a7"),
                     "F2",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::Delete,
@@ -758,16 +795,19 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.be99b13612015a48"),
                     "Del",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::Compress,
                 Icon::Archive,
                 crate::i18n::text("msg.b07d354e8edcb1fc").to_owned(),
+                true,
             );
             push(
                 PanelToolbarCommand::Extract,
                 Icon::Extract,
                 crate::i18n::text("msg.fafc7570cb373067").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::Permissions,
@@ -776,62 +816,107 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.94cb2e28c3d22d94"),
                     "Alt+Enter",
                 ),
+                false,
             );
             push(
                 PanelToolbarCommand::AuditDisk,
                 Icon::DiskAuditor,
                 crate::troy_audit::strings::toolbar_tooltip().to_owned(),
+                true,
             );
         } else {
             push(
                 PanelToolbarCommand::Up,
                 Icon::Up,
-                crate::i18n::text("msg.10a33903dcebeafa").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.1a1f22d264470370"),
+                    "Backspace / Alt+Up",
+                ),
+                false,
             );
             push(
                 PanelToolbarCommand::Refresh,
                 Icon::Refresh,
-                crate::i18n::text("msg.c6fd868c9d5594cb").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.603e460bf59cac0f"),
+                    "Ctrl+R",
+                ),
+                false,
             );
             push(
                 PanelToolbarCommand::Search,
                 Icon::Search,
-                crate::i18n::text("msg.3d38665994db0412").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.d665c8fabc160c7f"),
+                    "Ctrl+F",
+                ),
+                false,
             );
             push(
-                PanelToolbarCommand::Edit,
-                Icon::Edit,
-                crate::i18n::text("msg.21f9283d12c2b222").to_owned(),
+                PanelToolbarCommand::NewFolder,
+                Icon::NewFolder,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.fcead30f269d035a"),
+                    "F7 / Ctrl+Shift+N",
+                ),
+                true,
+            );
+            push(
+                PanelToolbarCommand::NewFile,
+                Icon::File,
+                crate::i18n::text("msg.590f13962f91d170").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::Transfer,
                 Icon::Copy,
                 self.transfer_tooltip(),
+                true,
             );
             push(
                 PanelToolbarCommand::Move,
                 self.move_icon(),
                 self.move_tooltip(),
+                false,
+            );
+            push(
+                PanelToolbarCommand::Edit,
+                Icon::TextEditor,
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.59792556fd068248"),
+                    "F3 / F4",
+                ),
+                true,
             );
             push(
                 PanelToolbarCommand::Rename,
                 Icon::Rename,
-                crate::i18n::text("msg.cdeba1059e6387e5").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.194306e20807e8a7"),
+                    "F2",
+                ),
+                false,
             );
             push(
                 PanelToolbarCommand::Delete,
                 Icon::Delete,
-                crate::i18n::text("msg.9c1904dffc4bc0cd").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.be99b13612015a48"),
+                    "F8 / Del",
+                ),
+                false,
             );
             push(
                 PanelToolbarCommand::Compress,
                 Icon::Archive,
                 crate::i18n::text("msg.b07d354e8edcb1fc").to_owned(),
+                true,
             );
             push(
                 PanelToolbarCommand::Extract,
                 Icon::Extract,
-                crate::i18n::text("msg.f4d3777d558b8f8b").to_owned(),
+                crate::i18n::text("msg.fafc7570cb373067").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::Permissions,
@@ -840,33 +925,30 @@ impl PanelCommandContext<'_> {
                     crate::i18n::text("msg.94cb2e28c3d22d94"),
                     "Alt+Enter",
                 ),
-            );
-            push(
-                PanelToolbarCommand::NewFolder,
-                Icon::NewFolder,
-                crate::i18n::text("msg.9d9ff3f6d16ec321").to_owned(),
-            );
-            push(
-                PanelToolbarCommand::NewFile,
-                Icon::File,
-                crate::i18n::text("msg.590f13962f91d170").to_owned(),
+                false,
             );
             push(
                 PanelToolbarCommand::SelectAll,
                 Icon::SelectAll,
-                crate::i18n::text("msg.1879ac90e26cec1d").to_owned(),
+                crate::ui_widgets::tooltip_with_shortcut(
+                    crate::i18n::text("msg.694df0097fdefe5a"),
+                    "Ctrl+A",
+                ),
+                true,
             );
             if self.external_mode {
                 push(
                     PanelToolbarCommand::Compare,
                     Icon::Compare,
                     crate::i18n::text("msg.6a49439ee3d844dc").to_owned(),
+                    false,
                 );
             }
             push(
                 PanelToolbarCommand::AuditDisk,
                 Icon::DiskAuditor,
                 crate::troy_audit::strings::toolbar_tooltip().to_owned(),
+                false,
             );
         }
         specs
@@ -949,7 +1031,7 @@ fn show_row_menu(
     let available = ui.ctx().content_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
     ui.spacing_mut().item_spacing.y = ui.spacing().item_spacing.y.min(2.0);
-    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.min(1.0);
+    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.max(4.0);
     for &(separator, action, key, shortcut, enabled) in entries {
         if separator {
             ui.separator();
@@ -982,6 +1064,7 @@ fn show_directory_background_menu(
 ) {
     let available = ui.ctx().content_rect().right() - ui.cursor().left() - 8.;
     ui.set_max_width(available.clamp(1., 340.));
+    ui.spacing_mut().button_padding.y = ui.spacing().button_padding.y.max(4.0);
     let refresh_shortcut = if sidebar { "F5" } else { "Ctrl+R" };
     if ui
         .add_enabled(
@@ -993,6 +1076,7 @@ fn show_directory_background_menu(
         ui.close();
         events.push(Event::OpenTerminalHere(root.to_owned()));
     }
+    ui.separator();
     if ui
         .add_enabled(
             connected && view.can_paste,
@@ -1243,6 +1327,7 @@ pub(super) enum Dialog {
         side: Side,
         path: String,
         name: String,
+        focus: bool,
         endpoint: String,
     },
     Hardlink {
@@ -1720,8 +1805,15 @@ pub(in crate::files) fn error_banner(ui: &mut egui::Ui, message: &str) -> bool {
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                let close_label = crate::i18n::text("msg.a7a4033657e89fc9");
                 let (close_rect, close_resp) =
-                    ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::click());
+                    ui.allocate_exact_size(egui::vec2(24.0, 24.0), egui::Sense::click());
+                close_resp.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), close_label)
+                });
+                if close_resp.has_focus() {
+                    crate::ui_widgets::paint_button_focus_ring(ui, close_rect, 4.0);
+                }
                 let stroke = if close_resp.hovered() {
                     egui::Stroke::new(1.5_f32, egui::Color32::WHITE)
                 } else {
@@ -1729,14 +1821,11 @@ pub(in crate::files) fn error_banner(ui: &mut egui::Ui, message: &str) -> bool {
                 };
                 crate::ui_widgets::paint_icon(
                     ui,
-                    close_rect.shrink(3.5),
+                    close_rect.shrink(5.5),
                     Icon::Close,
                     stroke,
                 );
-                if close_resp
-                    .on_hover_text(crate::i18n::text("msg.a7a4033657e89fc9"))
-                    .clicked()
-                {
+                if close_resp.on_hover_text(close_label).clicked() {
                     dismissed = true;
                 }
                 ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
@@ -2182,7 +2271,8 @@ fn inline_create(ui: &mut egui::Ui, view: &mut View, events: &mut Vec<Event>, de
         return;
     };
     let mut submit = false;
-    let mut cancel = false;
+    let mut cancel_key = false;
+    let mut light_dismiss = false;
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.add_space(
@@ -2206,7 +2296,9 @@ fn inline_create(ui: &mut egui::Ui, view: &mut View, events: &mut Vec<Event>, de
         }
         submit = response.has_focus() || response.lost_focus();
         submit &= ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Enter));
-        cancel = ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        cancel_key =
+            ui.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
+        light_dismiss = response.lost_focus() && !submit;
     });
     if submit && !create.text.trim().is_empty() {
         events.push(Event::Create(
@@ -2216,10 +2308,11 @@ fn inline_create(ui: &mut egui::Ui, view: &mut View, events: &mut Vec<Event>, de
         ));
         view.inline = None;
         view.focus_list = true;
-    }
-    if cancel {
+    } else if cancel_key {
         view.inline = None;
         view.focus_list = true;
+    } else if light_dismiss {
+        view.inline = None;
     }
 }
 
@@ -2280,6 +2373,9 @@ fn render(
         if sidebar {
             ui.horizontal_wrapped(|ui| {
                 for spec in sidebar_commands.toolbar_specs() {
+                    if spec.separator_before {
+                        paint_toolbar_group_separator(ui);
+                    }
                     let response = icon_button(ui, spec.icon, &spec.tooltip, false, spec.enabled);
                     
                     if response.clicked() {
@@ -2822,18 +2918,29 @@ fn render(
                 ui.push_id(&entry.path, |ui| {
                     let background = ui.painter().add(egui::Shape::Noop);
                     let row = ui.horizontal(|ui| {
+                        let toggle_w = 24.0;
                         let indent = (*depth as f32 * ui.spacing().indent)
-                            .min((name_col_w - 50.0).max(0.0));
+                            .min((name_col_w - toggle_w - 34.0).max(0.0));
                         ui.add_space(indent);
-                        let (toggle_rect, toggle) = ui.allocate_exact_size(
-                            egui::vec2(16.0, row_height),
-                            egui::Sense::click(),
-                        );
                         if index == 0 {
                             let up = parent_clamped(side, root, mount_root.as_deref());
                             let can_go_up = connected && up != root && !up.is_empty();
-                            let up_resp =
-                                toggle.on_hover_text(crate::i18n::text("msg.1a1f22d264470370"));
+                            let up_label = crate::i18n::text("msg.1a1f22d264470370");
+                            let (toggle_rect, toggle) = ui.allocate_exact_size(
+                                egui::vec2(toggle_w, row_height),
+                                egui::Sense::click(),
+                            );
+                            toggle.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::Role::Button,
+                                    can_go_up,
+                                    up_label,
+                                )
+                            });
+                            if toggle.has_focus() {
+                                crate::ui_widgets::paint_button_focus_ring(ui, toggle_rect, 3.0);
+                            }
+                            let up_resp = toggle.on_hover_text(up_label);
                             let stroke = if can_go_up {
                                 if up_resp.hovered() {
                                     ui.visuals().widgets.hovered.fg_stroke
@@ -2848,7 +2955,7 @@ fn render(
                             };
                             crate::ui_widgets::paint_icon(
                                 ui,
-                                toggle_rect.shrink2(egui::vec2(2.5, 2.0)),
+                                toggle_rect.shrink2(egui::vec2((toggle_w - 11.0) * 0.5, 2.0)),
                                 Icon::Up,
                                 stroke,
                             );
@@ -2858,10 +2965,26 @@ fn render(
                                 events.push(Event::Navigate(up));
                             }
                         } else if entry.directory {
+                            let expanded = view.expanded.contains(&entry.path);
+                            let (toggle_rect, toggle) = ui.allocate_exact_size(
+                                egui::vec2(toggle_w, row_height),
+                                egui::Sense::click(),
+                            );
+                            toggle.widget_info(|| {
+                                egui::WidgetInfo::selected(
+                                    egui::Role::Button,
+                                    connected,
+                                    expanded,
+                                    &entry.name,
+                                )
+                            });
+                            if toggle.has_focus() {
+                                crate::ui_widgets::paint_button_focus_ring(ui, toggle_rect, 3.0);
+                            }
                             crate::ui_widgets::paint_icon(
                                 ui,
-                                toggle_rect.shrink2(egui::vec2(3.0, 2.0)),
-                                if view.expanded.contains(&entry.path) {
+                                toggle_rect.shrink2(egui::vec2((toggle_w - 10.0) * 0.5, 2.0)),
+                                if expanded {
                                     Icon::Down
                                 } else {
                                     Icon::ChevronRight
@@ -2875,9 +2998,14 @@ fn render(
                                     view.expanded.insert(entry.path.clone());
                                 }
                             }
+                        } else {
+                            let _ = ui.allocate_exact_size(
+                                egui::vec2(toggle_w, row_height),
+                                egui::Sense::hover(),
+                            );
                         }
                         if show_size_col {
-                            let remaining_name_w = (name_col_w - indent - 16.0).max(24.0);
+                            let remaining_name_w = (name_col_w - indent - toggle_w).max(24.0);
                             let (name, elided) = ui
                                 .allocate_ui_with_layout(
                                     egui::vec2(remaining_name_w, row_height),
@@ -3843,6 +3971,9 @@ impl Manager {
         let mut request_audit = false;
         ui.horizontal_wrapped(|ui| {
             for spec in &specs {
+                if spec.separator_before {
+                    paint_toolbar_group_separator(ui);
+                }
                 let response = icon_button(ui, spec.icon, &spec.tooltip, false, spec.enabled);
                 
                 if response.clicked() {
@@ -4251,6 +4382,26 @@ impl Manager {
             self.panels.release =
                 drop_point(ui).or_else(|| self.panels.drag.as_ref().and_then(|drag| drag.point));
             self.panels.release_viewport = Some(ui.ctx().viewport_id());
+        }
+        let external_hover = ui.input(|input| !input.raw.hovered_files.is_empty());
+        if self.panels.drag.is_some() || external_hover {
+            let pointer_hover = ui.input(|input| {
+                input
+                    .pointer
+                    .hover_pos()
+                    .or_else(|| input.pointer.latest_pos())
+                    .is_some_and(|pos| rect.contains(pos))
+            });
+            if pointer_hover {
+                let accent = ui.visuals().selection.stroke.color;
+                ui.painter().rect(
+                    rect.shrink(1.0),
+                    4.0,
+                    accent.gamma_multiply(0.08),
+                    egui::Stroke::new(2.0, accent.gamma_multiply(0.85)),
+                    egui::StrokeKind::Inside,
+                );
+            }
         }
     }
     pub(super) fn active_endpoint(&self) -> Option<Endpoint> {
@@ -5211,6 +5362,7 @@ impl Manager {
                         side,
                         path: entry.path.clone(),
                         name: entry.name.clone(),
+                        focus: true,
                         endpoint,
                     });
                 }
@@ -6802,6 +6954,7 @@ impl Manager {
             .collapsible(false)
             .default_size([700.0, 500.0])
             .resizable(true)
+            .body_scroll(false)
             .show(ctx, |ui| {
                 ui.add(
                     egui::Label::new(crate::tr_format!("msg.2f02db298bfc8e3d", search.root)).wrap(),
@@ -6889,7 +7042,7 @@ impl Manager {
                                         ui.add(
                                             egui::Label::new(
                                                 egui::RichText::new(warning)
-                                                    .color(egui::Color32::YELLOW),
+                                                    .color(ui.visuals().warn_fg_color),
                                             )
                                             .wrap(),
                                         );
@@ -7098,62 +7251,86 @@ impl Manager {
                 }
                 match &mut dialog {
                     Dialog::Create { name, focus, .. } => {
-                        crate::ui_widgets::field_label(
-                            ui,
-                            crate::i18n::text("msg.121601ce3f85ea70"),
-                        );
-                        let response = crate::ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(name),
-                        );
-                        if *focus {
-                            response.request_focus();
-                            *focus = false;
-                        }
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.121601ce3f85ea70"),
+                            );
+                            let response = crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            if *focus {
+                                response.request_focus();
+                                *focus = false;
+                            }
+                        });
                     }
                     Dialog::Delete { items, .. } => {
                         ui.label(crate::tr_format!("msg.f8470a052a09b2c3", items.len()));
                         for entry in items.iter().take(6) {
                             ui.label(&entry.name);
                         }
+                        if items.len() > 6 {
+                            ui.label(
+                                egui::RichText::new(crate::tr_format!(
+                                    "msg.a1575e90e8e50e3b",
+                                    items.len() - 6
+                                ))
+                                .weak(),
+                            );
+                        }
                         if items.iter().any(|entry| entry.directory) {
                             ui.label(crate::i18n::text("msg.df8276b49fdde352"));
                         }
                     }
                     Dialog::Archive { name, focus, .. } => {
-                        ui.label(crate::i18n::text("msg.fe729f261ce49311"));
-                        let response = crate::ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(name),
-                        );
-                        if *focus {
-                            response.request_focus();
-                            *focus = false;
-                        }
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.fe729f261ce49311"),
+                            );
+                            let response = crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            if *focus {
+                                response.request_focus();
+                                *focus = false;
+                            }
+                        });
                     }
-                    Dialog::Rename { name, .. } => {
-                        crate::ui_widgets::field_label(
-                            ui,
-                            crate::i18n::text("msg.121601ce3f85ea70"),
-                        );
-                        crate::ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(name),
-                        );
+                    Dialog::Rename { name, focus, .. } => {
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.121601ce3f85ea70"),
+                            );
+                            let response = crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            if *focus {
+                                response.request_focus();
+                                *focus = false;
+                            }
+                        });
                     }
                     Dialog::Hardlink { name, focus, .. } => {
-                        crate::ui_widgets::field_label(
-                            ui,
-                            crate::i18n::text("msg.121601ce3f85ea70"),
-                        );
-                        let response = crate::ui_widgets::pasteable_singleline(
-                            ui,
-                            egui::TextEdit::singleline(name),
-                        );
-                        if *focus {
-                            response.request_focus();
-                            *focus = false;
-                        }
+                        ui.horizontal(|ui| {
+                            crate::ui_widgets::field_label(
+                                ui,
+                                crate::i18n::text("msg.121601ce3f85ea70"),
+                            );
+                            let response = crate::ui_widgets::pasteable_singleline(
+                                ui,
+                                egui::TextEdit::singleline(name).desired_width(f32::INFINITY),
+                            );
+                            if *focus {
+                                response.request_focus();
+                                *focus = false;
+                            }
+                        });
                     }
                     Dialog::Permissions { mode, readonly, .. } => {
                         if side == Side::Remote {
@@ -7260,8 +7437,24 @@ impl Manager {
                     }
                     Dialog::ConfirmFtpOverwrite { entries, .. } => {
                         ui.label(crate::i18n::text("msg.bc2865e70abb3352"));
+                        ui.label(
+                            egui::RichText::new(crate::tr_format!(
+                                "msg.6e698153260426b5",
+                                count = entries.len()
+                            ))
+                            .weak(),
+                        );
                         for entry in entries.iter().take(6) {
                             ui.label(&entry.name);
+                        }
+                        if entries.len() > 6 {
+                            ui.label(
+                                egui::RichText::new(crate::tr_format!(
+                                    "msg.a1575e90e8e50e3b",
+                                    entries.len() - 6
+                                ))
+                                .weak(),
+                            );
                         }
                     }
                 }
@@ -7271,32 +7464,35 @@ impl Manager {
                         .button(crate::i18n::text("msg.8fbe9b75cbdfbfa6"))
                         .clicked();
 
-                    submit = ui
-                        .add_enabled(
+                    submit = match dialog {
+                        Dialog::Delete { .. } => crate::ui_widgets::destructive_enabled(
+                            ui,
                             valid,
-                            crate::ui_widgets::primary_button(
+                            crate::i18n::text("msg.be99b13612015a48"),
+                        ),
+                        Dialog::ConfirmFtpOverwrite { .. } => {
+                            crate::ui_widgets::destructive_enabled(
                                 ui,
-                                match dialog {
-                                    Dialog::Delete { .. } => {
-                                        crate::i18n::text("msg.be99b13612015a48")
-                                    }
-                                    Dialog::ConfirmFtpOverwrite { .. } => {
-                                        crate::i18n::text("msg.c20163fda1931290")
-                                    }
-                                    _ => crate::i18n::text("msg.e15f960d93eb4ee8"),
-                                },
-                            ),
-                        )
-                        .clicked();
+                                valid,
+                                crate::i18n::text("msg.c20163fda1931290"),
+                            )
+                        }
+                        _ => crate::ui_widgets::primary_enabled(
+                            ui,
+                            crate::i18n::text("msg.e15f960d93eb4ee8"),
+                            valid,
+                        ),
+                    }
+                    .clicked();
                 });
                 let allow_enter = match dialog {
-                    Dialog::Delete { .. } => delete_prod_header.is_none(),
+                    Dialog::Delete { .. }
+                    | Dialog::ConfirmFtpOverwrite { .. }
+                    | Dialog::Permissions { .. } => false,
                     Dialog::Create { .. }
                     | Dialog::Rename { .. }
                     | Dialog::Hardlink { .. }
-                    | Dialog::Archive { .. }
-                    | Dialog::ConfirmFtpOverwrite { .. } => true,
-                    Dialog::Permissions { .. } => false,
+                    | Dialog::Archive { .. } => true,
                 };
                 if allow_enter
                     && valid

@@ -61,9 +61,9 @@ pub(crate) fn take_shortcut_in_viewport(ctx: &Context, terminal_captured: bool) 
                     || *physical_key == Some(SHORTCUT_QUICK.logical_key);
                 let is_f1 = *key == SHORTCUT_F1.logical_key
                     || *physical_key == Some(SHORTCUT_F1.logical_key);
-                let ctrl_only = modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd;
-                let ctrl_shift = ctrl_only && modifiers.shift;
-                let ctrl_no_shift = ctrl_only && !modifiers.shift;
+                let primary_mod = (modifiers.ctrl || modifiers.command) && !modifiers.alt;
+                let ctrl_shift = primary_mod && modifiers.shift;
+                let ctrl_no_shift = primary_mod && !modifiers.shift;
                 let no_mods = !modifiers.ctrl
                     && !modifiers.alt
                     && !modifiers.shift
@@ -772,12 +772,10 @@ impl Command {
     fn shortcut_hint(self) -> &'static str {
         match self {
             Self::Terminal => "Ctrl+T",
-            Self::Files => "F5",
             Self::Macros => "Ctrl+Space",
             Self::ReopenClosedTab => "Ctrl+Shift+T",
             Self::ToggleCopyMode => "Ctrl+Shift+X",
             Self::LockVault => "Ctrl+Shift+L",
-            Self::Setting(Setting::Appearance) => "DPI / Theme",
             _ => "",
         }
     }
@@ -884,7 +882,7 @@ impl Command {
             Self::RunOnHosts => "run on hosts fleet batch canary выполнить на хостах",
             Self::ReopenClosedTab => "reopen closed tab undo открыть закрытую вкладку",
             Self::CopyLastCommandOutput => "osc133 copy output last command скопировать вывод",
-            Self::Snippets => "snippets library templates commands сниппеты шаблоны команды",
+            Self::Snippets => "snippets quick commands library templates быстрые команды сниппеты шаблоны",
             Self::HostTools => "host tools ports services containers docker systemd порты службы контейнеры",
             Self::PortForwards => "port forward ssh -L -R -D socks проброс портов туннель",
             Self::StandaloneTunnels => "tunnels standalone ssh tunnel manager туннели проброс",
@@ -1396,6 +1394,7 @@ impl Palette {
         open_tabs: &[OpenTabInfo],
         commands: &[Command],
     ) -> Option<PaletteAction> {
+        let allow_list_home_end = self.query.is_empty();
         let (confirm_shift, confirm, prev, next, home, end, page_up, page_down, cancel) =
             ui.input_mut(|input| {
                 let mut sanitized = Vec::with_capacity(input.events.len());
@@ -1416,8 +1415,16 @@ impl Palette {
                     consume_key_exact(input, Modifiers::NONE, Key::Enter),
                     consume_key_exact(input, Modifiers::NONE, Key::ArrowUp),
                     consume_key_exact(input, Modifiers::NONE, Key::ArrowDown),
-                    consume_key_exact(input, Modifiers::NONE, Key::Home),
-                    consume_key_exact(input, Modifiers::NONE, Key::End),
+                    if allow_list_home_end {
+                        consume_key_exact(input, Modifiers::NONE, Key::Home)
+                    } else {
+                        false
+                    },
+                    if allow_list_home_end {
+                        consume_key_exact(input, Modifiers::NONE, Key::End)
+                    } else {
+                        false
+                    },
                     consume_key_exact(input, Modifiers::NONE, Key::PageUp),
                     consume_key_exact(input, Modifiers::NONE, Key::PageDown),
                     consume_key_exact(input, Modifiers::NONE, Key::Escape),
@@ -1443,9 +1450,26 @@ impl Palette {
         if search.changed() {
             self.selected = 0;
         }
+        if self.snippets_load_rx.is_some() {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.small(
+                    RichText::new(i18n::text("msg.db491ef5033fe069"))
+                        .color(ui.visuals().weak_text_color()),
+                );
+            });
+        }
         self.ensure_rows(open_tabs, commands);
         if self.cached_rows.is_empty() {
-            ui.label(i18n::text(NO_RESULTS));
+            ui.horizontal(|ui| {
+                ui.label(i18n::text(NO_RESULTS));
+                if !self.query.is_empty() && ui.button(i18n::text("msg.8965271d3c97c79d")).clicked()
+                {
+                    self.query.clear();
+                    self.selected = 0;
+                    search.request_focus();
+                }
+            });
             return None;
         }
         let last = self.cached_rows.len() - 1;
@@ -1723,22 +1747,12 @@ fn draw_palette_row_enabled(
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
-    let fill = if selected {
-        ui.visuals().selection.bg_fill
-    } else {
-        Color32::TRANSPARENT
-    };
-    let stroke = if selected {
-        ui.visuals().selection.stroke
-    } else {
-        egui::Stroke::NONE
-    };
-    let frame = egui::Frame::NONE
-        .fill(fill)
-        .stroke(stroke)
+    let mut prepared = egui::Frame::NONE
         .corner_radius(egui::CornerRadius::same(4))
-        .inner_margin(egui::Margin::symmetric(8, 4));
-    let rendered = frame.show(ui, |ui| {
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .begin(ui);
+    {
+        let ui = &mut prepared.content_ui;
         let inner_width = ui.available_width().max(1.0);
         let row_height = ui.spacing().interact_size.y;
         ui.allocate_ui_with_layout(
@@ -1749,7 +1763,7 @@ fn draw_palette_row_enabled(
                     let prod_connect_hint =
                         is_prod && right_hint == i18n::text(PHRASE_CONNECT_PROD);
                     let hint_color = if prod_connect_hint {
-                        env_labels::ColorId::Red.border_color()
+                        Color32::from_rgb(255, 138, 142)
                     } else if enabled {
                         ui.visuals().weak_text_color()
                     } else {
@@ -1800,10 +1814,23 @@ fn draw_palette_row_enabled(
                 });
             },
         );
-    });
+    }
+    let outer_rect = prepared.content_ui.min_rect() + prepared.frame.inner_margin;
+    let pointer_hovered = enabled && ui.rect_contains_pointer(outer_rect);
+    if selected {
+        prepared.frame.fill = ui.visuals().selection.bg_fill;
+        prepared.frame.stroke = ui.visuals().selection.stroke;
+    } else if pointer_hovered {
+        prepared.frame.fill = ui.visuals().widgets.hovered.weak_bg_fill;
+        prepared.frame.stroke = ui.visuals().widgets.hovered.bg_stroke;
+    } else {
+        prepared.frame.fill = Color32::TRANSPARENT;
+        prepared.frame.stroke = egui::Stroke::NONE;
+    }
+    let rendered_resp = prepared.end(ui);
     ui.interact(
-        rendered.response.rect,
-        rendered.response.id.with("palette-row-click"),
+        rendered_resp.rect,
+        rendered_resp.id.with("palette-row-click"),
         if enabled {
             egui::Sense::click()
         } else {

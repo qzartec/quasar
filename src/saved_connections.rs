@@ -451,6 +451,9 @@ fn card_inner(
     };
     ui.painter()
         .rect(rect.shrink(1.0_f32), 5.0_f32, fill, stroke, egui::StrokeKind::Inside);
+    if response.has_focus() {
+        crate::ui_widgets::paint_button_focus_ring(ui, rect.shrink(1.0_f32), 5.0_f32);
+    }
 
     let remove_rect = egui::Rect::from_min_size(
         egui::pos2(
@@ -537,6 +540,9 @@ fn card_inner(
             fg.color = fg.color.gamma_multiply(0.35);
         }
         paint_icon(ui, rect.shrink(5.0_f32), icon, fg);
+        if enabled && button.has_focus() {
+            crate::ui_widgets::paint_button_focus_ring(ui, rect, 4.0_f32);
+        }
         if enabled {
             button.on_hover_text(label)
         } else {
